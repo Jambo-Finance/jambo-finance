@@ -69,16 +69,36 @@ function integerSetting(value: string | undefined, name: string, maximum: number
   return Number(value);
 }
 
-export function readWorkerSettings(environment: NodeJS.ProcessEnv) {
+function parseWorkerSettings(environment: NodeJS.ProcessEnv, documentProcessingOnly: boolean) {
   const databaseUrl = environment.DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('DATABASE_URL is required for the mail worker.');
   // Preparation only: validate an optional credential, but do not return it,
   // create a mailbox client or enable polling/import from ordinary startup.
-  readCaseLarkImapPassword(environment);
+  if (!documentProcessingOnly) readCaseLarkImapPassword(environment);
   const pollSeconds = integerSetting(environment.MAIL_POLL_SECONDS, 'MAIL_POLL_SECONDS', 300);
   const concurrency = integerSetting(environment.MAIL_WORKER_CONCURRENCY, 'MAIL_WORKER_CONCURRENCY', 32, 1);
+  if (documentProcessingOnly) {
+    if (environment.CASE_NOTICE_READER_SOCKET_PATH !== undefined) throw new Error('Document-only processing cannot use a Case notice reader.');
+    const documentSocket = environment.JAMBO_DOCUMENT_WAKE_SOCKET_PATH;
+    if (documentSocket !== undefined && environment.MAIL_WAKE_SOCKET_PATH !== undefined) {
+      throw new Error('The document worker requires its own wake socket.');
+    }
+    const documentChecks = environment.JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY;
+    if (documentChecks !== undefined && documentChecks !== '1'
+      && (documentChecks !== '2' || environment.NODE_ENV !== 'development')) {
+      throw new Error('Two document checks require an explicit development document-only worker.');
+    }
+    return { databaseUrl, pollSeconds, concurrency,
+      ...(documentChecks === '2' ? { parallelDocumentChecks: true as const } : {}),
+      ...(documentSocket !== undefined ? { recoverMissedDocumentWake: true as const } : {}),
+      socketPath: requireMailWakeSocketPath(documentSocket ?? environment.MAIL_WAKE_SOCKET_PATH ?? ''),
+      origin: canonicalOrigin(environment.PUBLIC_APP_ORIGIN ?? ''), documentProcessingOnly: true as const };
+  }
   const sendStartsPerSecond = integerSetting(environment.MAIL_SEND_STARTS_PER_SECOND, 'MAIL_SEND_STARTS_PER_SECOND', 100, 1);
   const socketPath = requireMailWakeSocketPath(environment.MAIL_WAKE_SOCKET_PATH ?? '');
+  const caseNoticeReaderSocketPath = environment.CASE_NOTICE_READER_SOCKET_PATH === undefined
+    ? undefined : requireMailWakeSocketPath(environment.CASE_NOTICE_READER_SOCKET_PATH);
+  if (caseNoticeReaderSocketPath === socketPath) throw new Error('Case notice reads require a separate private socket.');
   const origin = canonicalOrigin(environment.PUBLIC_APP_ORIGIN ?? '');
   const zeptoMail = readZeptoMailSettings(environment);
   const referenceCapture = caseReferenceCaptureSettings(environment, databaseUrl, zeptoMail.fromAddress);
@@ -86,8 +106,25 @@ export function readWorkerSettings(environment: NodeJS.ProcessEnv) {
   const pushRequested = staffNotices && environment.STAFF_WEB_PUSH_ENABLED === 'true';
   const push = pushRequested ? readStaffPushSettings(environment) : null;
   return { databaseUrl, pollSeconds, concurrency, sendStartsPerSecond, socketPath, origin, zeptoMail,
+    ...(caseNoticeReaderSocketPath === undefined ? {} : { caseNoticeReaderSocketPath }),
     staffNotices, push, referenceCapture, invalidPushConfiguration: pushRequested && push === null,
     deliveryKey: readDeliveryKey(environment.MAIL_DELIVERY_KEY) };
+}
+
+export type WorkerSettings = ReturnType<typeof parseWorkerSettings>;
+export type DocumentWorkerSettings = Extract<WorkerSettings, { documentProcessingOnly: true }>;
+export type MailWorkerSettings = Exclude<WorkerSettings, DocumentWorkerSettings>;
+
+export function readWorkerSettings(environment: NodeJS.ProcessEnv,
+  options: Readonly<{ documentProcessingOnly: true }>): DocumentWorkerSettings;
+export function readWorkerSettings(environment: NodeJS.ProcessEnv,
+  options?: Readonly<{ documentProcessingOnly?: false }>): MailWorkerSettings;
+export function readWorkerSettings(environment: NodeJS.ProcessEnv,
+  options: Readonly<{ documentProcessingOnly?: boolean }> = {}): WorkerSettings {
+  if (options.documentProcessingOnly !== undefined && typeof options.documentProcessingOnly !== 'boolean') {
+    throw new Error('Invalid document worker mode.');
+  }
+  return parseWorkerSettings(environment, options.documentProcessingOnly === true);
 }
 
 function readStaffPushSettings(environment: NodeJS.ProcessEnv) {

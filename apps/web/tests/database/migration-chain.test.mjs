@@ -6,7 +6,9 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
-import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
+import { buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
+import { buildGeneralSupportMailGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
+import { checkOfficePreparationFee } from '../../scripts/check-runtime.mjs';
 import { inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
 import { createFixture, currentSchemaSnapshot, taxFilingCaseTables } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
@@ -38,6 +40,900 @@ const migrationsFolder = path.join(app, 'migrations');
 const workspaceTables = ['staff_workspace_admin_removal', 'staff_workspace_event',
   'staff_workspace_invitation', 'staff_workspace_membership'];
 const intakeTables = ['tax_filing_case_intake', 'tax_filing_case_intake_command'];
+const readMigration = name => readFile(path.join(migrationsFolder, name), 'utf8');
+const readSnapshot = index => readMigration(`meta/${String(index).padStart(4, '0')}_snapshot.json`).then(JSON.parse);
+const migrationStatements = sql => sql.split('--> statement-breakpoint').map(value => value.trim()).filter(Boolean);
+const reviewReadyMailColumns = ['case_return_review_event_id', 'case_return_version_id', 'case_return_review_revision',
+  'case_return_client_grant_id'];
+const addedPracticeMailColumns = [...reviewReadyMailColumns, 'case_replacement_request_id'];
+
+async function copyStage(directory, journal, count, fail = false) {
+  const folder = path.join(directory, `registered-stage-${count}${fail ? '-failure' : ''}`);
+  await mkdir(path.join(folder, 'meta'), { recursive: true });
+  const entries = journal.entries.slice(0, count);
+  await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+  for (const entry of entries) {
+    let sql = await readMigration(`${entry.tag}.sql`);
+    if (fail && entry.idx === count - 1) sql += '\n--> statement-breakpoint\nSELECT 1/0;\n';
+    await writeFile(path.join(folder, `${entry.tag}.sql`), sql);
+  }
+  return folder;
+}
+
+function projectMailBeforePracticeNotices(table, previous) {
+  const projected = globalThis.structuredClone(table);
+  for (const name of addedPracticeMailColumns) {
+    if (!Object.hasOwn(previous.columns, name)) delete projected.columns[name];
+  }
+  for (const name of ['mail_delivery_return_review_ck', 'mail_delivery_replacement_request_ck']) {
+    if (!Object.hasOwn(previous.checkConstraints, name)) delete projected.checkConstraints[name];
+  }
+  for (const name of ['mail_delivery_kind_ck', 'mail_delivery_domain_ck']) {
+    projected.checkConstraints[name] = previous.checkConstraints[name];
+  }
+  return projected;
+}
+
+test('Office preparation fee release catalog requires 0046 and exactly the restricted Web grants', { timeout: 120000 }, async t => {
+  const fixture = await createFixture({ schema: 'empty' });
+  t.after(() => fixture.close());
+  const owner = fixture.pool;
+  const role = 'fixture_office_fee_release_web';
+  const evidence = 'public.tax_filing_case_preparation_fee_evidence';
+  const journal = JSON.parse(await readMigration('meta/_journal.json'));
+  const evidenceIndex = journal.entries.findIndex(entry => entry.tag === '0046_tax_filing_case_preparation_fee_evidence');
+  assert.ok(evidenceIndex > 0);
+  const before = await copyStage(fixture.directory, journal, evidenceIndex);
+  const after = await copyStage(fixture.directory, journal, evidenceIndex + 1);
+  const database = drizzle(owner);
+  const status = async () => {
+    const client = await owner.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      await client.query(`SET LOCAL ROLE ${role}`);
+      return await checkOfficePreparationFee(client);
+    } finally {
+      try { await client.query('ROLLBACK'); }
+      finally { client.release(); }
+    }
+  };
+  await owner.query(`CREATE ROLE ${role} NOLOGIN NOINHERIT`);
+  await owner.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
+  await migrate(database, { migrationsFolder: before });
+  assert.deepEqual(await status(), { schema: false, privileges: false });
+  await migrate(database, { migrationsFolder: after });
+  assert.deepEqual(await status(), { schema: true, privileges: false });
+  const grants = buildNeonDocumentGrantStatements(role, 'web', { preparationFees: true, preparationFeeEvidence: true });
+  for (const statement of grants.filter(value => value.includes('"tax_filing_case_preparation_fee_'))) {
+    await owner.query(statement);
+  }
+  assert.deepEqual(await status(), { schema: true, privileges: true });
+  await owner.query(`GRANT SELECT (actor_user_id) ON ${evidence} TO ${role}`);
+  assert.deepEqual(await status(), { schema: true, privileges: false });
+  await owner.query(`REVOKE SELECT (actor_user_id) ON ${evidence} FROM ${role}`);
+  await owner.query(`GRANT INSERT (id) ON ${evidence} TO ${role}`);
+  assert.deepEqual(await status(), { schema: true, privileges: false });
+});
+
+test('Preparation quote history restricts Web to reading and appending linked decisions', { timeout: 120000 }, async t => {
+  const table = 'tax_filing_preparation_quote_event', role = 'fixture_preparation_quote_web';
+  const options = { preparationQuotes: true };
+  const baseline = buildNeonDocumentGrantStatements(role, 'web');
+  assert.ok(baseline.every(grant => !grant.includes(table)));
+  assert.deepEqual(buildNeonDocumentGrantStatements(role, 'web', { preparationQuotes: false }), baseline);
+  for (const profile of ['operator', 'processor']) {
+    assert.throws(() => buildNeonDocumentGrantStatements(role, profile, options), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+  }
+  const grants = buildNeonDocumentGrantStatements(role, 'web', options);
+  assert.deepEqual(grants.filter(grant => !grant.includes(table)), baseline);
+
+  const journal = JSON.parse(await readMigration('meta/_journal.json'));
+  assert.equal(journal.entries[49].tag, '0049_tax_filing_preparation_quote_history');
+  const previous = await readSnapshot(48), next = await readSnapshot(49);
+  const source = await trustedSchemaSnapshot(['authentication', 'staff-access', 'tax-filing-cases',
+    'tax-filing-case-intake', 'tax-filing-case-guided-intake', 'tax-filing-case-preparation',
+    'tax-filing-case-preparation-quote']);
+  const key = `public.${table}`;
+  assert.deepEqual(next.tables[key], source.tables[key]);
+  const projected = globalThis.structuredClone(next);
+  delete projected.tables[key];
+  for (const [relation, index] of [
+    ['public.tax_filing_preparation_action', 'preparation_action_receipt_uq'],
+    ['public.tax_filing_case_guided_intake_handoff', 'guided_intake_handoff_case_id_uq'],
+  ]) {
+    assert.ok(source.tables[relation].indexes[index]);
+    assert.deepEqual(next.tables[relation].indexes[index], source.tables[relation].indexes[index]);
+    delete projected.tables[relation].indexes[index];
+  }
+  assert.equal(next.prevId, previous.id);
+  assert.deepEqual({ ...projected, id: previous.id, prevId: previous.prevId }, previous);
+
+  const fixture = await createFixture({ schema: 'empty' });
+  const owner = fixture.pool, database = drizzle(owner);
+  const web = new Client({ host: fixture.directory, port: owner.options.port, database: 'postgres', user: role,
+    password: () => '', ssl: false, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  t.after(async () => { try { await web.end(); } finally { await fixture.close(); } });
+  const prefix = await copyStage(fixture.directory, journal, 49);
+  const failed = await copyStage(fixture.directory, journal, 50, true);
+  const full = await copyStage(fixture.directory, journal, 50);
+  await migrate(database, { migrationsFolder: prefix });
+
+  // Saved fictional rows only. No upload, Send, session or permission service runs here.
+  const senior = 'quote-senior', founder = 'quote-founder', payer = 'quote-payer';
+  const caseId = randomUUID(), submission = randomUUID(), pickup = randomUUID(), complete = randomUUID();
+  const otherCase = randomUUID(), otherSubmission = randomUUID(), crossedReceipt = randomUUID();
+  await owner.query(`INSERT INTO "user"(id,name,email,email_verified)
+    SELECT id,id,id || '@example.invalid',true FROM unnest($1::text[]) AS u(id)`, [[senior, founder, payer]]);
+  for (const [filing, send] of [[caseId, submission], [otherCase, otherSubmission]]) {
+    await owner.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id,workflow_state)
+      VALUES($1,2026,$2,$3,'READY_FOR_MANUAL_PREP')`, [filing, payer, randomUUID()]);
+    await owner.query('INSERT INTO tax_filing_case_intake(tax_filing_case_id) VALUES($1)', [filing]);
+    await owner.query(`INSERT INTO tax_filing_case_guided_intake_handoff
+      (id,actor_user_id,actor_session_id,request_id,tax_filing_case_id,revision,review_token,snapshot)
+      VALUES($1,$2,'payer-session',$3,$4,9,repeat('a',64),'{}')`, [send, payer, randomUUID(), filing]);
+  }
+  await owner.query(`INSERT INTO tax_filing_preparation_case
+    (case_id,scope_key,primary_approver_id,backup_approver_id,operations_user_id,consent_current,readiness_current)
+    VALUES($1,'fixture-quote',$2,$3,$2,true,true)`, [caseId, founder, senior]);
+  await owner.query(`INSERT INTO tax_filing_preparation_pickup
+    (id,case_id,worker_id,worker_revision,state,requested_at,decided_at)
+    VALUES($1,$2,$3,1,'assigned',now(),now())`, [pickup, caseId, senior]);
+  await owner.query(`INSERT INTO tax_filing_preparation_action
+    (actor_user_id,actor_session_id,request_id,operation,input_id,pickup_id,payload_hash)
+    VALUES($1,'senior-session',$2,'confirmCompleteness',$3,$4,repeat('b',64)),
+          ($1,'senior-session',$5,'confirmCompleteness',$6,$4,repeat('c',64))`,
+  [senior, complete, submission, pickup, crossedReceipt, otherSubmission]);
+  const retained = async () => (await owner.query(`SELECT r.tableoid,r.xmin,r.ctid,to_jsonb(r) AS receipt,
+    to_jsonb(p) AS assignment, to_jsonb(s) AS submission FROM tax_filing_preparation_action r
+    JOIN tax_filing_preparation_pickup p ON p.id=r.pickup_id
+    JOIN tax_filing_case_guided_intake_handoff s ON s.id=r.input_id WHERE r.request_id=$1`, [complete])).rows;
+  const history = async () => (await owner.query('SELECT hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+  const original = await retained(), originalHistory = await history();
+  assert.equal(original.length, 1);
+  await assert.rejects(migrate(database, { migrationsFolder: failed }), error => error.cause?.code === '22012');
+  assert.deepEqual(await history(), originalHistory);
+  assert.deepEqual(await retained(), original);
+  assert.deepEqual((await owner.query(`SELECT to_regclass($1) AS relation,
+    to_regclass('public.preparation_action_receipt_uq') AS receipt_index,
+    to_regclass('public.guided_intake_handoff_case_id_uq') AS handoff_index`, [key])).rows,
+  [{ relation: null, receipt_index: null, handoff_index: null }]);
+  await migrate(database, { migrationsFolder: full });
+  const acceptedHistory = await history();
+  assert.deepEqual(acceptedHistory, readMigrationFiles({ migrationsFolder: full })
+    .map(({ hash, folderMillis }) => ({ hash, created_at: String(folderMillis) })));
+
+  await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS`);
+  await owner.query(`GRANT CONNECT ON DATABASE postgres TO ${role}`);
+  await web.connect();
+  const decisions = async () => (await web.query(`SELECT * FROM ${key} ORDER BY revision,kind`)).rows;
+  await assert.rejects(decisions(), { code: '42501' });
+  for (const grant of grants.filter(value => value.includes(table) || value.startsWith('GRANT USAGE ON SCHEMA "public"'))) {
+    await owner.query(grant);
+  }
+  assert.deepEqual((await web.query(`SELECT current_user AS identity,
+    has_table_privilege($1,'SELECT,INSERT,DELETE,TRUNCATE') AS broad,
+    has_any_column_privilege($1,'UPDATE') AS editable`, [key])).rows, [{ identity: role, broad: false, editable: false }]);
+
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const terms = 'Fictional preparation only — no payment authorization.';
+  const event = (kind, actor, previousEvent) => ({
+    id: randomUUID(), case_id: caseId, submission_id: submission, assignment_id: pickup, completeness_request_id: complete,
+    proposer_user_id: senior, payer_user_id: payer, payer_access_revision: 3, revision: 1, kind,
+    previous_id: previousEvent?.id ?? null, previous_kind: previousEvent?.kind ?? null, actor_user_id: actor,
+    actor_session_id: `${actor}-session`, authority_revision: actor === payer ? 3 : 1, request_id: randomUUID(),
+    command_sha256: hash(kind), amount_cents: null, currency: null, terms_id: null, terms_text: null, terms_sha256: null,
+  });
+  const proposal = { ...event('proposal', senior), amount_cents: '18500', currency: 'USD',
+    terms_id: randomUUID(), terms_text: terms, terms_sha256: hash(terms) };
+  const approval = event('approval', founder, proposal);
+  const acceptance = event('acceptance', payer, approval);
+  const append = row => web.query(`INSERT INTO ${key} (${Object.keys(row).join(',')})
+    VALUES (${Object.keys(row).map((_, index) => '$' + (index + 1)).join(',')})`, Object.values(row));
+  for (const change of [{ amount_cents: 0 }, { currency: null }, { terms_text: terms + ' changed' }, { terms_sha256: null }]) {
+    await assert.rejects(append({ ...proposal, ...change }), { code: '23514', constraint: 'preparation_quote_terms_ck' });
+  }
+  await assert.rejects(append({ ...proposal, completeness_request_id: randomUUID() }),
+    { code: '23503', constraint: 'preparation_quote_completeness_fk' });
+  // Even a pre-existing action that names the other case's Send cannot support this quote.
+  await assert.rejects(append({ ...proposal, completeness_request_id: crossedReceipt, submission_id: otherSubmission }),
+    { code: '23503', constraint: 'preparation_quote_submission_fk' });
+  await assert.rejects(append({ ...proposal, recorded_at: new Date() }), { code: '42501' });
+  await assert.rejects(append({ ...proposal, completeness_operation: 'confirmCompleteness' }), { code: '42501' });
+  await append(proposal);
+  await assert.rejects(append({ ...proposal, id: randomUUID(), request_id: randomUUID() }),
+    { code: '23505', constraint: 'preparation_quote_revision_uq' });
+  await assert.rejects(append({ ...proposal, id: randomUUID(), revision: 2 }),
+    { code: '23505', constraint: 'preparation_quote_request_uq' });
+  for (const change of [{ actor_user_id: senior }, { actor_user_id: payer }, { previous_kind: null }]) {
+    await assert.rejects(append({ ...approval, ...change }), { code: '23514', constraint: 'preparation_quote_chain_ck' });
+  }
+  await assert.rejects(append({ ...approval, amount_cents: 1 }), { code: '23514', constraint: 'preparation_quote_terms_ck' });
+  await assert.rejects(append({ ...approval, revision: 2 }), { code: '23503', constraint: 'preparation_quote_previous_fk' });
+  await append(approval);
+  for (const change of [{ previous_id: proposal.id }, { payer_access_revision: 4, authority_revision: 4 }]) {
+    await assert.rejects(append({ ...acceptance, ...change }), { code: '23503', constraint: 'preparation_quote_previous_fk' });
+  }
+  await assert.rejects(append({ ...acceptance, actor_user_id: founder }), { code: '23514', constraint: 'preparation_quote_chain_ck' });
+  await append(acceptance);
+  const saved = await decisions();
+  assert.deepEqual(saved.map(({ recorded_at, completeness_operation, ...row }) => {
+    assert.ok(Number.isFinite(recorded_at.getTime()));
+    assert.equal(completeness_operation, 'confirmCompleteness');
+    return row;
+  }), [acceptance, approval, proposal]);
+  for (const sql of [`UPDATE ${key} SET amount_cents=1`, `DELETE FROM ${key}`, `TRUNCATE ${key}`]) {
+    await assert.rejects(web.query(sql), { code: '42501' });
+  }
+  await migrate(database, { migrationsFolder: full });
+  assert.deepEqual(await decisions(), saved);
+  assert.deepEqual(await history(), acceptedHistory);
+  assert.deepEqual(await retained(), original);
+});
+
+describe('Practice flow migrations', () => {
+  test('completed practice copy upgrade preserves earlier records and grants no ordinary access', { timeout: 120000 }, async t => {
+    const journal = JSON.parse(await readMigration('meta/_journal.json'));
+    assert.equal(journal.entries[51].tag, '0051_identity_practice_signatures');
+    const fixture = await createFixture({ schema: 'empty' });
+    t.after(() => fixture.close());
+    const owner = fixture.pool, db = drizzle(owner);
+    const prefix = await copyStage(fixture.directory, journal, 51);
+    const interrupted = await copyStage(fixture.directory, journal, 52, true);
+    const full = await copyStage(fixture.directory, journal, 52);
+    const stage = migrationsFolder => migrate(db, { migrationsFolder });
+    const history = async () => (await owner.query('SELECT hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    await stage(prefix);
+    await owner.query(`CREATE ROLE fixture_no_signature_access NOLOGIN NOINHERIT;
+      INSERT INTO "user"(id,name,email,email_verified) VALUES('saved-practice','Fictional','saved@example.invalid',true)`);
+    const before = await history();
+    const retained = async () => (await owner.query(`SELECT u.tableoid,u.xmin,u.ctid,to_jsonb(u) AS account,
+      'identity_practice_verification_event'::regclass::oid AS verification,
+      'tax_filing_case_reviewed_return_artifact'::regclass::oid AS originals FROM "user" u WHERE u.id='saved-practice'`)).rows;
+    const original = await retained();
+    assert.equal(original.length, 1);
+    const tables = ['identity_practice_signing_action', 'identity_practice_completed_copy'];
+    await assert.rejects(stage(interrupted), error => error.cause?.code === '22012');
+    assert.deepEqual(await history(), before);
+    for (const name of tables) assert.equal((await owner.query('SELECT to_regclass($1) AS oid', [name])).rows[0].oid, null);
+    await stage(full);
+    const accepted = await history();
+    assert.deepEqual(accepted, readMigrationFiles({ migrationsFolder: full })
+      .map(({ hash, folderMillis }) => ({ hash, created_at: String(folderMillis) })));
+    const rights = async () => (await owner.query(`SELECT c.oid, c.relname,
+      has_any_column_privilege('fixture_no_signature_access', c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege('fixture_no_signature_access', c.oid, 'DELETE, TRUNCATE, TRIGGER') AS allowed
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname=ANY($1) ORDER BY c.relname`, [tables])).rows;
+    const registered = await rights();
+    assert.equal(registered.length, 2);
+    assert.ok(registered.every(row => row.allowed === false));
+    await stage(full);
+    assert.deepEqual(await rights(), registered);
+    assert.deepEqual(await history(), accepted);
+    assert.deepEqual(await retained(), original);
+  });
+
+  const spouseInvitation = 'tax_filing_case_intake_spouse_invitation';
+  const spouseCommand = 'tax_filing_case_intake_spouse_invitation_command';
+  const originalExportGrant = 'tax_filing_case_document_original_export_grant';
+  const originalExportAuthorization = 'tax_filing_case_document_original_export_authorization';
+  const originalExportCustody = 'tax_filing_case_document_original_export_custody';
+  const fileRequest = 'tax_filing_case_file_request';
+  const fileRequestSlot = 'tax_filing_case_file_request_slot';
+  const manualFiling = ['grant', 'evidence', 'event'].map(suffix => `tax_filing_case_manual_filing_${suffix}`);
+  const preparationFees = ['grant', 'agreement', 'invoice', 'event'].map(suffix => `tax_filing_case_preparation_fee_${suffix}`);
+  const preparationFeeEvidence = 'tax_filing_case_preparation_fee_evidence';
+  const practiceSigningRequest = 'identity_practice_signing_request';
+  const documentVersion = 'tax_filing_case_document_version';
+  const documentMetadataCheck = 'document_version_metadata_ck';
+  const exportCustodyRead = ['tax_filing_case_id', 'version_id', 'retained', 'hold_blocks_export', 'revision'];
+  const flowMigrations = [
+    ['0028_tax_filing_case_page_replacement', ['tax_filing_case_intake_page_request', 'tax_filing_case_intake_page_response']],
+    ['0029_tax_filing_case_reviewed_returns', ['artifact', 'event', 'grant', 'version']
+      .map(kind => `tax_filing_case_reviewed_return_${kind}`)],
+    ['0030_identity_review', ['case_association', 'claim', 'command', 'decision', 'event', 'evidence_version',
+      'input', 'reviewer_grant', 'subject', 'submission'].map(kind => `identity_review_${kind}`)],
+    ['0031_identity_practice_authorizations', ['authorization', 'authorization_command', 'signer_grant']
+      .map(kind => `identity_practice_${kind}`)],
+    ['0032_review_ready_mail', []],
+    ['0033_tax_filing_case_practice_filing', ['artifact', 'event', 'grant']
+      .map(kind => `tax_filing_case_filing_practice_${kind}`)],
+    ['0034_tax_filing_case_intake_spouse_invitations', [spouseInvitation, spouseCommand]],
+    ['0035_replacement_needed_mail', []],
+    ['0036_filing_update_mail', []],
+    ['0037_tax_filing_case_document_original_export', [originalExportGrant, originalExportAuthorization]],
+    ['0038_tax_filing_case_document_original_export_custody', [originalExportCustody]],
+    ['0039_tax_filing_case_file_requests', [fileRequest, fileRequestSlot]],
+    ['0040_tax_filing_case_file_request_instruction', []],
+    ['0041_document_request_mail', []],
+    ['0042_tax_filing_case_manual_filing', manualFiling],
+    ['0043_tax_filing_case_preparation_fees', preparationFees],
+    ['0044_intake_release_s3_custody', []],
+    ['0045_identity_practice_signing_requests', [practiceSigningRequest]],
+    ['0046_tax_filing_case_preparation_fee_evidence', [preparationFeeEvidence]],
+  ];
+  const start = 28;
+  const end = start + flowMigrations.length;
+  const grantTable = 'tax_filing_preparation_fact_review_grant';
+
+  test('registers only the approved DDL and preserves foreign key order', async () => {
+    const journal = JSON.parse(await readMigration('meta/_journal.json'));
+    const config = await readFile(path.join(app, 'drizzle.config.ts'), 'utf8');
+    for (const schemaName of ['tax-filing-case-reviewed-return', 'identity-review', 'identity-practice-authorizations',
+      'tax-filing-case-filing', 'tax-filing-case-intake-spouse-invitations', 'tax-filing-case-document-original-export',
+      'tax-filing-case-file-requests', 'tax-filing-case-manual-filing', 'tax-filing-case-preparation-fee',
+      'identity-practice-signing-requests']) {
+      assert.ok(config.includes(`'./src/database/${schemaName}.ts'`));
+    }
+    const releaseSchema = await trustedSchemaSnapshot(['authentication', 'staff-access', 'tax-filing-cases',
+      'tax-filing-case-intake', 'tax-filing-case-guided-intake', 'tax-filing-case-reviewed-return',
+      'tax-filing-case-manual-filing', 'tax-filing-case-preparation-fee', 'tax-filing-case-document-safety',
+      'identity-review', 'identity-practice-authorizations', 'identity-practice-signing-requests']);
+    let previous = await readSnapshot(start - 1);
+    for (const [offset, [tag, tables]] of flowMigrations.entries()) {
+      const index = start + offset;
+      const entry = journal.entries[index];
+      const next = await readSnapshot(index);
+      assert.equal(entry.tag, tag);
+      assert.equal(entry.idx, index);
+      assert.equal(entry.version, '7');
+      assert.equal(entry.breakpoints, true);
+      assert.ok(entry.when > journal.entries[index - 1].when);
+      assert.equal(next.prevId, previous.id);
+      assert.notEqual(next.id, previous.id);
+      assert.deepEqual(Object.keys(next.tables).filter(name => !Object.hasOwn(previous.tables, name)).sort(),
+        tables.map(name => `public.${name}`).sort());
+
+      const projected = globalThis.structuredClone(next);
+      for (const table of tables) {
+        const key = `public.${table}`;
+        if ([42, 43, 45, 46].includes(index)) assert.deepEqual(next.tables[key], releaseSchema.tables[key]);
+        delete projected.tables[key];
+      }
+      if (index === 28) {
+        const column = projected.tables[`public.${grantTable}`].columns.can_request_replacement;
+        assert.deepEqual(column, { name: 'can_request_replacement', type: 'boolean', primaryKey: false, notNull: true, default: false });
+        delete projected.tables[`public.${grantTable}`].columns.can_request_replacement;
+      }
+      if (index === 32) {
+        const name = 'public.mail_delivery';
+        assert.deepEqual(Object.keys(next.tables[name].columns).filter(key => !(key in previous.tables[name].columns)).sort(),
+          [...reviewReadyMailColumns].sort());
+        assert.ok(reviewReadyMailColumns.every(key => !next.tables[name].columns[key].notNull));
+        assert.ok(next.tables[name].checkConstraints.mail_delivery_return_review_ck);
+        projected.tables[name] = projectMailBeforePracticeNotices(next.tables[name], previous.tables[name]);
+      }
+      if (index === 35) {
+        const name = 'public.mail_delivery';
+        assert.deepEqual(next.tables[name].columns.case_replacement_request_id,
+          { name: 'case_replacement_request_id', type: 'uuid', primaryKey: false, notNull: false });
+        assert.ok(next.tables[name].checkConstraints.mail_delivery_replacement_request_ck);
+        projected.tables[name] = projectMailBeforePracticeNotices(next.tables[name], previous.tables[name]);
+      }
+      if (index === 36) {
+        const name = 'public.mail_delivery';
+        for (const key of ['mail_delivery_domain_ck', 'mail_delivery_kind_ck', 'mail_delivery_return_review_ck']) {
+          assert.match(next.tables[name].checkConstraints[key].value, /filing-update/);
+          projected.tables[name].checkConstraints[key] = previous.tables[name].checkConstraints[key];
+        }
+      }
+      if (index === 40) {
+        const request = projected.tables[`public.${fileRequest}`];
+        assert.deepEqual(request.columns.instruction,
+          { name: 'instruction', type: 'text', primaryKey: false, notNull: false });
+        assert.match(request.checkConstraints.case_file_request_instruction_ck.value, /BETWEEN 1 AND 240/);
+        delete request.columns.instruction;
+        delete request.checkConstraints.case_file_request_instruction_ck;
+      }
+      if (index === 41) {
+        const name = 'public.mail_delivery';
+        for (const key of ['mail_delivery_domain_ck', 'mail_delivery_kind_ck']) {
+          assert.match(next.tables[name].checkConstraints[key].value, /'document-request'/);
+          projected.tables[name].checkConstraints[key] = previous.tables[name].checkConstraints[key];
+        }
+      }
+      if (index === 44) {
+        const name = `public.${documentVersion}`;
+        assert.deepEqual(next.tables[name].checkConstraints[documentMetadataCheck],
+          releaseSchema.tables[name].checkConstraints[documentMetadataCheck]);
+        projected.tables[name].checkConstraints[documentMetadataCheck] =
+          previous.tables[name].checkConstraints[documentMetadataCheck];
+      }
+      assert.deepEqual({ ...projected, id: previous.id, prevId: previous.prevId }, previous);
+
+      const statements = migrationStatements(await readMigration(`${tag}.sql`));
+      if (index === 44) {
+        assert.equal(statements.length, 2);
+        assert.equal(statements[0], `ALTER TABLE "${documentVersion}" DROP CONSTRAINT "${documentMetadataCheck}";`);
+        assert.ok(statements[1].startsWith(`ALTER TABLE "${documentVersion}" ADD CONSTRAINT "${documentMetadataCheck}" CHECK`));
+      }
+      if (index === 29) assert.equal(statements.pop(), `REVOKE ALL ON public.tax_filing_case_reviewed_return_artifact, public.tax_filing_case_reviewed_return_grant,
+  public.tax_filing_case_reviewed_return_version, public.tax_filing_case_reviewed_return_event FROM PUBLIC;`);
+      if (index === 33) assert.equal(statements.pop(), `REVOKE ALL ON public.tax_filing_case_filing_practice_artifact, public.tax_filing_case_filing_practice_event,
+  public.tax_filing_case_filing_practice_grant FROM PUBLIC;`);
+      if (index === 34) assert.equal(statements.pop(), `REVOKE ALL ON public.${spouseInvitation},
+  public.${spouseCommand} FROM PUBLIC;`);
+      if (index === 37) assert.equal(statements.pop(), `REVOKE ALL ON public.${originalExportGrant},
+  public.${originalExportAuthorization} FROM PUBLIC;`);
+      if (index === 38) {
+        assert.equal(statements.pop(), `REVOKE ALL ON public.${originalExportCustody} FROM PUBLIC;`);
+        const { columns } = next.tables[`public.${originalExportCustody}`];
+        assert.equal(columns.retained.default, false);
+        assert.equal(columns.hold_blocks_export.default, true);
+      }
+      if (index === 39) assert.equal(statements.pop(), `REVOKE ALL ON public.${fileRequest},
+  public.${fileRequestSlot} FROM PUBLIC;`);
+      if ([42, 43, 45, 46].includes(index)) {
+        assert.equal(statements.pop(), `REVOKE ALL ON ${tables.map(table => `public.${table}`).join(', ')} FROM PUBLIC;`);
+      }
+      const expected = (await generateMigration(previous, next)).map(sql => sql.trim());
+      assert.deepEqual([...statements].sort(), expected.sort());
+      const orders = {
+        28: [['intake_page_request_case_id_uq', 'intake_page_response_request_fk']],
+        29: [['reviewed_return_version_case_id_uq', 'reviewed_return_event_version_fk']],
+        33: [['filing_practice_artifact_scope_uq', 'filing_practice_event_artifact_fk'],
+          ['filing_practice_event_scope_uq', 'filing_practice_event_attempt_fk'],
+          ['filing_practice_event_scope_uq', 'filing_practice_event_previous_attempt_fk']],
+        34: [['intake_spouse_invite_case_id_uq', 'intake_spouse_invite_command_invite_fk']],
+        37: [['document_export_grant_exact_uq', 'document_export_auth_grant_fk']],
+        39: [['case_file_request_case_id_uq', 'case_file_slot_request_fk']],
+        42: [['manual_filing_grant_binding_uq', 'manual_filing_event_grant_fk'],
+          ['manual_filing_evidence_binding_uq', 'manual_filing_evidence_package_fk'],
+          ['manual_filing_evidence_result_uq', 'manual_filing_event_evidence_fk'],
+          ['manual_filing_event_attempt_binding_uq', 'manual_filing_event_attempt_fk']],
+        43: [['prep_fee_invoice_account_uq', 'prep_fee_event_invoice_fk']],
+      };
+      for (const order of orders[index] ?? []) {
+        const [unique, foreign] = order.map(name => statements.findIndex(sql => sql.includes(`"${name}"`)));
+        assert.ok(unique >= 0 && unique < foreign);
+      }
+      previous = next;
+    }
+  });
+
+  test('upgrades populated 0027 atomically and enforces restricted practice roles', { timeout: 120000 }, async t => {
+    const fixture = await createFixture({ schema: 'empty' });
+    t.after(() => fixture.close());
+    const owner = fixture.pool;
+    const database = drizzle(owner);
+    const journal = JSON.parse(await readMigration('meta/_journal.json'));
+    const prefix = await copyStage(fixture.directory, journal, start);
+    const full = await copyStage(fixture.directory, journal, end);
+    await migrate(database, { migrationsFolder: prefix });
+
+    const userId = 'practice-migration-client', caseId = randomUUID(), ticketId = randomUUID();
+    const grantId = randomUUID(), mailId = randomUUID();
+    await owner.query(`INSERT INTO "user"(id,name,email,email_verified)
+      VALUES($1,'Fictional practice client','practice@example.invalid',true)`, [userId]);
+    await owner.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id)
+      VALUES($1,2026,$2,$3)`, [caseId, userId, randomUUID()]);
+    await owner.query(`INSERT INTO tax_filing_case_intake(tax_filing_case_id,filing_status,residence_state,dependent_count)
+      VALUES($1,'marriedFilingJointly','TX',0)`, [caseId]);
+    const insertDocument = (versionId, custody) => {
+      const sha256 = 'a'.repeat(64);
+      const documentId = `fictional-${versionId}`;
+      const contentType = 'application/pdf';
+      const source = {
+        taxFilingCaseId: caseId, uploaderUserId: userId, document: {},
+        spousePersonBindingHash: null, replacesVersionId: null,
+        custody: { versionId: 'fixture-storage-version', sha256, sizeBytes: 721, contentType, ...custody },
+      };
+      const receipt = { documentId, versionId, sha256, sizeBytes: 721, state: 'received' };
+      return owner.query(`INSERT INTO ${documentVersion}
+        (id,tax_filing_case_id,uploader_user_id,upload_request_id,document_id,sha256,size_bytes,content_type,
+          source_binding_sha256,policy_sha256,source_metadata,receipt,storage_reference)
+        VALUES($1,$2,$3,$4,$5,$6,721,$7,$8,$9,$10,$11,$12) RETURNING id`,
+      [versionId, caseId, userId, randomUUID(), documentId, sha256, contentType, 'b'.repeat(64), 'c'.repeat(64),
+        source, receipt, randomUUID()]);
+    };
+    const developmentVersion = randomUUID();
+    await insertDocument(developmentVersion, {
+      provider: 's3-development', storeId: `s3-development-${'d'.repeat(64)}`,
+      key: `synthetic/quarantine/original/${developmentVersion}`,
+    });
+    const releaseVersion = randomUUID();
+    const releaseCustody = {
+      provider: 's3-intake', storeId: `s3-intake-${'e'.repeat(64)}`,
+      key: `intake/quarantine/original/${releaseVersion}`,
+    };
+    const custodyViolation = error => error.code === '23514' && error.constraint === documentMetadataCheck;
+    await assert.rejects(insertDocument(releaseVersion, releaseCustody), custodyViolation);
+    await owner.query(`INSERT INTO ${grantTable}(id,case_id,reviewer_user_id,membership_revision,person,source_id,
+      form_number,can_record,granted_by_user_id,grant_reason,expires_at)
+      VALUES($1,$2,$3,1,'primary','practice-w2',1,true,$3,'Retained practice scope',clock_timestamp()+interval '1 day')`,
+    [grantId, caseId, userId]);
+    await owner.query(`INSERT INTO mail_delivery(id,kind,source_id,ticket_id,requester_user_id,recipient_email,locale,origin)
+      VALUES($1,'received',$2,$3,$4,'practice@example.invalid','en','https://example.invalid')`,
+    [mailId, randomUUID(), ticketId, userId]);
+
+    const retained = async () => (await owner.query(`SELECT
+      (SELECT jsonb_build_array(xmin::text,ctid::text,to_jsonb(c)) FROM tax_filing_case c WHERE id=$1) AS "case",
+      (SELECT jsonb_build_array(xmin::text,ctid::text,to_jsonb(i)) FROM tax_filing_case_intake i WHERE tax_filing_case_id=$1) AS intake,
+      (SELECT jsonb_build_array(xmin::text,ctid::text,to_jsonb(g)-'can_request_replacement') FROM ${grantTable} g WHERE id=$2) AS grant,
+      (SELECT jsonb_build_array(xmin::text,ctid::text,to_jsonb(m)-$3::text[]) FROM mail_delivery m WHERE id=$4) AS mail,
+      (SELECT jsonb_build_array(xmin::text,ctid::text,to_jsonb(d)) FROM ${documentVersion} d WHERE id=$5) AS document`,
+    [caseId, grantId, addedPracticeMailColumns, mailId, developmentVersion])).rows[0];
+    const tableNames = async () => (await owner.query(`SELECT tablename AS name FROM pg_tables
+      WHERE schemaname='public' ORDER BY tablename`)).rows.map(row => row.name);
+    const history = async () => (await owner.query('SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    const before = await retained(), originalTables = await tableNames(), originalHistory = await history();
+    const failed = await copyStage(fixture.directory, journal, end, true);
+    await assert.rejects(migrate(database, { migrationsFolder: failed }), error => error.cause?.code === '22012');
+    assert.deepEqual(await retained(), before);
+    assert.deepEqual(await tableNames(), originalTables);
+    assert.deepEqual(await history(), originalHistory);
+
+    await migrate(database, { migrationsFolder: full });
+    assert.deepEqual(await tableNames(), [...originalTables, ...flowMigrations.flatMap(([, tables]) => tables)].sort());
+    assert.deepEqual(await retained(), before);
+    const accepted = await history();
+    assert.deepEqual(accepted.slice(0, start), originalHistory);
+    assert.deepEqual(accepted.map(({ hash, created_at }) => [hash, created_at]),
+      readMigrationFiles({ migrationsFolder: full }).map(({ hash, folderMillis }) => [hash, String(folderMillis)]));
+    assert.equal((await owner.query(`SELECT can_request_replacement FROM ${grantTable} WHERE id=$1`, [grantId]))
+      .rows[0].can_request_replacement, false);
+    const mailColumns = addedPracticeMailColumns.join(',');
+    assert.deepEqual(Object.values((await owner.query(`SELECT ${mailColumns} FROM mail_delivery WHERE id=$1`, [mailId])).rows[0]),
+      [null, null, null, null, null]);
+    await assert.rejects(owner.query('UPDATE mail_delivery SET case_return_version_id=$1 WHERE id=$2', [randomUUID(), mailId]),
+      error => error.code === '23514' && error.constraint === 'mail_delivery_return_review_ck');
+
+    await migrate(database, { migrationsFolder: full });
+    assert.deepEqual(await retained(), before);
+    assert.deepEqual(await history(), accepted);
+    await assert.rejects(insertDocument(releaseVersion, {
+      ...releaseCustody, key: `synthetic/quarantine/original/${releaseVersion}`,
+    }), custodyViolation);
+    await assert.rejects(insertDocument(releaseVersion, {
+      ...releaseCustody, storeId: `s3-development-${'d'.repeat(64)}`,
+    }), custodyViolation);
+    assert.deepEqual((await insertDocument(releaseVersion, releaseCustody)).rows, [{ id: releaseVersion }]);
+
+    const replacementBindingViolation = error => error.code === '23514'
+      && error.constraint === 'mail_delivery_replacement_request_ck';
+    await assert.rejects(owner.query('UPDATE mail_delivery SET case_replacement_request_id=$1 WHERE id=$2', [randomUUID(), mailId]),
+      replacementBindingViolation);
+    const replacementId = randomUUID();
+    const insertReplacement = request => owner.query(`INSERT INTO mail_delivery
+      (id,kind,source_id,tax_filing_case_id,case_replacement_request_id,requester_user_id,membership_revision,recipient_email,locale,origin)
+      VALUES($1,'replacement-needed',$2,$3,$4,$5,1,'practice@example.invalid','en','https://example.invalid')
+      RETURNING case_replacement_request_id, case_return_review_event_id`,
+    [randomUUID(), randomUUID(), caseId, request, userId]);
+    await assert.rejects(insertReplacement(null), replacementBindingViolation);
+    assert.deepEqual((await insertReplacement(replacementId)).rows,
+      [{ case_replacement_request_id: replacementId, case_return_review_event_id: null }]);
+
+    const filingEventId = randomUUID(), filingClientGrantId = randomUUID();
+    const insertFiling = (clientGrantId, reviewEventId = null) => owner.query(`INSERT INTO mail_delivery
+      (id,kind,source_id,tax_filing_case_id,case_return_client_grant_id,case_return_review_event_id,
+       requester_user_id,membership_revision,recipient_email,locale,origin)
+      VALUES($1,'filing-update',$2,$3,$4,$5,$6,1,'practice@example.invalid','en','https://example.invalid')
+      RETURNING source_id,case_return_client_grant_id,case_return_review_event_id,case_replacement_request_id`,
+    [randomUUID(), filingEventId, caseId, clientGrantId, reviewEventId, userId]);
+    const filingBindingViolation = error => error.code === '23514' && error.constraint === 'mail_delivery_return_review_ck';
+    await assert.rejects(insertFiling(null), filingBindingViolation);
+    await assert.rejects(insertFiling(filingClientGrantId, randomUUID()), filingBindingViolation);
+    assert.deepEqual((await insertFiling(filingClientGrantId)).rows, [{ source_id: filingEventId,
+      case_return_client_grant_id: filingClientGrantId, case_return_review_event_id: null, case_replacement_request_id: null }]);
+
+    const fileRequestId = randomUUID();
+    const insertDocumentRequest = (deliveryCaseId, deliveryTicketId, membershipRevision) => owner.query(`INSERT INTO mail_delivery
+      (id,kind,source_id,tax_filing_case_id,ticket_id,requester_user_id,membership_revision,recipient_email,locale,origin)
+      VALUES($1,'document-request',$2,$3,$4,$5,$6,'practice@example.invalid','en','https://example.invalid')
+      RETURNING source_id, case_return_client_grant_id, case_replacement_request_id`,
+    [randomUUID(), fileRequestId, deliveryCaseId, deliveryTicketId, userId, membershipRevision]);
+    const requestDomainViolation = error => error.code === '23514' && error.constraint === 'mail_delivery_domain_ck';
+    await assert.rejects(insertDocumentRequest(null, ticketId, null), requestDomainViolation);
+    await assert.rejects(insertDocumentRequest(caseId, null, null), requestDomainViolation);
+    assert.deepEqual((await insertDocumentRequest(caseId, null, 1)).rows,
+      [{ source_id: fileRequestId, case_return_client_grant_id: null, case_replacement_request_id: null }]);
+
+    const { renderQueueConstruction } = await import('@jambo-finance/mail/migrations');
+    await owner.query(renderQueueConstruction());
+    const web = 'fixture_practice_web', setup = 'fixture_practice_setup', mail = 'fixture_practice_mail', plain = 'fixture_practice_plain';
+    for (const role of [web, setup, mail, plain]) await owner.query(`CREATE ROLE ${role} NOLOGIN NOINHERIT`);
+    for (const statement of [
+      ...buildNeonDocumentGrantStatements(web, 'web', {
+        requestedPageReplacement: true, reviewedReturn: true, practiceAuthorization: true, practiceFiling: true,
+        spouseIntakeInvitations: true, originalDocumentExport: true, originalDocumentExportCustody: true,
+        fileRequests: true, manualFiling: true, preparationFees: true, preparationFeeEvidence: true,
+      }),
+      ...buildNeonDocumentGrantStatements(setup, 'operator', { requestedPageReplacement: true }),
+      ...buildGeneralSupportMailGrantStatements(web, 'web'),
+      ...buildGeneralSupportMailGrantStatements(mail, 'worker'),
+    ]) await owner.query(statement);
+    const privileges = async (role, table, column) => (await owner.query(`SELECT
+      has_column_privilege($1,$2,$3,'SELECT') AS read, has_column_privilege($1,$2,$3,'INSERT') AS append,
+      has_column_privilege($1,$2,$3,'UPDATE') AS edit, has_table_privilege($1,$2,'DELETE') AS remove,
+      has_table_privilege($1,$2,'TRUNCATE') AS truncate,
+      has_column_privilege($1,$2,$3,'SELECT WITH GRANT OPTION') AS delegate`, [role, `public.${table}`, column])).rows[0];
+    const allowed = (read, append) => ({ read, append, edit: false, remove: false, truncate: false, delegate: false });
+    for (const role of [web, setup, mail, plain]) {
+      assert.deepEqual(await privileges(role, practiceSigningRequest, 'expected'), allowed(false, false));
+    }
+    for (const [table, column, append] of [
+      ['tax_filing_case_intake_page_request', 'id', true], ['tax_filing_case_intake_page_response', 'id', true],
+      ['tax_filing_case_reviewed_return_version', 'snapshot', true], ['tax_filing_case_reviewed_return_event', 'snapshot', true],
+      ['tax_filing_case_reviewed_return_artifact', 'storage_locator', false], ['tax_filing_case_reviewed_return_grant', 'id', false],
+      ['identity_review_subject', 'revision', false], ['identity_practice_signer_grant', 'id', false],
+      ['identity_practice_authorization', 'expected', true], ['identity_practice_authorization_command', 'request_id', true],
+      ['tax_filing_case_filing_practice_artifact', 'authorization_reference', false],
+      ['tax_filing_case_filing_practice_grant', 'scope', false],
+      ['tax_filing_case_filing_practice_event', 'recorded_at', true],
+    ]) {
+      assert.deepEqual(await privileges(web, table, column), allowed(true, append), table);
+      assert.deepEqual(await privileges(mail, table, column), allowed(false, false), table);
+      assert.deepEqual(await privileges(plain, table, column), allowed(false, false), table);
+      if (table.startsWith('tax_filing_case_filing_practice_')) {
+        assert.deepEqual(await privileges(setup, table, column), allowed(false, false), table);
+      }
+    }
+    assert.deepEqual(await privileges(web, 'identity_review_evidence_version', 'id'), allowed(false, false));
+    assert.deepEqual(await privileges(web, grantTable, 'can_request_replacement'), allowed(true, false));
+    assert.deepEqual(await privileges(setup, grantTable, 'can_request_replacement'), allowed(true, true));
+    for (const column of addedPracticeMailColumns) {
+      assert.deepEqual(await privileges(web, 'mail_delivery', column), allowed(true, true), column);
+      assert.deepEqual(await privileges(mail, 'mail_delivery', column), allowed(true, false), column);
+      for (const role of [setup, plain]) {
+        assert.deepEqual(await privileges(role, 'mail_delivery', column), allowed(false, false), column);
+      }
+    }
+    for (const [table, editColumns] of [[spouseInvitation,
+      ['accepted_by_user_id', 'accepted_at', 'revoked_by_user_id', 'revoked_at']], [spouseCommand, []]]) {
+      const columns = (await owner.query(`SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table])).rows;
+      assert.equal(columns.length, table === spouseInvitation ? 16 : 9);
+      for (const { column_name: column } of columns) {
+        assert.deepEqual(await privileges(web, table, column), { ...allowed(true, true), edit: editColumns.includes(column) });
+        for (const other of [setup, mail, plain]) {
+          assert.deepEqual(await privileges(other, table, column), allowed(false, false));
+        }
+      }
+    }
+    const exportGrantRead = ['id', 'tax_filing_case_id', 'version_id', 'user_id', 'membership_revision',
+      'purpose', 'granted_at', 'expires_at', 'revoked_at'];
+    for (const [table, count, read] of [
+      [originalExportGrant, 12, exportGrantRead],
+      [originalExportAuthorization, 11, []],
+      [originalExportCustody, 8, exportCustodyRead],
+    ]) {
+      const columns = (await owner.query(`SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table])).rows;
+      assert.equal(columns.length, count);
+      for (const { column_name: column } of columns) {
+        assert.deepEqual(await privileges(web, table, column),
+          allowed(read.includes(column), table === originalExportAuthorization));
+        for (const other of [setup, mail, plain]) {
+          assert.deepEqual(await privileges(other, table, column), allowed(false, false));
+        }
+      }
+    }
+    for (const [table, count, systemColumn] of [[fileRequest, 11, 'created_at'], [fileRequestSlot, 7, 'version_id']]) {
+      const columns = (await owner.query(`SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table])).rows;
+      assert.equal(columns.length, count);
+      for (const { column_name: column } of columns) {
+        assert.deepEqual(await privileges(web, table, column), {
+          ...allowed(true, column !== systemColumn), edit: table === fileRequestSlot && column === 'version_id',
+        }, `${table}.${column}`);
+        for (const role of [setup, mail, plain]) assert.deepEqual(await privileges(role, table, column), allowed(false, false));
+      }
+    }
+
+    const [filingGrant, filingEvidence, filingEvent] = manualFiling;
+    const [feeGrant, ...feeRecords] = preparationFees;
+    const restrictedReads = new Map([
+      [filingGrant, ['granted_by_user_id']], [feeGrant, ['granted_by_user_id']],
+      [filingEvidence, ['source_sha256', 'custody_id', 'verified_by_user_id', 'reason_code', 'follow_up_user_id', 'due_at']],
+      [preparationFeeEvidence, ['recorded_at', 'actor_user_id', 'actor_session_id', 'grant_id']],
+    ]);
+    for (const table of [...manualFiling, ...preparationFees, preparationFeeEvidence]) {
+      const columns = (await owner.query(`SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table])).rows;
+      assert.ok(columns.length > 0, table);
+      for (const { column_name: column } of columns) {
+        const canRead = !(restrictedReads.get(table) ?? []).includes(column);
+        const canInsert = feeRecords.includes(table) || (table === filingEvent && column !== 'recorded_at');
+        assert.deepEqual(await privileges(web, table, column), allowed(canRead, canInsert), `${table}.${column}`);
+        for (const role of [setup, mail, plain]) {
+          assert.deepEqual(await privileges(role, table, column), allowed(false, false), `${role}:${table}.${column}`);
+        }
+      }
+    }
+  });
+});
+
+describe('Document safety and preparation migration', () => {
+  test('the additive migration preserves existing objects and records and is an exact repeatable no-op', { timeout: 120000 }, async () => {
+    const fixture = await createFixture({ schema: 'empty' });
+    try {
+      const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+      const formNumbers = journal.entries[25];
+      assert.equal(formNumbers.tag, '0025_preparation_w2_form_numbers');
+      const added = journal.entries[23], decision = journal.entries[24];
+      assert.equal(added.tag, '0023_tax_filing_document_safety_and_review');
+      assert.equal(decision.tag, '0024_admin_preparation_self_review');
+      const prior = journal.entries.slice(0, 23);
+      assert.equal(prior.length, 23);
+      async function stage(count, name) {
+        const directory = path.join(fixture.directory, name);
+        await mkdir(path.join(directory, 'meta'), { recursive: true });
+        const entries = journal.entries.slice(0, count);
+        await writeFile(path.join(directory, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+        for (const entry of entries) await copyFile(path.join(migrationsFolder, `${entry.tag}.sql`), path.join(directory, `${entry.tag}.sql`));
+        return directory;
+      }
+      const prefix = await stage(23, 'document-migration-prefix');
+      const documentStage = await stage(24, 'document-migration-through-0023');
+      const decisionStage = await stage(25, 'document-migration-through-0024');
+      const formsStage = await stage(26, 'document-migration-through-0025');
+      const database = drizzle(fixture.pool);
+      await migrate(database, { migrationsFolder: prefix });
+      const userId = randomUUID(), backupUserId = randomUUID(), caseId = randomUUID();
+      for (const id of [userId, backupUserId]) await fixture.pool.query(`INSERT INTO public."user" (id,name,email,email_verified)
+        VALUES ($1,'Retained migration fixture',$2,true)`, [id, `${id}@example.invalid`]);
+      await fixture.pool.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id)
+        VALUES($1,2026,$2,$3)`, [caseId, userId, randomUUID()]);
+      const retainedUser = async () => (await fixture.pool.query(`SELECT xmin::text,ctid::text,to_jsonb(u) AS data
+        FROM public."user" u WHERE id=ANY($1::text[]) ORDER BY id`, [[userId, backupUserId]])).rows;
+      const retainedCase = async () => (await fixture.pool.query(`SELECT xmin::text,ctid::text,to_jsonb(c) AS data
+        FROM tax_filing_case c WHERE id=$1`, [caseId])).rows;
+      const retainedPreparation = async () => (await fixture.pool.query(`SELECT xmin::text,ctid::text,to_jsonb(p) AS data
+        FROM tax_filing_preparation_case p WHERE case_id=$1`, [caseId])).rows;
+      const catalog = async () => (await fixture.pool.query(`SELECT n.nspname AS schema,c.oid::text,c.relname,c.relowner::text,c.relacl::text,
+        (SELECT jsonb_agg(jsonb_build_array(a.attnum,a.attname,a.atttypid,a.atttypmod,a.attnotnull,
+          pg_get_expr(d.adbin,d.adrelid),d.oid::text) ORDER BY a.attnum) FROM pg_attribute a
+          LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+          WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) AS columns,
+        (SELECT jsonb_agg(jsonb_build_array(k.conname,pg_get_constraintdef(k.oid),k.oid::text) ORDER BY k.conname)
+          FROM pg_constraint k WHERE k.conrelid=c.oid) AS constraints,
+        (SELECT jsonb_agg(jsonb_build_array(i.indexrelid::text,pg_get_indexdef(i.indexrelid)) ORDER BY i.indexrelid)
+          FROM pg_index i WHERE i.indrelid=c.oid) AS indexes
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname IN ('public','drizzle','application_jobs') AND c.relkind IN ('r','p','S')
+        ORDER BY n.nspname,c.relname`)).rows;
+      const history = async () => (await fixture.pool.query('SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+      const original = await catalog(), userBefore = await retainedUser(), caseBefore = await retainedCase();
+      const historyBefore = await history();
+      assert.equal(historyBefore.length, 23);
+      // Apply0023 alone before0024 so its thirteen-table preservation proof stays independent.
+      await migrate(database, { migrationsFolder: documentStage });
+      const after = await catalog();
+      assert.deepEqual(after.filter(row => original.some(before => before.oid === row.oid)), original);
+      assert.deepEqual(await retainedUser(), userBefore);
+      assert.deepEqual(await retainedCase(), caseBefore);
+      const names = after.filter(row => !original.some(before => before.oid === row.oid)).map(row => row.relname);
+      assert.equal(names.length, 13);
+      assert.equal(names.filter(name => name.startsWith('tax_filing_case_document_')).length, 5);
+      assert.equal(names.filter(name => name.startsWith('tax_filing_preparation_')).length, 8);
+      const historyAfter = await history();
+      assert.deepEqual(historyAfter.slice(0, -1), historyBefore);
+      assert.equal(historyAfter.length, 24);
+      const sqlText = await readFile(path.join(migrationsFolder, `${added.tag}.sql`));
+      assert.equal(historyAfter.at(-1).hash, createHash('sha256').update(sqlText).digest('hex'));
+      await migrate(database, { migrationsFolder: documentStage });
+      assert.deepEqual(await catalog(), after);
+      assert.deepEqual(await retainedUser(), userBefore);
+      assert.deepEqual(await retainedCase(), caseBefore);
+      assert.deepEqual(await history(), historyAfter);
+
+      // This old delegated row needs only retained user/Case FKs, not a second
+      // facts/assignment fixture. Case's native suite owns full reviewer eligibility.
+      await fixture.pool.query(`INSERT INTO tax_filing_preparation_case(case_id,scope_key,consent_current,
+        readiness_current,primary_approver_id,backup_approver_id,operations_user_id)
+        VALUES($1,'retained-preparation-scope',true,true,$2,$3,$2)`, [caseId, userId, backupUserId]);
+      const preparationBefore = await retainedPreparation();
+      const beforeDecision = await catalog();
+      await migrate(database, { migrationsFolder: decisionStage });
+      const afterDecision = await catalog();
+      const changed = new Map([
+        ['tax_filing_preparation_case', { column: 'review_mode', default: "'delegated'::text", nullable: 'backup_approver_id',
+          checks: ['preparation_case_distinct_approvers_ck'] }],
+        ['tax_filing_preparation_fact_review', { column: 'eligibility_kind', default: "'enrolled-senior'::text", nullable: 'qualification_id',
+          checks: ['preparation_fact_review_eligibility_ck'] }],
+        ['tax_filing_preparation_action', { column: 'payload_hash', default: null, nullable: null,
+          checks: ['preparation_action_operation_ck', 'preparation_action_payload_ck'] }],
+      ]);
+      assert.deepEqual(afterDecision.filter(row => row.schema !== 'public' || !changed.has(row.relname)),
+        beforeDecision.filter(row => row.schema !== 'public' || !changed.has(row.relname)));
+      for (const [name, expected] of changed) {
+        const before = beforeDecision.find(row => row.schema === 'public' && row.relname === name);
+        const current = afterDecision.find(row => row.schema === 'public' && row.relname === name);
+        assert.ok(before && current);
+        const { columns: oldColumns, constraints: oldChecks, ...oldIdentity } = before;
+        const { columns, constraints, ...identity } = current;
+        assert.deepEqual(identity, oldIdentity, 'Only the reviewed columns/checks may change, not table/index identities or ACLs');
+        assert.deepEqual(columns.filter(row => row[1] !== expected.column), oldColumns.map(row => row[1] === expected.nullable
+          ? row.map((value, index) => index === 4 ? false : value) : row));
+        const addedColumns = columns.filter(row => row[1] === expected.column);
+        assert.equal(addedColumns.length, 1);
+        assert.equal(columns.length, oldColumns.length + 1);
+        assert.equal(addedColumns[0][2], '25', 'Each addition has the catalog text OID');
+        assert.equal(addedColumns[0][4], expected.column !== 'payload_hash');
+        assert.equal(addedColumns[0][5], expected.default);
+        // PostgreSQL 18 also records column NOT NULL declarations as named constraints.
+        const namedNullability = oldChecks.some(([, definition]) => definition.startsWith('NOT NULL '));
+        const removed = namedNullability && expected.nullable ? [name + '_' + expected.nullable + '_not_null'] : [];
+        const added = namedNullability && addedColumns[0][4] ? [name + '_' + expected.column + '_not_null'] : [];
+        const retained = oldChecks.filter(([key]) => !removed.includes(key));
+        for (const key of added) assert.equal(constraints.find(row => row[0] === key)?.[1], 'NOT NULL ' + expected.column);
+        assert.deepEqual(constraints.filter(([key]) => !expected.checks.includes(key) && !added.includes(key)),
+          retained.filter(([key]) => !expected.checks.includes(key)));
+        assert.deepEqual(constraints.map(row => row[0]).sort(),
+          [...new Set([...retained.map(row => row[0]), ...expected.checks, ...added])].sort());
+      }
+      const preparationAfter = await retainedPreparation();
+      assert.equal(preparationAfter[0].data.review_mode, 'delegated');
+      assert.deepEqual(preparationAfter.map(({ data, ...row }) => ({ ...row,
+        data: Object.fromEntries(Object.entries(data).filter(([name]) => name !== 'review_mode')) })), preparationBefore,
+        'Adding the constant delegated default must preserve old scalar values, xmin and ctid');
+      assert.deepEqual(await retainedUser(), userBefore);
+      assert.deepEqual(await retainedCase(), caseBefore);
+      const historyDecision = await history();
+      assert.equal(historyDecision.length, 25);
+      assert.deepEqual(historyDecision.slice(0, -1), historyAfter);
+      const decisionSql = await readFile(path.join(migrationsFolder, `${decision.tag}.sql`));
+      assert.equal(historyDecision.at(-1).hash, createHash('sha256').update(decisionSql).digest('hex'));
+      const facts = afterDecision.find(row => row.relname === 'tax_filing_preparation_fact_review');
+      const eligibility = facts.constraints.find(row => row[0] === 'preparation_fact_review_eligibility_ck')[1];
+      assert.match(eligibility, /eligibility_kind.*'enrolled-senior'.*qualification_id.*IS NOT NULL.*OR.*eligibility_kind.*'admitted-admin'.*qualification_id.*IS NULL/s);
+      const action = afterDecision.find(row => row.relname === 'tax_filing_preparation_action');
+      assert.match(action.constraints.find(row => row[0] === 'preparation_action_operation_ck')[1], /admitFacts/);
+      assert.match(action.constraints.find(row => row[0] === 'preparation_action_payload_ck')[1], /admitFacts.*payload_hash.*IS NOT NULL.*payload_hash.*\[0-9a-f\].*OR.*admitFacts.*payload_hash.*IS NULL/s);
+
+      async function rollbackProbe(work) {
+        const client = await fixture.pool.connect();
+        try { await client.query('BEGIN'); await work(client); }
+        finally { try { await client.query('ROLLBACK'); } finally { client.release(); } }
+      }
+      for (const input of [
+        ['delegated', null, userId], ['delegated', userId, userId],
+        ['admin-self-review', backupUserId, userId], ['admin-self-review', null, backupUserId],
+      ]) await rollbackProbe(client => assert.rejects(client.query(`UPDATE tax_filing_preparation_case
+        SET review_mode=$2,backup_approver_id=$3,operations_user_id=$4 WHERE case_id=$1`, [caseId, ...input]),
+      error => error.code === '23514' && error.constraint === 'preparation_case_distinct_approvers_ck'));
+      await rollbackProbe(async client => {
+        const changed = await client.query(`UPDATE tax_filing_preparation_case SET review_mode='admin-self-review',
+          backup_approver_id=NULL WHERE case_id=$1 RETURNING primary_approver_id,operations_user_id,backup_approver_id`, [caseId]);
+        assert.equal(changed.rowCount, 1);
+        assert.equal(changed.rows[0].primary_approver_id, changed.rows[0].operations_user_id);
+        assert.equal(changed.rows[0].backup_approver_id, null);
+      });
+      assert.deepEqual(await retainedPreparation(), preparationAfter);
+      await migrate(database, { migrationsFolder: decisionStage });
+      assert.deepEqual(await catalog(), afterDecision);
+      assert.deepEqual(await retainedPreparation(), preparationAfter);
+      assert.deepEqual(await retainedUser(), userBefore);
+      assert.deepEqual(await retainedCase(), caseBefore);
+      assert.deepEqual(await history(), historyDecision);
+      await migrate(database, { migrationsFolder: formsStage });
+      const afterForms = await catalog();
+      const widened = new Map([
+        ['tax_filing_preparation_fact_review_grant', 'preparation_fact_grant_scope_ck'],
+        ['tax_filing_preparation_fact_review', 'preparation_fact_review_scope_ck'],
+      ]);
+      const withoutFormChecks = rows => rows.map(row => ({ ...row,
+        constraints: row.constraints?.filter(([name]) => name !== widened.get(row.relname)) ?? null }));
+      assert.deepEqual(withoutFormChecks(afterForms), withoutFormChecks(afterDecision));
+      for (const [table, name] of widened) {
+        const definition = afterForms.find(row => row.relname === table).constraints.find(([check]) => check === name)[1];
+        assert.match(definition, /form_number >= 1.*form_number <= 100/s);
+        assert.match(definition, /person = 'primary'/);
+      }
+      const historyForms = await history();
+      assert.equal(historyForms.length, 26);
+      assert.deepEqual(historyForms.slice(0, -1), historyDecision);
+      const formsSql = await readFile(path.join(migrationsFolder, formNumbers.tag + '.sql'));
+      assert.equal(historyForms.at(-1).hash, createHash('sha256').update(formsSql).digest('hex'));
+      await migrate(database, { migrationsFolder: formsStage });
+      assert.deepEqual(await catalog(), afterForms);
+      assert.deepEqual(await history(), historyForms);
+      assert.deepEqual(await retainedPreparation(), preparationAfter);
+      assert.deepEqual(await retainedUser(), userBefore);
+      assert.deepEqual(await retainedCase(), caseBefore);
+    } finally { await fixture.close(); }
+  });
+});
 
 // Inspect only the explicitly named trusted schema modules. This does not import
 // Staff/Auth/intake services, environment files or shared runtime WIP.
@@ -1806,6 +2702,8 @@ describe('Support and mail migrations', () => {
     const { mailDelivery, staffNoticeDelivery } = load('mail-delivery');
     const mailTables = staffNotices ? { mailDelivery, staffNoticeDelivery } : { mailDelivery };
     const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign(mailTables, ...selected.map(load)))));
+    const delivery = 'public.mail_delivery';
+    additions.tables[delivery] = projectMailBeforePracticeNotices(additions.tables[delivery], (await snapshot(27)).tables[delivery]);
     // This projection verifies immutable0017 history. The additive Case scope
     // is rehearsed separately below before exercising the current queue/worker.
     if (staffNotices && !caseStaffNotices) {
@@ -1815,19 +2713,6 @@ describe('Support and mail migrations', () => {
     assert.equal(Object.keys(additions.tables).length, caseStaffNotices ? 15 : staffNotices ? 14 : 10);
     for (const name of Object.keys(additions.tables)) assert.ok(!Object.hasOwn(base.tables, name));
     return { ...base, tables: { ...base.tables, ...additions.tables } };
-  }
-
-  async function copyStage(directory, journal, count, fail = false) {
-    const folder = path.join(directory, `registered-stage-${count}${fail ? '-failure' : ''}`);
-    await mkdir(path.join(folder, 'meta'), { recursive: true });
-    const entries = journal.entries.slice(0, count);
-    await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
-    for (const entry of entries) {
-      let sql = await read(`${entry.tag}.sql`);
-      if (fail && entry.idx === count - 1) sql += '\n--> statement-breakpoint\nSELECT 1/0;\n';
-      await writeFile(path.join(folder, `${entry.tag}.sql`), sql);
-    }
-    return folder;
   }
 
   test('registered0011–0014 preserve the frozen prefix and reproduce only the selected support/mail schemas', async () => {
@@ -1871,7 +2756,7 @@ describe('Support and mail migrations', () => {
       assert.ok(configuration.includes(`'./src/database/${name}.ts'`));
     }
     assert.ok(configuration.includes("'../../packages/mail/src/delivery-schema.ts'"));
-    assert.doesNotMatch(configuration, /identity-review|application-jobs|src\/database\/\*/);
+    assert.doesNotMatch(configuration, /application-jobs|src\/database\/\*/);
   });
 
   test('maintained migrator preserves populated0010 and General mail through additive registration, failure and no-op replay', { timeout: 120000 }, async t => {
@@ -2851,25 +3736,10 @@ describe('Support and mail migrations', () => {
 
 describe('Case mail upgrade', () => {
   const app = fileURLToPath(new URL('../../', import.meta.url));
-  const requireApp = createRequire(path.join(app, 'package.json'));
-  const ts = requireApp('typescript');
-  const { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
   const draft = path.join(app, 'migrations/drafts');
   const addedColumns = ['case_message_id', 'case_payload_hash', 'membership_revision', 'tax_filing_case_id'];
   const statements = sql => sql.split('--> statement-breakpoint')
     .map(value => value.replace(/^--[^\n]*(?:\n|$)/gm, '').trim()).filter(Boolean);
-  async function currentDeliverySnapshot() {
-    const filename = path.resolve(app, '../../packages/mail/src/delivery-schema.ts');
-    const compiled = ts.transpileModule(await readFile(filename, 'utf8'), {
-      fileName: filename, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    }).outputText;
-    const loaded = { exports: {} };
-    new Function('require', 'module', 'exports', compiled)(name => {
-      assert.ok(['drizzle-orm', 'drizzle-orm/pg-core'].includes(name), 'Only trusted schema libraries are imported');
-      return requireApp(name);
-    }, loaded, loaded.exports);
-    return generateDrizzleJson({ mailDelivery: loaded.exports.mailDelivery });
-  }
   async function artifacts() {
     const [before, after, sql] = await Promise.all([
       readFile(path.join(draft, 'case-mail-delivery.general.snapshot.json'), 'utf8').then(JSON.parse),
@@ -2892,7 +3762,9 @@ describe('Case mail upgrade', () => {
     }
     assert.deepEqual(sql, (await generateMigration(before, after)).map(value => value.trim()));
     const queueNotice = statements(await readFile(path.join(migrationsFolder, '0015_general_support_queue_notice.sql'), 'utf8'));
-    assert.deepEqual((await generateMigration(after, await currentDeliverySnapshot())).map(value => value.trim()), queueNotice);
+    const registeredDelivery = (await readSnapshot(15)).tables['public.mail_delivery'];
+    assert.deepEqual((await generateMigration(after, { ...after, tables: { 'public.mail_delivery': registeredDelivery } }))
+      .map(value => value.trim()), queueNotice);
     assert.equal(sql.filter(value => value.includes(' ADD COLUMN ')).length, 4);
     assert.ok(sql.some(value => value.includes('ALTER COLUMN "ticket_id" DROP NOT NULL')));
     assert.ok(sql.some(value => value.startsWith('CREATE UNIQUE INDEX "mail_delivery_case_recipient_uq"')));

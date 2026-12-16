@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -12,6 +13,33 @@ const file = name => path.join(app, 'src', `${name}.ts`);
 const clientService = 'server/tax-filing-cases/client-conversation';
 const handler = 'server/tax-filing-cases/client-conversation-handler';
 const transportNames = [handler, 'server/tax-filing-cases/request', 'server/authentication/session-policy-handler'];
+
+export async function recordFounder(owner, person) {
+  await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+    revision,staff_status,can_handle_support,can_manage_support)
+    VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
+}
+
+// Seed a fresh enrolled participant. Keep the original object for native session lookups.
+export async function seedConversationActor(owner, runtime, name, kind = 'client') {
+  assert.ok(['client', 'staff', 'founder'].includes(kind));
+  const actor = await runtime.seed();
+  const authenticator = randomUUID(), recovery = randomUUID();
+  await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
+    recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
+  await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+    VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
+  await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+    factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+  if (kind === 'founder' || kind === 'staff') {
+    await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+      VALUES($1,'active',true,$2)`, [actor.userId, kind === 'founder']);
+    await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state)
+      VALUES($1,$2,'active')`, [actor.userId, kind === 'founder' ? 'admin' : 'staff']);
+  }
+  if (kind === 'founder') await recordFounder(owner, actor);
+  return actor;
+}
 
 /** Compile only trusted listed source; never load app environment files or start
  * the application. Replacements retain the existing fixture's real native
@@ -48,14 +76,18 @@ export async function loadSources(names, replacements, origin, options = {}) {
       if (bareReplacements.has(name)) return bareReplacements.get(name);
       if (!name.startsWith('.') && !name.startsWith('@/')) return sourceRequire(name);
       const base = name.startsWith('@/') ? path.join(sourceApp, 'src', name.slice(2)) : path.resolve(path.dirname(filename), name);
-      const targets = /\.(?:tsx?|json)$/.test(base) ? [base]
+      const targets = base.endsWith('.js') ? [`${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.tsx`]
+        : /\.(?:tsx?|json)$/.test(base) ? [base]
         : [`${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts'), path.join(base, 'index.tsx')];
       const target = targets.find(candidate => compiled.has(candidate) || replacements.has(candidate));
       assert.ok(target, `Unapproved fixture dependency: ${name}`);
       return load(target);
     }
     if (filename === sourceFile('configuration/authentication-access')) {
-      const environment = Object.freeze({ NODE_ENV: 'production', BETTER_AUTH_URL: origin, HOSTNAME: 'localhost', PORT: '3000' });
+      const local = options.nativeBrowserOrigin === origin;
+      const environment = Object.freeze({ NODE_ENV: local ? 'development' : 'production', BETTER_AUTH_URL: origin,
+        HOSTNAME: 'localhost', PORT: local ? new URL(origin).port : '3000',
+        ...(local ? { JAMBO_LOCAL_AUTH_ENABLED: 'true' } : {}) });
       new Function('require', 'module', 'exports', 'process', compiled.get(filename))(
         require, entry, entry.exports, Object.freeze({ env: environment }));
     } else new Function('require', 'module', 'exports', compiled.get(filename))(require, entry, entry.exports);
@@ -102,11 +134,12 @@ export async function createClientCaseConversationRuntime(pool, options) {
     ]);
     const names = [clientService, ...transportNames, 'configuration/authentication-access',
       'server/authentication/account-session-policy', 'server/tax-filing-cases/transactions',
+      'server/tax-filing-cases/document-model', 'features/client-account/intake-contracts',
       'server/tax-filing-cases/client-conversation-route', 'app/api/tax-filing-cases/conversation/route',
       'server/tax-filing-cases/notification-preferences',
       ...['authentication', 'staff-access', 'tax-filing-cases', 'tax-filing-case-messages',
         'tax-filing-case-notifications'].map(name => `database/${name}`)];
-    const load = await loadSources(names, replacements, runtime.caseRequestOrigin);
+    const load = await loadSources(names, replacements, runtime.caseRequestOrigin, { nativeBrowserOrigin: options?.nativeBrowserOrigin });
     return { ...runtime, ...load(clientService), clientConversationRoute: load('app/api/tax-filing-cases/conversation/route') };
   } catch (error) {
     runtime.close();

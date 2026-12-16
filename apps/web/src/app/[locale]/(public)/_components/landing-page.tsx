@@ -22,6 +22,7 @@ export async function getLandingMetadata({
   const t = await getTranslations({ locale, namespace: "Metadata" });
   const title = t("title");
   const description = t("description");
+  const canonical = `/${locale}`;
   const image = {
     url: locale === "sw" ? "/images/homepage-social-preview.sw.png" : "/images/homepage-social-preview.png",
     width: 1200,
@@ -31,10 +32,11 @@ export async function getLandingMetadata({
   };
 
   return {
+    alternates: { canonical },
     openGraph: {
       type: "website",
       siteName: "Jambo Finance",
-      url: `/${locale}`,
+      url: canonical,
       title,
       description,
       images: [image],
@@ -89,6 +91,7 @@ export async function PublicLandingPage({
           navigation: getNavigationTranslation("navigation"),
           language: getNavigationTranslation("label"),
           howItWorks: getHeroTranslation("howItWorks"),
+          estimatePreview: getLandingTranslation("Navigation.estimatePreview"),
           toNight: getThemeTranslation("toNight"),
           toDay: getThemeTranslation("toDay"),
           about: continuationLabels.Footer.about,

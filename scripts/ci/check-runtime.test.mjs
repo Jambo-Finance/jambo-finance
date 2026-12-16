@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createECDH, createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import test, { describe } from 'node:test';
-import { checkReadiness, validateRuntime } from '../../apps/web/scripts/check-runtime.mjs';
+import { checkReadiness, intakeDocumentDeploymentsMatch, validateRuntime } from '../../apps/web/scripts/check-runtime.mjs';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -21,9 +21,23 @@ const valid = () => ({
   ZEPTOMAIL_FROM_ADDRESS: 'accounts@jambofinance.com',
   ZEPTOMAIL_SEND_TOKEN: marker,
 });
+function customerReleaseTarget(overrides = {}) {
+  const env = valid();
+  const database = new URL(env.DATABASE_URL);
+  return JSON.stringify({ authOrigin: env.BETTER_AUTH_URL, databaseHost: database.hostname,
+    databasePort: Number(database.port || 5432), databaseName: database.pathname.slice(1),
+    databaseRole: database.username, ...overrides });
+}
+const caseNoticePath = '/run/jambo-finance-case-notice/reader.sock';
+const reviewedReturnRelease = JSON.stringify({
+  scopes: [{ scopeKey: 'fixture-federal-only', taxYear: 2026, requiredStateCodes: [] }],
+  storage: { bucket: 'fixture-reviewed-return-custody', expectedBucketOwner: '123456789012', region: 'us-east-2',
+    kmsKeyArn: 'arn:aws:kms:us-east-2:123456789012:key/01234567-89ab-cdef-0123-456789abcdef' },
+});
 const script = fileURLToPath(new URL('../../apps/web/scripts/check-runtime.mjs', import.meta.url));
 
-function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSchema = false } = {}) {
+function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSchema = false, guidedIntake = [],
+  officeFilingGuard = false, reviewReadyMail, officePreparationFee, priceReads = { schema: true, privileges: true } } = {}) {
   const calls = [];
   let options;
   let errorHandler;
@@ -32,14 +46,34 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSc
     connection: { stream: { encrypted: tls, authorized: tls } },
     on(event, handler) { assert.equal(event, 'error'); errorHandler = handler; },
     async connect() { calls.push('CONNECT'); if (failAt === 'CONNECT') throw new Error(marker); },
-    async query(sql) {
+    async query(sql, parameters) {
       const name = sql.startsWith('SELECT current_database') ? 'IDENTITY'
+        : sql.includes('WITH price_reads AS') ? 'REVIEWED_RETURN_PRICE'
+        : sql.includes("c.relname = 'tax_filing_case_manual_filing_event'") ? 'OFFICE_FILING_GUARD'
+        : parameters?.[2] === 'review-ready' ? 'REVIEW_READY_MAIL'
+        : sql.includes('WITH web_relations AS') && parameters[0].includes('tax_filing_case_preparation_fee_') ? 'OFFICE_PREPARATION_FEE'
+        : sql.includes('AS constraints,') ? 'GUIDED_INTAKE_CATALOG'
         : sql.includes('pg_catalog.pg_constraint') ? 'CASE_ALERT_SCHEMA' : sql;
       calls.push(name);
       if (failAt === name) throw new Error(marker);
       if (failAt === 'IDLE_ERROR' && name === 'SELECT 1 AS ready') errorHandler(new Error(marker));
       if (name === 'SELECT 1 AS ready') return { rows: [{ ready: 1 }] };
       if (name === 'CASE_ALERT_SCHEMA') return { rows: [{ ready: caseAlertSchema }] };
+      if (name === 'GUIDED_INTAKE_CATALOG') return { rows: guidedIntake };
+      if (name === 'OFFICE_FILING_GUARD') return { rows: [{ ready: officeFilingGuard }] };
+      if (name === 'REVIEWED_RETURN_PRICE') {
+        assert.match(sql, /has_column_privilege\(oid, attnum, 'SELECT'\)/);
+        assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|GRANT|FROM public\.)\b/i);
+        assert.deepEqual(JSON.parse(parameters[0]), [
+          { relation: 'tax_filing_preparation_action', columns: ['operation', 'input_id', 'pickup_id', 'actor_user_id'] },
+          { relation: 'tax_filing_preparation_quote_event', columns: ['id', 'case_id', 'submission_id', 'assignment_id',
+            'proposer_user_id', 'payer_user_id', 'revision', 'kind', 'previous_id', 'amount_cents'] },
+          { relation: 'tax_filing_case', columns: ['id', 'created_by_user_id'] },
+        ]);
+        return { rows: priceReads ? [priceReads] : [] };
+      }
+      if (name === 'REVIEW_READY_MAIL') return { rows: reviewReadyMail ? [reviewReadyMail] : [] };
+      if (name === 'OFFICE_PREPARATION_FEE') return { rows: officePreparationFee ? [officePreparationFee] : [] };
       if (name === 'IDENTITY') return { rows: [{ database_name: 'fixture_db', role_name: 'fixture_runtime',
         rolsuper: false, rolcreaterole: false, rolcreatedb: false, rolbypassrls: false,
         rolreplication: false, owns_database: false, ...row }] };
@@ -54,6 +88,8 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSc
   };
 }
 
+const runtimeClientFixture = fixture;
+
 test('minimal config is valid but makes no network/readiness claim', () => {
   const result = validateRuntime(valid());
   assert.equal(result.checks.staffClaimGate, true);
@@ -62,6 +98,414 @@ test('minimal config is valid but makes no network/readiness claim', () => {
   assert.equal(result.checks.databaseConnection, undefined);
   assert.match(result.limits.join(' '), /do not prove/);
   assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_runtime|ep-fixture/);
+});
+
+test('Customer registration hold is independent of customer database selection', async () => {
+  const selected = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget() };
+  for (const flag of [undefined, 'false', 'true']) {
+    const result = validateRuntime({ ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: flag });
+    assert.equal(result.ok, true);
+    assert.equal(result.checks.customerRegistrationConfig, true);
+    assert.equal(result.checks.customerRegistrationHeld, flag === 'true' ? undefined : true);
+    assert.equal(result.checks.customerRegistrationOpen, flag === 'true' ? true : undefined);
+  }
+  assert.equal(validateRuntime({ ...valid(), JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'false' }).ok, true);
+  for (const env of [
+    { ...valid(), JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' },
+    { ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'yes' },
+    { ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: '' },
+    { ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true',
+      JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget({ databaseRole: 'fixture_other' }) },
+  ]) {
+    const blocked = fixture();
+    const result = await checkReadiness(env, blocked.dependencies);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.includes('CUSTOMER_REGISTRATION_INVALID'));
+    assert.deepEqual(blocked.calls, []);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_db|fixture_runtime|ep-fixture/);
+  }
+});
+
+test('Customer release target limits optional password reset to two account fields', async () => {
+  const { buildNeonRuntimeGrantStatements: grants } = await import('../../apps/web/scripts/neon-runtime-profile.mjs');
+  const { buildPasswordResetGrantStatements: reset } = await import('../../apps/web/scripts/password-reset-permissions.mjs');
+  const role = 'fixture_web';
+  const expected = ['GRANT UPDATE ("password", "updated_at") ON TABLE "public"."account" TO "fixture_web"'];
+  assert.deepEqual(reset(role), expected);
+  for (const baseline of [{}, { staffWorkspace: true, passkeyManagement: true }]) {
+    const original = grants(role, baseline);
+    assert.deepEqual(grants(role, { ...baseline, passwordReset: false }), original);
+    assert.ok(!original.some(line => line.startsWith('GRANT UPDATE') && line.includes('"public"."account"')));
+    const selected = grants(role, { ...baseline, passwordReset: true });
+    assert.deepEqual(selected.filter(line => !original.includes(line)), expected);
+    assert.deepEqual(selected.filter(line => !expected.includes(line)), original);
+  }
+  assert.throws(() => grants(role, { passwordReset: 'true' }), /INVALID_RUNTIME_PROFILE_OPTIONS/);
+});
+
+test('Customer release target must match before readiness opens a connection', async () => {
+  const baseline = valid();
+  assert.equal(validateRuntime(baseline).checks.customerReleaseTarget, undefined);
+  const selected = { ...baseline, JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget() };
+  assert.equal(validateRuntime(selected).checks.customerReleaseTarget, true);
+  const admitted = fixture();
+  const ready = await checkReadiness(selected, admitted.dependencies);
+  assert.equal(ready.ok, true);
+  assert.equal(ready.checks.customerReleaseTarget, true);
+  assert.equal(ready.checks.databaseIdentity, true);
+  assert.doesNotMatch(JSON.stringify(ready), /DISPOSABLE_PRIVATE_MARKER|fixture_db|fixture_runtime|ep-fixture/);
+
+  for (const env of [
+    { ...selected, JAMBO_CUSTOMER_RELEASE_TARGET: '' },
+    { ...selected, JAMBO_CUSTOMER_RELEASE_TARGET: '{invalid' },
+    { ...selected, JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget({ databaseRole: 'fixture_other' }) },
+    { ...selected, JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget({ databaseName: 'fixture_other' }) },
+    { ...selected, JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget({ authOrigin: 'https://test.example.invalid' }) },
+    { ...selected, DATABASE_URL: baseline.DATABASE_URL.replace('sslmode=verify-full', 'sslmode=require') },
+  ]) {
+    const refused = fixture();
+    const result = await checkReadiness(env, refused.dependencies);
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.customerReleaseTarget, false);
+    assert.ok(result.errors.includes('CUSTOMER_RELEASE_TARGET_INVALID'));
+    assert.deepEqual(refused.calls, []);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_db|fixture_runtime|ep-fixture/);
+  }
+});
+
+test('Customer release target checks saved Start and price history without enabling new offers', async () => {
+  const settings = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget() };
+  const held = fixture({ priceReads: null });
+  const unchanged = await checkReadiness(settings, held.dependencies);
+  assert.equal(unchanged.ok, true);
+  assert.equal(unchanged.checks.reviewedReturnPriceSchema, undefined);
+  assert.ok(!held.calls.includes('REVIEWED_RETURN_PRICE'));
+
+  const reviewed = { ...settings, JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease };
+  for (const priceReads of [null, { schema: false, privileges: true }, { schema: true, privileges: false },
+    { schema: true, privileges: true }]) {
+    const fake = fixture({ priceReads });
+    const result = await checkReadiness(reviewed, fake.dependencies);
+    const schema = priceReads?.schema === true;
+    const ready = schema && priceReads.privileges;
+    assert.equal(result.ok, ready);
+    assert.equal(result.checks.reviewedReturnPriceSchema, schema);
+    assert.equal(result.checks.reviewedReturnPricePrivileges, ready);
+    assert.deepEqual(result.errors, !schema ? ['REVIEWED_RETURN_PRICE_SCHEMA_REQUIRED']
+      : !ready ? ['REVIEWED_RETURN_PRICE_PRIVILEGES_REQUIRED'] : []);
+    assert.equal(result.checks.preparationQuotePrivileges, undefined);
+    assert.equal(result.checks.customerRegistrationHeld, true);
+    assert.deepEqual(fake.calls.slice(-3), ['REVIEWED_RETURN_PRICE', 'ROLLBACK', 'END']);
+    assert.doesNotMatch(JSON.stringify(result), /tax_filing_|fixture_runtime|fixture-reviewed-return|123456789012/);
+  }
+});
+
+test('Customer release target requires the office filing read only when selected', async () => {
+  const env = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease };
+  const noOffice = fixture();
+  const ordinary = await checkReadiness(env, noOffice.dependencies);
+  assert.equal(ordinary.ok, true);
+  assert.equal(ordinary.checks.officeFilingGuard, undefined);
+  assert.ok(!noOffice.calls.includes('OFFICE_FILING_GUARD'));
+
+  const profile = { ...JSON.parse(reviewedReturnRelease),
+    officeFilingRelease: { officeId: '4bea01fc-27e7-4a59-9f36-8bc509abde7e' } };
+  const selected = { ...env, JAMBO_REVIEWED_RETURN_DEPLOYMENT: JSON.stringify(profile) };
+  for (const officeFilingGuard of [false, true]) {
+    const fake = fixture({ officeFilingGuard });
+    const result = await checkReadiness(selected, fake.dependencies);
+    assert.equal(result.ok, officeFilingGuard);
+    assert.equal(result.checks.officeFilingRelease, true);
+    assert.equal(result.checks.officeFilingGuard, officeFilingGuard);
+    assert.deepEqual(result.errors, officeFilingGuard ? [] : ['OFFICE_FILING_GUARD_REQUIRED']);
+    assert.deepEqual(fake.calls.slice(-3), ['OFFICE_FILING_GUARD', 'ROLLBACK', 'END']);
+    assert.doesNotMatch(JSON.stringify(result), /4bea01fc-27e7|fixture_runtime|123456789012/);
+  }
+});
+
+test('Office preparation fee release makes the installed schema and exact privileges mandatory', async () => {
+  const release = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease };
+  const baseline = fixture();
+  assert.equal((await checkReadiness(release, baseline.dependencies)).ok, true);
+  assert.ok(!baseline.calls.includes('OFFICE_PREPARATION_FEE'));
+  const checkoutUrl = 'https://checkout.fixture.invalid/private-example-invoice';
+  const settings = { ...JSON.parse(reviewedReturnRelease), officePreparationFee: {
+    caseId: randomUUID(), termsId: randomUUID(), providerAccountId: randomUUID(),
+    termsText: 'Fictional office fee terms.', checkoutOrigin: 'https://checkout.fixture.invalid',
+    checkoutLinks: [{ invoiceId: randomUUID(), agreementId: randomUUID(), providerInvoiceRef: 'example-invoice',
+      checkoutLocator: 'example-locator', checkoutUrl }],
+  } };
+  const selected = { ...release, JAMBO_REVIEWED_RETURN_DEPLOYMENT: JSON.stringify(settings) };
+  for (const [schema, privileges] of [[false, false], [true, false], [true, true]]) {
+    const fake = fixture({ officePreparationFee: { schema, privileges } });
+    const result = await checkReadiness(selected, fake.dependencies);
+    assert.equal(result.ok, schema && privileges);
+    assert.equal(result.checks.officePreparationFee, true);
+    assert.equal(result.checks.providerCheckoutOnly, true);
+    assert.equal(result.checks.officePreparationFeeSchema, schema);
+    assert.equal(result.checks.officePreparationFeePrivileges, privileges);
+    assert.deepEqual(result.errors, !schema ? ['OFFICE_PREPARATION_FEE_SCHEMA_REQUIRED']
+      : !privileges ? ['OFFICE_PREPARATION_FEE_PRIVILEGES_REQUIRED'] : []);
+    assert.deepEqual(fake.calls.slice(-3), ['OFFICE_PREPARATION_FEE', 'ROLLBACK', 'END']);
+    assert.ok(!JSON.stringify(result).includes(checkoutUrl));
+  }
+});
+
+const documentWakePath = '/run/jambo-finance-document/worker.sock';
+const intakeDocumentProfile = () => ({
+    root: '/var/lib/jambo-finance-intake',
+    processorProfilePath: '/run/jambo-scanner-check/profile.json',
+    processorProfileSha256: 'a'.repeat(64),
+    storage: {
+      bucket: 'fixture-release-intake-custody', expectedBucketOwner: '123456789012', region: 'us-east-2',
+      kmsKeyArn: 'arn:aws:kms:us-east-2:123456789012:key/01234567-89ab-cdef-0123-456789abcdef',
+      keyPrefix: 'intake/quarantine/', workloadRoleArn: 'arn:aws:iam::123456789012:role/fixture-intake',
+      workloadRoleId: 'AROA0123456789ABCDEF',
+    },
+});
+const scannerDeployment = profile => ({ ...profile, webWorkloadRoleArn: profile.storage.workloadRoleArn,
+  webWorkloadRoleId: profile.storage.workloadRoleId,
+  storage: { ...profile.storage, workloadRoleArn: 'arn:aws:iam::123456789012:role/fixture-scanner',
+    workloadRoleId: 'AROA0123456789ABCDFF' } });
+
+test('Intake document wake config keeps the document socket separate and requires it with uploads', async () => {
+  const env = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify(intakeDocumentProfile()),
+    JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentWakePath };
+  assert.equal(validateRuntime(env).checks.documentWakeConfig, true);
+  assert.equal(validateRuntime(valid()).checks.documentWakeConfig, undefined);
+  for (const input of [
+    { ...env, JAMBO_DOCUMENT_WAKE_SOCKET_PATH: undefined },
+    { ...env, JAMBO_DOCUMENT_WAKE_SOCKET_PATH: '/run/jambo-finance-mail/worker.sock' },
+    { ...env, MAIL_WAKE_SOCKET_PATH: documentWakePath },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: undefined },
+  ]) {
+    const fake = fixture();
+    const refused = await checkReadiness(input, fake.dependencies);
+    assert.equal(refused.checks.documentWakeConfig, false);
+    assert.ok(refused.errors.includes('INTAKE_DOCUMENT_WAKE_CONFIG_INVALID'));
+    assert.deepEqual(fake.calls, []);
+  }
+});
+
+test('Intake document release config uses the mounted runtime parser without opening a provider', async t => {
+  const profile = intakeDocumentProfile();
+  const env = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify(profile), JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentWakePath };
+  assert.equal(validateRuntime(valid()).checks.intakeDocumentConfig, undefined);
+  assert.equal(validateRuntime(env).checks.intakeDocumentConfig, true);
+
+  for (const input of [
+    { ...env, JAMBO_CUSTOMER_RELEASE_TARGET: undefined },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: '{bad' },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify({ ...profile, processorProfileSha256: undefined }) },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify({ ...profile, root: 'relative' }) },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify({
+      ...profile, storage: { ...profile.storage, bucket: 'jambo-finance-tax-dev-fixture' },
+    }) },
+    { ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify({
+      ...profile, storage: { ...profile.storage, workloadRoleArn: profile.storage.workloadRoleArn.replace('123456789012', '210987654321') },
+    }) },
+  ]) {
+    const fake = fixture();
+    const refused = await checkReadiness(input, fake.dependencies);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.checks.intakeDocumentConfig, false);
+    assert.ok(refused.errors.includes('INTAKE_DOCUMENT_CONFIG_INVALID'));
+    assert.deepEqual(fake.calls, []);
+    assert.doesNotMatch(JSON.stringify(refused), /fixture-release-intake|fixture-scan|123456789012/);
+  }
+
+  const packaged = mkdtempSync(join(realpathSync(tmpdir()), 'jambo-intake-release-config-'));
+  t.after(() => rmSync(packaged, { force: true, recursive: true }));
+  const configPath = join(packaged, 'src', 'configuration');
+  mkdirSync(configPath, { recursive: true });
+  for (const name of ['check-runtime.mjs', 'customer-release-target.mjs']) {
+    cpSync(join(dirname(script), name), join(packaged, name));
+  }
+  const parser = 'intake-document-deployment.ts';
+  const runPackaged = (mode = 'config', environment = env) => spawnSync(process.execPath, [join(packaged, 'check-runtime.mjs'), mode],
+    { env: environment, encoding: 'utf8', timeout: 5000 });
+  const missing = runPackaged();
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.ok(JSON.parse(missing.stdout).errors.includes('INTAKE_DOCUMENT_CONFIG_INVALID'));
+  cpSync(join(dirname(script), '../src/configuration', parser), join(configPath, parser));
+  const ready = runPackaged();
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(JSON.parse(ready.stdout).checks.intakeDocumentConfig, true);
+  assert.doesNotMatch(ready.stdout + ready.stderr, /fixture-release-intake|fixture-scan|123456789012/);
+
+  const web = env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT;
+  const worker = scannerDeployment(profile);
+  assert.equal(intakeDocumentDeploymentsMatch(web, JSON.stringify(worker)), true);
+  // Agreeing on a folder outside the shared mounts still loses the handoff.
+  for (const path of [{ root: '/var/lib/fixture-intake' }, { processorProfilePath: '/run/fixture-scan/profile.json' }]) {
+    const misplaced = JSON.stringify({ ...profile, ...path });
+    assert.equal(validateRuntime({ ...env, JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: misplaced }).checks.intakeDocumentConfig, false);
+    assert.equal(intakeDocumentDeploymentsMatch(misplaced, JSON.stringify({ ...worker, ...path })), false);
+  }
+  for (const mismatch of [
+    { ...worker, root: '/var/lib/another-intake' },
+    { ...worker, processorProfilePath: '/run/another-scan/profile.json' },
+    { ...worker, processorProfileSha256: undefined },
+    { ...worker, processorProfileSha256: 'b'.repeat(64) },
+    { ...worker, webWorkloadRoleArn: 'arn:aws:iam::123456789012:role/other-web' },
+    { ...worker, storage: { ...worker.storage, bucket: 'different-fixture-bucket' } },
+  ]) {
+    assert.equal(intakeDocumentDeploymentsMatch(web, JSON.stringify(mismatch)), false);
+  }
+  const pair = runPackaged('intake-document-pair', {
+    JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: web, JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT: JSON.stringify(worker),
+  });
+  assert.equal(pair.status, 0, pair.stderr);
+  assert.deepEqual(JSON.parse(pair.stdout), {
+    ok: true, mode: 'intake-document-pair', checks: { intakeDocumentPair: true }, errors: [],
+  });
+});
+
+async function runPackagedDocumentScannerSmoke(profileSha256, cleanFictionalPdf, blockedFictionalPdf) {
+  const { default: assert } = await import('node:assert/strict');
+  const { createHash, randomUUID } = await import('node:crypto');
+  const { lstat, readFile, readdir } = await import('node:fs/promises');
+  const { assertDocumentProcessorHost, createDocumentProcessor } = await import(
+    '/app/dist/document-worker/src/server/tax-filing-cases/document-processor-node.js');
+  assert.equal(process.platform, 'linux');
+  assert.equal(process.arch, 'x64');
+  assert.equal(process.getuid(), 1000);
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const profilePath = '/run/jambo-scanner-check/profile.json';
+  const state = await lstat(profilePath);
+  assert.ok(state.isFile() && state.nlink === 1 && [0, 1000].includes(state.uid)
+    && (state.mode & 0o022) === 0 && state.size > 0 && state.size <= 65_536);
+  const bytes = await readFile(profilePath);
+  assert.equal(hash(bytes) === profileSha256, true, 'The pinned tool profile does not match.');
+  const profile = { ...JSON.parse(bytes), scratchRoot: '/tmp/jambo-document-smoke' };
+  assert.equal(profile.executor?.path, '/usr/local/libexec/jambo-document-sandbox');
+  assert.equal(profile.executor?.policy, 'landlock-seccomp-v1');
+  assert.equal(profile.executor?.arch, 'x64');
+  await assertDocumentProcessorHost(profile);
+  let published = [];
+  const processor = createDocumentProcessor(profile, { async publishDerivative(attemptId, page, data) {
+    published.push(data);
+    return { id: hash(`${attemptId}:${page}`), page, sha256: hash(data), sizeBytes: data.length, contentType: 'image/png' };
+  } });
+  function scan(data, contentType) {
+    return processor.process({ bytes: data, sha256: hash(data), sizeBytes: data.length, contentType },
+      randomUUID(), new AbortController().signal, 120_000);
+  }
+  const clean = await scan(Buffer.from(cleanFictionalPdf, 'base64'), 'application/pdf');
+  assert.ok(clean.outcome === 'safe' && published.length === 1, `Clean PDF check failed: ${clean.reason}`);
+  assert.equal(clean.provenance.renderer.name, 'poppler-pdftoppm');
+  assert.equal(clean.provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
+  const [preview] = published;
+  published = [];
+  const image = await scan(preview, 'image/png');
+  assert.ok(image.outcome === 'safe' && published.length === 1, `Clean image check failed: ${image.reason}`);
+  assert.equal(image.provenance.renderer.name, 'libvips');
+  const blocked = await scan(Buffer.from(blockedFictionalPdf, 'base64'), 'application/pdf');
+  assert.ok(blocked.outcome === 'blocked' && blocked.reason === 'malware', `Antivirus test file was not blocked: ${blocked.reason}`);
+  assert.deepEqual(blocked.derivativeManifest, []);
+  assert.equal(published.length, 1);
+  assert.deepEqual(await readdir(profile.scratchRoot), []);
+  console.log(JSON.stringify({ host: 'linux/x64', sandbox: 'ready', cleanPdf: true, cleanPng: true, antivirusTestBlocked: true }));
+}
+
+test('Native x86-64 packaged document scanner checks clean and blocked files offline', {
+  skip: process.env.JAMBO_TEST_SECTION !== 'document-scanner-linux', timeout: 360_000,
+}, async t => {
+  assert.ok(process.platform === 'linux' && process.arch === 'x64',
+    'A native x86-64 Linux host is required. An amd64 container on ARM does not qualify.');
+  assert.ok(lstatSync('/var/run/docker.sock').isSocket(), 'The native check requires the local Docker engine.');
+  const docker = (args, options = {}) => spawnSync('docker', ['--host', 'unix:///var/run/docker.sock', ...args], {
+    encoding: 'utf8', timeout: 10_000, maxBuffer: 128 * 1024, ...options,
+  });
+  const host = docker(['info', '--format', '{{.OSType}}/{{.Architecture}}']);
+  assert.equal(host.status, 0, 'The local Docker engine is unavailable.');
+  assert.match(host.stdout.trim(), /^linux\/(amd64|x86_64)$/);
+  const image = process.env.JAMBO_NATIVE_SCANNER_IMAGE ?? '';
+  const root = process.env.JAMBO_NATIVE_SCANNER_PROFILE_DIR ?? '';
+  const profileSha256 = process.env.JAMBO_NATIVE_SCANNER_PROFILE_SHA256 ?? '';
+  assert.match(image, /^sha256:[0-9a-f]{64}$/);
+  assert.match(profileSha256, /^[0-9a-f]{64}$/);
+  assert.ok(isAbsolute(root) && !root.includes(',') && realpathSync(root) === root && lstatSync(root).isDirectory(),
+    'Use an exact, private scanner input directory.');
+  const inspected = docker(['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image]);
+  assert.equal(inspected.status, 0, 'Load the exact scanner image locally first.');
+  assert.equal(inspected.stdout.trim(), 'linux/amd64');
+  const { fictionalFixturePdf } = await import('../../apps/web/tests/database/tax-filing-case-intake-fixture.mjs');
+  const lines = ['FICTIONAL DOCUMENT FOR THE NATIVE SCANNER CHECK'];
+  const args = [profileSha256, fictionalFixturePdf(lines).toString('base64'),
+    fictionalFixturePdf(lines, { attachAntivirusTest: true }).toString('base64')];
+  const name = 'jambo-scanner-check-' + randomUUID();
+  t.after(() => {
+    const owned = docker(['container', 'inspect', '--format', '{{.Id}}', name]);
+    if (owned.status === 0) assert.equal(docker(['rm', '--force', owned.stdout.trim()]).status, 0);
+  });
+  const result = docker(['run', '--rm', '--name', name, '--interactive', '--pull', 'never',
+    '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+    '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=768m',
+    '--mount', `type=bind,source=${root},target=/run/jambo-scanner-check,readonly`,
+    '--entrypoint', 'node', image, '--input-type=module', '-'],
+  { input: `await (${runPackagedDocumentScannerSmoke.toString()})(...${JSON.stringify(args)});\n`, timeout: 330_000 });
+  assert.equal(result.error, undefined, 'The exact scanner image run could not complete.');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    host: 'linux/x64', sandbox: 'ready', cleanPdf: true, cleanPng: true, antivirusTestBlocked: true,
+  });
+  t.diagnostic(JSON.stringify({ image, profileSha256, ...JSON.parse(result.stdout) }));
+});
+
+test('Case notice reader release checks the same reviewed-return profile without network', async () => {
+  const env = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease, CASE_NOTICE_READER_SOCKET_PATH: caseNoticePath };
+  const accepted = validateRuntime(env);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.checks.reviewedReturnDeployment, true);
+  assert.equal(accepted.checks.caseNoticeReaderConfig, true);
+  assert.doesNotMatch(JSON.stringify(accepted), /fixture-reviewed-return|123456789012|DISPOSABLE_PRIVATE_MARKER/);
+  for (const override of [
+    { JAMBO_CUSTOMER_RELEASE_TARGET: undefined },
+    { JAMBO_REVIEWED_RETURN_DEPLOYMENT: undefined },
+    { JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease.replace('us-east-2', 'us-west-1') },
+    { CASE_NOTICE_READER_SOCKET_PATH: '/run/jambo-finance-mail/worker.sock' },
+  ]) {
+    const refused = fixture();
+    const result = await checkReadiness({ ...env, ...override }, refused.dependencies);
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.caseNoticeReaderConfig, false);
+    assert.deepEqual(refused.calls, []);
+  }
+});
+
+test('Review-ready mail release requires explicit activation and the installed queue rights', async () => {
+  const base = { ...valid(), JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+    JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease, CASE_NOTICE_READER_SOCKET_PATH: caseNoticePath };
+  for (const flag of [undefined, 'false']) {
+    const fake = fixture();
+    const result = await checkReadiness({ ...base, JAMBO_REVIEW_READY_MAIL_ENABLED: flag }, fake.dependencies);
+    assert.equal(result.ok, true);
+    assert.ok(!fake.calls.includes('REVIEW_READY_MAIL'));
+  }
+  const enabled = { ...base, JAMBO_REVIEW_READY_MAIL_ENABLED: 'true' };
+  for (const override of [{ CASE_NOTICE_READER_SOCKET_PATH: undefined }, { JAMBO_REVIEW_READY_MAIL_ENABLED: 'yes' }]) {
+    const fake = fixture();
+    const refusal = await checkReadiness({ ...enabled, ...override }, fake.dependencies);
+    assert.ok(refusal.errors.includes('REVIEW_READY_MAIL_CONFIG_INVALID'));
+    assert.deepEqual(fake.calls, []);
+  }
+  for (const [schema, privileges] of [[false, false], [true, false], [true, true]]) {
+    const fake = fixture({ reviewReadyMail: { schema, privileges } });
+    const result = await checkReadiness(enabled, fake.dependencies);
+    assert.equal(result.ok, schema && privileges);
+    assert.equal(result.checks.reviewReadyMailSchema, schema);
+    assert.equal(result.checks.reviewReadyMailPrivileges, privileges);
+    assert.deepEqual(result.errors, !schema ? ['REVIEW_READY_MAIL_SCHEMA_REQUIRED']
+      : !privileges ? ['REVIEW_READY_MAIL_PRIVILEGES_REQUIRED'] : []);
+    assert.deepEqual(fake.calls.slice(-3), ['REVIEW_READY_MAIL', 'ROLLBACK', 'END']);
+    assert.doesNotMatch(JSON.stringify(result), /fixture_runtime|fixture-reviewed-return|123456789012/);
+  }
 });
 
 test('Case alert readiness refuses to switch Web until the database supports its delivery kind', async () => {
@@ -76,6 +520,158 @@ test('Case alert readiness refuses to switch Web until the database supports its
   const flagsOff = fixture();
   assert.equal((await checkReadiness(valid(), flagsOff.dependencies)).ok, true);
   assert.equal(flagsOff.calls.includes('CASE_ALERT_SCHEMA'), false);
+});
+
+describe('Guided Intake runtime readiness', () => {
+  const env = { ...valid(), JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true' };
+  const columns = { guided_answers: ['jsonb', false, null], document_receipts: ['jsonb', true, "'[]'::jsonb"] };
+  const answers = "CHECK (guided_answers IS NULL OR jsonb_typeof(guided_answers) = 'object'::text AND octet_length(guided_answers::text) <= 524288)";
+  const receipts = "CHECK (jsonb_typeof(document_receipts) = 'array'::text AND octet_length(document_receipts::text) <= 524288)";
+  const draft = {
+    name: 'tax_filing_case_guided_intake', regular: true, privileges: true,
+    columns: { tax_filing_case_id: ['uuid', true, null], ...columns },
+    constraints: {
+      tax_filing_case_guided_intake_pkey: 'PRIMARY KEY (tax_filing_case_id)',
+      guided_intake_core_fk: 'FOREIGN KEY (tax_filing_case_id) REFERENCES tax_filing_case_intake(tax_filing_case_id) ON DELETE RESTRICT',
+      guided_intake_answers_ck: answers, guided_intake_receipts_ck: receipts,
+    },
+  };
+  const command = {
+    name: 'tax_filing_case_guided_intake_command', regular: true, privileges: true,
+    columns: { actor_user_id: ['text', true, null], request_id: ['uuid', true, null], ...columns },
+    constraints: {
+      guided_intake_command_pk: 'PRIMARY KEY (actor_user_id, request_id)',
+      guided_intake_command_core_fk: 'FOREIGN KEY (actor_user_id, request_id) REFERENCES tax_filing_case_intake_command(actor_user_id, request_id) ON DELETE RESTRICT',
+      guided_intake_command_answers_ck: answers, guided_intake_command_receipts_ck: receipts,
+    },
+  };
+
+  test('Document worker release verifies ordinary Intake approval and document request mail independently',
+    { skip: process.env.JAMBO_TEST_SECTION !== 'document-worker-release' }, async () => {
+      const approvalId = randomUUID();
+      const selected = { ...env, JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget(),
+        JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify(intakeDocumentProfile()),
+        JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentWakePath, JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: approvalId };
+      const requested = { ...selected, JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED: 'true', CASE_NOTICE_READER_SOCKET_PATH: caseNoticePath };
+      const termsText = 'Fictional terms for preparing this return.';
+      const terms = { approvalId, founderUserId: 'fictional-approver', termsText, termsId: randomUUID(),
+        termsSha256: createHash('sha256').update(termsText).digest('hex') };
+      const quotes = { ...selected, JAMBO_PREPARATION_QUOTE_DEPLOYMENT: JSON.stringify(terms) };
+      for (const mismatch of [{ approvalId: randomUUID() }, { termsText: 'Changed' }, { founderUserId: '' },
+        { amountCents: 15_000 }, { termsId: 'invalid' }]) {
+        assert.ok(validateRuntime({ ...selected, JAMBO_PREPARATION_QUOTE_DEPLOYMENT: JSON.stringify({ ...terms, ...mismatch }) })
+          .errors.includes('PREPARATION_QUOTE_CONFIG_INVALID'));
+      }
+      for (const override of [
+        { JAMBO_CUSTOMER_RELEASE_TARGET: undefined }, { JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'false' },
+        { JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: 'bad' }, { JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: undefined },
+        { JAMBO_DOCUMENT_WAKE_SOCKET_PATH: undefined }, { CASE_NOTICE_READER_SOCKET_PATH: undefined },
+        { JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED: '1' }, { JAMBO_REVIEW_READY_MAIL_ENABLED: 'true' },
+      ]) {
+        const fake = fixture();
+        assert.equal((await checkReadiness({ ...requested, ...override }, fake.dependencies)).ok, false);
+        assert.deepEqual(fake.calls, []);
+      }
+      const profile = { approvalId, approvalRevision: 2 };
+      const saved = { revision: 2, profile, profile_sha256: createHash('sha256').update(JSON.stringify(profile)).digest('hex') };
+      const reviewedQuotes = { ...quotes, JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease };
+      for (const [settings, refusal] of [[selected], [quotes], [quotes, 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED'],
+        [reviewedQuotes], [reviewedQuotes, 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED'],
+        [requested], [requested, 'ORDINARY_INTAKE_PRIVILEGES_REQUIRED'],
+        [requested, 'ORDINARY_INTAKE_APPROVAL_REQUIRED'], [requested, 'DOCUMENT_REQUEST_MAIL_SCHEMA_REQUIRED'],
+        [requested, 'DOCUMENT_REQUEST_MAIL_PRIVILEGES_REQUIRED']]) {
+        const fake = fixture({ guidedIntake: [draft, command] });
+        const query = fake.client.query;
+        let notice = false;
+        fake.client.query = async (sql, parameters) => {
+          if (sql.includes('WITH web_relations AS')) {
+            const tables = JSON.parse(parameters[0]);
+            const intake = tables.some(row => row.table_name === 'tax_filing_case_intake_staff_handoff');
+            const quote = tables.some(row => row.table_name === 'tax_filing_preparation_quote_event');
+            assert.equal(tables.length, intake || quote ? 3 : 2);
+            if (quote) assert.ok(tables.find(row => row.table_name === 'tax_filing_preparation_quote_event')
+              .appendable.includes('amount_cents'));
+            return { rows: [{ schema: true, privileges: !(intake && refusal === 'ORDINARY_INTAKE_PRIVILEGES_REQUIRED'
+              || quote && refusal === 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED') }] };
+          }
+          if (sql.includes('FROM public.tax_filing_case_intake_release_approval')) {
+            assert.deepEqual(parameters, [approvalId, settings.JAMBO_PREPARATION_QUOTE_DEPLOYMENT ? terms.founderUserId : null]);
+            return { rows: refusal === 'ORDINARY_INTAKE_APPROVAL_REQUIRED' ? [] : [saved] };
+          }
+          if (parameters?.[2] === 'document-request') {
+            notice = true;
+            assert.ok(!parameters[0].includes('case_return_version_id'));
+            return { rows: [{ schema: refusal !== 'DOCUMENT_REQUEST_MAIL_SCHEMA_REQUIRED',
+              privileges: refusal !== 'DOCUMENT_REQUEST_MAIL_PRIVILEGES_REQUIRED' }] };
+          }
+          return query(sql, parameters);
+        };
+        const result = await checkReadiness(settings, fake.dependencies);
+        assert.deepEqual(result.errors, refusal ? [refusal] : []);
+        assert.equal(result.ok, !refusal);
+        assert.equal(result.checks.customerRegistrationHeld, true);
+        assert.equal(notice, settings === requested);
+        assert.equal(fake.calls.includes('REVIEWED_RETURN_PRICE'), settings === reviewedQuotes);
+        for (const privateValue of [approvalId, termsText, terms.founderUserId]) assert.equal(JSON.stringify(result).includes(privateValue), false);
+        assert.deepEqual(fake.calls.slice(-2), ['ROLLBACK', 'END']);
+      }
+    });
+
+  test('proves the registered tables and restricted grants before emitting the deployment flags', async () => {
+    const fake = fixture({ guidedIntake: [command, draft], caseAlertSchema: true });
+    const result = await checkReadiness({ ...env, CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, fake.dependencies);
+    assert.equal(result.ok, true);
+    assert.equal(result.checks.guidedIntakeSchema, true);
+    assert.equal(result.checks.guidedIntakePrivileges, true);
+    assert.equal(result.checks.caseAlertSchema, true);
+    assert.deepEqual(fake.calls.slice(-4), ['CASE_ALERT_SCHEMA', 'GUIDED_INTAKE_CATALOG', 'ROLLBACK', 'END']);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_db|fixture_runtime|ep-fixture/);
+  });
+
+  test('does not claim readiness for a missing table, incompatible column, invalid constraint or view', async () => {
+    for (const guidedIntake of [[], [draft], [draft, { ...command, regular: false }],
+      [draft, { ...command, columns: { ...command.columns, guided_answers: ['text', false, null] } }],
+      [{ ...draft, constraints: { ...draft.constraints, guided_intake_answers_ck: 'CHECK (true)' } }, command]]) {
+      const fake = fixture({ guidedIntake });
+      const result = await checkReadiness(env, fake.dependencies);
+      assert.equal(result.ok, false);
+      assert.equal(result.checks.guidedIntakeSchema, false);
+      assert.equal(result.checks.guidedIntakePrivileges, false);
+      assert.deepEqual(result.errors, ['GUIDED_INTAKE_SCHEMA_REQUIRED']);
+      assert.deepEqual(fake.calls.slice(-3), ['GUIDED_INTAKE_CATALOG', 'ROLLBACK', 'END']);
+    }
+  });
+
+  test('keeps schema evidence separate when a table has missing or inappropriate privileges', async () => {
+    for (const guidedIntake of [[{ ...draft, privileges: false }, command], [draft, { ...command, privileges: false }]]) {
+      const fake = fixture({ guidedIntake });
+      const result = await checkReadiness(env, fake.dependencies);
+      assert.equal(result.ok, false);
+      assert.equal(result.checks.guidedIntakeSchema, true);
+      assert.equal(result.checks.guidedIntakePrivileges, false);
+      assert.deepEqual(result.errors, ['GUIDED_INTAKE_PRIVILEGES_REQUIRED']);
+    }
+  });
+
+  test('does not query when disabled and fails closed on a catalog error', async () => {
+    for (const enabled of [undefined, 'false']) {
+      const fake = fixture();
+      const result = await checkReadiness({ ...valid(), JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: enabled }, fake.dependencies);
+      assert.equal(result.ok, true);
+      assert.equal(result.checks.guidedIntakeSchema, undefined);
+      assert.equal(result.checks.guidedIntakePrivileges, undefined);
+      assert.ok(!fake.calls.includes('GUIDED_INTAKE_CATALOG'));
+    }
+    assert.equal(validateRuntime(env).checks.guidedIntakeSchema, undefined);
+    const fake = fixture({ failAt: 'GUIDED_INTAKE_CATALOG' });
+    const result = await checkReadiness(env, fake.dependencies);
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.guidedIntakeSchema, false);
+    assert.equal(result.checks.guidedIntakePrivileges, false);
+    assert.deepEqual(result.errors, ['DATABASE_READINESS_FAILED']);
+    assert.deepEqual(fake.calls.slice(-3), ['GUIDED_INTAKE_CATALOG', 'ROLLBACK', 'END']);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
+  });
 });
 
 for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'PUBLIC_APP_ORIGIN', 'MAIL_DELIVERY_KEY',
@@ -283,20 +879,27 @@ test('actual config CLI succeeds/fails with safe output and refuses arbitrary mo
 
 describe('Saved mail release and rollback', () => {
   const deploy = readFileSync(new URL('../../infrastructure/deploy.sh', import.meta.url), 'utf8');
-  const functions = ['value', 'release_path', 'pointer', 'set_pointer', 'check_runtime_file',
-    'has_runtime', 'has_worker', 'has_case_reference_settings', 'check_mail_pair', 'check_staff_pair', 'staff_profile', 'release_staff_profile',
-    'release_mail_transport', 'check_saved_runtime', 'runtime_check', 'staff_worker_config', 'check_staff_transition', 'start_release',
-    'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending'].map(name => {
+  function helperFunction(name) {
     const signature = name + '() {';
     const start = deploy.indexOf(signature);
     assert.notEqual(start, -1, name);
-    const end = deploy.indexOf('\n}', start);
-    return deploy.slice(start, end < 0 ? undefined : end + 2).split('\n')
-      .slice(0, name === 'value' || name === 'has_worker' ? 1 : undefined).join('\n');
-  }).join('\n');
+    const firstLineEnd = deploy.indexOf('\n', start);
+    if (deploy[firstLineEnd - 1] === '}') return deploy.slice(start, firstLineEnd);
+    const end = deploy.indexOf('\n}', firstLineEnd);
+    assert.notEqual(end, -1, name);
+    return deploy.slice(start, end + 2);
+  }
+  const functions = ['value', 'read_fields', 'protected_paths', 'release_path', 'pointer', 'set_pointer', 'check_runtime_file',
+    'same_runtime', 'has_documents', 'check_document_settings', 'check_document_pair', 'check_document_image',
+    'stop_document_worker', 'compose_probe', 'finish_probe', 'running_service', 'require_checks', 'check_web_report',
+    'has_customer_settings', 'check_registration_restore',
+    'has_runtime', 'has_worker', 'has_case_reference_settings', 'check_mail_pair', 'check_staff_pair', 'staff_profile', 'release_staff_profile',
+    'release_mail_transport', 'check_saved_runtime', 'has_zeptomail_feedback_settings', 'runtime_check', 'staff_worker_config', 'check_staff_transition', 'start_release',
+    'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending'].map(helperFunction).join('\n');
 
   const shared = 'PUBLIC_APP_ORIGIN=https://jambofinance.com\nMAIL_DELIVERY_KEY=' + Buffer.alloc(32, 7).toString('base64') + '\n';
   const legacy = 'AWS_REGION=us-east-2\nSES_FROM_ADDRESS=accounts@jambofinance.com\nSES_CONFIGURATION_SET=fixture\n';
+  const legacyWorker = legacy + 'AWS_ACCESS_KEY_ID=fixture\nAWS_SECRET_ACCESS_KEY=fixture\n';
   const zeptomail = 'ZEPTOMAIL_API_URL=https://cpaas.zoho.com/v1.1/email\nZEPTOMAIL_FROM_ADDRESS=accounts@jambofinance.com\n'
     + 'ZEPTOMAIL_SEND_TOKEN=DISPOSABLE_TOKEN_MARKER\nZEPTOMAIL_REPLY_TO_ADDRESS=reply@example.com\n';
   const pooler = 'ep-fixture-pooler.us-east-1.aws.neon.tech/neondb';
@@ -325,7 +928,7 @@ describe('Saved mail release and rollback', () => {
 
   function snapshot(state, name, transport, {
     webMail = transport === 'ses' ? legacy : zeptomail,
-    workerMail = transport === 'ses' ? legacy + 'AWS_ACCESS_KEY_ID=fixture\nAWS_SECRET_ACCESS_KEY=fixture\n' : zeptomail,
+    workerMail = transport === 'ses' ? legacyWorker : zeptomail,
     profile, workerImage = digest('worker'),
   } = {}) {
     const directory = join(state, 'releases', name);
@@ -367,11 +970,27 @@ ENSURED_WORKER_IMAGE=''
 WEB_CASE_SCHEMA_CHECK=false
 GUIDED_SCHEMA_CHECK=false
 GUIDED_PRIVILEGES_CHECK=false
+WEB_FEEDBACK_CONFIG_CHECK=false
+WEB_CUSTOMER_TARGET_CHECK=false
+WEB_REGISTRATION_REPORT=Held
+WEB_DOCUMENT_REPORT=''
+WEB_REVIEWED_RETURN_CHECK=false
+WEB_CASE_NOTICE_CHECK=false
+WEB_REVIEW_READY_CONFIG_CHECK=false
+WEB_REVIEW_READY_SCHEMA_CHECK=false
+WEB_REVIEW_READY_PRIVILEGES_CHECK=false
+CASE_NOTICE_READER_CAPABILITY=false
+WEB_FEEDBACK_SCHEMA_CHECK=false
+WEB_FEEDBACK_WRITER_CHECK=false
 # These disposable fixtures exercise provider decisions without host root access.
 mv() { [ "$1" = '-Tf' ] || return 1; node --input-type=module -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' "$2" "$3"; }
 stat() {
-  if [[ $2 == %a ]]; then printf '700\n';
-  elif [[ $4 == *.env ]]; then printf '0 600\n'; else printf '0 700\n'; fi
+  [[ $1 == -c && $2 == '%u %a' && $3 == -- ]] || return 1
+  shift 3
+  local path
+  for path; do
+    if [[ $path == *.env ]]; then printf '0 600\n'; else printf '0 700\n'; fi
+  done
 }
 ensure_image() {
   if [[ $1 == ghcr.io/jambo-finance/worker@sha256:* ]]; then ENSURED_WORKER_IMAGE=$1; fi
@@ -382,7 +1001,7 @@ compose() {
 }
 service_container() { printf '%s\n' "fixture-$1"; }
 timeout() {
-  local mode argument prior='' has_stdin_file=false override
+  local mode argument prior='' has_stdin_file=false override customer_target_check=''
   for argument in "$@"; do
     if [[ $prior == --file && $argument == - ]]; then has_stdin_file=true; fi
     prior=$argument
@@ -397,10 +1016,26 @@ timeout() {
   esac
   printf '%s:%s\n' "$(basename "$directory")" "$mode" >> "$state/preflight-trace"
   case "$mode" in
+    intake-document-pair) fixture_document_pair "$@" ;;
+    document-queue-empty)
+      [[ "$*" == *" --env-file $directory/release.env "* && "$*" == *' --profile documents run --rm --no-deps --pull never '* &&
+         "$*" == *' -T document-worker node /app/check-mail-worker.mjs document-queue-empty' ]] || return 2
+      case "$queue_state" in empty) return 0 ;; busy) return 1 ;; *) return 127 ;; esac ;;
     readiness)
-      printf '{"ok":true,"checks":{"staffClaimGate":true,"caseAlertSchema":%s,"guidedIntakeSchema":%s,"guidedIntakePrivileges":%s}}\n' \
-        "$WEB_CASE_SCHEMA_CHECK" "$GUIDED_SCHEMA_CHECK" "$GUIDED_PRIVILEGES_CHECK" ;;
+      if [[ $WEB_CUSTOMER_TARGET_CHECK == true ]]; then
+        customer_target_check=',"customerReleaseTarget":true'
+        if [[ -n $WEB_REGISTRATION_REPORT ]]; then
+          customer_target_check+=',"customerRegistration'"$WEB_REGISTRATION_REPORT"'":true'
+        fi
+      fi
+      customer_target_check+="$WEB_DOCUMENT_REPORT"
+      printf '{"ok":true,"checks":{"staffClaimGate":true,"caseAlertSchema":%s,"guidedIntakeSchema":%s,"guidedIntakePrivileges":%s,"zeptomailFeedbackConfig":%s,"zeptomailFeedbackSchema":%s,"zeptomailFeedbackWriter":%s,"reviewedReturnDeployment":%s,"caseNoticeReaderConfig":%s,"reviewReadyMailConfig":%s,"reviewReadyMailSchema":%s,"reviewReadyMailPrivileges":%s%s}}\n' \
+        "$WEB_CASE_SCHEMA_CHECK" "$GUIDED_SCHEMA_CHECK" "$GUIDED_PRIVILEGES_CHECK" \
+        "$WEB_FEEDBACK_CONFIG_CHECK" "$WEB_FEEDBACK_SCHEMA_CHECK" "$WEB_FEEDBACK_WRITER_CHECK" \
+        "$WEB_REVIEWED_RETURN_CHECK" "$WEB_CASE_NOTICE_CHECK" "$WEB_REVIEW_READY_CONFIG_CHECK" \
+        "$WEB_REVIEW_READY_SCHEMA_CHECK" "$WEB_REVIEW_READY_PRIVILEGES_CHECK" "$customer_target_check" ;;
     staff-config) [[ $STAFF_CONFIG_CAPABILITY == true ]] ;;
+    case-notice-reader-config) [[ $CASE_NOTICE_READER_CAPABILITY == true ]] ;;
     case-alert-config) [[ $CASE_ALERT_CAPABILITY == true ]] ;;
     case-mailbox-config)
       if [[ $CASE_MAILBOX_CAPABILITY != true ||
@@ -450,6 +1085,475 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
   }
 
+  const unsupportedKey = 'Runtime settings contain an unsupported key.';
+  const duplicateKey = 'Runtime settings contain a duplicate key.';
+  // An invalid key stops check_saved_runtime in check_runtime_file. Exercise
+  // that parser directly, once per file, without rebuilding unrelated releases.
+  function checkRejectedSettings(state, scope, transport, cases) {
+    const files = cases.map(([text], index) => {
+      const file = join(state, `${scope}-${transport}-${index}.env`);
+      writeFileSync(file, text, { mode: 0o600 });
+      return file;
+    });
+    const result = run(state, `
+      scope=$1; transport=$2; shift 2
+      for file do
+        if check_runtime_file "$file" "$scope" "$transport"; then exit 1; else [[ $? == 1 ]]; fi
+      done
+    `, scope, transport, ...files);
+    quietLarkResult(result);
+    assert.equal(result.status, 0, scope + ' ' + transport);
+    assert.equal(result.stdout, '');
+    assert.deepEqual(result.stderr.trimEnd().split('\n'), cases.map(([, reason]) => reason));
+  }
+
+  function checkStaffTransitions(state, transitions) {
+    // Validate each immutable input once. A refusal must come from the
+    // transition itself, never from a broken source or destination snapshot.
+    const pairs = transitions.flatMap(([from, to]) => [from, to]);
+    const inputs = run(state, 'for directory do check_saved_runtime "$directory"; done', ...new Set(pairs));
+    assert.equal(inputs.status, 0, inputs.stderr);
+    const result = run(state, `
+      while (( $# )); do
+        status=0
+        check_staff_transition "$1" "$2" || status=$?
+        printf '%s\\n' "$status"
+        shift 2
+      done
+    `, ...pairs);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trimEnd().split('\n'), transitions.map(([, , accepted]) => accepted ? '0' : '1'));
+  }
+
+  test('Leaseweb skips release work only for verified Web changes and checks both sites on first installation', t => {
+    const state = fixture(t);
+    const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+    const scope = workflow.slice(workflow.indexOf('          options=()'), workflow.indexOf('          node --test "${options[@]}"'));
+    assert.match(workflow, /needs\.validate\.outputs\.web_tests_only != 'true'/);
+    assert.match(workflow, /FIRST_INSTALL: \$\{\{ steps\.deploy\.outputs\.first_install == 'true' \}\}/);
+    const routes = workflow.split('      - name: Verify public Jambo Finance')[1].split('        run: |\n')[1]
+      .split('      - name: Clean up private delivery files')[0]
+      .replaceAll('curl -q', 'fake_http -q');
+    assert.doesNotMatch(scope + routes, /\b(?:curl|ssh|gh|docker|node)\b/);
+    const env = { PATH: '/usr/bin:/bin', HOME: state, GIT_CONFIG_NOSYSTEM: '1', GITHUB_OUTPUT: join(state, 'output'),
+      GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', PUSH_FORCED: 'false',
+      GITHUB_SHA: 'a'.repeat(40), PUSH_BEFORE: 'b'.repeat(40), PR_BASE: 'b'.repeat(40), PR_HEAD: 'c'.repeat(40) };
+    function simulate(program, values) {
+      const result = spawnSync('bash', ['-eo', 'pipefail', '-c', program], {
+        cwd: state, env: { ...env, ...values }, encoding: 'utf8', timeout: 4000,
+      });
+      assert.ifError(result.error);
+      return result;
+    }
+    // Use real Git path filters on an empty local tree and a disposable index.
+    // The event supplies fictional commit names. No commit or remote is needed.
+    const setup = simulate('git init -q && git write-tree');
+    assert.equal(setup.status, 0, setup.stderr);
+    const empty = setup.stdout.trim();
+    const view = 'apps/web/src/page.tsx', tests = 'apps/web/tests/view.mjs';
+    for (const [files, overrides, skip, noImages] of [
+      [[view], {}, true, false], [[tests], {}, true, true],
+      [[view, tests], { GITHUB_EVENT_NAME: 'pull_request' }, true, false],
+      [[tests, 'infrastructure/deploy.sh'], {}, false, false],
+      [[tests], { GITHUB_EVENT_NAME: 'workflow_dispatch' }, false, false],
+      [[tests], { PUSH_FORCED: 'true' }, false, false],
+      [[tests], { PUSH_BEFORE: 'd'.repeat(40) }, false, false],
+      [[tests], { GITHUB_EVENT_NAME: 'pull_request', PR_HEAD: '' }, false, false],
+      [[tests], { EXCEPTION: 'true' }, true, false],
+    ]) {
+      for (const file of files) {
+        mkdirSync(dirname(join(state, file)), { recursive: true });
+        writeFileSync(join(state, file), 'fixture');
+      }
+      writeFileSync(env.GITHUB_OUTPUT, '');
+      writeFileSync(join(state, '.dockerignore'), '**/tests\n' + (overrides.EXCEPTION ? '!apps/web/tests/view.mjs\n' : ''));
+      const result = simulate(`
+        git read-tree "$EMPTY"
+        git add -- ${files.join(' ')}
+        git() {
+          case "$1" in
+            rev-list) echo "$GITHUB_SHA $PR_BASE $PR_HEAD" ;;
+            rev-parse) if [[ $2 == HEAD ]]; then echo "$GITHUB_SHA"; else echo "$PR_BASE"; fi ;;
+            diff) command git diff --cached "$EMPTY" "\${@:2:4}" "\${@:8}" ;;
+            *) return 2 ;;
+          esac
+        }
+      ` + scope, { ...overrides, EMPTY: empty });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.includes('Skipping saved release'), skip, files.join());
+      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').includes('web_tests_only=true'), noImages, files.join());
+    }
+    const fake = `
+      fake_http() {
+        local url="\${!#}"
+        echo "$url" >&2
+        if [[ $url == *"$BAD"* ]]; then echo 503
+        elif [[ $url == https://www.jambofinance.com/* ]]; then echo "307 https://\${url#https://www.}"
+        else echo 200; fi
+      }
+    `;
+    for (const [first, failure] of [[true, 'none'], [true, 'codexchristi.shop'], [true, 'www.jambo'],
+      [false, 'none'], [false, '/healthz']]) {
+      const result = simulate(fake + routes, { FIRST_INSTALL: String(first), BAD: failure });
+      const urls = result.stderr.split('\n').filter(line => line.startsWith('https://'));
+      assert.equal(result.status, failure === 'none' ? 0 : 1, result.stderr);
+      assert.equal(urls.length, first ? 9 : 1, result.stderr);
+      assert.equal(new Set(urls).size, urls.length);
+      assert.equal(urls[0], 'https://jambofinance.com/healthz');
+    }
+  });
+
+  test('Leaseweb first release automatically sends only the tested images and confirms the result', t => {
+    const state = fixture(t);
+    const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+    const start = workflow.indexOf('          baseline=$(ssh ');
+    assert.ok(start > workflow.indexOf('      - &restricted_connection') && start < workflow.indexOf('  vps:'));
+    assert.doesNotMatch(workflow, /reviewed_release|LEASEWEB_RELEASE_OWNER|actions\/(?:down|up)load-artifact|repository\.private/);
+    assert.match(workflow, /github\.repository == 'Jambo-Finance\/jambo-finance' &&\s+github\.ref == 'refs\/heads\/main' && needs\.validate/);
+    assert.match(workflow, /metadata\.visibility !== 'private'/);
+    assert.match(workflow, /steps\.package\.outputs\.sha/);
+    assert.match(workflow, /\$host_pin != [a-f0-9]{64}/);
+    assert.doesNotMatch(workflow, /\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b/);
+    assert.match(workflow, /StrictHostKeyChecking=yes/);
+    assert.match(workflow, /\$\(gh api "repos\/\$GITHUB_REPOSITORY\/git\/ref\/heads\/main" --jq .object.sha\) == "\$GITHUB_SHA"/);
+    const release = workflow.slice(workflow.indexOf('\n  publish:'), workflow.indexOf('      - &restricted_connection'));
+    assert.doesNotMatch(release, /secrets\.|VPS_SSH/);
+    assert.match(release, /docker logout ghcr\.io/);
+    assert.match(release, /- name: Bundle the exact[^\n]*\n        if: github\.event_name == 'push' \|\| inputs\.deploy/);
+    assert.match(workflow, /- name: Clean up private delivery files\s+if: always\(\)/);
+    // Only the policy and receiver response handling. No keys, clients, server or Docker.
+    const policy = workflow.slice(start, workflow.indexOf('      - name: Verify public Jambo Finance', start))
+      .replace(/^          /gm, '').replaceAll('ssh "${ssh_options[@]}"', 'fake_receiver');
+    assert.doesNotMatch(policy, /\bssh\b|ssh-keygen|\bgh\s|\bdocker\b/);
+    const gate = workflow.slice(workflow.indexOf('          [[ $GITHUB_REPOSITORY =='),
+      workflow.indexOf('          for name in VPS_HOST'));
+    assert.match(gate, /DEPLOY_REQUESTED/);
+    assert.doesNotMatch(gate, /\bssh\s+-|\bdocker\b|\bgh\b/i);
+    const first = 'e97cd928ff652128812400d67e112d1ae5ed4a5f';
+    const previous = '1868f3ea19d398717327734d139ac32739d1d3d6';
+    const sha = 'a'.repeat(40);
+    const program = `
+      fake_receiver() {
+        if [[ $1 == install ]]; then
+          [[ $(cat) == receiver && $FAIL != refused ]] || return 95
+          touch "$RUNNER_TEMP/upgraded"
+        elif [[ $1 == deliver\\ * ]]; then
+          [[ $1 == "deliver \${WEB_IMAGE##*:} \${PROXY_IMAGE##*:} \${WORKER_IMAGE##*:} $SOURCE_REVISION $LIVE 7 $DELIVERY_SHA" ]] || return 92
+          [[ $(cat) == fixture ]] || return 93
+          touch "$RUNNER_TEMP/sent"
+          [[ $FAIL != deploy ]] || return 1
+          if [[ $FAIL != receipt ]]; then echo "JAMBO_DELIVERED=$SOURCE_REVISION:$DELIVERY_SHA"; fi
+          touch "$RUNNER_TEMP/accepted"
+        elif [[ $1 == check ]]; then
+          if [[ -f "$RUNNER_TEMP/accepted" ]]; then
+            echo "JAMBO_BASELINE_REVISION=$SOURCE_REVISION"
+            echo "JAMBO_BASELINE_WEB_IMAGE=$WEB_IMAGE"
+            echo "JAMBO_BASELINE_PROXY_IMAGE=$PROXY_IMAGE"
+            if [[ $FAIL != readback ]]; then echo "JAMBO_BASELINE_WORKER_IMAGE=$WORKER_IMAGE"; fi
+          else
+            echo "JAMBO_BASELINE_REVISION=$LIVE"
+            if [[ $FAIL == pending || $FAIL == refused ]]; then
+              if [[ -f "$RUNNER_TEMP/upgraded" ]]; then echo JAMBO_TRANSFER=1; else echo JAMBO_TRANSFER=pending; fi
+            elif [[ $FAIL != old ]]; then echo JAMBO_TRANSFER=1; fi
+          fi
+        else return 92; fi
+      }
+      ssh_directory=$RUNNER_TEMP
+      rm -f "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/upgraded" "$RUNNER_TEMP/sent"
+      : > "$GITHUB_OUTPUT"
+    ` + gate + '\n' + policy;
+    mkdirSync(join(state, 'delivery'));
+    writeFileSync(join(state, 'delivery', 'release.bin'), 'fixture');
+    writeFileSync(join(state, 'delivery', 'receiver.bin'), 'receiver');
+    const defaults = {
+      PATH: '/usr/bin:/bin:/sbin', HOME: state, GITHUB_STEP_SUMMARY: join(state, 'summary'), FAIL: '',
+      GITHUB_OUTPUT: join(state, 'output'),
+      RUNNER_TEMP: state, DELIVERY_SHA: createHash('sha256').update('fixture').digest('hex'),
+      SOURCE_REVISION: sha, GITHUB_SHA: sha, GITHUB_RUN_ATTEMPT: '1',
+      WEB_IMAGE: digest('web', 'b'), PROXY_IMAGE: digest('nginx', 'c'), WORKER_IMAGE: digest('worker', 'd'),
+      GITHUB_REPOSITORY: 'Jambo-Finance/jambo-finance', GITHUB_REF: 'refs/heads/main',
+      GITHUB_EVENT_NAME: 'push', LIVE: first, DEPLOY_REQUESTED: 'true', SSH_MODE: 'deploy',
+    };
+    const manual = { GITHUB_EVENT_NAME: 'workflow_dispatch' };
+    for (const [changes, success, sent] of [
+      [{}, true, true], [{ LIVE: previous }, true, true], [{ LIVE: '7'.repeat(40) }, true, true],
+      [{ ...manual, SSH_MODE: 'check', DEPLOY_REQUESTED: 'false' }, true, false],
+      [manual, true, true], [{ ...manual, DEPLOY_REQUESTED: 'false' }, false, false],
+      [{ GITHUB_REPOSITORY: 'outside/fork' }, false, false], [{ GITHUB_REF: 'refs/heads/topic' }, false, false],
+      [{ GITHUB_EVENT_NAME: 'pull_request' }, false, false], [{ GITHUB_RUN_ATTEMPT: '2' }, false, false],
+      [{ GITHUB_SHA: '8'.repeat(40) }, false, false], [{ LIVE: '' }, false, false],
+      [{ WORKER_IMAGE: digest('web', 'f') }, false, false], [{ FAIL: 'old' }, false, false],
+      [{ FAIL: 'deploy' }, false, true], [{ FAIL: 'readback' }, false, true], [{ FAIL: 'receipt' }, false, true],
+      [{ FAIL: 'pending' }, true, true], [{ FAIL: 'refused' }, false, false],
+      [{ FAIL: 'pending', LIVE: '7'.repeat(40) }, false, false],
+      [{ DELIVERY_SHA: 'd'.repeat(64) }, false, false],
+    ]) {
+      const result = spawnSync('bash', ['-eu', '-o', 'pipefail', '-c', program], {
+        encoding: 'utf8', env: { ...defaults, ...changes }, timeout: 4000,
+      });
+      assert.equal(result.status === 0, success, JSON.stringify(changes) + result.stderr);
+      assert.equal(existsSync(join(state, 'sent')), sent, JSON.stringify(changes));
+      const output = readFileSync(defaults.GITHUB_OUTPUT, 'utf8');
+      assert.equal(output.includes('accepted=true'), success && sent, JSON.stringify(changes));
+      if (success && sent) assert.equal(output.includes('first_install=true'), [first, previous].includes(changes.LIVE ?? first));
+      assert.equal(existsSync(join(state, 'upgraded')), changes.FAIL === 'pending' && sent);
+    }
+  });
+
+  test('Leaseweb restricted login passes binary input intact only for a complete delivery header', t => {
+    const state = fixture(t);
+    const load = name => readFileSync(new URL('../../infrastructure/ssh/' + name, import.meta.url), 'utf8');
+    const receive = load('receive.sh');
+    const parse = receive.slice(receive.indexOf('# Check ends at EOF'), receive.indexOf('installation=/'));
+    const wrapper = load('command.sh').replaceAll('/usr/bin/sudo -n -H "$receiver"', 'parse_header');
+    assert.doesNotMatch(wrapper + parse, /\bsudo\b|\bdocker\b|\bssh\s/);
+    const program = `
+      parse_header() {
+        ${parse}
+        if [[ $mode == check ]]; then echo checked; else
+          printf '%s\\n' "$web_image" "$proxy_image" "$worker_image" "$revision" "$baseline" "$bytes" "$checksum"
+          cat
+        fi
+      }
+    ` + wrapper;
+    const hashes = ['a','b','c'].map(x => x.repeat(64));
+    const revision = 'd'.repeat(40), baseline = 'e'.repeat(40);
+    const input = Buffer.from([0, 255, 10, 1, 0, 31]);
+    const hash = createHash('sha256').update(input).digest('hex');
+    const header = ['deliver', ...hashes, revision, baseline, input.length, hash].join(' ');
+    const run = command => spawnSync('bash', ['-c', program], {
+      env: { HOME: state, SSH_ORIGINAL_COMMAND: command }, input, timeout: 3000,
+    });
+    const result = run(header);
+    assert.equal(result.status, 0, result.stderr.toString());
+    const expected = [digest('web'), digest('nginx', 'b'), digest('worker', 'c'), revision, baseline, input.length, hash, ''];
+    assert.deepEqual(result.stdout, Buffer.concat([Buffer.from(expected.join('\n')), input]));
+    assert.equal(run('check').stdout.toString(), 'checked\n');
+    for (const invalid of ['install', 'deploy', 'other', 'check ', header + '\n', header + ' extra',
+      header.replace(hashes[2], 'outside'), header.replace(' 6 ', ' 0 '), header.slice(0, -1)]) {
+      assert.equal(run(invalid).status, 64);
+    }
+  });
+
+  test('Leaseweb direct delivery preserves exact image references and refuses substitute content', t => {
+    const dir = fixture(t);
+    const file = name => fileURLToPath(new URL('../../' + name, import.meta.url));
+    const workflow = readFileSync(file('.github/workflows/ci.yml'), 'utf8');
+    const section = workflow.slice(workflow.indexOf('      - name: Bundle the exact'), workflow.indexOf('      - name: Reject a superseded main revision'));
+    const pack = section.match(/python3 -I -B - <<'PY'\n([\s\S]+?)\n          PY/)[1].replace(/^          /gm, '');
+    writeFileSync(join(dir, 'pack'), pack);
+    const docker = process.env.JAMBO_TRANSFER_LOCAL_DOCKER === '1';
+    const local = join(homedir(), '.docker/run/docker.sock');
+    if (docker) assert.ok(process.platform === 'darwin' && lstatSync(local).isSocket());
+    const result = spawnSync('python3', ['-IB', '-', file('infrastructure/ssh/transfer.py'), docker ? local : ''], {
+      cwd: dir, env: { HOME: dir, DOCKER_CONFIG: dir, PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin' },
+      encoding: 'utf8', timeout: 90000, input: String.raw`
+import gzip, hashlib, io, json, os, runpy, secrets, subprocess, sys, tarfile, types
+from pathlib import Path
+module = runpy.run_path(sys.argv[1])
+receive = module['receive']
+sha = lambda b: hashlib.sha256(b).hexdigest()
+encode = lambda obj: json.dumps(obj).encode()
+revision = secrets.token_hex(20)
+roles = ('web','nginx','worker')
+refs, tags = [], []
+# Real tar layer, fictional contents. One shared layer must transfer just once.
+layer = io.BytesIO()
+with tarfile.open(fileobj=layer, mode='w') as t:
+    item = tarfile.TarInfo('jambo-fixture-' + revision)
+    item.size = len(revision)
+    t.addfile(item, io.BytesIO(revision.encode()))
+data = layer.getvalue()
+compressed = gzip.compress(data)
+def desc(b,mt):
+    (folder/sha(b)).write_bytes(b)
+    return dict(digest='sha256:'+sha(b),size=len(b),mediaType=mt)
+for role in roles:
+    folder = Path('Jambo',role)
+    folder.mkdir(parents=True)
+    labels = {'org.opencontainers.image.revision':revision,
+              'org.opencontainers.image.source':'https://github.com/Jambo-Finance/jambo-finance','fixture':role}
+    cfg = encode(dict(os='linux',architecture='amd64',rootfs=dict(type='layers',diff_ids=['sha256:'+sha(data)]),
+                      config=dict(User='nginx' if role=='nginx' else 'node',Labels=labels)))
+    raw = encode(dict(schemaVersion=2,mediaType='application/vnd.oci.image.manifest.v1+json',
+      config=desc(cfg,'application/vnd.oci.image.config.v1+json'),
+      layers=[desc(compressed,'application/vnd.oci.image.layer.v1.tar+gzip')]))
+    (folder/'manifest.json').write_bytes(raw)
+    refs.append('ghcr.io/jambo-finance/'+role+'@sha256:'+sha(raw))
+    tags.append('ghcr.io/jambo-finance/'+role+':delivery-'+sha(raw))
+    assert sha(cfg)!=sha(raw)
+exec(Path('pack').read_text(),{})
+payload = Path('release.bin').read_bytes()
+assert payload.count(compressed)==1
+out = io.BytesIO()
+receive(io.BytesIO(payload),out,revision,len(payload),sha(payload),refs)
+with tarfile.open(fileobj=out) as t:
+    index = json.load(t.extractfile('index.json'))
+    assert [x['annotations']['io.containerd.image.name'] for x in index['manifests']]==tags
+    assert len(t.getnames())==9
+for value, rev, names, signature in [
+    (payload[:-1],revision,refs,sha(payload)), (payload+b'x',revision,refs,sha(payload)),
+    (payload,'0'*40,refs,sha(payload)), (payload,revision,refs[::-1],sha(payload)),
+    (payload,revision,refs,'0'*64), (payload,revision,refs[:2],sha(payload)),
+    (payload,revision,[refs[0].replace('web','outside'),*refs[1:]],sha(payload)),
+    (payload.replace(compressed,b'X'*len(compressed)),revision,refs,None)]:
+    try: receive(io.BytesIO(value),io.BytesIO(),rev,len(value),signature or sha(value),names)
+    except SystemExit: pass
+    else: raise AssertionError('unsafe transfer accepted')
+# Simulate the root receiver with a disposable lock and a closed Docker interface.
+state = Path.cwd()/'deploy'
+for slot in ('current','previous'):
+    path = state/'releases'/slot
+    path.mkdir(parents=True)
+    (state/slot).symlink_to('releases/'+slot)
+    (path/'release.env').write_text('REVISION='+revision+'\n'+'\n'.join(
+        k+'='+v for k,v in zip(('WEB_IMAGE','PROXY_IMAGE','WORKER_IMAGE'),refs)))
+def fake_run(args,**kw):
+    if args[-2:]==['load','--quiet']:
+        assert kw['stdin'].read()==out.getvalue()
+        calls.append('load')
+    else:
+        assert args[-3:-1]==['image','inspect'] and args[-1] in refs
+        calls.append(args[-1])
+        if len(calls)==missing: raise RuntimeError('missing image')
+main = module['main']
+main.__globals__.update(STATE=str(state),LOCK=str(state/'lock'),subprocess=types.SimpleNamespace(run=fake_run,DEVNULL=subprocess.DEVNULL),
+  shutil=types.SimpleNamespace(disk_usage=lambda _: types.SimpleNamespace(free=2**35)),
+  stat=types.SimpleNamespace(S_ISREG=lambda m:True),
+  os=types.SimpleNamespace(**{**vars(os),'fstat':lambda fd:types.SimpleNamespace(st_mode=0o600,st_uid=0,st_nlink=1)}))
+for condition in ('ok','stale','pending','missing-backup','missing-loaded-image'):
+    if condition=='pending': (state/'pending').touch()
+    calls=[]
+    missing={'missing-backup':6,'missing-loaded-image':10}.get(condition)
+    main.__globals__['sys']=types.SimpleNamespace(stdin=types.SimpleNamespace(buffer=io.BytesIO(payload)))
+    try:
+        main(revision,'0'*40 if condition=='stale' else revision,len(payload),sha(payload),*refs)
+    except (SystemExit,RuntimeError):
+        assert condition!='ok'
+    else:
+        assert condition=='ok' and calls==refs+refs+['load']+refs
+    assert ('load' in calls)==(condition in ('ok','missing-loaded-image'))
+    (state/'pending').unlink(missing_ok=True)
+if sys.argv[2]:
+    def docker(*args, data=None, check=True):
+        return subprocess.run(['docker','--host','unix://'+sys.argv[2],'image',*args],
+            input=data,capture_output=True,check=check,timeout=15)
+    def absent():
+        for name in refs + tags:
+            result = docker('inspect',name,check=False)
+            assert result.returncode and b'No such image' in result.stderr, result.stderr
+    def exact():
+        for ref in refs:
+            image, = json.loads(docker('inspect',ref).stdout)
+            assert ref in image['RepoDigests'] and image['Config']['Labels']['org.opencontainers.image.revision']==revision
+    def cleanup():
+        for name in tags:
+            if docker('inspect',name,check=False).returncode==0: docker('rm','--no-prune',name)
+    absent()
+    try:
+        docker('load','--quiet',data=out.getvalue())
+        exact()
+        saved = docker('save',*tags).stdout
+        cleanup()
+        absent()
+        docker('load','--quiet',data=saved)
+        exact()
+    finally: cleanup()
+    absent()
+    print('Local Docker round trip and cleanup passed')
+`,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    if (docker) assert.match(result.stdout, /round trip and cleanup passed/);
+  });
+
+  test('shared-edge acceptance requires both the authenticated private route and the public route', t => {
+    const state = fixture(t);
+    const url = 'https://jambofinance.com/healthz';
+    const script = helperFunction('release_http_status') + `
+      shared_edge=$1; edge_settings=$2; private_status=$3; public_status=$4
+      curl() {
+        printf '%s\\n' "$*" >&2
+        if [[ " $* " == *' --cert '* ]]; then printf '%s' "$private_status"
+        else printf '%s' "$public_status"; fi
+      }
+      release_http_status "$5"
+    `;
+    for (const [sharedEdge, privateStatus, publicStatus, expected, requests] of [
+      ['true', '200', '200', '200', 2], ['true', '503', '200', '503', 1],
+      ['true', '200', '502', '502', 2], ['false', '503', '200', '200', 1],
+    ]) {
+      const result = spawnSync('bash', ['-euc', script, 'fixture', sharedEdge, state, privateStatus, publicStatus, url], { encoding: 'utf8' });
+      assert.equal(result.stdout, expected);
+      assert.equal(result.status, sharedEdge === 'true' && privateStatus !== '200' ? 1 : 0);
+      const calls = result.stderr.trim().split('\n');
+      assert.equal(calls.length, requests);
+      if (sharedEdge === 'true') {
+        assert.ok(calls[0].includes('--connect-to jambofinance.com:443:127.0.0.1:18443'));
+        for (const arg of ['--cacert ' + state + '/upstream-ca.pem', '--cert ' + state + '/probe.pem', '--key ' + state + '/probe.key']) {
+          assert.ok(calls[0].includes(arg));
+        }
+      }
+      if (sharedEdge === 'false' || requests === 2) assert.doesNotMatch(calls.at(-1), /--connect-to|--cert|--key|--insecure/);
+    }
+  });
+
+  test('saved shared-edge releases use protected routing and the dedicated host TLS group', t => {
+    const state = fixture(t);
+    const script = ['compose', 'shared_edge_tls_gid'].map(helperFunction).join('\n') + `
+      edge_compose=compose.nginx.leaseweb.yaml; shared_edge=$1; directory=$2; group_case=$3
+      unset TLS_GID
+      getent() {
+        [[ $1 == group ]] || return 1
+        case $2 in
+          jambo-finance-tls)
+            if [[ $group_case == missing ]]; then return 2; fi
+            if [[ $group_case == collision ]]; then echo 'jambo-finance-tls:x:987:'; return; fi
+            echo 'jambo-finance-tls:x:986:' ;;
+          986) echo 'jambo-finance-tls:x:986:' ;;
+          987) echo 'crontab:x:987:' ;;
+          *) return 1 ;;
+        esac
+      }
+      protected_edge_file() { test -f "$1" && test ! -L "$1"; }
+      docker() {
+        printf 'TLS_GID=%s\\n' "$(printenv TLS_GID || printf unset)"
+        printf '%s\\n' "$@"
+      }
+      if [[ $shared_edge == true ]]; then edge_tls_gid=$(shared_edge_tls_gid); fi
+      compose "$directory" nginx up
+      printf 'After Compose TLS_GID=%s\\n' "$(printenv TLS_GID || printf unset)"
+    `;
+    // Compose receives a directory. Selecting current versus previous is
+    // covered by the edge rollback and interruption checks below.
+    const directory = snapshot(state, 'saved-copy', 'zeptomail');
+    const metadata = join(directory, 'release.env');
+    const saved = readFileSync(metadata, 'utf8') + 'TLS_GID=987\n';
+    writeFileSync(metadata, saved);
+    const runCompose = (sharedEdge, groupCase = 'ok') => spawnSync('bash', ['-euc', script, 'fixture', sharedEdge, directory, groupCase], { encoding: 'utf8' });
+    assert.equal(runCompose('false').status, 0);
+    const missing = runCompose('true');
+    assert.notEqual(missing.status, 0);
+    assert.equal(missing.stdout, '');
+    const overlay = join(directory, 'compose.nginx.leaseweb.yaml');
+    writeFileSync(overlay, '# synthetic fixture\n');
+    const selected = runCompose('true');
+    assert.equal(selected.status, 0, selected.stderr);
+    assert.ok(selected.stdout.includes(['--file', join(directory, 'compose.nginx.yaml'), '--file', overlay, 'up'].join('\n')));
+    assert.match(selected.stdout, /^TLS_GID=986\n/);
+    assert.match(selected.stdout, /After Compose TLS_GID=unset/);
+    assert.equal(readFileSync(metadata, 'utf8'), saved);
+    const dedicated = runCompose('false', 'collision');
+    assert.equal(dedicated.status, 0, dedicated.stderr);
+    assert.match(dedicated.stdout, /^TLS_GID=unset\n/);
+    assert.ok(!dedicated.stdout.includes(overlay));
+    for (const groupCase of ['missing', 'collision']) {
+      const unsafeGroup = runCompose('true', groupCase);
+      assert.notEqual(unsafeGroup.status, 0);
+      assert.equal(unsafeGroup.stdout, '');
+    }
+  });
+
   test('reviewed Guided Intake guards survive the credential-helper integration', t => {
     const state = fixture(t);
     const good = snapshot(state, 'guided', 'zeptomail', {
@@ -469,6 +1573,491 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     }
   });
 
+  const documentRelease = { skip: process.env.JAMBO_TEST_SECTION !== 'document-worker-release' };
+  test('Document worker release refuses fee images that can still open a stored checkout link', documentRelease, t => {
+    const state = fixture(t);
+    const directory = snapshot(state, 'fee-guard', 'zeptomail');
+    const checks = { officePreparationFee: true, officePreparationFeeSchema: true, officePreparationFeePrivileges: true };
+    for (const mode of ['config', 'readiness', 'running']) {
+      const verify = fields => run(state, 'check_web_report "$1" "$2" "$3" 0 failed',
+        directory, mode, JSON.stringify({ ok: true, checks: fields }));
+      assert.equal(verify(checks).status, 1);
+      assert.equal(verify({ ...checks, providerCheckoutOnly: true }).status, 0);
+    }
+  });
+  test('Document worker release restores only a paired and approved Intake with document mail', documentRelease, t => {
+    const state = fixture(t), profile = intakeDocumentProfile();
+    const socket = 'CASE_NOTICE_READER_SOCKET_PATH=' + caseNoticePath + '\n';
+    const approval = 'JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID=' + randomUUID() + '\n';
+    const terms = 'JAMBO_PREPARATION_QUOTE_DEPLOYMENT={"synthetic":"checked-in-Web"}\n';
+    const request = 'JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED=true\n';
+    const selected = snapshot(state, 'ordinary', 'zeptomail', {
+      webMail: zeptomail + 'JAMBO_CUSTOMER_RELEASE_TARGET=' + customerReleaseTarget({
+        databaseHost: pooler.split('/')[0], databaseName: 'neondb', databaseRole: 'jambo_web' }) + '\n'
+        + 'JAMBO_INTAKE_DOCUMENT_DEPLOYMENT=' + JSON.stringify(profile) + '\nJAMBO_DOCUMENT_WAKE_SOCKET_PATH='
+        + documentWakePath + '\nJAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true\n' + approval + request + socket + terms,
+      workerMail: zeptomail + socket,
+    });
+    const saved = () => run(state, 'check_saved_runtime "$1"', selected);
+    assert.equal(saved().status, 1);
+    writeFileSync(join(selected, 'release.env'), 'DOCUMENT_WORKER_IMAGE=' + digest('document-worker', 'c') +
+      '\nDOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-' + profile.processorProfileSha256 + '\nDOCUMENT_PROFILE_EXTERNAL=true\n', { flag: 'a' });
+    const database = role => 'postgresql://jambo_document_' + role + ':' + 'b'.repeat(43) + '@' + pooler + '?sslmode=verify-full\n';
+    writeFileSync(join(selected, 'document-worker.env'), 'DATABASE_URL=' + database('queue') +
+      'DOCUMENT_PROCESSOR_DATABASE_URL=' + database('processor') +
+      'JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT=' + JSON.stringify(scannerDeployment(profile)) + '\n', { mode: 0o600 });
+    const ready = saved();
+    assert.equal(ready.status, 0, ready.stderr);
+    for (const [file, from, to] of [['web', approval, ''], ['web', approval, 'JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID=invalid\n'],
+      ['worker', socket, socket + terms],
+      ['web', request, request + 'JAMBO_REVIEW_READY_MAIL_ENABLED=true\n'], ['web', 'QUESTIONS_ENABLED=true', 'QUESTIONS_ENABLED=false'],
+      ['worker', socket, ''], ['worker', socket, socket + request]]) {
+      const path = join(selected, file + '.env'), previous = readFileSync(path, 'utf8');
+      writeFileSync(path, previous.replace(from, to));
+      assert.equal(saved().status, 1, file + ' ' + from.split('=')[0]);
+      writeFileSync(path, previous);
+    }
+    const report = { ok: true, checks: { intakeDocumentConfig: true, documentWakeConfig: true, customerReleaseTarget: true,
+      customerRegistrationHeld: true, guidedIntakeSchema: true, guidedIntakePrivileges: true, caseNoticeReaderConfig: true,
+      ordinaryIntakeConfig: true, ordinaryIntakeSchema: true, ordinaryIntakePrivileges: true, ordinaryIntakeApproval: true,
+      preparationQuoteConfig: true, preparationQuoteSchema: true, preparationQuotePrivileges: true,
+      documentRequestMailConfig: true, documentRequestMailSchema: true, documentRequestMailPrivileges: true } };
+    const verify = () => run(state, 'check_web_report "$1" readiness "$2" 0 failed', selected, JSON.stringify(report));
+    assert.equal(verify().status, 0);
+    for (const key of Object.keys(report.checks).filter(key => /^(ordinaryIntake|preparationQuote|documentRequest)/.test(key))) {
+      report.checks[key] = false;
+      assert.equal(verify().status, 1, key);
+      report.checks[key] = true;
+    }
+  });
+  test('Document worker release pins the scanner and restores the saved worker after interruption', documentRelease, t => {
+    const state = fixture(t), profile = intakeDocumentProfile();
+    const target = customerReleaseTarget({ databaseHost: pooler.split('/')[0], databaseName: 'neondb', databaseRole: 'jambo_web' });
+    const source = snapshot(state, 'source', 'zeptomail', { webMail: zeptomail +
+      `JAMBO_CUSTOMER_RELEASE_TARGET=${target}\nJAMBO_INTAKE_DOCUMENT_DEPLOYMENT=${JSON.stringify(profile)}\n` +
+      `JAMBO_DOCUMENT_WAKE_SOCKET_PATH=${documentWakePath}\n` });
+    const database = role => 'postgresql://jambo_document_' + role + ':' + 'b'.repeat(43) + '@' + pooler + '?sslmode=verify-full';
+    const settings = `DATABASE_URL=${database('queue')}\nDOCUMENT_PROCESSOR_DATABASE_URL=${database('processor')}\n` +
+      `JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT=${JSON.stringify(scannerDeployment(profile))}\n`;
+    const volume = 'jambo-finance-scanner-' + profile.processorProfileSha256;
+    const image = digest('document-worker', 'c'), next = digest('document-worker', 'd');
+    const pin = reference => `DOCUMENT_WORKER_IMAGE=${reference}\nDOCUMENT_PROFILE_VOLUME=${volume}\n`;
+    const files = join(source, 'document-worker.env'), selection = join(source, 'document-worker-image.env');
+    const saved = join(state, 'releases', 'saved'), changing = join(state, 'releases', 'changing');
+    const journal = join(state, 'pending');
+    const runRelease = (operation, ...args) => {
+      // Use the real release functions, including the offline pair checker. Only
+      // root file installation, Docker and database observations are simulated.
+      const program = ['write_release', 'check_image', 'check_release'].map(helperFunction).join('\n') + String.raw`
+shared_edge=false; tls_gid=986; revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+source_directory=$1; runtime_source=$2/web.env; worker_runtime_source=$2/worker.env
+document_runtime_source=$2/document-worker.env; document_image_source=$2/document-worker-image.env
+checker=$3; worker_image=$(value "$2" WORKER_IMAGE); web_image=$(value "$2" WEB_IMAGE); proxy_image=$(value "$2" PROXY_IMAGE)
+shift 3
+WEB_CUSTOMER_TARGET_CHECK=true; running_image=''; socket_ready=true; unhealthy=''
+queue_state=unavailable; volume_exists=true
+WEB_DOCUMENT_REPORT=',"intakeDocumentConfig":true,"documentWakeConfig":true'
+install() { [[ "$*" == '-o root -g root -m 0600 -- '* ]] && cp -- "$8" "$9"; }
+fixture_document_pair() {
+  [[ "$*" == *' --network none '* && "$*" != *'--env-file'* && "$*" != *DATABASE_URL* &&
+     "$*" == *' -e JAMBO_INTAKE_DOCUMENT_DEPLOYMENT '* && "$*" == *' -e JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT '* &&
+     "$*" == *' -e DOCUMENT_PROFILE_VOLUME '* && "$*" == *" $(value "$directory" WEB_IMAGE) "* ]] || return 2
+  node "$checker" intake-document-pair
+}
+ensure_image() { echo "ensure $1" >> "$state/images"; }
+release_http_status() { printf '200'; }
+service_container() {
+  if [[ $1 == document-worker && -z $running_image ]]; then [[ $2 == true ]]; return; fi
+  printf 'fixture-%s\n' "$1"
+}
+compose() {
+  if [[ $3 == config && $4 == --hash ]]; then printf 'web %064d\n' 0; return; fi
+  if [[ $* == *' document-worker' ]]; then
+    case $3 in
+      up) running_image=$(value "$1" DOCUMENT_WORKER_IMAGE) ;;
+      rm) running_image='' ;;
+    esac
+  fi
+  printf 'compose %s %s\n' "$(basename "$1")" "$*"
+}
+docker() {
+  case "$1 $2" in
+    'volume inspect') [[ $volume_exists == true && $3 == "$(value "$directory" DOCUMENT_PROFILE_VOLUME)" ]] ;;
+    'image inspect') printf 'linux/amd64|node|%s|https://github.com/Jambo-Finance/jambo-finance\n' "$revision" ;;
+    'inspect --format')
+      local health=healthy
+      if [[ $4 == "$unhealthy" ]]; then health=unhealthy; fi
+      case "$3 $4" in
+        *config-hash*) printf '%064d\n' 0 ;;
+        '{{.Config.Image}} fixture-document-worker') printf '%s\n' "$running_image" ;;
+        '{{.State.Running}}|{{.State.Health.Status}}|{{.Config.Image}} fixture-document-worker') printf 'true|%s|%s\n' "$health" "$running_image" ;;
+        '{{.State.Running}}|{{.State.Health.Status}}|{{.Config.Image}} fixture-web') printf 'true|%s|%s\n' "$health" "$web_image" ;;
+        '{{.State.Running}}|{{.State.Health.Status}}|{{.Config.Image}} fixture-worker') printf 'true|%s|%s\n' "$health" "$worker_image" ;;
+        '{{.State.Running}}|{{.Config.Image}} fixture-web') printf 'true|%s\n' "$web_image" ;;
+        '{{.State.Running}}|{{.Config.Image}} fixture-nginx') printf 'true|%s\n' "$proxy_image" ;;
+        *) return 1 ;;
+      esac ;;
+    'exec fixture-nginx') [[ "$*" == *' nginx -t' ]] ;;
+    'exec fixture-web')
+      case "$*" in
+        *' document-ready') [[ $socket_ready == true ]] ;;
+        *' check-runtime.mjs config'|*'/check-runtime.mjs config')
+          printf '{"ok":true,"checks":{"customerReleaseTarget":true,"customerRegistrationHeld":true%s}}\n' "$WEB_DOCUMENT_REPORT" ;;
+        *'/check-mail-worker.mjs') return 0 ;;
+        *) return 1 ;;
+      esac ;;
+    'stop '*) printf 'stopped %s\n' "$2" >&2 ;;
+    *) return 1 ;;
+  esac
+}
+save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_directory" "$runtime_source"; }
+` + operation;
+      const result = run(state, program, fileURLToPath(new URL('../../infrastructure', import.meta.url)), source, script, ...args);
+      assert.doesNotMatch(result.stdout + result.stderr, /123456789012|fixture-release-intake|ep-fixture|DISPOSABLE_TOKEN_MARKER|postgresql:/);
+      return result;
+    };
+    writeFileSync(selection, pin(image), { mode: 0o600 });
+    const missing = runRelease('save "$state/releases/missing"');
+    assert.equal(missing.status, 1, missing.stderr);
+    writeFileSync(files, settings, { mode: 0o600 });
+    const first = runRelease('save "$1"; runtime_check "$1" readiness; staff_worker_config "$1"; start_release "$1" false staged', saved);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(readFileSync(join(saved, 'document-worker.env'), 'utf8'), settings);
+    const metadata = readFileSync(join(saved, 'release.env'), 'utf8').trim().split('\n');
+    for (const expected of [`DOCUMENT_WORKER_IMAGE=${image}`, `DOCUMENT_PROFILE_VOLUME=${volume}`, 'DOCUMENT_PROFILE_EXTERNAL=true']) {
+      assert.ok(metadata.includes(expected), expected);
+    }
+    assert.match(first.stdout, /compose saved .* up .* document-worker\n[\s\S]*compose saved .* up .* web\n/);
+    assert.equal(preflightTrace(state), 'saved:intake-document-pair\nsaved:readiness\n');
+    // A fresh image may rotate signatures, but cannot silently repoint an existing queue.
+    for (const [name, prior] of [['branch', target.replace('ep-fixture-', 'ep-prior-')], ['store', target]]) {
+      const priorProfile = name === 'store' ? { ...profile, storage: { ...profile.storage, bucket: 'fixture-previous-intake' } } : profile;
+      const old = snapshot(state, name, 'zeptomail', { webMail: zeptomail +
+        `JAMBO_CUSTOMER_RELEASE_TARGET=${prior}\nJAMBO_INTAKE_DOCUMENT_DEPLOYMENT=${JSON.stringify(priorProfile)}\n` });
+      writeFileSync(join(old, 'release.env'), pin(image), { flag: 'a' });
+      const refused = runRelease('baseline_directory="$2"; check_document_pair "$1"', saved, old);
+      assert.equal(refused.status, 1, name);
+    }
+    for (const service of ['web', 'worker', 'document-worker']) {
+      const rejected = runRelease('running_image="$2"; unhealthy="$3"; check_release "$1"', saved, image, 'fixture-' + service);
+      assert.equal(rejected.status, 1, 'unhealthy ' + service);
+    }
+    const unavailable = runRelease('running_image="$2"; socket_ready=false; check_release "$1"', saved, image);
+    assert.equal(unavailable.status, 1);
+    assert.match(unavailable.stderr, /private scanner queue/);
+    writeFileSync(selection, pin(next));
+    const refused = (name, content, prepare = '') => {
+      writeFileSync(files, content);
+      const result = runRelease(prepare + 'save "$1"; start_release "$1"', join(state, 'releases', name));
+      assert.equal(result.status, 1, name + ': ' + result.stderr);
+      assert.doesNotMatch(result.stdout + result.stderr, /compose |stopped /);
+    };
+    refused('crossed', settings.replace(pooler, pooler + '_other'));
+    refused('roles', settings.replace('jambo_document_processor', 'jambo_document_queue'));
+    refused('override', settings.replace('sslmode=verify-full', 'sslmode=verify-full&host=other'));
+    refused('wrong-scope', settings + 'MAIL_DELIVERY_KEY=fixture\n');
+    refused('unpaired', settings.replace(profile.processorProfileSha256, 'b'.repeat(64)));
+    refused('missing-volume', settings, 'volume_exists=false; ');
+    writeFileSync(selection, pin(next).replace(volume, 'jambo-finance-scanner-' + 'f'.repeat(64)));
+    refused('mismatched-volume', settings);
+    writeFileSync(selection, pin(next));
+    refused('old', settings, "WEB_DOCUMENT_REPORT=''; ");
+    const result = runRelease('save "$1"', changing);
+    assert.equal(result.status, 0, result.stderr);
+    writeFileSync(files, '# changed outside the accepted snapshot\n');
+    writeFileSync(selection, '# changed outside the accepted snapshot\n');
+    symlinkSync('releases/saved', join(state, 'current'));
+    writeFileSync(journal, 'saved changing none\n');
+    writeFileSync(join(state, 'images'), '');
+    const restored = runRelease('running_image="$1"; recover_pending', next);
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.ok(readFileSync(join(state, 'images'), 'utf8').includes('ensure ' + image));
+    assert.match(restored.stdout, /compose saved .* up .* document-worker\n/);
+    assert.equal(existsSync(journal), false);
+    assert.equal(existsSync(changing), false);
+    assert.equal(readFileSync(join(saved, 'document-worker.env'), 'utf8'), settings);
+
+    // An interrupted first enable must leave unrelated containers alone.
+    snapshot(state, 'disabled', 'zeptomail');
+    writeFileSync(journal, 'disabled saved none\n');
+    const wrong = runRelease('set_pointer current disabled; running_image="$1"; queue_state=empty; recover_pending', next);
+    assert.equal(wrong.status, 1);
+    assert.doesNotMatch(wrong.stdout, /compose /);
+    assert.equal(readFileSync(journal, 'utf8'), 'disabled saved none\n');
+    for (const [running, outcome] of [[image, 'busy'], [image, 'unavailable'], ['', 'busy']]) {
+      const held = runRelease('running_image="$1"; queue_state="$2"; recover_pending', running, outcome);
+      assert.equal(held.status, 1, outcome);
+      assert.doesNotMatch(held.stdout, /compose /);
+      assert.equal(readFileSync(journal, 'utf8'), 'disabled saved none\n');
+    }
+    const removed = runRelease('running_image="$1"; queue_state=empty; recover_pending', image);
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.match(removed.stdout, /compose saved .* web rm --stop --force document-worker\n/);
+    assert.doesNotMatch(removed.stdout, / down |--volumes| -v | up .* document-worker/);
+    assert.equal(existsSync(journal), false);
+  });
+
+  test('Document worker release health requires a fresh queue observation from the private socket', documentRelease, t => {
+    const state = fixture(t), checker = join(state, 'check-mail-worker.mjs');
+    const mail = join(state, 'node_modules', '@jambo-finance', 'mail');
+    mkdirSync(mail, { recursive: true });
+    mkdirSync(join(state, 'mail-wake'));
+    cpSync(new URL('../../infrastructure/check-mail-worker.mjs', import.meta.url), checker);
+    writeFileSync(join(state, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(mail, 'package.json'), '{"type":"module","exports":{"./wake":"./wake.js"}}');
+    // Keep both packaged import paths. The reader returns fictional snapshots
+    // and enforces that each image uses its own copy. No socket is opened.
+    const reader = name => `export function readMailWorkerSnapshot(path) {
+      if (path !== '${documentWakePath}' || process.env.IMAGE !== '${name}') throw new Error('Wrong reader');
+      const { age, ...value } = JSON.parse(process.env.OBSERVATION);
+      return { ...value, observedAt: age == null ? null : new Date(Date.now() - age).toISOString() };
+    }\n`;
+    writeFileSync(join(state, 'mail-wake', 'wake.js'), reader('web'));
+    writeFileSync(join(mail, 'wake.js'), reader('worker'));
+    const webProfile = { JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: 'fixture' };
+    const workerProfile = { JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT: 'fixture' };
+    for (const [name, image, overrides, observation, expected] of [
+      ['healthy idle', 'web', {}, {}, 0],
+      ['active drain', 'worker', {}, { phase: 'draining', queuedCount: 2 }, 0],
+      ['never observed', 'worker', {}, { age: null }, 1],
+      ['missing count', 'web', {}, { queuedCount: null }, 1],
+      ['stale', 'worker', {}, { age: 180000 }, 1],
+      ['future', 'web', {}, { age: -60000 }, 1],
+      ['degraded', 'worker', {}, { phase: 'degraded' }, 1],
+      ['wrong socket', 'web', { JAMBO_DOCUMENT_WAKE_SOCKET_PATH: '/run/jambo-finance-mail/worker.sock' }, {}, 1],
+      ['both roles', 'worker', webProfile, {}, 1],
+      ['empty profile', 'web', { JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: ' ' }, {}, 1],
+    ]) {
+      const result = spawnSync(process.execPath, [checker, 'document-ready'], {
+        env: { IMAGE: image, JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentWakePath,
+          ...(image === 'web' ? webProfile : workerProfile), ...overrides,
+          OBSERVATION: JSON.stringify({ phase: 'idle', queuedCount: 0, age: 1000, ...observation }) },
+        encoding: 'utf8', timeout: 5000,
+      });
+      assert.equal(result.status, expected, name);
+      assert.equal(result.stdout + result.stderr, '', name);
+    }
+  });
+
+  test('Customer registration hold blocks incompatible startup and reopening on recovery', t => {
+    const state = fixture(t);
+    const target = 'JAMBO_CUSTOMER_RELEASE_TARGET=' + customerReleaseTarget() + '\n';
+    const flag = 'JAMBO_CUSTOMER_REGISTRATION_ENABLED=';
+    const saved = (name, settings) => snapshot(state, name, 'zeptomail', { webMail: zeptomail + settings });
+    const held = saved('held', target);
+    const off = saved('paused', target + flag + 'false\n');
+    const open = saved('opened', target + flag + 'true\n');
+    const worker = snapshot(state, 'worker-flag', 'zeptomail', { workerMail: zeptomail + flag + 'true\n' });
+    for (const invalid of [worker, saved('unselected', flag + 'true\n'), saved('invalid', target + flag + 'on\n')]) {
+      assert.equal(run(state, 'check_saved_runtime "$1"', invalid).status, 1);
+    }
+    for (const [directory, reported, allowed] of [
+      [held, '', false], [held, 'Open', false], [off, 'Open', false], [open, 'Held', false],
+      [held, 'Held', true], [off, 'Held', true], [open, 'Open', true],
+    ]) {
+      const result = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT="$2" start_release "$1"', directory, reported);
+      assert.equal(result.status, allowed ? 0 : 1, result.stderr);
+      assert.equal(result.stdout.includes('compose '), allowed);
+      if (!allowed) assert.match(result.stderr, /registration policy/);
+    }
+    symlinkSync('releases/opened', join(state, 'current'));
+    const journal = 'opened paused none\n';
+    writeFileSync(join(state, 'pending'), journal);
+    const reopened = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT=Open recover_pending');
+    assert.equal(reopened.status, 1);
+    assert.match(reopened.stderr, /reopen customer registration/);
+    assert.doesNotMatch(reopened.stdout, /compose /);
+    assert.equal(readFileSync(join(state, 'pending'), 'utf8'), journal);
+    assert.equal(run(state, 'set_pointer current paused').status, 0);
+    const incompatible = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT= recover_pending');
+    assert.equal(incompatible.status, 1);
+    assert.match(incompatible.stderr, /registration policy/);
+    assert.equal(readFileSync(join(state, 'pending'), 'utf8'), journal);
+    const complete = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT=Held recover_pending');
+    assert.equal(complete.status, 0, complete.stderr);
+    assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
+  });
+
+  test('Customer registration hold survives an interrupted Staff rollback', t => {
+    const state = fixture(t);
+    const target = 'JAMBO_CUSTOMER_RELEASE_TARGET=' + customerReleaseTarget() + '\n';
+    const workerMail = zeptomail + staffConsumer;
+    snapshot(state, 'live', 'zeptomail', { profile: 'live', webMail: zeptomail + caseAlert + target, workerMail });
+    snapshot(state, 'opened', 'zeptomail', { profile: 'bridge',
+      webMail: zeptomail + target + 'JAMBO_CUSTOMER_REGISTRATION_ENABLED=true\n', workerMail });
+    snapshot(state, 'held', 'zeptomail', { profile: 'bridge', webMail: zeptomail + target, workerMail });
+    symlinkSync('releases/live', join(state, 'current'));
+    const pending = join(state, 'pending');
+    writeFileSync(pending, 'live opened none staff-rollback\n');
+    const refused = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT=Open recover_pending');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /reopen customer registration/);
+    assert.doesNotMatch(refused.stdout, /compose /);
+    assert.equal(readFileSync(pending, 'utf8'), 'live opened none staff-rollback\n');
+
+    // The accepted pointer may already have advanced when the host stopped.
+    assert.equal(run(state, 'set_pointer current held').status, 0);
+    writeFileSync(pending, 'live held none staff-rollback\n');
+    const obsolete = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT= recover_pending');
+    assert.equal(obsolete.status, 1);
+    assert.match(obsolete.stderr, /registration policy/);
+    assert.equal(readFileSync(pending, 'utf8'), 'live held none staff-rollback\n');
+    const compatible = run(state, 'WEB_CUSTOMER_TARGET_CHECK=true WEB_REGISTRATION_REPORT=Held recover_pending');
+    assert.equal(compatible.status, 0, compatible.stderr);
+    assert.doesNotMatch(compatible.stdout, /compose /);
+    assert.throws(() => readFileSync(pending), { code: 'ENOENT' });
+  });
+
+  test('Customer release target stays Web-only and rejects an image that cannot check it', t => {
+    const state = fixture(t);
+    const setting = `JAMBO_CUSTOMER_RELEASE_TARGET=${customerReleaseTarget()}\n`;
+    const web = snapshot(state, 'customer-web', 'zeptomail', { webMail: zeptomail + setting });
+    const worker = snapshot(state, 'customer-worker', 'zeptomail', { workerMail: zeptomail + setting });
+    const baseline = snapshot(state, 'customer-unselected', 'zeptomail', { webMail: zeptomail });
+    assert.equal(run(state, 'check_saved_runtime "$1"', web).status, 0);
+    assert.equal(run(state, 'check_saved_runtime "$1"', worker).status, 1);
+    assert.equal(run(state, 'runtime_check "$1" readiness', baseline).status, 0);
+    const older = run(state, 'runtime_check "$1" readiness', web);
+    assert.equal(older.status, 1);
+    assert.match(older.stderr, /matching production data target/);
+    assert.equal(run(state, 'WEB_CUSTOMER_TARGET_CHECK=true runtime_check "$1" readiness', web).status, 0);
+    assert.doesNotMatch(older.stdout + older.stderr, /fixture_db|fixture_runtime|ep-fixture/);
+  });
+
+  test('Case notice reader release requires both socket settings and both compatible images', t => {
+    const state = fixture(t);
+    const profile = `JAMBO_REVIEWED_RETURN_DEPLOYMENT=${reviewedReturnRelease}\n`;
+    const socket = `CASE_NOTICE_READER_SOCKET_PATH=${caseNoticePath}\n`;
+    const ready = snapshot(state, 'notice-ready', 'zeptomail', {
+      webMail: zeptomail + profile + socket, workerMail: zeptomail + socket,
+    });
+    assert.equal(run(state, 'check_saved_runtime "$1"', ready).status, 0);
+    for (const [name, web, worker] of [
+      ['without-web', profile, socket], ['without-worker', profile + socket, ''],
+      ['without-profile', socket, socket], ['wrong-path', profile + socket, socket.replace('reader.sock', 'other.sock')],
+      ['with-worker-profile', profile + socket, profile + socket],
+    ]) {
+      const incomplete = snapshot(state, name, 'zeptomail', { webMail: zeptomail + web, workerMail: zeptomail + worker });
+      assert.equal(run(state, 'check_saved_runtime "$1"', incomplete).status, 1, name);
+    }
+    assert.equal(run(state, 'runtime_check "$1" readiness', ready).status, 1);
+    assert.equal(run(state, 'WEB_REVIEWED_RETURN_CHECK=true runtime_check "$1" readiness', ready).status, 1);
+    assert.equal(run(state, 'WEB_REVIEWED_RETURN_CHECK=true WEB_CASE_NOTICE_CHECK=true runtime_check "$1" readiness', ready).status, 0);
+    assert.equal(run(state, 'staff_worker_config "$1"', ready).status, 1);
+    assert.equal(run(state, 'CASE_NOTICE_READER_CAPABILITY=true staff_worker_config "$1"', ready).status, 0);
+  });
+
+  test('Review-ready mail release refuses an old image, Worker flag and missing readiness', t => {
+    const state = fixture(t);
+    const flag = 'JAMBO_REVIEW_READY_MAIL_ENABLED=true\n';
+    const profile = `JAMBO_REVIEWED_RETURN_DEPLOYMENT=${reviewedReturnRelease}\n`;
+    const socket = `CASE_NOTICE_READER_SOCKET_PATH=${caseNoticePath}\n`;
+    const ready = snapshot(state, 'review-ready-mail', 'zeptomail', {
+      webMail: zeptomail + profile + socket + flag, workerMail: zeptomail + socket,
+    });
+    assert.equal(run(state, 'check_saved_runtime "$1"', ready).status, 0);
+    for (const [name, web, worker] of [
+      ['review-ready-no-socket', profile + flag, ''],
+      ['review-ready-unpaired', profile + socket + flag, ''],
+      ['review-ready-worker-flag', profile + socket, socket + flag],
+    ]) {
+      const invalid = snapshot(state, name, 'zeptomail', { webMail: zeptomail + web, workerMail: zeptomail + worker });
+      assert.equal(run(state, 'check_saved_runtime "$1"', invalid).status, 1);
+    }
+    const compatible = 'WEB_REVIEWED_RETURN_CHECK=true WEB_CASE_NOTICE_CHECK=true';
+    assert.equal(run(state, `${compatible} runtime_check "$1" readiness`, ready).status, 1);
+    for (const [schema, privileges] of [[false, false], [true, false], [false, true], [true, true]]) {
+      const result = run(state, `${compatible} WEB_REVIEW_READY_CONFIG_CHECK=true WEB_REVIEW_READY_SCHEMA_CHECK=${schema} `
+        + `WEB_REVIEW_READY_PRIVILEGES_CHECK=${privileges} runtime_check "$1" readiness`, ready);
+      assert.equal(result.status, schema && privileges ? 0 : 1, result.stderr);
+    }
+  });
+
+  test('ZeptoMail feedback settings stay Web-only and require the compatible image and writer', t => {
+    const state = fixture(t);
+    const bundle = 'ZEPTOMAIL_FEEDBACK_AGENT_KEY=fixture-agent\nZEPTOMAIL_FEEDBACK_SIGNING_KEY=PRIVATE_FIXTURE_SIGNING_KEY\n'
+      + `ZEPTOMAIL_FEEDBACK_DATABASE_URL=postgresql://jambo_mail_feedback_writer:fixture@${pooler}?sslmode=verify-full\n`;
+    const enabled = 'ZEPTOMAIL_FEEDBACK_ENABLED=true\n';
+    const disabled = snapshot(state, 'feedback-held', 'zeptomail', { webMail: zeptomail + bundle + 'ZEPTOMAIL_FEEDBACK_ENABLED=false\n' });
+    const ready = snapshot(state, 'feedback-ready', 'zeptomail', { webMail: zeptomail + bundle + enabled });
+    for (const directory of [disabled, ready]) {
+      const result = run(state, 'check_saved_runtime "$1"', directory);
+      assert.equal(result.status, 0, result.stderr);
+    }
+    assert.equal(run(state, 'runtime_check "$1" readiness', disabled).status, 1, 'An old image must not silently accept saved settings.');
+    assert.equal(run(state, 'WEB_FEEDBACK_CONFIG_CHECK=true runtime_check "$1" readiness', disabled).status, 0);
+    for (const [schema, writer] of [[false, false], [true, false], [false, true], [true, true]]) {
+      const result = run(state, `WEB_FEEDBACK_CONFIG_CHECK=true WEB_FEEDBACK_SCHEMA_CHECK=${schema} WEB_FEEDBACK_WRITER_CHECK=${writer} runtime_check "$1" readiness`, ready);
+      assert.equal(result.status, schema && writer ? 0 : 1, result.stderr);
+      assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_FIXTURE_SIGNING_KEY/);
+    }
+    const blockedRestore = run(state, 'WEB_FEEDBACK_CONFIG_CHECK=true WEB_FEEDBACK_SCHEMA_CHECK=true start_release "$1"', ready);
+    assert.equal(blockedRestore.status, 1, blockedRestore.stderr);
+    assert.doesNotMatch(blockedRestore.stdout, /^compose /m);
+    for (const [label, options] of [
+      ['feedback-worker', { workerMail: zeptomail + enabled }],
+      ['feedback-partial', { webMail: zeptomail + enabled }],
+      ['feedback-insecure', { webMail: zeptomail + bundle.replace('verify-full', 'require') + enabled }],
+      ['feedback-other-role', { webMail: zeptomail + bundle.replace('jambo_mail_feedback_writer', 'jambo_web') + enabled }],
+    ]) {
+      const invalid = snapshot(state, label, 'zeptomail', options);
+      const result = run(state, 'check_saved_runtime "$1"', invalid);
+      assert.equal(result.status, 1, result.stderr);
+      assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_FIXTURE_SIGNING_KEY/);
+    }
+  });
+
+  test('ZeptoMail feedback reports only protected config and bounded writer readiness', async () => {
+    const validEnvironment = valid();
+    const enabled = { ...validEnvironment, ZEPTOMAIL_FEEDBACK_ENABLED: 'true', ZEPTOMAIL_FEEDBACK_AGENT_KEY: 'fixture-agent',
+      ZEPTOMAIL_FEEDBACK_SIGNING_KEY: 'PRIVATE_FIXTURE_SIGNING_KEY',
+      ZEPTOMAIL_FEEDBACK_DATABASE_URL: validEnvironment.DATABASE_URL.replace('fixture_runtime', 'jambo_mail_feedback_writer') };
+    const held = { ...enabled, ZEPTOMAIL_FEEDBACK_ENABLED: 'false' };
+    const off = runtimeClientFixture();
+    assert.equal((await checkReadiness(held, off.dependencies)).ok, true);
+    assert.equal(off.calls.filter(call => call === 'CONNECT').length, 1);
+    assert.equal(validateRuntime({ ...validEnvironment, ZEPTOMAIL_FEEDBACK_ENABLED: 'false' }).ok, true);
+    for (const changes of [
+      { ZEPTOMAIL_FEEDBACK_AGENT_KEY: 'invalid key' }, { ZEPTOMAIL_FEEDBACK_ENABLED: 'yes' }, { ZEPTOMAIL_FEEDBACK_SIGNING_KEY: '' },
+      { ZEPTOMAIL_FEEDBACK_DATABASE_URL: enabled.ZEPTOMAIL_FEEDBACK_DATABASE_URL.replace('verify-full', 'require') },
+      { ZEPTOMAIL_FEEDBACK_DATABASE_URL: enabled.ZEPTOMAIL_FEEDBACK_DATABASE_URL.replace('fixture_db', 'another_target') },
+      { ZEPTOMAIL_FEEDBACK_DATABASE_URL: validEnvironment.DATABASE_URL },
+    ]) {
+      const result = await checkReadiness({ ...enabled, ...changes }, {
+        createDatabaseClient() { assert.fail('Invalid settings opened a connection.'); },
+      });
+      assert.deepEqual(result.errors, ['ZEPTOMAIL_FEEDBACK_CONFIG_INVALID']);
+    }
+
+    for (const [schema, writer, tls] of [[true, true, true], [false, false, true], [true, false, true], [true, true, false]]) {
+      const app = runtimeClientFixture();
+      const calls = [];
+      const feedback = {
+        ssl: { rejectUnauthorized: true }, connection: { stream: { encrypted: tls, authorized: tls } },
+        on(event) { assert.equal(event, 'error'); },
+        async connect() { calls.push('connect'); },
+        async query(sql, values) {
+          calls.push('catalog');
+          assert.match(sql, /WITH feedback AS/);
+          assert.deepEqual(values, ['fixture_db', 'jambo_mail_feedback_writer']);
+          return { rows: [{ schema, writer }] };
+        },
+        async end() { calls.push('end'); },
+      };
+      const result = await checkReadiness(enabled, {
+        createDatabaseClient(options) {
+          if (options.user !== 'jambo_mail_feedback_writer') return app.dependencies.createDatabaseClient(options);
+          assert.deepEqual(options.ssl, { rejectUnauthorized: true, servername: 'ep-fixture-123-pooler.us-east-1.aws.neon.tech' });
+          return feedback;
+        },
+      });
+      assert.equal(result.ok, schema && writer && tls);
+      assert.equal(result.checks.zeptomailFeedbackWriter, schema && writer && tls);
+      assert.deepEqual(calls, tls ? ['connect', 'catalog', 'end'] : ['connect', 'end']);
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE_FIXTURE_SIGNING_KEY|DISPOSABLE_PRIVATE_MARKER|fixture_db|jambo_mail_feedback_writer/);
+    }
+  });
+
   test('saved SES and ZeptoMail snapshots validate under their own provider contracts', t => {
     const state = fixture(t);
     const old = snapshot(state, 'old', 'ses');
@@ -483,22 +2072,17 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
   test('the optional Lark credential is worker-only and rejects raw, unknown and duplicate keys without values', t => {
     const state = fixture(t);
     for (const transport of ['ses', 'zeptomail']) {
-      const directory = snapshot(state, transport + '-lark', transport);
-      const workerFile = join(directory, 'worker.env'), webFile = join(directory, 'web.env');
-      const savedWorker = readFileSync(workerFile, 'utf8'), savedWeb = readFileSync(webFile, 'utf8');
-      writeFileSync(workerFile, savedWorker + larkLine(larkEncoded));
+      const credential = larkLine(larkEncoded);
+      const workerMail = transport === 'ses' ? legacyWorker : zeptomail;
+      const directory = snapshot(state, transport + '-lark', transport, { workerMail: workerMail + credential });
       const accepted = run(state, 'check_saved_runtime "$1"', directory);
       assert.equal(accepted.status, 0, accepted.stderr); assert.equal(accepted.stdout + accepted.stderr, '');
-      for (const [name, workerExtra, webExtra] of [
-        ['Web credential', '', larkLine(larkEncoded)],
-        ['raw password', 'CASE_LARK_IMAP_PASSWORD=' + larkPassword + '\n', ''],
-        ['unknown key', 'CASE_LARK_IMAP_PASSWORD_BASE64_UNKNOWN=' + larkEncoded + '\n', ''],
-        ['duplicate credential', larkLine(larkEncoded) + larkLine(larkEncoded), ''],
-      ]) {
-        writeFileSync(workerFile, savedWorker + workerExtra); writeFileSync(webFile, savedWeb + webExtra);
-        const result = run(state, 'check_saved_runtime "$1"', directory);
-        assert.equal(result.status, 1, name); quietLarkResult(result);
-      }
+      checkRejectedSettings(state, 'web', transport, [[credential, unsupportedKey]]);
+      checkRejectedSettings(state, 'worker', transport, [
+        ['CASE_LARK_IMAP_PASSWORD=' + larkPassword + '\n', unsupportedKey],
+        ['CASE_LARK_IMAP_PASSWORD_BASE64_UNKNOWN=' + larkEncoded + '\n', unsupportedKey],
+        [credential + credential, duplicateKey],
+      ]);
     }
   });
 
@@ -614,40 +2198,36 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const state = fixture(t);
     const accepted = snapshot(state, 'reference-allowed', 'zeptomail', { workerMail: zeptomail + referenceEnabled });
     assert.equal(run(state, 'check_saved_runtime "$1"', accepted).status, 0);
-    for (const [index, key] of referenceKeys.entries()) {
-      const line = key + '=' + (key === 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED' ? 'false' : 'SYNTHETIC_REFERENCE_VALUE') + '\n';
-      for (const [scope, transport] of [['web', 'zeptomail'], ['worker', 'ses']]) {
-        const directory = snapshot(state, 'reference-scope-' + index + '-' + scope, transport,
-          scope === 'web' ? { webMail: zeptomail + line }
-            : { workerMail: legacy + 'AWS_ACCESS_KEY_ID=fixture\nAWS_SECRET_ACCESS_KEY=fixture\n' + line });
-        const result = run(state, 'check_saved_runtime "$1"', directory);
-        assert.equal(result.status, 1, key + ':' + scope); quietLarkResult(result);
-      }
-    }
-    for (const [index, extra] of [
-      referenceCredentials + 'ZEPTOMAIL_REFERENCE_CLIENT_ID=SYNTHETIC_REFERENCE_DUPLICATE\n',
-      'ZEPTOMAIL_REFERENCE_REFRESH_TOKEN_UNKNOWN=SYNTHETIC_REFERENCE_UNKNOWN\n',
-      'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=\n', 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=yes\n',
-      'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=True\n', 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=1\n',
-    ].entries()) {
-      const directory = snapshot(state, 'reference-invalid-' + index, 'zeptomail', { workerMail: zeptomail + extra });
-      const result = run(state, 'check_saved_runtime "$1"', directory);
-      assert.equal(result.status, 1); quietLarkResult(result);
-    }
+    const outsideWorker = referenceKeys.map(key => [
+      key + '=' + (key === 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED' ? 'false' : 'SYNTHETIC_REFERENCE_VALUE') + '\n', unsupportedKey,
+    ]);
+    checkRejectedSettings(state, 'web', 'zeptomail', outsideWorker);
+    checkRejectedSettings(state, 'worker', 'ses', outsideWorker);
+    checkRejectedSettings(state, 'worker', 'zeptomail', [
+      [referenceCredentials + 'ZEPTOMAIL_REFERENCE_CLIENT_ID=SYNTHETIC_REFERENCE_DUPLICATE\n', duplicateKey],
+      ['ZEPTOMAIL_REFERENCE_REFRESH_TOKEN_UNKNOWN=SYNTHETIC_REFERENCE_UNKNOWN\n', unsupportedKey],
+      ...['', 'yes', 'True', '1'].map(value =>
+        ['CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=' + value + '\n', 'Reference capture must use true or false.']),
+    ]);
   });
 
   test('each present reference key forces the image check even when disabled or incomplete', t => {
     const state = fixture(t);
-    for (const [index, key] of referenceKeys.entries()) {
+    const directories = referenceKeys.map((key, index) => {
       const value = key === 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED' ? 'false' : '';
-      const directory = snapshot(state, 'reference-present-' + index, 'zeptomail', {
+      return snapshot(state, 'reference-present-' + index, 'zeptomail', {
         workerMail: zeptomail + key + '=' + value + '\n',
       });
-      const result = run(state, 'check_saved_runtime "$1" && staff_worker_config "$1"', directory);
-      assert.equal(result.status, 1, key); quietLarkResult(result);
-      assert.equal(preflightTrace(state).split('\n').filter(Boolean).at(-1), 'reference-present-' + index + ':case-reference-config');
-      assert.doesNotMatch(result.stdout, /compose .* up/);
-    }
+    });
+    const refused = run(state, `
+      for directory do
+        check_runtime_file "$directory/worker.env" worker zeptomail
+        if staff_worker_config "$directory"; then exit 1; else [[ $? == 1 ]]; fi
+      done
+    `, ...directories);
+    assert.equal(refused.status, 0, refused.stderr); quietLarkResult(refused);
+    assert.equal(preflightTrace(state), referenceKeys.map((_, index) => 'reference-present-' + index + ':case-reference-config\n').join(''));
+    assert.doesNotMatch(refused.stdout, /compose .* up/);
     const disabled = snapshot(state, 'reference-disabled', 'zeptomail', {
       workerMail: zeptomail + referenceCredentials + 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=false\n',
     });
@@ -665,19 +2245,21 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       const options = { profile, workerMail: zeptomail + staff + referenceEnabled,
         webMail: zeptomail + (profile === 'live' ? caseAlert : '') };
       const directory = snapshot(state, prefix, 'zeptomail', { ...options, workerImage: supportedImage });
-      for (const [config, ready, image, expected] of [
-        [false, true, supportedImage, 1], [true, false, supportedImage, 1],
-        [true, true, digest('worker', 'd'), 1], [true, true, supportedImage, 0],
+      // In the checker stub a missing capability and a different image both
+      // return 2 at case-reference-config. Use the old image here. A missing
+      // capability is checked separately with the other worker modes below.
+      for (const [ready, image, expected] of [
+        [false, supportedImage, 1], [true, digest('worker', 'd'), 1], [true, supportedImage, 0],
       ]) {
         writeFileSync(join(state, 'preflight-trace'), '');
         const result = run(state,
-          `CASE_ALERT_CAPABILITY=true CASE_REFERENCE_CAPABILITY=${config} CASE_REFERENCE_READY=${ready} CASE_REFERENCE_SUPPORTED_IMAGE="$2" REFERENCE_IMAGE_MUST_BE_ENSURED=true start_release "$1"`,
+          `CASE_ALERT_CAPABILITY=true CASE_REFERENCE_CAPABILITY=true CASE_REFERENCE_READY=${ready} CASE_REFERENCE_SUPPORTED_IMAGE="$2" REFERENCE_IMAGE_MUST_BE_ENSURED=true start_release "$1"`,
           directory, image);
         assert.equal(result.status, expected, prefix + ':' + result.stderr); quietLarkResult(result);
         const previous = profile === 'live' ? [prefix + ':case-alert-config']
           : profile === 'bridge' ? [prefix + ':staff-config'] : [];
         const modes = [...previous, prefix + ':case-reference-config'];
-        if (config && image === supportedImage) modes.push(prefix + ':case-reference-readiness');
+        if (image === supportedImage) modes.push(prefix + ':case-reference-readiness');
         assert.equal(preflightTrace(state), modes.join('\n') + '\n');
         if (expected) assert.doesNotMatch(result.stdout, /compose .* (?:worker|web|nginx) up/);
         else assert.match(result.stdout, new RegExp('compose ' + prefix + ' worker up\\n'));
@@ -849,10 +2431,7 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const live = snapshot(state, 'live', 'zeptomail', { profile: 'live', workerMail, webMail: zeptomail + caseAlert });
     const otherWorker = snapshot(state, 'other', 'zeptomail', { profile: 'live', workerMail, webMail: zeptomail + caseAlert,
       workerImage: digest('worker', 'b') });
-    for (const [from, to, expected] of [[gated, live, 1], [general, live, 1], [bridge, otherWorker, 1], [bridge, live, 0]]) {
-      const result = run(state, 'check_saved_runtime "$1" && check_saved_runtime "$2" && check_staff_transition "$1" "$2"', from, to);
-      assert.equal(result.status, expected, result.stderr);
-    }
+    checkStaffTransitions(state, [[gated, live, false], [general, live, false], [bridge, otherWorker, false], [bridge, live, true]]);
     assert.equal(run(state, 'staff_worker_config "$1"', bridge).status, 0);
     assert.equal(run(state, 'staff_worker_config "$1"', live).status, 1);
     assert.equal(run(state, 'CASE_ALERT_CAPABILITY=true staff_worker_config "$1"', live).status, 0);
@@ -878,6 +2457,28 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     for (const [moduleSource, expected] of [['export {};', 1], ['export function renderCaseSupportQueueNotice() {}', 0]]) {
       writeFileSync(render, moduleSource);
       const result = spawnSync(process.execPath, [checker, 'case-alert-config'], { encoding: 'utf8' });
+      assert.equal(result.status, expected, result.error?.message);
+      assert.equal(result.stdout + result.stderr, '');
+    }
+  });
+
+  test('Case notice reader release validates the worker client without opening the socket', t => {
+    const state = fixture(t), checker = join(state, 'check-mail-worker.mjs'), dist = join(state, 'dist');
+    mkdirSync(dist);
+    writeFileSync(checker, readFileSync(new URL('../../infrastructure/check-mail-worker.mjs', import.meta.url)));
+    writeFileSync(join(state, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(dist, 'settings.js'), `export function readWorkerSettings(env) {
+      return { deliveryKey: Buffer.alloc(32), caseNoticeReaderSocketPath: env.CASE_NOTICE_READER_SOCKET_PATH };
+    }`);
+    for (const [exportSource, path, expected] of [
+      ['export function createCaseNoticeReader() { throw new Error(); }', caseNoticePath, 0],
+      ['export function createCaseNoticeReader() {}', '/tmp/fixture.sock', 1],
+      ['export {};', caseNoticePath, 1],
+    ]) {
+      writeFileSync(join(dist, 'case-notice-reader.js'), exportSource);
+      const result = spawnSync(process.execPath, [checker, 'case-notice-reader-config'], {
+        encoding: 'utf8', env: { CASE_NOTICE_READER_SOCKET_PATH: path },
+      });
       assert.equal(result.status, expected, result.error?.message);
       assert.equal(result.stdout + result.stderr, '');
     }
@@ -1038,6 +2639,76 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     }
   });
 
+  test('shared-edge rehearsal validates the saved worker, images and protected routing before starting a release', t => {
+    const state = fixture(t);
+    const revision = 'b'.repeat(40);
+    const directory = snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+    const metadata = join(directory, 'release.env');
+    const saved = readFileSync(metadata, 'utf8') + 'REVISION=' + revision + '\n';
+    writeFileSync(metadata, saved);
+    for (const filename of ['compose.web.yaml', 'compose.worker.yaml', 'compose.web-mail.yaml', 'compose.nginx.yaml', 'compose.nginx.leaseweb.yaml']) {
+      writeFileSync(join(directory, filename), '# synthetic fixture\n');
+    }
+    const operation = helperFunction('check_edge_bridge') + `
+      shared_edge=true; edge_compose=compose.nginx.leaseweb.yaml
+      protected_edge_file() { [[ -f $1 && ! -L $1 ]]; }
+      check_image() { echo "$2 image" >> "$state/images"; }
+      check_edge_bridge "$1"
+    `;
+    const good = run(state, operation, directory);
+    assert.equal(good.status, 0, good.stderr);
+    assert.deepEqual(readFileSync(join(state, 'images'), 'utf8').trim().split('\n'), ['node image', 'node image', 'nginx image']);
+    assert.ok(preflightTrace(state).includes('bridge:readiness'));
+    assert.ok(preflightTrace(state).includes('bridge:staff-config'));
+    writeFileSync(metadata, saved.replace(digest('worker'), 'ghcr.io/jambo-finance/worker:latest'));
+    assert.notEqual(run(state, operation, directory).status, 0);
+    writeFileSync(metadata, saved);
+    rmSync(join(directory, 'compose.nginx.leaseweb.yaml'));
+    assert.notEqual(run(state, operation, directory).status, 0);
+  });
+
+  test('shared-edge rehearsal restores current and retains both snapshots after failure or interruption', t => {
+    const operations = ['pointer', 'release_path', 'same_runtime', 'write_pending', 'recover_pending', 'rehearse_edge_rollback'].map(helperFunction).join('\n');
+    for (const scenario of ['both healthy', 'previous failed', 'current failed', 'resume', 'settings differ', 'wrong pair']) {
+      const state = fixture(t);
+      for (const name of ['new', 'old']) {
+        snapshot(state, name, 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+      }
+      symlinkSync('releases/new', join(state, 'current'));
+      symlinkSync('releases/old', join(state, 'previous'));
+      if (scenario === 'settings differ') writeFileSync(join(state, 'releases/old/worker.env'), 'SYNTHETIC_DIFFERENCE=yes\n');
+      const journal = join(state, 'pending');
+      if (scenario === 'resume') writeFileSync(journal, 'new old none edge-rehearsal\n');
+      const program = operations + `
+        shared_edge=true; state=$1; scenario=$2
+        mv() { [[ $1 == -T ]] && command mv "$2" "$3"; }
+        sync() { [[ $1 == -f && -f $2 ]]; }
+        check_release() { [[ $1 == "$state/releases/new" ]]; }
+        check_edge_bridge() { return 0; }
+        start_release() {
+          [[ $(cat "$state/pending") == 'new old none edge-rehearsal' ]] || return 1
+          local name=$(basename "$1")
+          echo "start $name"
+          [[ $name != old || $scenario != 'previous failed' ]] && [[ $name != new || $scenario != 'current failed' ]]
+        }
+        case "$scenario" in
+          resume) recover_pending ;;
+          'wrong pair') rehearse_edge_rollback old new ;;
+          *) rehearse_edge_rollback new old ;;
+        esac
+      `;
+      const result = spawnSync('bash', ['-euc', program, 'fixture', state, scenario], { encoding: 'utf8' });
+      assert.equal(result.status, ['both healthy', 'resume'].includes(scenario) ? 0 : 1, scenario + ': ' + result.stderr);
+      const starts = result.stdout.split('\n').filter(line => line.startsWith('start '));
+      const expected = scenario === 'resume' ? ['start new'] : ['settings differ', 'wrong pair'].includes(scenario) ? [] : ['start old', 'start new'];
+      assert.deepEqual(starts, expected, scenario);
+      assert.equal(existsSync(journal), scenario === 'current failed');
+      for (const [pointer, name] of [['current', 'new'], ['previous', 'old']]) {
+        assert.equal(realpathSync(join(state, pointer)), realpathSync(join(state, 'releases', name)));
+      }
+    }
+  });
+
   test('Push is staged on a bridge before enabling its producer and the bridge settings survive rollback', t => {
     const state = fixture(t), vapid = createECDH('prime256v1');
     const publicKey = vapid.generateKeys('base64url');
@@ -1047,10 +2718,8 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const mailLive = snapshot(state, 'mail-live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
     const pushBridge = snapshot(state, 'push-bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer + pushWorker });
     const pushLive = snapshot(state, 'push-live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer + pushPublic, workerMail: zeptomail + staffConsumer + pushWorker });
-    for (const [from, to, accepted] of [[mailLive, pushLive, false], [mailBridge, pushLive, false], [mailBridge, pushBridge, true], [pushBridge, pushLive, true]]) {
-      const result = run(state, 'check_saved_runtime "$1" && check_saved_runtime "$2" && check_staff_transition "$1" "$2"', from, to);
-      assert.equal(result.status, accepted ? 0 : 1, result.stderr);
-    }
+    checkStaffTransitions(state, [[mailLive, pushLive, false], [mailBridge, pushLive, false],
+      [mailBridge, pushBridge, true], [pushBridge, pushLive, true]]);
   });
 });
 
@@ -1124,7 +2793,8 @@ replace(dns, ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'res
 replace(dns.promises, ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse'], 'dns');
 for (const Resolver of [dns.Resolver, dns.promises.Resolver]) replace(Resolver.prototype, ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse'], 'dns');
 replace(childProcess, ['exec', 'execFile', 'execSync', 'execFileSync', 'spawn', 'spawnSync', 'fork'], 'childProcess');
-const privatePath = value => typeof value === 'string' && (value.startsWith('.env') || value.includes('/.env') || value.endsWith('/web.env') || value.endsWith('/worker.env'));
+const privatePath = value => typeof value === 'string' && (value.startsWith('.env') || value.includes('/.env') ||
+  ['web.env', 'worker.env', 'document-worker.env', 'document-worker-image.env'].some(name => value === name || value.endsWith('/' + name)));
 for (const name of ['open', 'readFile', 'openSync', 'readFileSync', 'createReadStream']) {
   const original = fs[name]; fs[name] = function (path, ...args) { if (privatePath(path)) return deny('privateFile')(); return original.call(this, path, ...args); };
 }
@@ -1469,4 +3139,75 @@ test('Owner runtime setting presence report stays read-only and never displays v
     assert.ok(!result.stdout.includes('PRIVATE_ARBITRARY') && !result.stderr.includes('PRIVATE_ARBITRARY'), 'An arbitrary key name escaped.');
   });
   completed = true;
+});
+
+test('Public transfer browser timings', {
+  skip: process.env.JAMBO_TEST_SECTION !== 'transfer-browser',
+}, async t => {
+  // Resolve tools only for an explicitly selected live run. CI needs no browser installation.
+  const { createRequire } = await import('node:module');
+  const toolRoot = process.env.JAMBO_BROWSER_TOOL_ROOT;
+  const require = createRequire(toolRoot ? join(realpathSync(toolRoot), 'package.json') : import.meta.url);
+  const puppeteer = require('puppeteer-core');
+  const output = fileURLToPath(new URL('../../docs/output/.tmp/', import.meta.url));
+  mkdirSync(output, { recursive: true });
+  const userDataDir = mkdtempSync(join(output, 'public-edge-chrome-'));
+  let browser;
+  try {
+    browser = await puppeteer.launch({
+      ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+      headless: true, pipe: true, userDataDir,
+      defaultViewport: { width: 1365, height: 768, deviceScaleFactor: 1 },
+      args: ['--disable-background-networking', '--disable-extensions', '--lang=en-US'],
+    });
+    const page = await browser.newPage();
+    await page.setRequestInterception(true);
+    page.on('request', request => {
+      const action = ['GET', 'HEAD'].includes(request.method()) ? request.continue() : request.abort();
+      action.catch(() => {}); // A navigation may dispose of an in-flight request.
+    });
+    t.diagnostic(JSON.stringify({ startedAt: new Date().toISOString(), browser: await browser.version(),
+      puppeteer: require('puppeteer-core/package.json').version, viewport: '1365x768@1', locale: 'en-US' }));
+
+    for (const [url, link] of [
+      ['https://jambofinance.com/en', '/en/register'],
+      ['https://jambofinance.com/sw', '/sw/register'],
+      ['https://codexchristi.org/', '/podcasts'],
+      ['https://codexchristi.shop/', '/shop/cart'],
+    ]) {
+      await t.test(url, async flow => {
+        const times = [], failures = [];
+        for (let attempt = 0; attempt <= 20; attempt++) {
+          await page.goto('about:blank');
+          const started = performance.now();
+          try {
+            const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 12_000 });
+            assert.equal(response?.status(), 200);
+            assert.ok(response.headers()['cf-ray'], 'Cloudflare must serve the page');
+            assert.equal(page.url(), url);
+            await page.waitForFunction(href => [...document.querySelectorAll('a')].some(anchor => {
+              if (anchor.getAttribute('href') !== href || anchor.closest('[hidden],[inert]')) return false;
+              const rect = anchor.getBoundingClientRect(), style = getComputedStyle(anchor);
+              return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight
+                && style.visibility === 'visible' && style.display !== 'none';
+            }), { timeout: 6_000 }, link);
+            await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+            if (attempt > 0) times.push(Math.round(performance.now() - started));
+          } catch (error) {
+            if (attempt === 0) throw new Error('Untimed warm-up failed', { cause: error });
+            failures.push({ attempt, elapsedMs: Math.round(performance.now() - started), reason: error.message });
+          }
+        }
+        const sorted = times.toSorted((a, b) => a - b);
+        const percentile = fraction => sorted[Math.ceil(sorted.length * fraction) - 1] ?? null;
+        flow.diagnostic(JSON.stringify({ attempts: times.length + failures.length, failures,
+          successfulMs: { median: percentile(0.5), p95: percentile(0.95), max: sorted.at(-1) ?? null } }));
+        assert.equal(failures.length, 0, 'A timed navigation failed');
+        assert.ok(percentile(0.95) < 2_000, 'Warm navigation p95 must stay below two seconds');
+      });
+    }
+  } finally {
+    try { await browser?.close(); }
+    finally { rmSync(userDataDir, { recursive: true, force: true }); }
+  }
 });

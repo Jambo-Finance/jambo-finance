@@ -37,7 +37,10 @@ services:
 
     volumes:
       - mail-socket:/run/jambo-finance-mail
+      - case-notice-socket:/run/jambo-finance-case-notice:ro
 
 volumes:
   mail-socket:
     name: jambo-finance-mail-socket
+  case-notice-socket:
+    name: jambo-finance-case-notice-socket

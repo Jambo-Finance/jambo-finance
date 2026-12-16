@@ -7,7 +7,7 @@ export async function handleDashboardRequest(request: Request, options: { origin
   if (!isSameOriginRequest(request, new URL(options.origin))) return privateJson({ code: 'FORBIDDEN' }, 403);
   try {
     request.signal.throwIfAborted();
-    const dashboard = await readOwnDashboard(new Headers(request.headers), request.signal);
+    const dashboard = await readOwnDashboard(new Headers(request.headers), request.signal, options.origin);
     request.signal.throwIfAborted();
     return privateJson(dashboard);
   } catch {

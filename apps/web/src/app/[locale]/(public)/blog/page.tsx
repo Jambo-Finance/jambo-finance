@@ -1,21 +1,25 @@
+import { ArrowUpRight } from "lucide-react";
 import type { Metadata } from "next";
 import { hasLocale } from "next-intl";
 import { notFound } from "next/navigation";
-import { ReadingDeskImage } from "@/components/imagery/reading-desk-image";
-import { PublicFooter } from "@/components/public/footer";
-import { PublicHeader } from "@/components/public/header";
+import { Button } from "@/components/controls/button";
+import { ArtDirectedImage } from "@/components/imagery/art-directed-image";
 import { getPublicLabels } from "@/components/public/labels";
+import { getPublicPageAlternates } from "@/components/public/page-alternates";
+import { PublicPageShell } from "@/components/public/page-shell";
+import { EstimatePreviewCallout } from "@/features/public-tax-estimate/estimate-preview-callout";
 import { Link } from "@/localization/navigation";
 import { routing } from "@/localization/routing";
+import { featuredArticle, featuredArticleHref } from "./articles";
 import { getBlogMessages } from "./messages";
 import styles from "./page.module.css";
 
 const heroSizes = [
   "(max-width: 355px) calc(100vw - 2rem)",
-  "(max-width: 650px) calc(100vw - 2.5rem)",
-  "(max-width: 850px) 34.96vw",
-  "(max-width: 1100px) 33.12vw",
-  "min(424.8px, calc(36vw - 31.68px))",
+  "(max-width: 610px) calc(100vw - 2.5rem)",
+  "(max-width: 650px) calc(38vw - .95rem)",
+  "(max-width: 1100px) 34.96vw",
+  "min(28.025rem, calc(38vw - 2.09rem))",
 ].join(", ");
 
 async function getPageContent(params: PageProps<"/[locale]/blog">["params"]) {
@@ -27,6 +31,7 @@ async function getPageContent(params: PageProps<"/[locale]/blog">["params"]) {
 export async function generateMetadata({ params }: PageProps<"/[locale]/blog">): Promise<Metadata> {
   const { locale, messages } = await getPageContent(params);
   const { title, description } = messages.Metadata;
+  const alternates = getPublicPageAlternates(locale, "blog");
   const image = {
     url: locale === "sw" ? "/images/blog-social-preview.sw.jpg" : "/images/blog-social-preview.jpg",
     width: 1200,
@@ -38,11 +43,8 @@ export async function generateMetadata({ params }: PageProps<"/[locale]/blog">):
   return {
     title,
     description,
-    alternates: {
-      canonical: `/${locale}/blog`,
-      languages: { en: "/en/blog", "sw-TZ": "/sw/blog" },
-    },
-    openGraph: { type: "website", siteName: "Jambo Finance", url: `/${locale}/blog`, title, description, images: [image] },
+    alternates,
+    openGraph: { type: "website", siteName: "Jambo Finance", url: alternates.canonical, title, description, images: [image] },
     twitter: { card: "summary_large_image", title, description, images: [image] },
   };
 }
@@ -50,28 +52,46 @@ export async function generateMetadata({ params }: PageProps<"/[locale]/blog">):
 export default async function BlogPage({ params }: PageProps<"/[locale]/blog">) {
   const { locale, messages } = await getPageContent(params);
   const labels = getPublicLabels(locale);
+  const headingId = "blog-heading";
+  const article = messages[featuredArticle.messageKey];
 
   return (
-    <div className={`public-page ${styles.page}`}>
-      <a className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring" href="#blog-heading">
-        {labels.footer.Accessibility.skipToContent}
-      </a>
-      <PublicHeader currentLocale={locale} currentPage="blog" labels={labels.header} appearance="surface" howItWorksHref={`/${locale}#welcome-begin`} />
-      <main className={styles.readingDesk} aria-labelledby="blog-heading">
-        <div className={styles.copy}>
-          <h1 id="blog-heading" tabIndex={-1}>{messages.Heading}</h1>
-          <section className={styles.archive} aria-labelledby="blog-archive-heading">
-            <h2 id="blog-archive-heading">{labels.navigation.blog}</h2>
-            <p>{messages.Empty}</p>
-            <Link href="/" locale={locale} prefetch={false}>
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m12 19-7-7 7-7M5 12h14" /></svg>
-              {messages.HomeAction}
+    <PublicPageShell
+      locale={locale}
+      currentPage="blog"
+      headingId={headingId}
+      labels={labels}
+      mainClassName={`${styles.readingDesk} public-content-width public-glass-surface`}
+      footerClassName={styles.footer}
+    >
+      <div className={styles.copy}>
+        <h1 id={headingId} tabIndex={-1}>{messages.Heading}</h1>
+        <article
+          id={featuredArticle.slug}
+          className={`${styles.feature} public-glass-surface`}
+          aria-labelledby="featured-article-heading"
+        >
+          <h2 id="featured-article-heading">{article.title}</h2>
+          <p>{article.summary}</p>
+          <Button asChild className="gap-2 px-4 text-base">
+            <Link href={featuredArticleHref} locale={locale} prefetch={false}>
+              {messages.ReadAction}
+              <ArrowUpRight aria-hidden="true" />
             </Link>
-          </section>
-        </div>
-        <ReadingDeskImage alt={messages.ImageAlt} className={styles.photograph} sizes={heroSizes} />
-      </main>
-      <PublicFooter className={styles.footer} labels={labels.footer} currentLocale={locale} currentPage="blog" homeLabel={labels.header.home} navigation={labels.navigation} homeHref={`/${locale}`} />
-    </div>
+          </Button>
+        </article>
+        <EstimatePreviewCallout locale={locale} placement="blog" />
+      </div>
+      <ArtDirectedImage
+        alt={article.imageAlt}
+        className={styles.photograph}
+        phone={featuredArticle.image.phone}
+        wide={featuredArticle.image.wide}
+        wideFrom={611}
+        sizes={heroSizes}
+        loading="eager"
+        fetchPriority="high"
+      />
+    </PublicPageShell>
   );
 }

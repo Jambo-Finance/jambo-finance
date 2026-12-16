@@ -52,9 +52,6 @@
     "updated": "Ilisasishwa mara ya mwisho",
     "count": "{count, plural, =0 {Hakuna rasimu} one {Rasimu moja} other {Rasimu #}}"
   },
-  "caseView": {
-    "submissionReceipt": "Uthibitisho wa kutuma"
-  },
   "access": {
     "opening": "Tunafungua maswali kuhusu tax yako…",
     "openFailed": "Hatukuweza kufungua maswali kuhusu tax yako.",
@@ -62,6 +59,157 @@
     "saveUnconfirmed": "Hatukuweza kuthibitisha kuwa majibu yako yamehifadhiwa. Fungua rasimu yako kisha ujaribu kuhifadhi tena.",
     "unavailable": "Hatukuweza kufungua rasimu zako.",
     "retry": "Jaribu tena"
+  },
+  "caseView": {
+    "title": "Jalada lako la tax la {year}",
+    "nextTitle": "Hatua yako inayofuata",
+    "resultsTitle": "Kiasi kilichoidhinishwa katika ritani",
+    "federal": "Shirikisho",
+    "refund": "Marejesho ya tax",
+    "due": "Tax inayodaiwa",
+    "even": "Hakuna marejesho wala tax inayodaiwa",
+    "unknown": "Bado haipatikani",
+    "preparationFee": "Ada mliyokubaliana ya kuandaa ritani",
+    "feesBody": "Ada mliyokubaliana ya kuandaa ritani imeonyeshwa kando na kiasi cha marejesho au tax ya kulipa kwa kila mamlaka.",
+    "approvedOn": "Imeidhinishwa kwa ukaguzi wako {date}",
+    "practiceAuthorization": "Fungua uthibitisho wa mazoezi",
+    "practiceNextSteps": {
+      "refund": "Uliza timu yako kuhusu kupokea marejesho haya moja kwa moja kwenye akaunti yako ya benki.",
+      "federalDue": "Fuata maelekezo ya malipo ya IRS.",
+      "stateDue": "Fuata maelekezo ya malipo kutoka kwa mamlaka ya tax ya jimbo hilo.",
+      "feePreview": "Mfano wa ukurasa wa kulipa ada",
+      "feePreviewBody": "Ni kwa mazoezi tu. Hakuna malipo halisi."
+    },
+    "openReplacement": "Fungua ombi la kubadilisha ukurasa",
+    "fileRequest": {
+      "awaiting": "Faili zinahitajika",
+      "received": "Faili zilizoombwa zimepokelewa",
+      "upload": "Pakia faili zilizoombwa",
+      "view": "Angalia faili zilizoombwa"
+    },
+    "openCopy": "Fungua nakala ya ritani iliyoidhinishwa",
+    "customer": {
+      "noAgreedFee": "Hakuna rekodi ya ada iliyokubaliwa",
+      "feeStatusUnavailable": "Hali ya malipo ya ada haipatikani hapa.",
+      "feeTerms": {
+        "fee": "Ada ya kuandaa ritani",
+        "review": "Pitia masharti ya ada",
+        "accept": "Kubali masharti ya ada",
+        "accepted": "Umekubali masharti ya ada",
+        "loading": "Tunafungua taarifa za ada…",
+        "saving": "Tunahifadhi kuwa umekubali masharti…",
+        "opening": "Tunafungua ukurasa wa malipo…",
+        "changed": "Taarifa za ada zimebadilika. Zipitie kabla ya kuendelea.",
+        "unavailable": "Hatukuweza kufungua taarifa za ada.",
+        "uncertain": "Hatukuweza kuthibitisha kama tumerekodi kuwa umekubali masharti.",
+        "checkout": "Fungua ukurasa wa malipo",
+        "checkoutUnavailable": "Hatukuweza kufungua ukurasa wa malipo.",
+        "checkStatus": "Angalia hali ya malipo",
+        "receipt": "Angalia risiti ya malipo"
+      },
+      "feeStatus": {
+        "issued": "Ankara imetolewa",
+        "pending": "Malipo yanasubiri kuthibitishwa",
+        "settled": "Imelipwa",
+        "failed": "Malipo hayakufanikiwa",
+        "cancelled": "Ankara imeghairiwa",
+        "refunded": "Ada imerejeshwa",
+        "returned": "Benki imerudisha malipo"
+      },
+      "noFilingUpdates": "Bado hakuna taarifa zilizothibitishwa kuhusu uwasilishaji.",
+      "official": {
+        "irsRefund": "Hali ya marejesho kupitia IRS",
+        "irsPayments": "Njia za kulipa tax kupitia IRS",
+        "californiaRefund": "Hali ya marejesho ya tax ya California",
+        "californiaPayments": "Njia za kulipa tax ya California"
+      }
+    },
+    "copyUnavailable": "Nakala hii ya ritani iliyoidhinishwa haipatikani. Omba msaada kwa timu ya jalada lako.",
+    "filingTitle": "Taarifa za uwasilishaji",
+    "practiceFilingTitle": "Taarifa za zoezi la uwasilishaji",
+    "correctionNeeded": "Timu yako inahitaji kufanya marekebisho",
+    "noFilingUpdates": "Taarifa za uwasilishaji zitaonekana hapa baada ya timu yako kuzirekodi.",
+    "statuses": {
+      "notFiled": "Bado haijawasilishwa",
+      "pending": "Inasubiri kukubaliwa",
+      "accepted": "Imekubaliwa",
+      "rejected": "Imekataliwa",
+      "unknown": "Hali haipatikani"
+    },
+    "action": {
+      "wait": "Unasubiri timu yako",
+      "review": "Pitia ritani yako ya tax iliyoandaliwa",
+      "correct": "Jibu ombi la timu yako",
+      "sign": "Kamilisha hatua ya kusaini",
+      "followUp": "Angalia taarifa za uwasilishaji",
+      "documents": "Andaa nyaraka zako"
+    },
+    "actionBody": {
+      "wait": "Jalada lako lipo kwa timu yako kwa ajili ya mapitio. Hatua yako inayofuata itaonekana hapa itakapokuwa tayari.",
+      "review": "Fungua ritani yote iliyoidhinishwa na ukague taarifa zake.",
+      "correct": "Timu yako imeomba marekebisho. Fungua ombi ili uone kinachohitaji kushughulikiwa.",
+      "sign": "Pitia ritani ya sasa iliyoidhinishwa kisha ufuate maelekezo ya kusaini toleo hilo.",
+      "followUp": "Timu yako hurekodi taarifa za kila mamlaka ya tax kando. Fungua mazungumzo ukiwa na swali.",
+      "documents": "Ongeza faili zilizobaki, kisha pitia majibu na kurasa ulizochagua kabla ya kutuma kwa ukaguzi wa timu."
+    },
+    "actions": {
+      "review": "Pitia ritani",
+      "correct": "Jibu ombi",
+      "change": "Omba marekebisho",
+      "decline": "Sitawasilisha kupitia Jambo Finance",
+      "sign": "Pitia na usaini",
+      "conversation": "Fungua mazungumzo ya jalada",
+      "retry": "Jaribu tena",
+      "followUp": "Angalia taarifa za uwasilishaji",
+      "documents": "Endelea na nyaraka"
+    },
+    "correction": {
+      "reason": "Ungependa turekebishe nini?",
+      "submit": "Tuma ombi",
+      "cancel": "Ghairi",
+      "sending": "Tunatuma ombi…",
+      "saved": "Ombi lako lilihifadhiwa {date}. Timu yako italipitia.",
+      "uncertain": "Hatukuweza kuthibitisha ikiwa ombi lako limehifadhiwa.",
+      "invalid": "Fupisha maelezo yako kabla ya kutuma.",
+      "followUp": "Uliza timu yako kuhusu marekebisho ya ritani hii."
+    },
+    "state": {
+      "replacement": {
+        "title": "Timu imeomba ukurasa mbadala",
+        "body": "Fungua ombi ili uone kinachohitajika."
+      },
+      "sent": {
+        "title": "Taarifa zako zimetumwa",
+        "body": "Timu yako itapitia taarifa ulizotuma. Unaweza kurudi hapa kuona hatua inayofuata."
+      },
+      "ready": {
+        "title": "Ritani yako iko tayari uikague",
+        "body": "Pitia kiasi kilichoidhinishwa na ufungue nakala ya ritani yote."
+      },
+      "changed": {
+        "title": "Ritani yako inahitaji mapitio mapya",
+        "body": "Ritani au idhini yake imebadilika. Toleo la sasa linahitaji kuidhinishwa kabla ya kiasi na nakala yake kuonekana hapa."
+      },
+      "unavailable": {
+        "title": "Hatukuweza kufungua jalada lako",
+        "body": "Jaribu tena. Tatizo likiendelea, omba msaada kwa timu ya jalada lako."
+      },
+      "withdrawn": {
+        "title": "Ritani hii haina idhini tena",
+        "body": "Idhini ya ritani hii imeondolewa. Uliza timu yako kuhusu hatua inayofuata."
+      },
+      "documents": {
+        "title": "Andaa nyaraka zako kwa ukaguzi wa timu",
+        "body": "Pitia majibu na faili zako kabla ya kutuma kwa ukaguzi wa timu. Kisha angalia uthibitisho wa kutuma."
+      }
+    },
+    "sample": "Mfano wa kubuni",
+    "submissionReceipt": "Uthibitisho wa kutuma",
+    "sentOn": "Zimetumwa kwa ukaguzi wa timu",
+    "openReceipt": "Angalia uthibitisho wa kutuma",
+    "filesReceived": "Faili zilizopokelewa",
+    "documentsBody": "Faili zilizopokelewa zinaweza kuwa bado zinasubiri ukaguzi. Angalia hali ya kila faili kabla ya kutuma majibu na faili zako kwa ukaguzi wa timu.",
+    "previousReceipt": "Uthibitisho wa awali wa kutuma"
   },
   "lock": {
     "title": "Kipindi kimefungwa",
@@ -85,9 +233,18 @@
       "previous": "Picha iliyotangulia",
       "next": "Picha inayofuata",
       "slides": {
-        "prepare": { "title": "Jiandae kwa msimu wa tax", "alt": "Watu wawili wanaangalia daftari na kikokotoo." },
-        "options": { "title": "Tambua nafuu za tax zinazoweza kukuhusu", "alt": "Mtu mmoja anaonyesha jambo kwenye kompyuta mpakato huku mwingine akiangalia." },
-        "help": { "title": "Jadili maswali yako kuhusu tax", "alt": "Wanawake wawili wanazungumza wakiwa wameketi kwenye meza karibu na dirisha." }
+        "prepare": {
+          "title": "Jiandae kwa msimu wa tax",
+          "alt": "Watu wawili wanaangalia daftari na kikokotoo."
+        },
+        "options": {
+          "title": "Tambua nafuu za tax zinazoweza kukuhusu",
+          "alt": "Mtu mmoja anaonyesha jambo kwenye kompyuta mpakato huku mwingine akiangalia."
+        },
+        "help": {
+          "title": "Jadili maswali yako kuhusu tax",
+          "alt": "Wanawake wawili wanazungumza wakiwa wameketi kwenye meza karibu na dirisha."
+        }
       }
     }
   }

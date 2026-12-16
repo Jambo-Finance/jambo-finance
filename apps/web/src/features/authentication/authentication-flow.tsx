@@ -72,6 +72,7 @@ export function AuthenticationContent({
   completeAutomatically = false,
   recoveryHelp,
   routedSignIn = false,
+  emailDefault,
 }: {
   locale: Locale;
   messages: AuthenticationMessages;
@@ -79,6 +80,7 @@ export function AuthenticationContent({
   completeAutomatically?: boolean;
   recoveryHelp?: ReactNode;
   routedSignIn?: boolean;
+  emailDefault?: string;
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
@@ -189,7 +191,7 @@ export function AuthenticationContent({
     >
       <div ref={content} aria-busy={native.busy}>
         <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation}
-          recoveryHelp={recoveryHelp} routedSignIn={routedSignIn} />
+          recoveryHelp={recoveryHelp} routedSignIn={routedSignIn} emailDefault={emailDefault} />
         {!verificationPending && <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />
         </div>}

@@ -1,0 +1,48 @@
+/* Feature classes retain the control's skin; this wrapper owns arrow clearance. */
+.native-select {
+  position: relative;
+  display: inline-grid;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  vertical-align: middle;
+  --native-select-chevron-inset: .75rem;
+  --native-select-chevron-size: .875rem;
+  --native-select-chevron-gap: .5rem;
+}
+
+.native-select > .native-select-input {
+  appearance: none;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  inline-size: 100%;
+  padding-inline-end: calc(var(--native-select-chevron-inset) + var(--native-select-chevron-size) + var(--native-select-chevron-gap));
+  background-image: none;
+}
+
+.native-select-chevron {
+  position: absolute;
+  inset-inline-end: var(--native-select-chevron-inset);
+  inset-block-start: 50%;
+  inline-size: var(--native-select-chevron-size);
+  block-size: var(--native-select-chevron-size);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.native-select:has(> .native-select-input:disabled) > .native-select-chevron {
+  opacity: .5;
+}
+
+.native-select[data-native-select-listbox] > .native-select-input {
+  appearance: auto;
+  padding-inline-end: var(--native-select-listbox-padding, .625rem);
+}
+
+@media (forced-colors: active) {
+  .native-select > .native-select-input {
+    appearance: auto;
+    padding-inline-end: var(--native-select-forced-colors-padding, .625rem);
+    forced-color-adjust: auto;
+  }
+  .native-select-chevron { display: none; }
+}

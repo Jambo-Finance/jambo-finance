@@ -1,5 +1,8 @@
 import 'server-only';
 
+import { accessDenied, changed, invalidInput, createTaxFilingCaseLockQuery } from './document-model';
+export { accessDenied, changed, invalidInput, uuid } from './document-model';
+
 import { APIError, isAPIError } from 'better-auth/api';
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
@@ -40,28 +43,10 @@ export type TaxFilingCaseContext = ActorContext & {
   taxFilingCase: Pick<typeof taxFilingCase.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
 };
 
-export function invalidInput(): never {
-  throw new APIError('BAD_REQUEST', { code: 'TAX_FILING_CASE_INVALID_INPUT', message: 'Check the tax filing case and try again.' });
-}
-
-export function accessDenied(): never {
-  // Do not distinguish a missing tax filing case from a tax filing case the person cannot access.
-  throw new APIError('FORBIDDEN', { code: 'TAX_FILING_CASE_ACCESS_DENIED', message: 'This tax filing case is not available to you.' });
-}
-
-export function changed(code = 'TAX_FILING_CASE_CHANGED'): never {
-  throw new APIError('CONFLICT', { code, message: 'The tax filing case changed. Refresh it before trying again.' });
-}
-
 export function inputObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalidInput();
   if (Object.keys(value).some((key) => !keys.includes(key))) invalidInput();
   return value as Record<string, unknown>;
-}
-
-export function uuid(value: unknown): string {
-  if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) invalidInput();
-  return value.toLowerCase();
 }
 
 export function accountId(value: unknown): string {
@@ -154,10 +139,7 @@ type OperationOptions = TaxFilingCaseOperationPolicy & {
 export async function lockTaxFilingCase(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, write: boolean,
   executeReadLock?: SessionResourceReadLockExecutor) {
   if (write && executeReadLock) throw new Error('A checked read lock cannot be used for a write.');
-  const query = transaction.select({
-    id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
-    workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
-  }).from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId)).for(write ? 'update' : 'share');
+  const query = createTaxFilingCaseLockQuery(transaction, taxFilingCaseId, write);
   if (executeReadLock) return executeReadLock(query, rows => {
     const row = rows[0];
     // Domain absence retains its earlier denial precedence over post-lock expiry.

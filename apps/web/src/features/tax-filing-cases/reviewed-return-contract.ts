@@ -121,6 +121,10 @@ export type ClientReviewedReturn = Readonly<{
     returnCopy: ReturnArtifact;
   }> | null;
   allowedActions: readonly ('request-changes' | 'decline')[];
+  /** An exact Case read found a saved filing release for this approved view. */
+  filingReleased?: true;
+  /** Saved time only for the admitted client's current correction. */
+  currentClientChangeRequestedAt?: string;
 }>;
 
 /** Dashboard receives this with its existing native account admission. */

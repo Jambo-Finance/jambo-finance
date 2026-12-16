@@ -81,6 +81,36 @@ test('runtime profile cannot render injected roles or silently enable optional c
   ]);
 });
 
+test('Ordinary Intake Staff handoff permissions keep release approvals and evidence read only', () => {
+  const option = { ordinaryIntakeStaffHandoff: true };
+  const baseline = getNeonDocumentProfile('web');
+  for (const profile of ['operator', 'processor']) {
+    assert.throws(() => getNeonDocumentProfile(profile, option), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+  }
+  assert.deepEqual(getNeonDocumentProfile('web', { ordinaryIntakeStaffHandoff: false }), baseline);
+  const { tables, version } = getNeonDocumentProfile('web', option);
+  assert.equal(version, 13);
+  const read = name => tables.find(row => row.table === name);
+  const approval = read('tax_filing_case_intake_release_approval');
+  const authority = read('tax_filing_case_intake_case_authority');
+  for (const row of [approval, authority]) {
+    assert.ok(Array.isArray(row.select));
+    assert.equal(row.insert, false);
+    assert.equal(row.delete, false);
+    assert.deepEqual(row.update, []);
+  }
+  const handoff = read('tax_filing_case_intake_staff_handoff');
+  assert.deepEqual(handoff.select, ['tax_filing_case_id', 'submission_id', 'case_authority_id', 'authority_sha256']);
+  assert.deepEqual(handoff.insert, handoff.select);
+  assert.deepEqual(handoff.update, []);
+  assert.equal(handoff.delete, false);
+  assert.deepEqual(read('tax_filing_case').update, ['updated_at', 'workflow_state', 'revision']);
+  assert.deepEqual(read('tax_filing_preparation_pickup').insert,
+    ['id', 'case_id', 'worker_id', 'worker_revision', 'state', 'requested_at', 'decided_at']);
+  assert.match(buildNeonDocumentGrantStatements('fixture_runtime', 'web', option).join('\n'),
+    /GRANT INSERT \("tax_filing_case_id", "submission_id", "case_authority_id", "authority_sha256"\) ON TABLE "public"\."tax_filing_case_intake_staff_handoff"/);
+});
+
 test('PostgreSQL18 migration baseline and effective restricted runtime privileges', { timeout: 120_000 }, async t => {
   const handle = await createDisposableRestrictedCaseDatabase();
   const fixture = getDisposableCaseDatabase(handle);
@@ -286,47 +316,6 @@ describe('Intake runtime profile', () => {
       assert.throws(() => normal.tables.push({ table: 'forged' }), TypeError);
     }
   });
-
-  test('optional document and spouse capabilities require explicit compatible runtime profiles', () => {
-    const keys = ['spouseIntakeInvitations'];
-    const omitted = Object.fromEntries(keys.map(key => [key, false]));
-    for (const profile of ['web', 'processor', 'operator']) {
-      assert.deepEqual(getNeonDocumentProfile(profile, omitted), getNeonDocumentProfile(profile));
-      assert.deepEqual(buildNeonDocumentGrantStatements(role, profile, omitted), buildNeonDocumentGrantStatements(role, profile));
-      for (const key of keys) {
-        assert.throws(() => getNeonDocumentProfile(profile, { [key]: 'true' }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
-        if (profile !== 'web') {
-          assert.throws(() => buildNeonDocumentGrantStatements(role, profile, { [key]: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
-        }
-      }
-    }
-  });
-
-  test('spouse invitation grants leave the existing Web profile intact and limit updates to acceptance and revocation', () => {
-    const previousOptions = {};
-    const options = { ...previousOptions, spouseIntakeInvitations: true };
-    const prior = getNeonDocumentProfile('web', previousOptions);
-    const selected = getNeonDocumentProfile('web', options);
-    assert.equal(prior.version, 1);
-    assert.equal(selected.version, 5);
-    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
-    const added = selected.tables.slice(prior.tables.length);
-    assert.deepEqual(added.map(row => row.table), [
-      'tax_filing_case_intake_spouse_invitation', 'tax_filing_case_intake_spouse_invitation_command',
-    ]);
-    const [invitation, command] = added;
-    assert.deepEqual([invitation.select.length, command.select.length], [16, 9]);
-    assert.deepEqual(invitation.insert, invitation.select);
-    assert.deepEqual(command.insert, command.select);
-    assert.deepEqual(invitation.update, ['accepted_by_user_id', 'accepted_at', 'revoked_by_user_id', 'revoked_at']);
-    assert.deepEqual(command.update, []);
-    assert.equal(invitation.delete, false);
-    assert.equal(command.delete, false);
-    const statements = buildNeonDocumentGrantStatements(role, 'web', options)
-      .filter(statement => statement.includes('tax_filing_case_intake_spouse_invitation'));
-    assert.deepEqual(statements.map(statement => statement.split(' (')[0]),
-      ['GRANT SELECT', 'GRANT INSERT', 'GRANT UPDATE', 'GRANT SELECT', 'GRANT INSERT']);
-  });
 });
 
 describe('runtime profile cannot render injected roles or enable unreviewed document permissions', () => {
@@ -426,6 +415,310 @@ describe('runtime profile cannot render injected roles or enable unreviewed docu
     assert.deepEqual(byName(profile, 'staff_workspace_membership').update, ['updated_at']);
     assert.equal(profile.queue, null);
     assert.ok(buildNeonDocumentGrantStatements(role, 'operator').every(statement => !statement.includes('application_jobs')));
+  });
+
+  test('Admin self-preparation is a separate Web-only opt-in preserving default profile and grant output', () => {
+    for (const profile of ['web', 'processor', 'operator']) {
+      const descriptor = getNeonDocumentProfile(profile);
+      const statements = buildNeonDocumentGrantStatements(role, profile);
+      assert.equal(Object.hasOwn(descriptor, 'adminSelfPreparation'), false);
+      for (const value of [false, undefined]) {
+        assert.deepEqual(getNeonDocumentProfile(profile, { adminSelfPreparation: value }), descriptor);
+        assert.deepEqual(buildNeonDocumentGrantStatements(role, profile, { adminSelfPreparation: value }), statements);
+      }
+    }
+    for (const profile of ['processor', 'operator']) {
+      assert.throws(() => getNeonDocumentProfile(profile, { adminSelfPreparation: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+      assert.throws(() => buildNeonDocumentGrantStatements(role, profile, { adminSelfPreparation: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    }
+    for (const options of [null, [], { adminSelfPreparation: 'true' }, { adminSelfPreparation: 1 },
+      { adminSelfPreparation: null }, { adminSelfPreparation: true, role: 'admin' }, Object.create({ adminSelfPreparation: true })]) {
+      assert.throws(() => getNeonDocumentProfile('web', options), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+      assert.throws(() => buildNeonDocumentGrantStatements(role, 'web', options), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    }
+  });
+
+  test('Admin admission adds exact scope, assignment and command INSERT columns and only the workflow UPDATE', () => {
+    const base = getNeonDocumentProfile('web');
+    const enabled = getNeonDocumentProfile('web', { adminSelfPreparation: true });
+    const inserts = {
+      tax_filing_preparation_case: ['case_id', 'scope_key', 'review_mode', 'consent_current', 'readiness_current',
+        'primary_approver_id', 'backup_approver_id', 'operations_user_id'],
+      tax_filing_preparation_pickup: ['id', 'case_id', 'worker_id', 'worker_revision', 'state', 'approver_id',
+        'requested_at', 'expires_at', 'decided_at', 'ended_at', 'source_assignment_id'],
+      tax_filing_preparation_action: ['actor_user_id', 'actor_session_id', 'request_id', 'operation', 'input_id',
+        'pickup_id', 'target_user_id', 'payload_hash', 'occurred_at'],
+    };
+    assert.equal(enabled.version, 2);
+    assert.equal(enabled.adminSelfPreparation, true);
+    assert.equal(enabled.tables.length, base.tables.length);
+    for (const row of base.tables) {
+      assert.deepEqual(byName(enabled, row.table), inserts[row.table] ? { ...row, insert: inserts[row.table] }
+        : row.table === 'tax_filing_case' ? { ...row, update: ['updated_at', 'workflow_state'] } : row);
+    }
+    assert.throws(() => byName(enabled, 'tax_filing_preparation_case').insert.push('unreviewed_column'), TypeError);
+    const original = new Set(buildNeonDocumentGrantStatements(role, 'web'));
+    const added = buildNeonDocumentGrantStatements(role, 'web', { adminSelfPreparation: true })
+      .filter(statement => !original.has(statement));
+    assert.equal(added.length, 4);
+    assert.equal(added.filter(statement => statement.startsWith('GRANT INSERT (')).length, 3);
+    assert.ok(added.includes(`GRANT UPDATE ("updated_at", "workflow_state") ON TABLE "public"."tax_filing_case" TO "${role}"`));
+    assert.ok(added.every(statement => !/DELETE|TRUNCATE|GRANT OPTION|UPDATE ON TABLE|INSERT ON TABLE/.test(statement)));
+  });
+
+  test('Admin admission does not grant authority administration, qualification writes or existing-assignment mutation', () => {
+    const base = getNeonDocumentProfile('web');
+    const enabled = getNeonDocumentProfile('web', { adminSelfPreparation: true });
+    for (const name of [`${preparationPrefix}worker`, `${preparationPrefix}access_review`,
+      `${preparationPrefix}fact_review_grant`, `${safetyPrefix}preview_grant`, `${preparationPrefix}contributor`]) {
+      const row = byName(enabled, name);
+      assert.deepEqual(row, byName(base, name));
+      assert.equal(row.insert, false);
+      assert.deepEqual(row.update, []);
+    }
+    for (const name of [`${preparationPrefix}case`, `${preparationPrefix}pickup`, `${preparationPrefix}action`]) {
+      assert.deepEqual(byName(enabled, name).update, []);
+      assert.equal(byName(enabled, name).delete, false);
+    }
+    assert.equal(byName(enabled, 'tax_filing_case_intake_review_grant'), undefined);
+    assert.equal(byName(enabled, 'staff_workspace_membership'), undefined);
+    assert.deepEqual(enabled.boundaries, base.boundaries);
+    assert.deepEqual(buildNeonDocumentGrantStatements(role, 'web', { adminSelfPreparation: true }).slice(-3),
+      buildPgBossQueueGrantStatements(role, 'producer'));
+  });
+
+  test('optional document and spouse capabilities require explicit compatible runtime profiles', () => {
+    const keys = ['requestedPageReplacement', 'reviewedReturn', 'practiceAuthorization', 'practiceFiling', 'spouseIntakeInvitations',
+      'originalDocumentExport', 'originalDocumentExportCustody', 'manualFiling', 'preparationFees'];
+    const omitted = Object.fromEntries(keys.map(key => [key, false]));
+    for (const profile of ['web', 'processor', 'operator']) {
+      assert.deepEqual(getNeonDocumentProfile(profile, omitted), getNeonDocumentProfile(profile));
+      assert.deepEqual(buildNeonDocumentGrantStatements(role, profile, omitted), buildNeonDocumentGrantStatements(role, profile));
+      for (const key of keys) {
+        assert.throws(() => getNeonDocumentProfile(profile, { [key]: 'true' }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+        if (profile === 'processor' || profile === 'operator' && key !== 'requestedPageReplacement') {
+          assert.throws(() => buildNeonDocumentGrantStatements(role, profile, { [key]: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+        }
+      }
+    }
+  });
+
+  test('manual filing and fee options grant record inserts while authority and filing evidence stay read-only', () => {
+    const baseOptions = { fileRequests: true };
+    const base = getNeonDocumentProfile('web', baseOptions);
+    const selected = getNeonDocumentProfile('web', { ...baseOptions, manualFiling: true, preparationFees: true });
+    assert.equal(selected.version, 11);
+    assert.deepEqual(selected.tables.slice(0, base.tables.length), base.tables);
+    const added = selected.tables.slice(base.tables.length);
+    assert.equal(added.length, 7);
+    assert.deepEqual(added.filter(row => row.insert).map(row => row.table), [
+      'tax_filing_case_manual_filing_event', 'tax_filing_case_preparation_fee_agreement',
+      'tax_filing_case_preparation_fee_invoice', 'tax_filing_case_preparation_fee_event',
+    ]);
+    for (const row of added) {
+      assert.ok(Array.isArray(row.select));
+      assert.deepEqual(row.update, []);
+      assert.equal(row.delete, false);
+      if (row.insert) assert.deepEqual(row.insert,
+        row.select.filter(column => row.table !== 'tax_filing_case_manual_filing_event' || column !== 'recorded_at'));
+    }
+    const evidence = added.find(row => row.table === 'tax_filing_case_manual_filing_evidence');
+    assert.ok(evidence.select.includes('transmission_binding_id'));
+    assert.ok(!evidence.select.includes('custody_id'));
+  });
+
+  test('preparation fee evidence adds only the selected Web read columns', () => {
+    const options = { preparationFees: true };
+    const enabled = { ...options, preparationFeeEvidence: true };
+    assert.throws(() => getNeonDocumentProfile('web', { preparationFeeEvidence: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    for (const profile of ['operator', 'processor']) {
+      assert.throws(() => getNeonDocumentProfile(profile, enabled), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    }
+    const base = getNeonDocumentProfile('web', options);
+    assert.equal(base.version, 11);
+    const selected = getNeonDocumentProfile('web', enabled);
+    assert.equal(selected.version, 12);
+    assert.deepEqual(selected.tables.slice(0, base.tables.length), base.tables);
+    const [evidence] = selected.tables.slice(base.tables.length);
+    assert.equal(evidence.table, 'tax_filing_case_preparation_fee_evidence');
+    assert.deepEqual(evidence.select, ['id', 'kind', 'action', 'previous_id', 'agreement_id', 'invoice_id',
+      'provider_account_id', 'provider_invoice_ref', 'provider_evidence_ref', 'amount_cents', 'currency', 'status',
+      'occurred_at', 'verified_at', 'checkout_origin', 'checkout_locator', 'checkout_expires_at']);
+    const original = new Set(buildNeonDocumentGrantStatements(role, 'web', options));
+    const added = buildNeonDocumentGrantStatements(role, 'web', enabled).filter(statement => !original.has(statement));
+    assert.deepEqual(added, [`GRANT SELECT (${evidence.select.map(name => `"${name}"`).join(', ')}) `
+      + `ON TABLE "public"."${evidence.table}" TO "${role}"`]);
+  });
+
+  test('original document export reads the exact grant columns and only appends its authorization record', () => {
+    const baseOptions = { spouseIntakeInvitations: true };
+    const options = { ...baseOptions, originalDocumentExport: true };
+    const prior = getNeonDocumentProfile('web', baseOptions);
+    const selected = getNeonDocumentProfile('web', options);
+    assert.equal(selected.version, 6);
+    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
+    const [grant, authorization] = selected.tables.slice(prior.tables.length);
+    assert.equal(grant.table, 'tax_filing_case_document_original_export_grant');
+    assert.deepEqual(grant.select, ['id', 'tax_filing_case_id', 'version_id', 'user_id', 'membership_revision',
+      'purpose', 'granted_at', 'expires_at', 'revoked_at']);
+    assert.equal(grant.insert, false);
+    assert.equal(authorization.table, 'tax_filing_case_document_original_export_authorization');
+    assert.equal(authorization.select, false);
+    assert.deepEqual(authorization.insert, ['id', 'grant_id', 'tax_filing_case_id', 'version_id', 'user_id', 'membership_revision',
+      'purpose', 'actor_session_id', 'reason', 'source_sha256', 'authorized_at']);
+    const original = new Set(buildNeonDocumentGrantStatements(role, 'web', baseOptions));
+    const added = buildNeonDocumentGrantStatements(role, 'web', options).filter(statement => !original.has(statement));
+    const columns = list => list.map(name => `"${name}"`).join(', ');
+    assert.deepEqual(added, [
+      `GRANT SELECT (${columns(grant.select)}) ON TABLE "public"."${grant.table}" TO "${role}"`,
+      `GRANT INSERT (${columns(authorization.insert)}) ON TABLE "public"."${authorization.table}" TO "${role}"`,
+    ]);
+  });
+
+  test('original document export custody grants Web only the exact decision columns', () => {
+    const table = 'tax_filing_case_document_original_export_custody';
+    const options = { originalDocumentExport: true };
+    const enabled = { ...options, originalDocumentExportCustody: true };
+    assert.throws(() => getNeonDocumentProfile('web', { originalDocumentExportCustody: true }),
+      /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    const prior = getNeonDocumentProfile('web', options);
+    const selected = getNeonDocumentProfile('web', enabled);
+    assert.equal(selected.version, 7);
+    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
+    const statements = new Set(buildNeonDocumentGrantStatements(role, 'web', options));
+    const added = buildNeonDocumentGrantStatements(role, 'web', enabled).filter(statement => !statements.has(statement));
+    assert.deepEqual(added, [
+      `GRANT SELECT ("tax_filing_case_id", "version_id", "retained", "hold_blocks_export", "revision") ON TABLE "public"."${table}" TO "${role}"`,
+    ]);
+  });
+
+  test('private file request grants let Web insert the instruction and update only the selected slot version', () => {
+    const baseOptions = { requestedPageReplacement: true, originalDocumentExport: true, originalDocumentExportCustody: true };
+    const options = { ...baseOptions, fileRequests: true };
+    const prior = getNeonDocumentProfile('web', baseOptions);
+    const enabled = getNeonDocumentProfile('web', options);
+    assert.equal(enabled.version, 9);
+    assert.equal(enabled.fileRequests, true);
+    assert.deepEqual(enabled.tables.slice(0, prior.tables.length), prior.tables);
+    assert.deepEqual(getNeonDocumentProfile('web', { ...baseOptions, fileRequests: false }), prior);
+    assert.throws(() => getNeonDocumentProfile('web', { fileRequests: 'true' }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    for (const profile of ['processor', 'operator']) {
+      assert.throws(() => buildNeonDocumentGrantStatements(role, profile, { fileRequests: true }),
+        /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+    }
+
+    const request = '"public"."tax_filing_case_file_request"';
+    const slot = '"public"."tax_filing_case_file_request_slot"';
+    const binding = ['id', 'tax_filing_case_id', 'submission_id', 'assignment_id', 'staff_user_id', 'staff_session_id',
+      'staff_membership_revision', 'client_user_id', 'client_access_revision', 'instruction'];
+    const slotFields = ['id', 'tax_filing_case_id', 'request_id', 'position', 'tag', 'allowed_content_types'];
+    const columns = names => names.map(name => `"${name}"`).join(', ');
+    const earlierGrants = new Set(buildNeonDocumentGrantStatements(role, 'web', baseOptions));
+    assert.deepEqual(buildNeonDocumentGrantStatements(role, 'web', options).filter(statement => !earlierGrants.has(statement)), [
+      `GRANT SELECT (${columns([...binding, 'created_at'])}) ON TABLE ${request} TO "${role}"`,
+      `GRANT INSERT (${columns(binding)}) ON TABLE ${request} TO "${role}"`,
+      `GRANT SELECT (${columns([...slotFields, 'version_id'])}) ON TABLE ${slot} TO "${role}"`,
+      `GRANT INSERT (${columns(slotFields)}) ON TABLE ${slot} TO "${role}"`,
+      `GRANT UPDATE ("version_id") ON TABLE ${slot} TO "${role}"`,
+    ]);
+  });
+
+  test('spouse invitation grants leave the existing Web profile intact and limit updates to acceptance and revocation', () => {
+    const previousOptions = { practiceFiling: true };
+    const options = { ...previousOptions, spouseIntakeInvitations: true };
+    const prior = getNeonDocumentProfile('web', previousOptions);
+    const selected = getNeonDocumentProfile('web', options);
+    assert.equal(prior.version, 4);
+    assert.equal(selected.version, 5);
+    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
+    const added = selected.tables.slice(prior.tables.length);
+    assert.deepEqual(added.map(row => row.table), [
+      'tax_filing_case_intake_spouse_invitation', 'tax_filing_case_intake_spouse_invitation_command',
+    ]);
+    const [invitation, command] = added;
+    assert.deepEqual([invitation.select.length, command.select.length], [16, 9]);
+    assert.deepEqual(invitation.insert, invitation.select);
+    assert.deepEqual(command.insert, command.select);
+    assert.deepEqual(invitation.update, ['accepted_by_user_id', 'accepted_at', 'revoked_by_user_id', 'revoked_at']);
+    assert.deepEqual(command.update, []);
+    assert.equal(invitation.delete, false);
+    assert.equal(command.delete, false);
+    const statements = buildNeonDocumentGrantStatements(role, 'web', options)
+      .filter(statement => statement.includes('tax_filing_case_intake_spouse_invitation'));
+    assert.deepEqual(statements.map(statement => statement.split(' (')[0]),
+      ['GRANT SELECT', 'GRANT INSERT', 'GRANT UPDATE', 'GRANT SELECT', 'GRANT INSERT']);
+  });
+
+  test('Web grants only exact reads, append-only history and the existing case workflow-state column', () => {
+    const reviewOptions = { adminSelfPreparation: true, requestedPageReplacement: true, reviewedReturn: true, practiceAuthorization: true };
+    const options = { ...reviewOptions, practiceFiling: true };
+    const prior = getNeonDocumentProfile('web', { adminSelfPreparation: true });
+    const selected = getNeonDocumentProfile('web', options);
+    const reviewProfile = getNeonDocumentProfile('web', reviewOptions);
+    assert.equal(reviewProfile.version, 3);
+    assert.equal(selected.version, 4);
+    const filingEvent = 'tax_filing_case_filing_practice_event';
+    const reviewWithoutFilingEvent = reviewProfile.tables.filter(row => row.table !== filingEvent);
+    assert.deepEqual(selected.tables.slice(0, reviewWithoutFilingEvent.length), reviewWithoutFilingEvent);
+    assert.deepEqual(reviewProfile.tables.filter(row => row.table === filingEvent), [{
+      schema: 'public', table: filingEvent, select: ['case_id', 'action'], insert: false, update: [], delete: false,
+    }]);
+    const eventGrants = opts => buildNeonDocumentGrantStatements(role, 'web', opts)
+      .filter(statement => statement.includes(`"public"."${filingEvent}"`));
+    assert.deepEqual(eventGrants({}), []);
+    assert.deepEqual(eventGrants({ reviewedReturn: true }), [
+      `GRANT SELECT ("case_id", "action") ON TABLE "public"."${filingEvent}" TO "${role}"`,
+    ]);
+    assert.deepEqual(eventGrants({ ...reviewOptions, practiceFiling: false }), eventGrants({ reviewedReturn: true }));
+    assert.deepEqual(eventGrants(options), eventGrants({ practiceFiling: true }));
+    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
+    assert.deepEqual(byName(getNeonDocumentProfile('web', { requestedPageReplacement: true }), 'tax_filing_case').update,
+      ['updated_at', 'workflow_state']);
+    const additions = selected.tables.slice(prior.tables.length);
+    const expected = {
+      tax_filing_case_intake_page_request: [21, true],
+      tax_filing_case_intake_page_response: [11, true],
+      tax_filing_case_reviewed_return_artifact: [12, false],
+      tax_filing_case_reviewed_return_grant: [10, false],
+      tax_filing_case_reviewed_return_version: [7, true],
+      tax_filing_case_reviewed_return_event: [14, true],
+      identity_review_subject: [9, false],
+      identity_practice_signer_grant: [11, false],
+      identity_practice_authorization: [14, true],
+      identity_practice_authorization_command: [5, true],
+      tax_filing_case_filing_practice_artifact: [11, false],
+      tax_filing_case_filing_practice_grant: [9, false],
+      tax_filing_case_filing_practice_event: [24, true],
+    };
+    assert.deepEqual(additions.map(row => row.table), Object.keys(expected));
+    for (const row of additions) {
+      const [count, append] = expected[row.table];
+      assert.equal(row.select.length, count);
+      assert.equal(new Set(row.select).size, count);
+      assert.deepEqual(row.insert, append ? row.select : false);
+      assert.deepEqual(row.update, []);
+      assert.equal(row.delete, false);
+      const statements = buildNeonDocumentGrantStatements(role, 'web', options)
+        .filter(statement => statement.includes(`"public"."${row.table}"`));
+      assert.deepEqual(statements.map(statement => statement.split(' (')[0]), append ? ['GRANT SELECT', 'GRANT INSERT'] : ['GRANT SELECT']);
+    }
+    assert.deepEqual(byName(selected, 'identity_practice_authorization_command').insert,
+      ['actor_user_id', 'request_id', 'payload_hash', 'authorization_id', 'created_at']);
+    assert.equal(byName(selected, 'identity_review_input'), undefined);
+    assert.equal(byName(selected, 'identity_review_evidence_version'), undefined);
+  });
+
+  test('operator can set the replacement flag only when issuing an existing preparation grant', () => {
+    const table = 'tax_filing_preparation_fact_review_grant';
+    const base = getNeonDocumentProfile('operator');
+    const enabled = getNeonDocumentProfile('operator', { requestedPageReplacement: true });
+    assert.deepEqual(enabled.tables, base.tables.map(row => row.table === table
+      ? { ...row, insert: [...row.insert, 'can_request_replacement'] } : row));
+    const prior = new Set(buildNeonDocumentGrantStatements(role, 'operator'));
+    const additional = buildNeonDocumentGrantStatements(role, 'operator', { requestedPageReplacement: true })
+      .filter(statement => !prior.has(statement));
+    assert.equal(additional.length, 1);
+    assert.match(additional[0], /^GRANT INSERT \(.+"can_request_replacement"\) ON TABLE "public"\."tax_filing_preparation_fact_review_grant" TO "fixture_document_runtime"$/);
   });
 
   test('document producer uses exactly the owning thirteen job columns including heartbeat and no queue administration', () => {

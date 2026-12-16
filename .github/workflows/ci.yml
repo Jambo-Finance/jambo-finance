@@ -41,10 +41,14 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.ssh_check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      web_tests_only: ${{ steps.runtime.outputs.web_tests_only }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Compare the merge or main push to its known parent without another fetch.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 1 || 2 }}
           persist-credentials: false
 
       - name: Set up pnpm from package.json
@@ -65,7 +69,40 @@ jobs:
           test "pnpm@$(pnpm --version)" = "$(node -p 'require("./package.json").packageManager')"
 
       - name: Test runtime configuration validation
-        run: node --test scripts/ci/check-runtime.test.mjs
+        id: runtime
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_FORCED: ${{ github.event.forced }}
+        run: |
+          # Manual runs, forced pushes and unknown ranges keep full coverage.
+          options=()
+          base=''
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$PR_BASE" && -n "$PR_HEAD" ]] &&
+             [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PR_BASE $PR_HEAD" ]]; then
+            base=$PR_BASE
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
+                  "$PUSH_FORCED" == false && "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
+               [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" &&
+                  "$(git rev-parse --verify --quiet HEAD^1)" == "$PUSH_BEFORE" ]]; then
+            base=$PUSH_BEFORE
+          fi
+          if [[ -n $base ]] &&
+             git diff --quiet --no-ext-diff --no-textconv --no-renames "$base" HEAD -- . \
+               ':(exclude,glob)apps/web/src/**/*.tsx' ':(exclude,glob)apps/web/src/**/*.css' \
+               ':(exclude,glob)apps/web/message-catalogs/**/*.json' ':(exclude,glob)apps/web/tests/**'; then
+            echo 'Only Web views, styles, translations or tests changed. Skipping saved release rehearsals.'
+            options+=(--test-skip-pattern='^Saved mail release and rollback$')
+            if grep -Fxq '**/tests' .dockerignore && ! grep -Eq '^[[:space:]]*!' .dockerignore &&
+               [[ ! -e apps/web/Dockerfile.dockerignore && ! -e apps/worker/Dockerfile.dockerignore ]] &&
+               git diff --quiet --no-ext-diff --no-textconv --no-renames "$base" HEAD -- . ':(exclude,glob)apps/web/tests/**' &&
+               [[ -n $(git diff --name-only --no-ext-diff --no-textconv --no-renames "$base" HEAD -- apps/web/tests/) ]]; then
+              echo 'Only Web tests changed. They are excluded from all three images.'
+              echo 'web_tests_only=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          node --test "${options[@]}" scripts/ci/check-runtime.test.mjs
 
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime
@@ -76,16 +113,18 @@ jobs:
       - name: Build Case mailbox package
         run: pnpm --filter @jambo-finance/case-mailbox build
 
+      - name: Build worker before checking its Web entry point
+        run: pnpm --filter @jambo-finance/worker build
+
       - name: Lint web
         run: pnpm --filter @jambo-finance/web lint
 
       - name: Check web types
         run: pnpm --filter @jambo-finance/web typecheck
 
-      - name: Compile and test the mail worker
+      - name: Test mail and the worker
         run: |
           pnpm --filter @jambo-finance/mail test
-          pnpm --filter @jambo-finance/worker build
           pnpm --filter @jambo-finance/worker test
 
       - name: Validate the production Compose definitions
@@ -110,59 +149,55 @@ jobs:
           docker compose --file infrastructure/compose.nginx.yaml config --quiet
           docker compose --file infrastructure/compose.worker.yaml config --quiet --no-env-resolution
 
-      # Main image builds/tests belong to the publish job. PRs and manual branch
-      # checks retain packaging feedback without building a main release twice.
+      # Main image checks belong to publish. Web tests are outside the build contexts.
       - name: Build the web runtime image
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 15
         run: docker build --platform linux/amd64 --tag jambo-finance-web:ci --file apps/web/Dockerfile .
 
       - name: Build the Nginx runtime image
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 10
         run: docker build --platform linux/amd64 --tag jambo-finance-nginx:ci apps/nginx
 
       - name: Build the mail worker runtime image
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 10
         run: docker build --platform linux/amd64 --tag jambo-finance-worker:ci --file apps/worker/Dockerfile .
 
       - name: Check Nginx access and error log privacy
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 3
         env:
           NODE_TEST_IMAGE: jambo-finance-web:ci
         run: node scripts/ci/test-nginx-logging.mjs jambo-finance-nginx:ci
 
       - name: Verify the finished containers together
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 3
         run: bash scripts/ci/smoke-containers.sh jambo-finance-web:ci jambo-finance-nginx:ci
 
       - name: Verify mail worker health and its private wake socket
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
         timeout-minutes: 5
         run: bash scripts/ci/smoke-mail-worker.sh jambo-finance-worker:ci jambo-finance-web:ci
 
   publish:
-    name: Publish tested web, Nginx and mail worker images
+    name: Publish private images and deliver to Leaseweb
     needs: validate
     if: >-
-      github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+      github.repository == 'Jambo-Finance/jambo-finance' &&
+      github.ref == 'refs/heads/main' && needs.validate.outputs.web_tests_only != 'true' &&
+      (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.deploy) && !inputs.ssh_check))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     permissions:
       contents: read
       packages: write
     concurrency:
       group: publish-images
       cancel-in-progress: false
-    outputs:
-      web_image: ${{ steps.release.outputs.web_image }}
-      proxy_image: ${{ steps.release.outputs.proxy_image }}
-      worker_image: ${{ steps.release.outputs.worker_image }}
-      source_revision: ${{ steps.release.outputs.source_revision }}
 
     steps:
       - name: Check out source
@@ -174,6 +209,16 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
+
+      - name: Verify the Leaseweb route and source
+        run: |
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
+          # Compare with the approved routing file on the host before any build.
+          echo 'b88b24a3199f34d05a72d65fa164243ea36d3ad012e889d37bdcb237ff1a6289  infrastructure/compose.nginx.leaseweb.yaml' | sha256sum -c -
+          echo '9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5  apps/nginx/nginx.conf' | sha256sum -c -
+          PROXY_IMAGE=jambo-finance-nginx:ci TLS_GID=980 docker compose -f infrastructure/compose.nginx.yaml \
+            -f infrastructure/compose.nginx.leaseweb.yaml config --format json |
+            jq -e '.services.nginx.ports | length==1 and .[0].host_ip=="127.0.0.1" and (.[0].published|tostring)=="18443" and .[0].target==8443' >/dev/null
 
       - name: Set release image names
         run: |
@@ -202,6 +247,15 @@ jobs:
             if (metadata.visibility !== 'private') throw new Error(`The existing ${name} package must be private before publication.`);
           }
           NODE
+
+      - name: Confirm the runner can copy images by digest
+        if: github.event_name == 'push' || inputs.deploy
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
 
       - name: Log in to GHCR with the temporary workflow token
         env:
@@ -261,13 +315,14 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/ci/smoke-mail-worker.sh "$WORKER_IMAGE" "$WEB_IMAGE"
 
-      - name: Publish tested images and record the release
+      - name: Record the tested release
         id: release
         timeout-minutes: 5
         run: |
-          docker push "$WEB_IMAGE"
-          docker push "$PROXY_IMAGE"
-          docker push "$WORKER_IMAGE"
+          # Publish the single tested platform, so the digest identifies its manifest.
+          docker push --platform linux/amd64 "$WEB_IMAGE"
+          docker push --platform linux/amd64 "$PROXY_IMAGE"
+          docker push --platform linux/amd64 "$WORKER_IMAGE"
 
           web_digest=$(docker buildx imagetools inspect "$WEB_IMAGE" --format '{{.Manifest.Digest}}')
           proxy_digest=$(docker buildx imagetools inspect "$PROXY_IMAGE" --format '{{.Manifest.Digest}}')
@@ -288,7 +343,7 @@ jobs:
             printf '[Validation and publication run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\nWORKER_IMAGE=%s\n```\n\n' \
               "$web_reference" "$proxy_reference" "$worker_reference"
-            printf 'Web and Nginx passed the HTTPS and logging checks. The worker passed the isolated health and wake socket check. Build logs show cache hits. When selected, VPS deployment follows in the next job.\n'
+            printf 'Web, Nginx and worker checks passed.\n'
           } >> "$GITHUB_STEP_SUMMARY"
           printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\nWORKER_IMAGE=%s\n' "$web_reference" "$proxy_reference" "$worker_reference"
           {
@@ -298,44 +353,97 @@ jobs:
             printf 'source_revision=%s\n' "$GITHUB_SHA"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Bundle the exact three private images for Leaseweb
+        if: github.event_name == 'push' || inputs.deploy
+        id: package
+        timeout-minutes: 8
+        env:
+          WEB: ${{ steps.release.outputs.web_image }}
+          PROXY: ${{ steps.release.outputs.proxy_image }}
+          WORKER: ${{ steps.release.outputs.worker_image }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/delivery"
+          # A first-use installer on Leaseweb checks its own owner-pinned hash.
+          for file in command.sh receive.sh transfer.py; do
+            cat "infrastructure/ssh/$file"
+            printf '\0'
+          done > "$RUNNER_TEMP/delivery/receiver.bin"
+          cd "$RUNNER_TEMP/delivery"
+          mkdir Jambo
+          trap 'rm -rf -- "$RUNNER_TEMP/delivery/Jambo"' EXIT
+          for ref in "$WEB" "$PROXY" "$WORKER"; do
+            role=${ref%@*}
+            dest=Jambo/${role##*/}
+            skopeo copy --preserve-digests --authfile "$HOME/.docker/config.json" "docker://$ref" "dir:$dest"
+            echo "${ref##*:}  $dest/manifest.json" | sha256sum -c -
+          done
+          python3 -I -B - <<'PY'
+          import json, pathlib, re, shutil
+          # No paths or tags cross SSH. Each manifest fixes the size and SHA of its blobs.
+          seen = set()
+          with open('release.bin','xb') as out:
+              for role in ('web','nginx','worker'):
+                  folder = pathlib.Path('Jambo',role)
+                  raw = (folder / 'manifest.json').read_bytes()
+                  out.write(len(raw).to_bytes(4,'big') + raw)
+                  m = json.loads(raw)
+                  for blob in [m['config'], *m['layers']]:
+                      digest = blob['digest']
+                      if not re.fullmatch('sha256:[0-9a-f]{64}',digest):
+                          raise SystemExit('Invalid image digest')
+                      if digest not in seen:
+                          with (folder / digest[7:]).open('rb') as source:
+                              shutil.copyfileobj(source,out)
+                          seen.add(digest)
+          PY
+          (( $(stat -c%s release.bin) <= 4294967296 ))
+          echo "sha=$(sha256sum release.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Reject a superseded main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) == "$GITHUB_SHA" ]] ||
+            { echo 'Main changed during validation. Use the latest successful build.' >&2; exit 1; }
+
       - name: Remove registry login from the runner
         if: always()
         run: docker logout ghcr.io
 
-  vps:
-    name: ${{ inputs.ssh_check && 'Check restricted VPS connection' || 'Deploy published images to VPS' }}
-    needs: publish
-    # The connection-only test may run when publication is skipped; deployment requires success.
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.ssh_check) ||
-      (needs.publish.result == 'success' && (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy))))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions: {}
-    steps:
-      - name: Send the validated request through restricted SSH
+      # The registry login is gone. Only this step receives the existing restricted login.
+      - &restricted_connection
+        name: Send the validated request through restricted SSH
+        id: deploy
+        if: github.event_name == 'push' || inputs.deploy || inputs.ssh_check
+        timeout-minutes: 25
+        working-directory: ${{ runner.temp }}
+        shell: /bin/bash --noprofile --norc -e -o pipefail {0}
         env:
+          BASH_ENV: /dev/null
+          PATH: /usr/bin:/bin
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           SSH_MODE: ${{ inputs.ssh_check && 'check' || 'deploy' }}
           DEPLOY_REQUESTED: ${{ github.event_name == 'push' || inputs.deploy }}
-          WEB_IMAGE: ${{ needs.publish.outputs.web_image }}
-          PROXY_IMAGE: ${{ needs.publish.outputs.proxy_image }}
-          WORKER_IMAGE: ${{ needs.publish.outputs.worker_image }}
-          SOURCE_REVISION: ${{ needs.publish.outputs.source_revision }}
-        # No checkout or build runs in the job that receives the VPS key.
+          WEB_IMAGE: ${{ steps.release.outputs.web_image }}
+          PROXY_IMAGE: ${{ steps.release.outputs.proxy_image }}
+          WORKER_IMAGE: ${{ steps.release.outputs.worker_image }}
+          SOURCE_REVISION: ${{ steps.release.outputs.source_revision }}
+          DELIVERY_SHA: ${{ steps.package.outputs.sha }}
         run: |
           set -euo pipefail
           umask 077
 
+          [[ $GITHUB_REPOSITORY == Jambo-Finance/jambo-finance && $GITHUB_REF == refs/heads/main ]] || exit 1
           case "$SSH_MODE" in
-            check) request=check ;;
+            check) [[ $GITHUB_EVENT_NAME == workflow_dispatch ]] || exit 1 ;;
             deploy)
-              if ! [[ $DEPLOY_REQUESTED == true &&
+              if ! [[ ( $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == workflow_dispatch ) &&
+                $DEPLOY_REQUESTED == true && $GITHUB_RUN_ATTEMPT == 1 &&
                 $WEB_IMAGE =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
                 $PROXY_IMAGE =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ &&
                 $WORKER_IMAGE =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ &&
@@ -343,7 +451,6 @@ jobs:
                 printf 'Deployment requires all three tested digests and the current source commit.\n' >&2
                 exit 1
               fi
-              request="deploy $WEB_IMAGE $PROXY_IMAGE $WORKER_IMAGE $SOURCE_REVISION"
               ;;
             *) printf 'Unknown restricted SSH mode.\n' >&2; exit 1 ;;
           esac
@@ -354,20 +461,21 @@ jobs:
               exit 1
             fi
           done
-          if [[ $VPS_USER != github-deploy || ! $VPS_HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-            printf 'Expected the github-deploy account and a VPS IPv4 address.\n' >&2
+          host_pin=$(printf '%s' "$VPS_HOST" | sha256sum | cut -d' ' -f1)
+          if [[ $VPS_USER != github-deploy || $host_pin != 01de61b9801734f91c3202c56e5456f4ea24da33437f9d76ab0cafdac7be1732 ]]; then
+            printf 'Expected the restricted Leaseweb account and address.\n' >&2
             exit 1
           fi
 
           ssh_directory=$(mktemp -d)
-          trap 'rm -rf -- "$ssh_directory"' EXIT
+          trap 'rm -rf -- "$ssh_directory"; rm -f -- "$RUNNER_TEMP/delivery/"{release,receiver}.bin' EXIT
           printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > "$ssh_directory/key"
           printf '%s\n' "$VPS_KNOWN_HOSTS" > "$ssh_directory/known_hosts"
           unset VPS_SSH_PRIVATE_KEY VPS_KNOWN_HOSTS
           ssh-keygen -y -P '' -f "$ssh_directory/key" > /dev/null
           ssh-keygen -F "$VPS_HOST" -f "$ssh_directory/known_hosts" > /dev/null
 
-          ssh -F /dev/null -i "$ssh_directory/key" \
+          ssh_options=(-F /dev/null -i "$ssh_directory/key" \
             -o IdentitiesOnly=yes \
             -o IdentityAgent=none \
             -o BatchMode=yes \
@@ -378,10 +486,85 @@ jobs:
             -o ConnectTimeout=10 \
             -o ServerAliveInterval=10 \
             -o ServerAliveCountMax=2 \
-            -T "$VPS_USER@$VPS_HOST" "$request"
-
+            -T "$VPS_USER@$VPS_HOST")
+          baseline=$(ssh "${ssh_options[@]}" check)
           if [[ $SSH_MODE == check ]]; then
             printf 'Restricted SSH check passed. No images were built, published or deployed.\n' >> "$GITHUB_STEP_SUMMARY"
-          else
-            printf 'VPS helper completed the release request for `%s`, including health checks and retention. Its log records release acceptance and the retained rollback release.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+
+          # Check the accepted release before installation or replacement.
+          live=$(sed -n 's/^JAMBO_BASELINE_REVISION=//p' <<< "$baseline")
+          [[ $live =~ ^[a-f0-9]{40}$ ]] ||
+            { echo 'Unknown live revision. Check the accepted release.' >&2; exit 1; }
+          case "$live" in
+            e97cd928ff652128812400d67e112d1ae5ed4a5f|1868f3ea19d398717327734d139ac32739d1d3d6)
+              echo 'first_install=true' >> "$GITHUB_OUTPUT" ;;
+          esac
+          bundle="$RUNNER_TEMP/delivery/release.bin"
+          [[ $DELIVERY_SHA =~ ^[a-f0-9]{64}$ && -f $bundle && ! -L $bundle ]] || exit 1
+          bytes=$(wc -c < "$bundle" | tr -d '[:space:]')
+          (( bytes > 0 && bytes <= 4294967296 )) || exit 1
+          printf '%s  %s\n' "$DELIVERY_SHA" "$bundle" | sha256sum -c -
+          if grep -Fxq JAMBO_TRANSFER=pending <<< "$baseline"; then
+            [[ $live == e97cd928ff652128812400d67e112d1ae5ed4a5f ]] || exit 1
+            ssh "${ssh_options[@]}" install < "$RUNNER_TEMP/delivery/receiver.bin"
+            baseline=$(ssh "${ssh_options[@]}" check)
+            grep -Fxq "JAMBO_BASELINE_REVISION=$live" <<< "$baseline"
+          fi
+          grep -Fxq JAMBO_TRANSFER=1 <<< "$baseline" || { echo 'Run complete-delivery on the owner Mac before deploying.' >&2; exit 1; }
+          request="deliver ${WEB_IMAGE##*:} ${PROXY_IMAGE##*:} ${WORKER_IMAGE##*:} $SOURCE_REVISION $live $bytes $DELIVERY_SHA"
+          ssh "${ssh_options[@]}" "$request" < "$bundle" > "$ssh_directory/result" 2>&1 ||
+            { echo 'Leaseweb did not confirm delivery. Check the accepted release before retrying.' >&2; exit 1; }
+          grep -Fxq "JAMBO_DELIVERED=$SOURCE_REVISION:$DELIVERY_SHA" "$ssh_directory/result"
+          accepted=$(ssh "${ssh_options[@]}" check)
+          for field in REVISION WEB_IMAGE PROXY_IMAGE WORKER_IMAGE; do
+            value=$SOURCE_REVISION
+            [[ $field == REVISION ]] || value=${!field}
+            [[ $(sed -n "s/^JAMBO_BASELINE_$field=//p" <<< "$accepted") == "$value" ]] ||
+              { echo "Leaseweb has not confirmed $field. Inspect recovery before retrying." >&2; exit 1; }
+          done
+          printf 'Leaseweb confirmed release `%s` after the host checks.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          echo 'accepted=true' >> "$GITHUB_OUTPUT"
+
+      - name: Verify public Jambo Finance health and both sites on first installation
+        if: steps.deploy.outputs.accepted == 'true'
+        timeout-minutes: 3
+        env:
+          FIRST_INSTALL: ${{ steps.deploy.outputs.first_install == 'true' }}
+        run: |
+          set -euo pipefail
+          failed=0
+          routes=(jambofinance.com/healthz)
+          if [[ "$FIRST_INSTALL" == true ]]; then
+            routes+=(jambofinance.com/{en,sw} {,www.}codexchristi.{org,shop}/next-api/health/ready)
+          fi
+          for route in "${routes[@]}"; do
+            options=(--max-redirs 0)
+            if [[ $route == *codexchristi.* ]]; then options=(-L --proto-redir '=https' --max-redirs 3); fi
+            code=$(curl -qsS "${options[@]}" --max-time 12 -o /dev/null -w '%{http_code}' "https://$route") || code=failed
+            echo "$route $code"
+            [[ $code == 200 ]] || failed=1
+          done
+          if [[ "$FIRST_INSTALL" == true ]]; then
+            for page in en/sign-in sw/sign-in; do
+              reply=$(curl -qsS --max-time 12 -o /dev/null -w '%{http_code} %{redirect_url}' "https://www.jambofinance.com/$page") || reply=failed
+              [[ $reply == "307 https://jambofinance.com/$page" ]] || failed=1
+            done
+          fi
+          (( failed == 0 )) || { echo 'Release accepted locally. Pause further releases and review the failed route.' >&2; exit 1; }
+
+      - name: Clean up private delivery files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/delivery"
+
+  vps:
+    name: Check restricted VPS connection
+    if: >-
+      github.repository == 'Jambo-Finance/jambo-finance' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.ssh_check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - *restricted_connection

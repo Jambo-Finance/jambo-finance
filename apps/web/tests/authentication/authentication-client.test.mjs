@@ -18,6 +18,7 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, format, pathToFileURL, URL, URLSearchParams } from 'node:url';
 import { BroadcastChannel } from 'node:worker_threads';
+import { readCustomerReleaseTargetStatus } from '../../scripts/customer-release-target.mjs';
 import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 import { findCapturedVerificationCode } from '../browser/captured-verification.mjs';
 import { createSoftwareAuthenticator } from './passkey-authenticator.mjs';
@@ -1160,13 +1161,14 @@ async function registerClientChecks() {
       const { LanguageSelector } = evaluate(selectorSource, {
         'react/jsx-runtime': jsxRuntime,
         'next-intl': { hasLocale: (locales, locale) => locales.includes(locale) },
+        '@/components/controls/native-select': { NativeSelect: 'select' },
         '@/localization/navigation': { usePathname: () => pathname, useRouter: () => ({ replace(...args) { calls.push(args); } }) },
         '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
       }, { location: { search } });
       const element = LanguageSelector({ currentLocale: 'en', label: 'Language', className: 'existing',
         preserveSearchParams, destination, beforeChange });
-      const select = element.props.children[0];
-      return { calls, choose(value) { select.props.onChange({ target: { value } }); } };
+      assert.equal(element.type, 'select');
+      return { calls, choose(value) { element.props.onChange({ target: { value } }); } };
     }
 
     test('Auth locale switching preserves reset query values and duplicate parameters', () => {
@@ -2411,6 +2413,7 @@ async function registerClientChecks() {
       'src/app/api/auth/[...all]/route.ts',
       'src/app/api/onboarding/[...action]/route.ts',
       'src/server/authentication/authenticator-replacement-plugin.ts',
+      'src/configuration/customer-release.ts',
     ].map(async filename => typescript.transpileModule(await readFile(path.join(app, filename), 'utf8'), {
       compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
     }).outputText));
@@ -2423,21 +2426,36 @@ async function registerClientChecks() {
 
     // Evaluate the saved route modules, replacing only their external runtime edge.
     // An accidental import/factory call is visible without DB, secrets or network.
-    function loadRoute(kind, overrides = {}, createNativeHandler) {
+    function loadRoute(kind, overrides = {}, createNativeHandler, setupFailure) {
       const env = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: origin, ...overrides };
       for (const name of ['BETTER_AUTH_SECRET', 'DATABASE_URL', 'AWS_PROFILE']) {
-        Object.defineProperty(env, name, { get() { return assert.fail(`${name} must not be read by HTTP admission.`); } });
+        if (!Object.hasOwn(overrides, name)) {
+          Object.defineProperty(env, name, { get() { return assert.fail(`${name} must not be read by HTTP admission.`); } });
+        }
       }
       const boundary = evaluate(sources[0], env, name => { assert.equal(name, 'node:net'); return { isIP }; });
+      const customerRelease = evaluate(sources[4], env, name => {
+        if (name === 'server-only') return {};
+        if (name === '../../scripts/customer-release-target.mjs') return { readCustomerReleaseTargetStatus };
+        assert.equal(name, './authentication-access');
+        return boundary;
+      });
       const state = { runtimeImports: 0, factories: 0, nativeRequests: [], onboardingRequests: [] };
-      const authentication = {};
+      const initializationError = new Error('Synthetic private initialization detail');
+      const authentication = {
+        get $context() {
+          return setupFailure === 'context' ? Promise.reject(initializationError) : Promise.resolve();
+        },
+      };
       const handleNative = createNativeHandler?.(boundary);
       const routes = evaluate(sources[kind === 'native' ? 1 : 2], env, name => {
         if (name === '@/configuration/authentication-access') return boundary;
+        if (name === '@/configuration/customer-release') return customerRelease;
         if (name === 'better-auth/next-js') return { toNextJsHandler(auth) {
           assert.equal(auth, authentication);
           const handler = async request => {
             state.nativeRequests.push(request);
+            await auth.$context;
             if (handleNative) return handleNative(request);
             return new Response('native-handler', { headers: { 'Set-Cookie': 'synthetic=opaque; HttpOnly; SameSite=Lax' } });
           };
@@ -2445,7 +2463,12 @@ async function registerClientChecks() {
         } };
         if (name === '@/server/authentication/server') {
           state.runtimeImports++;
-          return { getAuthentication() { state.factories++; return authentication; } };
+          if (setupFailure === 'import') throw initializationError;
+          return { getAuthentication() {
+            state.factories++;
+            if (setupFailure === 'factory') throw initializationError;
+            return authentication;
+          } };
         }
         if (name === '@/server/authentication/account-setup-handler') {
           state.runtimeImports++;
@@ -2478,6 +2501,58 @@ async function registerClientChecks() {
         ...(method === 'POST' ? { origin: deployedOrigin } : {}), ...headers,
       } });
     }
+
+    for (const failure of ['import', 'factory', 'context']) {
+      test(`native Auth setup failure returns a private unavailable response when ${failure} fails`, async () => {
+        const { routes, state } = loadRoute('native', {}, undefined, failure);
+        const resetLink = failure === 'context';
+        const response = resetLink
+          ? await routes.GET(request('/api/auth/reset-password/fictional-token'))
+          : await routes.POST(request('/api/auth/sign-in/email', 'POST'));
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), { code: 'AUTHENTICATION_UNAVAILABLE' });
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.getSetCookie().length, 0);
+        if (resetLink) assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+        assert.equal(state.runtimeImports, 1);
+        assert.equal(state.factories, failure === 'import' ? 0 : 1);
+        assert.equal(state.nativeRequests.length, 0);
+      });
+    }
+
+    test('a selected wrong customer target returns a private readiness error before loading Auth', async () => {
+      const { routes, state } = loadRoute('native', {
+        ...deployedSettings, JAMBO_CUSTOMER_RELEASE_TARGET: '{}', DATABASE_URL: 'invalid-test-database-url',
+      });
+      const response = await routes.POST(deployedRequest('/api/auth/sign-up/email', 'POST'));
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { code: 'CUSTOMER_RELEASE_UNAVAILABLE' });
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(response.headers.getSetCookie().length, 0);
+      assert.equal(state.runtimeImports, 0);
+    });
+
+    test('the customer registration hold stops signup before Auth loads and leaves sign-in available', async () => {
+      const target = { authOrigin: deployedOrigin, databaseHost: 'selected-database.example.test', databasePort: 5432,
+        databaseName: 'fictional_customers', databaseRole: 'fictional_web' };
+      for (const enabled of [undefined, 'false']) {
+        const { routes, state } = loadRoute('native', {
+          ...deployedSettings,
+          JAMBO_CUSTOMER_RELEASE_TARGET: JSON.stringify(target),
+          JAMBO_CUSTOMER_REGISTRATION_ENABLED: enabled,
+          DATABASE_URL: `postgresql://${target.databaseRole}:fixture-only@${target.databaseHost}/${target.databaseName}?sslmode=verify-full`,
+        });
+        const response = await routes.POST(deployedRequest('/api/auth/sign-up/email', 'POST'));
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), { code: 'CUSTOMER_REGISTRATION_HELD' });
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.getSetCookie().length, 0);
+        assert.equal(state.runtimeImports, 0);
+        assert.equal(state.factories, 0);
+        assert.equal((await routes.POST(deployedRequest('/api/auth/sign-in/email', 'POST'))).status, 200);
+        assert.equal(state.runtimeImports, 1);
+      }
+    });
 
     test('production routes reject unsecured local configuration without importing Auth runtime', async () => {
       for (const kind of ['native', 'onboarding']) {
@@ -2966,7 +3041,7 @@ async function registerClientChecks() {
             assert.ok(selected, `Missing email source: ${name}`);
             return load(selected);
           }
-          assert.ok(['node:crypto', 'react', 'react/jsx-runtime', 'react-email', 'next-intl', '@jambo-finance/mail/types'].includes(name),
+          assert.ok(['node:crypto', 'react', 'react/jsx-runtime', 'react-email', 'next-intl', '@jambo-finance/mail/types', '@jambo-finance/mail/render'].includes(name),
             `Unexpected runtime dependency: ${name}`);
           return require(name);
         });
@@ -3383,9 +3458,12 @@ async function registerClientChecks() {
       const stateKey = `__jamboSignupPolicy${randomBytes(12).toString('hex')}`;
       t.after(async () => { delete globalThis[stateKey]; await rm(directory, { recursive: true, force: true }); });
       const authDirectory = path.join(directory, 'src/server/authentication');
-      await mkdir(authDirectory, { recursive: true });
-      const realPolicy = await readFile(path.join(app, 'src/server/authentication/development-signup-policy.ts'), 'utf8');
-      await writeFile(path.join(authDirectory, 'development-signup-policy.ts'), realPolicy);
+      for (const name of ['src/server/authentication/development-signup-policy.ts', 'src/configuration/authentication-access.ts',
+        'src/configuration/customer-release.ts', 'scripts/customer-release-target.mjs']) {
+        const target = path.join(directory, name);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, await readFile(path.join(app, name)));
+      }
       const entry = "export { requireDevelopmentSignupEmail } from './development-signup-policy';";
       await writeFile(path.join(authDirectory, 'server.ts'), entry);
       await writeFile(path.join(authDirectory, 'another-server.ts'), entry);
@@ -3606,6 +3684,28 @@ test('spouse return keeps only the exact participant selection and preserves the
         assert.deepEqual(await accept(), { state: 'sign-in-required' });
         respond = () => new Response('not JSON', { status: 503 });
         await assert.rejects(accept(), /Unconfirmed invitation response/);
+      });
+
+
+      test('phone handoff returns through sign-in to one exact case and requested W-2 selection', () => {
+        const caseId = '11111111-1111-4111-8111-111111111111';
+        const source = '22222222-2222-4222-8222-222222222222';
+        const person = '33333333-3333-4333-8333-333333333333';
+        const pathname = clientRoutes.clientCaseIntakePath(caseId);
+        for (const value of [source, `${source}.${person}`]) {
+          const selected = `${pathname}?w2=${value}`;
+          assert.equal(continuation.authenticationContinuationForLocation(pathname, new URLSearchParams({ w2: value })), selected);
+          for (const locale of ['en', 'sw']) {
+            const href = withAuthenticationContinuation(`/${locale}/sign-in`, selected);
+            assert.equal(readAuthenticationContinuation(new URL(href, 'https://example.invalid').searchParams), selected);
+          }
+          for (const suffix of ['&w2=' + source, '.', '#fragment', '&token=value', '%2Fextra', '\n']) {
+            assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: selected + suffix })), null);
+          }
+          for (const other of ['/account/intake', '/staff', clientRoutes.clientCaseConversationPath(caseId)]) {
+            assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: `${other}?w2=${value}` })), null);
+          }
+        }
       });
 
       test('client case continuation rejects invalid identifiers and encoded or partial paths', () => {
@@ -3929,12 +4029,13 @@ test('spouse return keeps only the exact participant selection and preserves the
           const selector = evaluate(selectorSource, {
             'react/jsx-runtime': jsxRuntime,
             'next-intl': { hasLocale: (locales, value) => locales.includes(value) },
+            '@/components/controls/native-select': { NativeSelect: 'select' },
             '@/localization/navigation': dependencies['@/localization/navigation'],
             '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
           }, { location: { search: state.search } });
           // Execute the actual selector with its existing query-preservation setting.
           const element = selector.LanguageSelector({ currentLocale: state.locale, label: 'Language', className: '', preserveSearchParams: true });
-          element.props.children[0].props.onChange({ target: { value: locale } });
+          element.props.onChange({ target: { value: locale } });
         }
         return { state, calls, channels, sequence, toasts, provider, navigate, switchLocale, FlowProvider, dependencies, messages, recovery, storage,
           flushEffects() { for (const effect of effects.splice(0)) effect(); } };
@@ -3980,12 +4081,16 @@ test('spouse return keeps only the exact participant selection and preserves the
       test('same-tab recovery reaches only the previous viewer’s selected work after strong sign-in', () => {
         const draftId = '11111111-1111-4111-8111-111111111111';
         const pathname = clientRoutes.clientCaseIntakePath(draftId);
-        for (const [viewer, factorMethod, expected] of [
+        const selected = `${pathname}?w2=22222222-2222-4222-8222-222222222222`;
+        for (const [viewer, factorMethod, expected, selectedDestination] of [
           ['client-a', 'passkey', pathname],
           ['client-b', 'totp', '/dashboard'],
+          ['client-a', 'passkey', selected, selected],
+          ['client-b', 'totp', '/dashboard', selected],
+          ['client-a', 'totp', pathname, selected + '&role=admin'],
         ]) {
           const f = fixture({ locale: 'sw', search: 'notice=session-ended&resume=1&next=/account&token=private' });
-          assert.equal(f.recovery.rememberClientRecovery({ pathname, draftId, viewerUserId: 'client-a' }), true);
+          assert.equal(f.recovery.rememberClientRecovery({ pathname, draftId, viewerUserId: 'client-a', selectedDestination }), true);
           const provider = f.provider();
           assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in&resume=1');
           assert.equal(provider.props.reauthenticationKey, 'session-ended');
@@ -3999,11 +4104,11 @@ test('spouse return keeps only the exact participant selection and preserves the
             account: { id: viewer }, session: { id: 'fresh-native-session', factorMethod } });
           assert.deepEqual(f.calls.at(-1), { method: 'push', destination: expected, locale: 'sw' });
           const admitted = f.recovery.readAdmittedClientRecovery(pathname, 'client-a');
-          if (expected === pathname) {
+          if (expected !== '/dashboard') {
             assert.equal(admitted.draftId, draftId);
             assert.equal(f.recovery.readAdmittedClientRecovery(pathname, 'client-b'), null);
             assert.deepEqual(Object.keys(JSON.parse([...f.storage.values()][0])).sort(),
-              ['draftId', 'expiresAt', 'pathname', 'state', 'viewerUserId'].sort());
+              ['draftId', 'expiresAt', 'pathname', 'state', 'viewerUserId', ...(expected === selected ? ['selectedDestination'] : [])].sort());
             f.recovery.clearClientRecovery(admitted);
           } else assert.equal(admitted, null);
           assert.equal(f.storage.size, 0);
@@ -4119,6 +4224,27 @@ test('spouse return keeps only the exact participant selection and preserves the
         }
       });
 
+      test('a private file request returns to its exact case and request after sign-in', () => {
+        const destination = '/dashboard/tax-filing-cases/11111111-1111-4111-8111-111111111111/requested-files/22222222-2222-4222-8222-222222222222';
+        const { authenticationContinuationForLocation, readAuthenticationContinuation, withAuthenticationContinuation } = continuation;
+        assert.equal(authenticationContinuationForLocation(destination, new URLSearchParams()), destination);
+        assert.equal(authenticationContinuationForLocation(destination, new URLSearchParams('token=private')), null);
+        for (const invalid of [destination + '/', destination + '?role=admin', destination + '#file', destination + '\n',
+          destination.replace('22222222-2222-4222-8222-222222222222', 'invalid-request'),
+          destination.replace('11111111-1111-4111-8111-111111111111', 'invalid-case'),
+          'https://other.example' + destination]) {
+          assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: invalid })), null, JSON.stringify(invalid));
+        }
+        for (const locale of ['en', 'sw']) {
+          const href = new URL(withAuthenticationContinuation(`/${locale}/sign-in`, destination), 'https://fixture.example.test');
+          const f = fixture({ locale, search: href.search });
+          const provider = f.provider();
+          assert.deepEqual(f.calls, []);
+          provider.props.onComplete(completedSession);
+          assert.deepEqual(f.calls[0], { method: 'push', destination, locale });
+        }
+      });
+
       test('each selected internal continuation is used only after routed Auth completion', () => {
         for (const next of ['/account', '/staff', '/staff/account']) {
           const f = fixture({ search: new URLSearchParams({ next }).toString() });
@@ -4128,6 +4254,35 @@ test('spouse return keeps only the exact participant selection and preserves the
           assert.equal(f.calls[0].destination, next);
           const callback = new URL(provider.props.verificationReturnPath, 'https://fixture.example.test');
           assert.deepEqual([...callback.searchParams], [['onboarding', 'sign-in'], ['next', next]]);
+        }
+      });
+
+      test('a spouse practice return keeps only the exact approved copy selection through sign-in', () => {
+        const caseId = '11111111-1111-4111-8111-111111111111';
+        const returnVersionId = 'abcdefab-1234-4abc-a123-abcdefabcdef';
+        const selection = `practiceReturn=${caseId}&returnVersionId=${returnVersionId}&reviewRevision=3`;
+        const destination = `/dashboard?${selection}`;
+        const { authenticationContinuationForLocation, readAuthenticationContinuation, withAuthenticationContinuation } = continuation;
+        assert.equal(authenticationContinuationForLocation('/dashboard', new URLSearchParams(selection)), destination);
+        for (const invalid of [
+          destination + '&artifactVersionId=private', destination + '&reviewRevision=3', destination + '#copy',
+          destination.replace('reviewRevision=3', 'reviewRevision=0'),
+          destination.replace('reviewRevision=3', 'reviewRevision=2147483648'),
+          destination.replace('reviewRevision=3', 'reviewRevision=%33'),
+          destination.replace(returnVersionId, returnVersionId.toUpperCase()),
+          `/dashboard?reviewRevision=3&practiceReturn=${caseId}&returnVersionId=${returnVersionId}`,
+          'https://other.example' + destination,
+        ]) {
+          assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: invalid })), null, invalid);
+        }
+        assert.equal(authenticationContinuationForLocation('/dashboard', new URLSearchParams(selection + '&token=private')), null);
+        for (const locale of ['en', 'sw']) {
+          const href = new URL(withAuthenticationContinuation(`/${locale}/sign-in`, destination), 'https://fixture.example.test');
+          const f = fixture({ locale, search: href.search });
+          const provider = f.provider();
+          assert.deepEqual(f.calls, []);
+          provider.props.onComplete(completedSession);
+          assert.deepEqual(f.calls[0], { method: 'push', destination, locale });
         }
       });
 
@@ -4143,18 +4298,23 @@ test('spouse return keeps only the exact participant selection and preserves the
       });
 
       test('normal Auth transitions preserve only the selected continuation across all routed screens', () => {
-        const f = fixture({ pathname: '/register', search: 'next=%2Fstaff%2Faccount&token=private&invitation=private' });
-        for (const screen of ['email-verification', 'sign-in', 'challenge', 'authenticator-setup', 'recovery-codes', 'passkey-setup']) {
-          f.state.native.screen = screen;
-          f.navigate();
-          assert.equal(f.state.pathname, routes.authenticationRoutes[screen]);
-          assert.deepEqual([...new URLSearchParams(f.state.search)], [['next', '/staff/account']]);
+        const w2 = clientRoutes.clientW2IntakePath('11111111-1111-4111-8111-111111111111', {
+          sourceId: '22222222-2222-4222-8222-222222222222',
+        });
+        for (const next of ['/staff/account', w2]) {
+          const f = fixture({ pathname: '/register', search: new URLSearchParams({ next, token: 'private', invitation: 'private' }).toString() });
+          for (const screen of ['email-verification', 'sign-in', 'challenge', 'authenticator-setup', 'recovery-codes', 'passkey-setup']) {
+            f.state.native.screen = screen;
+            f.navigate();
+            assert.equal(f.state.pathname, routes.authenticationRoutes[screen]);
+            assert.deepEqual([...new URLSearchParams(f.state.search)], [['next', next]]);
+          }
+          const provider = f.provider();
+          assert.equal(provider.props.refreshOncePerReturn, true);
+          assert.deepEqual(f.channels, [], 'Screen transitions cannot announce a completed sign-in.');
+          provider.props.onComplete(completedSession);
+          assert.equal(f.calls.at(-1).destination, next);
         }
-        const provider = f.provider();
-        assert.equal(provider.props.refreshOncePerReturn, true);
-        assert.deepEqual(f.channels, [], 'Screen transitions cannot announce a completed sign-in.');
-        provider.props.onComplete(completedSession);
-        assert.equal(f.calls.at(-1).destination, '/staff/account');
       });
 
       test('pending, unavailable or unconfirmed logout states cannot navigate to another screen', () => {
@@ -4242,6 +4402,7 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         invitation.props.onComplete(completedSession);
         assert.deepEqual(f.calls, []);
       });
+
 
       test('embedded AuthenticationFlow keeps its host completion callback', () => {
         const f = fixture();
@@ -6143,10 +6304,28 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
     const policySource = await compile('src/server/authentication/development-signup-policy.ts');
     const serverSource = await compile('src/server/authentication/server.ts');
     const resetBridgeSource = await compile('src/server/authentication/password-reset-bridge.ts');
-    const policy = evaluate(policySource, name => {
-      if (name === 'server-only') return {};
-      assert.equal(name, 'better-auth/api'); return nativeApi;
-    });
+    const accessSource = await compile('src/configuration/authentication-access.ts');
+    const releaseSource = await compile('src/configuration/customer-release.ts');
+    function signupPolicy(environment = {}) {
+      const boundary = evaluate(accessSource, dependency => {
+        assert.equal(dependency, 'node:net');
+        return require(dependency);
+      }, { env: environment });
+      const release = evaluate(releaseSource, dependency => {
+        if (dependency === 'server-only') return {};
+        if (dependency === '../../scripts/customer-release-target.mjs') return { readCustomerReleaseTargetStatus };
+        assert.equal(dependency, './authentication-access');
+        return boundary;
+      }, { env: environment });
+      return evaluate(policySource, name => {
+        if (name === 'server-only') return {};
+        if (name === '../../configuration/authentication-access') return boundary;
+        if (name === '../../configuration/customer-release') return release;
+        assert.equal(name, 'better-auth/api');
+        return nativeApi;
+      });
+    }
+    const policy = signupPolicy();
 
     function restricted(error) {
       return error instanceof nativeApi.APIError && error.statusCode === 403
@@ -6158,7 +6337,7 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
     // are isolated: no pg, AWS sender, Next request context or network is loaded.
     // This proves admission before native account creation/mail callbacks; it is
     // not PostgreSQL, SES or full application-authorization acceptance.
-    async function fixture(authenticationOrigin = origin) {
+    async function fixture(authenticationOrigin = origin, environment) {
       const rows = { user: [], account: [], session: [], verification: [] };
       const state = { mailRecipients: [], verificationURLs: [], passwordHashes: 0, userCreations: 0, options: null };
       const background = [];
@@ -6182,7 +6361,7 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         if (name === './rate-limit-storage') return { createAuthenticationRateLimitStorage: () => ({
           async consume() { assert.fail('The isolated signup policy fixture disables rate limiting'); },
         }) };
-        if (name === './development-signup-policy') return policy;
+        if (name === './development-signup-policy') return environment ? signupPolicy(environment) : policy;
         if (name === './password-reset-bridge') return evaluate(resetBridgeSource, dependency => {
           if (dependency === 'server-only') return {};
           if (dependency === 'node:async_hooks') return require(dependency);
@@ -6265,6 +6444,29 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
       }
     });
 
+    test('the one Staff rehearsal alias can sign up only on a configured local Auth instance', () => {
+      const email = 'codex+staff1@placeq.com';
+      const local = {
+        NODE_ENV: 'development',
+        JAMBO_LOCAL_AUTH_ENABLED: 'true',
+        BETTER_AUTH_URL: 'https://staff-rehearsal.ngrok-free.dev',
+        JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: origin,
+      };
+      const localPolicy = signupPolicy(local);
+      assert.doesNotThrow(() => localPolicy.requireDevelopmentSignupEmail('/sign-up/email', { email: email.toUpperCase() }));
+      for (const denied of ['codex+staff2@placeq.com', 'codex+staff1@other.example', ' ' + email]) {
+        assert.throws(() => localPolicy.requireDevelopmentSignupEmail('/sign-up/email', { email: denied }), restricted);
+      }
+      for (const environment of [
+        {},
+        { ...local, NODE_ENV: 'production' },
+        { ...local, JAMBO_LOCAL_AUTH_ENABLED: 'false' },
+        { ...local, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: undefined },
+      ]) {
+        assert.throws(() => signupPolicy(environment).requireDevelopmentSignupEmail('/sign-up/email', { email }), restricted);
+      }
+    });
+
     test('the signup policy does not restrict sign-in, verification or factor endpoints', () => {
       for (const endpoint of ['/sign-in/email', '/sign-out', '/verify-email', '/two-factor/verify-totp', '/passkey/verify-authentication']) {
         assert.doesNotThrow(() => policy.requireDevelopmentSignupEmail(endpoint, { email: 'ordinary@example.invalid' }));
@@ -6298,6 +6500,95 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
       assert.equal(f.state.passwordHashes, 0); assert.equal(f.state.userCreations, 0);
       assert.deepEqual(f.state.mailRecipients, []);
       assert(Object.values(f.rows).every(records => records.length === 0));
+    });
+
+    const customerOrigin = 'https://customer-signup.example.test';
+    const customerTarget = { authOrigin: customerOrigin, databaseHost: 'selected-database.example.test', databasePort: 5432,
+      databaseName: 'fictional_customers', databaseRole: 'fictional_web' };
+    const customerEnvironment = {
+      NODE_ENV: 'production', BETTER_AUTH_URL: customerOrigin,
+      DATABASE_URL: `postgresql://${customerTarget.databaseRole}:fixture-only@${customerTarget.databaseHost}/${customerTarget.databaseName}?sslmode=verify-full&channel_binding=require`,
+      JAMBO_CUSTOMER_RELEASE_TARGET: JSON.stringify(customerTarget),
+    };
+    const customer = { name: 'Fictional Customer', email: 'ordinary-customer@example.invalid', password: 'Synthetic-Customer-Password-92!' };
+
+    test('customer registration holds every address when the selected target is ready and the flag is unset or false', async () => {
+      for (const enabled of [undefined, 'false']) {
+        const held = await fixture(customerOrigin, { ...customerEnvironment, JAMBO_CUSTOMER_REGISTRATION_ENABLED: enabled });
+        for (const email of [customer.email, ...permittedEmails, 'codex+staff1@placeq.com']) {
+          const { response, data } = await held.call('/sign-up/email', { ...customer, email });
+          assert.equal(response.status, 503);
+          assert.equal(data.code, 'CUSTOMER_REGISTRATION_HELD');
+          assert.equal(response.headers.getSetCookie().length, 0);
+        }
+        assert.equal(held.state.passwordHashes, 0);
+        assert.equal(held.state.userCreations, 0);
+        assert.deepEqual(held.state.mailRecipients, []);
+        assert(Object.values(held.rows).every(records => records.length === 0));
+      }
+    });
+
+    test('customer registration rejects malformed flags and refuses to open without a target', () => {
+      const unavailable = error => error.statusCode === 503 && error.body.code === 'CUSTOMER_RELEASE_UNAVAILABLE';
+      for (const enabled of ['', 'TRUE', ' true ', '0', 'yes']) {
+        for (const environment of [customerEnvironment, {}]) {
+          assert.throws(() => signupPolicy({ ...environment, JAMBO_CUSTOMER_REGISTRATION_ENABLED: enabled })
+            .requireDevelopmentSignupEmail('/sign-up/email', { email: permittedEmails[0] }), unavailable);
+        }
+      }
+      assert.throws(() => signupPolicy({ JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' })
+        .requireDevelopmentSignupEmail('/sign-up/email', { email: permittedEmails[0] }), unavailable);
+      const closedCustomer = signupPolicy({ ...customerEnvironment, JAMBO_CUSTOMER_RELEASE_TARGET: '{}',
+        JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'false' });
+      assert.throws(() => closedCustomer.requireDevelopmentSignupEmail('/sign-up/email', customer), unavailable);
+      const development = signupPolicy({ JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'false' });
+      assert.doesNotThrow(() => development.requireDevelopmentSignupEmail('/sign-up/email', { email: permittedEmails[0] }));
+      assert.throws(() => development.requireDevelopmentSignupEmail('/sign-up/email', customer), restricted);
+    });
+
+    test('customer signup requires the exact HTTPS and verified TLS database target even when explicitly opened', async () => {
+      const environment = { ...customerEnvironment, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' };
+      assert.equal(readCustomerReleaseTargetStatus({
+        get DATABASE_URL() { return assert.fail('A release target was not selected.'); },
+      }, undefined), 'not-selected');
+      assert.equal(readCustomerReleaseTargetStatus(environment, undefined), 'unavailable');
+      assert.equal(readCustomerReleaseTargetStatus(environment, 'https://other-auth.example.test'), 'unavailable');
+      assert.equal(readCustomerReleaseTargetStatus(environment, customerOrigin), 'ready');
+      const active = await fixture(customerOrigin, environment);
+      const created = await active.call('/sign-up/email', customer);
+      assert.equal(created.response.status, 200);
+      assert.equal(created.data.token, null);
+      assert.equal(active.rows.user[0].email, customer.email);
+      assert.equal(active.rows.user[0].emailVerified, false);
+      assert.equal(Object.hasOwn(active.rows.user[0], 'role'), false);
+      assert.equal(active.rows.session.length, 0);
+      assert.deepEqual(active.state.mailRecipients, [customer.email]);
+
+      const absent = await fixture(customerOrigin, { ...customerEnvironment, JAMBO_CUSTOMER_RELEASE_TARGET: undefined });
+      assert.equal((await absent.call('/sign-up/email', customer)).data.code, 'DEVELOPMENT_SIGNUP_RESTRICTED');
+      for (const changed of [
+        { NODE_ENV: 'development' }, { BETTER_AUTH_URL: 'https://other-auth.example.test' },
+        { BETTER_AUTH_URL: 'https://customer.ngrok-free.dev' }, { JAMBO_LOCAL_AUTH_ENABLED: 'false' },
+        { NODE_TLS_REJECT_UNAUTHORIZED: '0' }, { PGPORT: '6543' },
+        { JAMBO_CUSTOMER_RELEASE_TARGET: '' }, { JAMBO_CUSTOMER_RELEASE_TARGET: '{' },
+        ...['databaseHost', 'databaseName', 'databaseRole', 'databasePort'].map(key => ({
+          JAMBO_CUSTOMER_RELEASE_TARGET: JSON.stringify({ ...customerTarget, [key]: key === 'databasePort' ? 5433 : 'different' }),
+        })),
+        ...['sslmode=require', 'sslmode=verify-full&sslmode=require', 'sslmode=verify-full&host=other.example.test',
+          'sslmode=verify-full&user=other_role', 'sslmode=verify-full&channel_binding=disable'].map(query => ({
+          DATABASE_URL: environment.DATABASE_URL.split('?')[0] + '?' + query,
+        })),
+      ]) {
+        const settings = { ...environment, ...changed };
+        assert.equal(readCustomerReleaseTargetStatus(settings, settings.BETTER_AUTH_URL), 'unavailable');
+        const attempted = await fixture(customerOrigin, settings);
+        const denied = await attempted.call('/sign-up/email', customer);
+        assert.equal(denied.response.status, 503);
+        assert.equal(denied.data.code, 'CUSTOMER_RELEASE_UNAVAILABLE');
+        assert.equal(attempted.state.passwordHashes, 0);
+        assert.deepEqual(attempted.state.mailRecipients, []);
+        assert(Object.values(attempted.rows).every(records => records.length === 0));
+      }
     });
 
     test('missing and malformed native signup email never creates accounts or sends verification', async () => {
@@ -7822,7 +8113,7 @@ async function registerDatabaseTrace() {
     return entry.exports;
   }
 
-  const { captureAuthDatabaseTiming } = loadTrace();
+  const { captureAuthDatabaseTiming, measureProtectedFile } = loadTrace();
 
   function marker(traceId) {
     return `/* jambo-auth-trace:${runId}:${traceId}:`;
@@ -7982,6 +8273,29 @@ async function registerDatabaseTrace() {
     }), error => error === workFailure);
     assert.equal(pool.connect, originalConnect);
     assert.equal(pool.client.query, originalQuery);
+  });
+
+  test('Private request database timing records only protected-file phase clocks and keeps the original result or error', async () => {
+    const pool = new FixturePool();
+    const privateFile = { path: '/fictional/private-file.pdf', bytes: 'fixture bytes' };
+    const failure = new Error(privateFile.path);
+    const { result, timing } = await captureAuthDatabaseTiming(pool, firstTrace, runId, async () => {
+      await measureProtectedFile('initial_admission', () => pool.query(lockUser, [privateParameter]));
+      await assert.rejects(measureProtectedFile('private_file_read', async () => { throw failure; }), error => error === failure);
+      await measureProtectedFile(privateFile.path, async () => privateFile);
+      return measureProtectedFile('final_admission', async () => privateFile);
+    });
+    assert.equal(result, privateFile);
+    assertTiming(timing, 1, 1);
+    assert.deepEqual(timing.protectedFile.map(({ phase, failed }) => [phase, failed]),
+      [['initial_admission', false], ['private_file_read', true], ['final_admission', false]]);
+    for (const phase of timing.protectedFile) {
+      assertDuration(phase.startedMs);
+      assertDuration(phase.durationMs);
+      assert.deepEqual(Object.keys(phase).sort(), ['durationMs', 'failed', 'phase', 'startedMs']);
+    }
+    assert.ok(!JSON.stringify(timing).includes(privateFile.path));
+    assert.ok(!JSON.stringify(timing).includes(privateFile.bytes));
   });
 
   test('Auth database timing binds a queued callback to its originating trace and ignores ambient queries', async () => {
@@ -8862,9 +9176,9 @@ async function registerResourcePolicy() {
         } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
       }
     });
-    await check('Admin idle policy preserves five-minute founder-export assurance and the eight-hour maximum', async () => {
+    await check('Admin idle policy preserves fifteen-minute original export verification and the eight-hour maximum', async () => {
       const person = await privileged();
-      await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200, factorAgo: 301 });
+      await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200, factorAgo: 901 });
       assert.equal((await lockedOperation(person, selectedResource)).state, 'active');
       expectDenied(await observe(() => lockedOperation(person,
         { ...selectedResource, action: 'founder-original-export' })).done, 'STEP_UP_REQUIRED');
@@ -9061,12 +9375,13 @@ async function registerResourcePolicy() {
       assert.equal(result.state,'reauthentication-required');assert.equal(result.reason,'SESSION_ABSOLUTE_EXPIRED');
       assert.deepEqual(await read(),before);
     });
-    await check('founder export freshness is action-specific rather than a five-minute ordinary-access limit', async () => {
+    await check('original export requires verification within fifteen minutes for TOTP and passkey sign-ins', async () => {
       for (const method of ['totp','passkey']) {
-        const person = await ready(method); await times(person,{factorAgo:301});
+        const person = await ready(method); await times(person,{signedInAgo:1200,absoluteAfter:27_600,factorAgo:901});
         assert.equal((await lockedOperation(person)).state,'active');
         expectDenied(await observe(() => lockedOperation(person,founderExport)).done,'STEP_UP_REQUIRED');
-        await times(person,{factorAgo:299}); assert.equal((await lockedOperation(person,founderExport)).reason,null);
+        await times(person,{signedInAgo:1200,absoluteAfter:27_600,factorAgo:899});
+        assert.equal((await lockedOperation(person,founderExport)).reason,null);
       }
     });
     await check('policy database failures return a fixed unavailable DTO without SQL or credential details', async () => {
@@ -9150,7 +9465,7 @@ async function registerResourcePolicy() {
     await check('founder export freshness crossing during a domain wait rejects the protected write', async () => {
       const person=await ready(),gate=await owner.connect();let operation;
       const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
-      await times(person,{factorAgo:299.3});
+      await times(person,{signedInAgo:1200,absoluteAfter:27_600,factorAgo:899.3});
       try {
         await gate.query('BEGIN');await gate.query('SELECT id FROM rate_limit WHERE id=$1 FOR UPDATE',[marker]);
         operation=observe(()=>lockedOperation(person,founderExport,async(transaction,binding)=>{
@@ -17982,7 +18297,8 @@ async function checkProduction(flags) {
     // application module or supply them as public build/runtime configuration.
     const policy = await readFile(path.join(workspace, 'src/server/authentication/development-signup-policy.ts'), 'utf8');
     const emails = [...policy.matchAll(/['"]([^'"\s]+@[^'"\s]+)['"]/g)].map(match => match[1].toLowerCase());
-    assert.equal(new Set(emails).size, 4, 'Exactly four owner-selected development identities must be covered by the client-artifact check.');
+    const identityCount = new Set(emails).size;
+    assert.equal(identityCount, 8, 'Check the seven shared development identities and the one local rehearsal address.');
     const artifacts = [];
     let matches = 0;
     async function walk(directory) {
@@ -18003,7 +18319,7 @@ async function checkProduction(flags) {
     assert.equal(matches, 0, 'Server-only development identities must not appear in built client JavaScript or text.');
     artifacts.sort((first, second) => first.file.localeCompare(second.file));
     return { textFilesScanned: artifacts.length, javaScriptFilesScanned: artifacts.filter(item => item.file.endsWith('.js')).length,
-      serverPolicyIdentitiesChecked: 4, caseInsensitiveLiteralMatches: 0, artifactManifestSha256: hash(JSON.stringify(artifacts)),
+      serverPolicyIdentitiesChecked: identityCount, caseInsensitiveLiteralMatches: 0, artifactManifestSha256: hash(JSON.stringify(artifacts)),
       scope: 'Case-insensitive literal identity scan of the actual .next/static JS/text; no credentials or identity environment values supplied.' };
   }
   async function availablePort() {
@@ -18183,6 +18499,14 @@ async function runAuthBrowser(arguments_) {
   const id = '11111111-1111-4111-8111-111111111111', freshId = '44444444-4444-4444-8444-444444444444', revision = '22222222-2222-4222-8222-222222222222';
   const batch = '33333333-3333-4333-8333-333333333333';
   const email = 'synthetic-browser@example.invalid', password = 'Synthetic-Browser-Only-Password-18!';
+  const correctionPath = '/api/tax-filing-cases/reviewed-return';
+  const correctionBinding = { taxFilingCaseId: randomUUID(), caseRevision: 12, returnVersionId: randomUUID(), reviewRevision: 3 };
+  const savedSubmission = { sentAt: '2026-12-07T12:00:00Z', matchesCurrentPackage: true,
+    receiptHref: `/dashboard/tax-filing-cases/${correctionBinding.taxFilingCaseId}/intake?receiptId=${randomUUID()}` };
+  const approvedCopyHref = correctionPath + '?' + new URLSearchParams({ taxFilingCaseId: correctionBinding.taxFilingCaseId,
+    returnVersionId: correctionBinding.returnVersionId, reviewRevision: String(correctionBinding.reviewRevision), artifactVersionId: randomUUID() });
+  const correctionReason = 'Please review the fictional withholding.';
+  const correctionSavedAt = '2026-12-08T12:00:00Z';
   const catalogs = {};
   for (const locale of ['en', 'sw']) catalogs[locale] = JSON.parse(await readFile(path.join(app, `message-catalogs/notifications/${locale}.json`), 'utf8'));
   const reauthenticationCatalogs = {}, signInCatalogs = {};
@@ -18276,12 +18600,14 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       + `\n@source ${JSON.stringify(path.join(app, 'src/components/feedback'))};\n`);
   }
 
-  function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false } = {}) {
+  function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false, recoverCorrection = false } = {}) {
     const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, challengeResponses: [], capturedCode: '123456', setupGate: null,
       statusResponses: [], emailCodeConsumed: false,
       authenticator: acknowledgementOnly ? 'absent' : setupPending ? 'pending' : 'verified',
       recoveryCodesSaved: !acknowledgementOnly && !setupPending, acknowledging: false, acknowledgementReply: 'receipt' };
     const recoveryCode = 'fixture-recovery-code';
+    const correction = recoverCorrection ? Promise.withResolvers() : null;
+    let correctionSaved = false;
     let recoveryCodeSpent = false;
     const calls = [];
     const setup = () => state.native === 'signed-out' || state.native === 'challenge' ? { state: 'signed-out' } : {
@@ -18401,12 +18727,32 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       }
       if (!profile) return reply({ code: 'SESSION_REQUIRED' }, 401);
       if (pathname === '/api/account/profile') return reply(profile);
-      if (pathname === '/api/account/dashboard') return reply({ session: profile.session, profile, staffAccess: false,
-        drafts: { viewerUserId: profile.viewer.userId, drafts: [] } });
+      if (pathname === '/api/account/dashboard') {
+        const returnReview = correctionSaved ? { state: 'changed', requestedChangeAt: correctionSavedAt }
+          : { state: 'ready', approvedOn: savedSubmission.sentAt, results: [{ jurisdiction: 'federal', outcome: 'even', amountCents: 0 }],
+            agreedPreparationFeeCents: null, protectedCopyHref: approvedCopyHref, correctionRequest: correctionBinding };
+        return reply({ session: profile.session, profile, staffAccess: false, drafts: { viewerUserId: profile.viewer.userId, drafts: [] },
+          ...(correction && { caseView: { taxYear: 2026, nextAction: 'wait', savedSubmission, receivedFileCount: 1,
+            returnReview, actions: [], filingUpdates: [] } }) });
+      }
+      if (correction && pathname === correctionPath) {
+        assert.equal(request.method, 'POST');
+        assert.equal(state.native, 'old');
+        assert.equal(correctionSaved, false, 'A correction must be sent only once.');
+        assert.match(input?.input?.requestId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u);
+        assert.deepEqual(input, { operation: 'clientRespond', input: { action: 'request-changes',
+          taxFilingCaseId: correctionBinding.taxFilingCaseId, expectedCaseRevision: correctionBinding.caseRevision,
+          expectedReturnVersionId: correctionBinding.returnVersionId, expectedReviewRevision: correctionBinding.reviewRevision,
+          expectedViewerUserId: profile.viewer.userId, expectedViewerSessionId: profile.viewer.sessionId,
+          requestId: input.input.requestId, reason: correctionReason } });
+        correctionSaved = true;
+        correction.resolve();
+        return { hold: true };
+      }
       if (pathname === '/api/account/intake' && input.operation === 'list') return reply({ data: { viewerUserId: 'synthetic-account', drafts: [] } });
       return reply({ code: 'SYNTHETIC_FIXTURE_CLOSED' }, 503);
     }
-    return { state, calls, handle, recoveryCode };
+    return { state, calls, handle, recoveryCode, correctionSaved: correction?.promise };
   }
 
   async function waitFor(page, predicate, argument, timeout = 15_000) {
@@ -19303,10 +19649,34 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
         await recordScreenshot(desktop, 'desktop-top');
         receipt.flows.push({ name: 'desktop top-right toast clears header controls and stays within viewport', width: 1440 });
       } finally { await desktop.close(); }
-      for (const next of [null, '/dashboard/intake', '/account/intake']) {
-        const current = await scenario({ native: 'signed-out' });
+      for (const { next, recoverCorrection = false } of [
+        { next: null }, { next: '/dashboard/intake' }, { next: '/account/intake' }, { next: '/dashboard', recoverCorrection: true },
+      ]) {
+        const current = await scenario({ native: recoverCorrection ? 'old' : 'signed-out', recoverCorrection });
         try {
-          await current.goto('/en/sign-in' + (next ? '?next=' + encodeURIComponent(next) : ''));
+          if (recoverCorrection) {
+            const { page, model } = current;
+            await current.goto('/en/dashboard');
+            const correctionButton = '[data-return-state="ready"] .dashboard-copy-actions button[aria-haspopup="dialog"]';
+            const correctionDialog = '.dashboard-correction-dialog';
+            await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), correctionButton);
+            await click(page, correctionButton);
+            await type(page, correctionDialog + ' textarea', correctionReason);
+            await click(page, correctionDialog + ' button[type="submit"]');
+            await Promise.race([model.correctionSaved, delay(5000, null, { ref: false }).then(() => assert.fail('The fixture did not save the correction.'))]);
+            const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+            const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+            const covering = new Page(browser, targetId, sessionId);
+            try {
+              await covering.send('Page.bringToFront');
+              await waitFor(page, () => document.visibilityState === 'hidden'
+                && !document.querySelector('.dashboard-correction-dialog,[data-return-state="ready"]'));
+              model.state.native = 'signed-out';
+              await page.send('Page.bringToFront');
+              await waitFor(page, () => location.pathname === '/en/sign-in'
+                && new URL(location.href).searchParams.get('next') === '/dashboard');
+            } finally { await covering.close(); await current.releaseHeldRequests(); }
+          } else await current.goto('/en/sign-in' + (next ? '?next=' + encodeURIComponent(next) : ''));
           await waitFor(current.page, () => !!document.querySelector('input[name="email"]'));
           await type(current.page, 'input[name="email"]', email); await type(current.page, 'input[name="currentPassword"]', password);
           await click(current.page, '.authentication-form button[type="submit"]');
@@ -19315,7 +19685,26 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           assert.equal(await current.page.eval(() => document.querySelector('#profile')), null);
           await type(current.page, 'input[name="signInCode"]', current.model.state.capturedCode);
           await click(current.page, '.authentication-form button[type="submit"]');
-          const destination = next ? '/dashboard/intake' : '/dashboard';
+          const destination = next?.endsWith('/intake') ? '/dashboard/intake' : '/dashboard';
+          if (recoverCorrection) {
+            await waitFor(current.page, ({ receiptHref, copyHref, recordedAt, reason }) => {
+              const confirmation = document.querySelector('#dashboard-correction-confirmation[role="status"]');
+              const date = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(recordedAt));
+              return location.pathname === '/en/dashboard' && confirmation?.checkVisibility() && confirmation.textContent.includes(date)
+                && [...document.links].some(link => link.getAttribute('href') === '/en' + receiptHref && link.checkVisibility())
+                && !document.querySelector('.dashboard-correction-dialog,.dashboard-copy-actions button[aria-haspopup="dialog"]')
+                && ![...document.links].some(link => link.getAttribute('href') === copyHref) && !document.body.textContent.includes(reason);
+            }, { receiptHref: savedSubmission.receiptHref, copyHref: approvedCopyHref, recordedAt: correctionSavedAt, reason: correctionReason });
+            assert.equal(current.model.state.native, 'fresh');
+            const calls = current.model.calls;
+            const nativeFactor = calls.findIndex(call => call.pathname === '/api/auth/two-factor/verify-totp');
+            assert(nativeFactor > 0 && calls.slice(nativeFactor + 1).some(call => call.pathname === '/api/account/dashboard'));
+            assert.deepEqual(calls.filter(call => call.pathname === correctionPath),
+              [{ pathname: correctionPath, method: 'POST', operation: 'clientRespond' }]);
+            receipt.flows.push({ name: 'Lost correction reply resolves from a fresh Dashboard admission after password and authenticator sign-in',
+              previousViewConcealed: true, receiptPreserved: true, correctionWrites: 1, nativeBackend: false });
+            continue;
+          }
           await waitFor(current.page, route => location.pathname === '/en' + route && !!document.querySelector(route.endsWith('intake') ? '.account-sheet[aria-busy="false"] .account-access button,.account-intake-form' : '.dashboard-hero h1'), destination);
           assert(!current.navigations.some(pathname => pathname.endsWith('/setup-complete')), 'A complete returning account skips the setup-complete page.');
           receipt.flows.push({ name: 'maintained password+TOTP client/store returns complete account directly without setup-complete click',
@@ -19632,6 +20021,220 @@ export function GET(request:Request){
   } });
 }
 
+async function checkProductionCustomer() {
+  const { createDisposableRestrictedCaseDatabase, getDisposableCaseDatabase,
+    closeDisposableCaseDatabase, assertDisposableCaseDatabaseClosed } = await import('../browser/disposable-case-database.mjs');
+  const { createLocalAuthRuntime, productionCustomerFixtureOrigin: origin } = await import('../browser/local-auth-runtime.mjs');
+  const { buildCaseNotificationGrantStatements } = await import('../../scripts/case-notification-permissions.mjs');
+  const { buildPasswordResetGrantStatements } = await import('../../scripts/password-reset-permissions.mjs');
+  const appRequire = createRequire(new URL('../../package.json', import.meta.url));
+  const authRequire = createRequire(appRequire.resolve('better-auth'));
+  const { createOTP } = authRequire('@better-auth/utils/otp');
+  const { base32 } = authRequire('@better-auth/utils/base32');
+  const email = `jambo-case-${randomUUID()}@example.invalid`;
+  const password = () => `Fixture-${randomBytes(24).toString('base64url')}!`;
+  const firstPassword = password();
+  const newPassword = password();
+  const host = new URL(origin).host;
+  const completed = [];
+  let phase = 'Create the owned database';
+  let failedPhase;
+  let database, local;
+  const originalFetch = globalThis.fetch;
+
+  function headersFor(cookies) {
+    return new globalThis.Headers({ host, origin, 'x-forwarded-host': host, 'x-forwarded-proto': 'https',
+      'x-forwarded-port': '443', 'x-forwarded-for': '192.0.2.1', 'x-real-ip': '192.0.2.1',
+      'sec-fetch-site': 'same-origin', 'x-jambo-finance-locale': 'en',
+      ...(cookies.size ? { cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join('; ') } : {}) });
+  }
+
+  async function call(handler, pathname, cookies, body) {
+    const headers = headersFor(cookies);
+    if (body !== undefined) headers.set('content-type', 'application/json');
+    // Use Next's internal request URL with the trusted proxy's canonical headers.
+    // The mounted route must reconstruct the external HTTPS origin.
+    const response = await local.native(() => handler(new globalThis.Request(`https://127.0.0.1:3000${pathname}`, body === undefined
+      ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) })));
+    await local.settle();
+    for (const cookie of response.headers.getSetCookie()) {
+      const pair = cookie.split(';', 1)[0];
+      const index = pair.indexOf('=');
+      const name = pair.slice(0, index);
+      const value = pair.slice(index + 1);
+      if (!value || /;\s*max-age=0(?:;|$)/i.test(cookie)) cookies.delete(name);
+      else cookies.set(name, value);
+    }
+    const redirected = response.status >= 300 && response.status < 400;
+    const data = !redirected && response.headers.get('content-type')?.includes('application/json') ? await response.json() : undefined;
+    return { response, status: response.status, data };
+  }
+
+  try {
+    database = await createDisposableRestrictedCaseDatabase({ workspace: true });
+    const { ownerPool, settings } = getDisposableCaseDatabase(database);
+    for (const statement of [...buildPasswordResetGrantStatements(settings.runtimeRole),
+      ...buildCaseNotificationGrantStatements(settings.runtimeRole)]) await ownerPool.query(statement);
+    phase = 'Load the production-mode route handlers';
+    // The native Auth mail callback is captured by the runtime. Refuse any
+    // attempted fetch rather than allowing a provider or browser connection.
+    globalThis.fetch = async () => { throw new Error('External fetch is unavailable in this fixture.'); };
+    local = await createLocalAuthRuntime({ origin, plannedEmails: [email], disposableDatabase: database, productionCustomer: true,
+      additionalExports: `export { recheckTaxFilingCaseSessionAccess } from './tax-filing-cases/session-access';` });
+    const { runtime, auth } = local;
+    const { postNativeAuthentication: postAuth, getNativeAuthentication: getAuth,
+      postOnboarding, getOnboarding, postClientCaseConversation } = runtime;
+    const context = await auth.$context;
+    const sessionCookie = context.authCookies.sessionToken.name;
+    const signupCookies = new Map();
+    const post = (endpoint, cookies, body) => call(postAuth, `/api/auth/${endpoint}`, cookies, body);
+    const onboardingStatus = cookies => call(getOnboarding, '/api/onboarding/status', cookies);
+
+    phase = 'Register, refuse unverified sign-in, and verify the captured email code';
+    const signup = await post('sign-up/email', signupCookies, { name: 'Fictional Customer', email, password: firstPassword });
+    assert.equal(signup.status, 200);
+    assert.equal(signup.data?.emailVerification, 'requested');
+    assert.equal(signupCookies.has(sessionCookie), false);
+    assert.equal(local.messages.length, 1);
+    assert.ok(local.messages[0].to === email, 'Capture is limited to the planned recipient.');
+    const unverified = await post('sign-in/email', signupCookies, { email, password: firstPassword });
+    assert.equal(unverified.status, 403);
+    assert.equal(unverified.data?.code, 'EMAIL_NOT_VERIFIED');
+    assert.equal(signupCookies.has(sessionCookie), false);
+    const otp = findCapturedVerificationCode(local.messages[0]);
+    const verified = await post('email-otp/verify-email', signupCookies, { email, otp });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.data?.status, true);
+    assert.equal(verified.data?.token, null);
+    assert.equal(signupCookies.has(sessionCookie), false);
+    const signedIn = await post('sign-in/email', signupCookies, { email, password: firstPassword });
+    assert.equal(signedIn.status, 200);
+    assert.ok(sessionCookie.startsWith('__Secure-') && signupCookies.has(sessionCookie));
+    assert.ok(signedIn.response.headers.getSetCookie().some(cookie => cookie.startsWith(`${sessionCookie}=`)
+      && /;\s*Secure(?:;|$)/i.test(cookie) && /;\s*HttpOnly(?:;|$)/i.test(cookie)), 'The real native session cookie must be Secure and HttpOnly.');
+    completed.push(phase);
+
+    phase = 'Confirm the native authenticator and acknowledge its exact recovery batch';
+    const enrollment = await post('two-factor/enable', signupCookies, { password: firstPassword });
+    assert.equal(enrollment.status, 200);
+    assert.ok(Array.isArray(enrollment.data?.backupCodes) && enrollment.data.backupCodes.length > 0);
+    const version = enrollment.data?.recoveryCodesVersion;
+    assert.ok(typeof version === 'string' && version.length > 0);
+    assert.ok(typeof enrollment.data?.totpURI === 'string' && URL.canParse(enrollment.data.totpURI));
+    const uri = new URL(enrollment.data.totpURI);
+    const secret = uri.searchParams.get('secret');
+    assert.ok(uri.protocol === 'otpauth:' && uri.hostname === 'totp' && secret, 'Expected a native authenticator setup URI.');
+    const authenticator = createOTP(base32.decode(secret), { digits: 6, period: 30 });
+    const factor = await post('two-factor/verify-totp', signupCookies, { code: await authenticator.totp() });
+    assert.equal(factor.status, 200);
+    const acknowledged = await call(postOnboarding, '/api/onboarding/acknowledge-recovery-codes', signupCookies,
+      { recoveryCodesVersion: version });
+    assert.equal(acknowledged.status, 200);
+    assert.equal(acknowledged.data?.ok, true);
+    const initial = await onboardingStatus(signupCookies);
+    assert.equal(initial.status, 200);
+    assert.ok(initial.data?.setupComplete === true && initial.data.account?.emailVerified === true
+      && initial.data.session?.factorMethod === 'totp' && initial.data.recoveryCodesAcknowledgedVersion === version);
+    completed.push(phase);
+
+    phase = 'Create and read the fictional customer’s exact Case';
+    const { taxFilingCase } = await local.native(() => runtime.createTaxFilingCase(headersFor(signupCookies), {
+      taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+    }, { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess }));
+    const casePath = runtime.clientCaseConversationPath(taxFilingCase.id);
+    const signInUrl = new URL(runtime.withAuthenticationContinuation('/en/sign-in', casePath), origin);
+    const readCase = (cookies, status, caseId = taxFilingCase.id) => call(postClientCaseConversation,
+      '/api/tax-filing-cases/conversation', cookies, { operation: 'read', input: { taxFilingCaseId: caseId,
+        expectedViewerUserId: status.account.id, expectedViewerSessionId: status.session.id } });
+    const caseBeforeReset = await readCase(signupCookies, initial.data);
+    assert.equal(caseBeforeReset.status, 200);
+    assert.ok(caseBeforeReset.data?.workspace?.taxFilingCase?.id === taxFilingCase.id);
+    assert.equal((await readCase(new Map(), initial.data)).status, 401);
+    assert.equal((await readCase(signupCookies, initial.data, randomUUID())).status, 403);
+    completed.push(phase);
+
+    phase = 'Follow the captured password-reset link and revoke the old sign-in';
+    const resetCookies = new Map();
+    const resetPage = `${origin}/en/reset-password`;
+    const resetMail = await post('request-password-reset', resetCookies, { email, redirectTo: resetPage });
+    assert.equal(resetMail.status, 200);
+    assert.equal(local.messages.length, 2);
+    const resetMessage = local.messages[1];
+    assert.ok(resetMessage.to === email && typeof resetMessage.text === 'string');
+    const links = resetMessage.text.match(/https:\/\/[^\s<>\]]+/g) ?? [];
+    const resetLinks = links.map(link => new URL(link)).filter(link => link.origin === origin
+      && /^\/api\/auth\/reset-password\/[A-Za-z0-9_-]+$/.test(link.pathname));
+    assert.equal(resetLinks.length, 1, 'Expected one reset link for the fixture origin.');
+    const [resetLink] = resetLinks;
+    assert.ok(resetLink.searchParams.get('callbackURL') === resetPage);
+    const followed = await call(getAuth, resetLink.pathname + resetLink.search, resetCookies);
+    assert.equal(followed.status, 302);
+    assert.equal(followed.response.headers.get('referrer-policy'), 'no-referrer');
+    const redirect = followed.response.headers.get('location');
+    assert.ok(redirect && URL.canParse(redirect));
+    const resetForm = new URL(redirect);
+    const token = resetForm.searchParams.get('token');
+    assert.ok(resetForm.origin === origin && resetForm.pathname === '/en/reset-password'
+      && token && token === resetLink.pathname.split('/').at(-1), 'Expected the original token in the localized reset redirect.');
+    const reset = await post('reset-password', resetCookies, { token, newPassword });
+    assert.equal(reset.status, 200);
+    assert.equal(reset.data?.status, true);
+    assert.equal((await readCase(signupCookies, initial.data)).status, 401);
+    const oldPassword = await post('sign-in/email', new Map(), { email, password: firstPassword });
+    assert.equal(oldPassword.status, 401);
+    completed.push(phase);
+
+    phase = 'Sign in again with password and authenticator, then read the same Case';
+    const freshCookies = new Map();
+    const signIn = () => post('sign-in/email', freshCookies, { email, password: newPassword });
+    let challenge = await signIn();
+    if (challenge.status === 429) {
+      const retryAfter = Number(challenge.response.headers.get('x-retry-after'));
+      assert.ok(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 10);
+      assert.equal(freshCookies.has(sessionCookie), false);
+      await delay(retryAfter * 1000 + 50);
+      challenge = await signIn();
+    }
+    assert.equal(challenge.status, 200);
+    assert.equal(challenge.data?.twoFactorRedirect, true);
+    assert.equal((await readCase(freshCookies, initial.data)).status, 401);
+    const accepted = await post('two-factor/verify-totp', freshCookies, { code: await authenticator.totp() });
+    assert.equal(accepted.status, 200);
+    const current = await onboardingStatus(freshCookies);
+    assert.equal(current.status, 200);
+    assert.ok(current.data?.account?.id === initial.data.account.id && current.data.session?.id !== initial.data.session.id
+      && current.data?.session?.factorMethod === 'totp' && current.data?.setupComplete === true);
+    assert.ok(runtime.readAuthenticationContinuation(signInUrl.searchParams) === casePath);
+    const returned = await readCase(freshCookies, current.data);
+    assert.equal(returned.status, 200);
+    assert.ok(returned.data?.workspace?.taxFilingCase?.id === taxFilingCase.id
+      && returned.data.viewerSessionId === current.data.session.id);
+    await local.assertSourceUnchanged();
+    completed.push(phase);
+  } catch (error) {
+    // Report primitive status mismatches and fixed phase labels only. Route
+    // bodies, URLs, cookies, database connection strings and tokens are private.
+    const statusMismatch = error?.code === 'ERR_ASSERTION' && Number.isInteger(error.actual) && Number.isInteger(error.expected)
+      ? { actual: error.actual, expected: error.expected } : {};
+    const setupCode = phase === 'Create the owned database' && typeof error?.code === 'string'
+      && /^(?:DISPOSABLE_CASE_[A-Z_]+|E[A-Z]{2,15}|[0-9A-Z]{5})$/.test(error.code) ? error.code : undefined;
+    console.error(JSON.stringify({ status: 'FAIL', phase, completed, setupCode, ...statusMismatch }));
+    failedPhase = phase;
+  } finally {
+    globalThis.fetch = originalFetch;
+    try { await local?.close(); }
+    finally {
+      if (database) {
+        await closeDisposableCaseDatabase(database);
+        await assertDisposableCaseDatabaseClosed(database);
+      }
+    }
+  }
+  if (failedPhase) throw new Error(`Production-shaped customer fixture failed during: ${failedPhase}`);
+  console.log(JSON.stringify({ status: 'PASS', completed, ownedDatabaseClosed: true, capturedMail: 2,
+    scope: 'Mounted route handlers in production mode, in-process HTTPS requests, disposable PostgreSQL and captured email.' }));
+}
+
 // The existing runner starts modes that change globals or own fixtures in separate processes.
 const [mode, ...arguments_] = process.argv.slice(2);
 const testSections = {
@@ -19642,6 +20245,7 @@ const testSections = {
 const standalone = {
   '--native': runNativeChecks,
   '--production': checkProduction,
+  '--production-customer': checkProductionCustomer,
   '--group-logout': checkGroupLogout,
   '--passkey-credentials': checkPasskeyCredentials,
   '--passkey-options': checkPasskeyOptions,

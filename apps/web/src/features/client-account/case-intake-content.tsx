@@ -1,16 +1,17 @@
 'use client';
 
-import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/controls/button';
 import { authenticationContinuationForLocation, spouseIntakeContinuation } from '../authentication/continuation';
-import { clientCaseIntakePath, readIntakeReceiptSelection, readW2Selection } from '../tax-filing-cases/client-routes';
+import { clientCaseIntakePath, readIntakeReceiptSelection, readReplacementSelection, readW2Selection } from '../tax-filing-cases/client-routes';
 import { useClientAccount, useIntakeFilePicker } from './context';
 import { ClientIntakePage } from './intake-page';
+import { IntakePageReplacement } from './intake-page-replacement';
 import { SpouseIntake } from './spouse-intake';
 import { createIntakeReviewClient, IntakeRequestError, readIntakeSubmissionReceipt, type IntakeReviewClient,
   type IntakeSubmissionReceipt } from './intake-client';
-import { cameraPermissionReturn, IntakeDocuments, type Printed1099File } from './intake-documents';
+import { cameraPermissionReturn, IntakeDocuments, readOrdinaryReviewFileSelection, type Printed1099File } from './intake-documents';
 import type { IntakeQuestionUpload } from './controller';
 import { isIntakeDocumentSnapshot, type IntakeDocumentSnapshot, type IntakeUploadReceiptResult } from './intake-contracts';
 import { getGuidedDocumentRequirements, matchesStaffReadPrinted1099File } from './intake-review-model';
@@ -22,6 +23,14 @@ type GuidedDocuments = { content: ReactNode; reviewClient?: IntakeReviewClient;
 const GuidedDocumentsContext = createContext<GuidedDocuments | null>(null);
 type IntakeDocumentsOptions = { apiPath: string; practiceControls?: boolean; reviewClient?: IntakeReviewClient; phoneOrigin?: string; spouseCaseIds?: readonly string[] };
 const IntakeDocumentsContext = createContext<IntakeDocumentsOptions | null>(null);
+const normalIntakeDocuments = {
+  apiPath: '/api/account/intake/documents',
+  reviewClient: createIntakeReviewClient('/api/account/intake', { allowGuidedAnswers: true, requireVersionSelection: true }),
+} satisfies IntakeDocumentsOptions;
+const ordinaryReviewClient: IntakeReviewClient = {
+  ...createIntakeReviewClient('/api/account/intake', { allowGuidedAnswers: true, mode: 'ordinary' }),
+  readFileSelection: readOrdinaryReviewFileSelection,
+};
 
 export function IntakeDocumentsProvider({ apiPath, practiceControls = false, reviewClient, phoneOrigin, spouseCaseIds, children }: IntakeDocumentsOptions & { children: ReactNode }) {
   return <IntakeDocumentsContext value={{ apiPath, practiceControls, reviewClient, phoneOrigin, spouseCaseIds }}>{children}</IntakeDocumentsContext>;
@@ -31,24 +40,14 @@ export function IntakeDocumentsProvider({ apiPath, practiceControls = false, rev
 export function NormalIntakeMockProvider({ enabled, spouseCaseIds, children }: {
   enabled: boolean; spouseCaseIds?: readonly string[]; children: ReactNode;
 }) {
-  const reviewClient = useMemo(() => createIntakeReviewClient('/api/account/intake', {
-    allowGuidedAnswers: true, requireVersionSelection: true,
-  }), []);
-  return enabled ? <IntakeDocumentsProvider apiPath='/api/account/intake/documents' reviewClient={reviewClient} spouseCaseIds={spouseCaseIds}>
+  return enabled ? <IntakeDocumentsProvider {...normalIntakeDocuments} spouseCaseIds={spouseCaseIds}>
     {children}
   </IntakeDocumentsProvider> : children;
 }
 
 /** The generic entry retains this component when its admitted case updates the address. */
 export function NormalIntakeEntryContent({ caseIds, spouseCaseIds }: { caseIds: readonly string[]; spouseCaseIds?: readonly string[] }) {
-  return <NormalIntakeMockProvider enabled={caseIds.length > 0} spouseCaseIds={spouseCaseIds}>
-    <ConfiguredIntakeEntry caseIds={caseIds} />
-  </NormalIntakeMockProvider>;
-}
-
-function ConfiguredIntakeEntry({ caseIds }: { caseIds: readonly string[] }) {
-  const options = useContext(IntakeDocumentsContext);
-  return options ? <AdmittedIntakeDocumentsPage options={options} configuredCaseIds={caseIds} /> : <ClientIntakePage />;
+  return <AdmittedIntakeDocumentsPage options={{ ...normalIntakeDocuments, spouseCaseIds }} configuredCaseIds={caseIds} />;
 }
 
 export function GuidedCaseIntakeProvider({ content, reviewClient, practiceChecks, children }: GuidedDocuments & { children: ReactNode }) {
@@ -76,14 +75,20 @@ export function CaseIntakeContent({ caseId, spouseEnabled = false }: { caseId: s
       caseId={caseId.toLowerCase()} viewer={profile.viewer} destination={destination} />;
   }
   const receipt = readIntakeReceiptSelection(parameters);
+  const replacement = readReplacementSelection(parameters);
   if (receipt) return receipt.valid
     ? state.phase === 'active' && profile && <SavedIntakeReceipt caseId={caseId.toLowerCase()} receiptId={receipt.receiptId}
       key={JSON.stringify([caseId, receipt.receiptId, profile.viewer.userId, profile.viewer.sessionId, profile.session.signInId, profile.session.policy])} />
     : <p role='alert' className='account-status'>{intakeLabels.Documents.denied}</p>;
+  if (replacement) return replacement.valid
+    ? state.phase === 'active' && profile && <IntakePageReplacement
+      key={JSON.stringify([caseId, replacement.replacementRequestId, profile.viewer.userId, profile.viewer.sessionId, profile.session.signInId, profile.session.policy])} caseId={caseId} requestId={replacement.replacementRequestId} />
+    : <p role='alert' className='account-status'>{intakeLabels.Documents.denied}</p>;
   if (guidedDocuments) return <ClientIntakePage guidedCaseId={caseId} documentStep={guidedDocuments.content}
     reviewClient={guidedDocuments.reviewClient} practiceChecks={guidedDocuments.practiceChecks} />;
   if (intakeDocuments) return <AdmittedIntakeDocumentsPage caseId={caseId} options={intakeDocuments} />;
-  return documents?.caseId === caseId ? <AdmittedJointDocuments documents={documents} /> : <ClientIntakePage />;
+  if (documents?.caseId === caseId) return <AdmittedJointDocuments documents={documents} />;
+  return <AdmittedIntakeDocumentsPage caseId={caseId} options={normalIntakeDocuments} configuredCaseIds={[]} />;
 }
 
 function SavedIntakeReceipt({ caseId, receiptId }: { caseId: string; receiptId: string }) {
@@ -129,7 +134,7 @@ function SavedIntakeReceipt({ caseId, receiptId }: { caseId: string; receiptId: 
     <p>{labels.Review.confirmationDate.replace('{date}', date)}</p>
     <p>{result.receivedFileCount === 1 ? labels.Review.oneFile
       : labels.Review.fileCount.replace('{count}', String(result.receivedFileCount))}</p>
-    <p className='account-status'>{labels.Submission.confirmationNotice}</p>
+    {result.confirmation.mode !== 'ordinary' && <p className='account-status'>{labels.Submission.confirmationNotice}</p>}
   </section>;
 }
 
@@ -177,9 +182,12 @@ function AdmittedIntakeDocumentsPage({ caseId: exactCaseId, configuredCaseIds, o
   const viewer = state.profile?.viewer;
   const caseId = exactCaseId ?? draft.intake?.taxFilingCaseId;
   if (state.phase !== 'active' || !viewer || draft.phase !== 'editing' || draft.viewerUserId !== viewer.userId
-    || !caseId || draft.intake?.taxFilingCaseId !== caseId
-    || configuredCaseIds && !configuredCaseIds.includes(caseId)) return <ClientIntakePage />;
-  if (draft.intake.questionnaireMode !== 'questions-only') return <ClientIntakePage reviewClient={options.reviewClient} />;
+    || !caseId || draft.intake?.taxFilingCaseId !== caseId) return <ClientIntakePage />;
+  const configured = !configuredCaseIds || configuredCaseIds.includes(caseId);
+  if (!configured && draft.intake.checkedDocumentsEnabled !== true) return <ClientIntakePage />;
+  const ordinary = draft.intake.ordinaryReviewEnabled === true;
+  const reviewClient = ordinary ? ordinaryReviewClient : configured ? options.reviewClient : undefined;
+  if (draft.intake.questionnaireMode !== 'questions-only') return <ClientIntakePage reviewClient={reviewClient} />;
 
   const admittedIntake = draft.intake, admittedViewer = viewer, admittedCaseId = caseId;
   const guided = admittedIntake.answers.guided;
@@ -265,7 +273,7 @@ function AdmittedIntakeDocumentsPage({ caseId: exactCaseId, configuredCaseIds, o
       w2Requested={guided?.wages === 'yes'} businessRequested={guided?.business === 'yes'}
       business1099={guided?.business1099} employers={guided?.employers} businesses={guided?.businesses}
       forms1099={guided?.has1099Forms === 'yes' ? guided.forms1099 : undefined}
-      printed1099={guided?.questionnaireVersion === 3 ? {
+      printed1099={!ordinary && configured && guided?.questionnaireVersion === 3 ? {
         disabled: draft.busy || draft.dirty || !['saved', 'idle'].includes(draft.saveState),
         choose: choosePrinted1099,
         ...(currentBinding && currentBinding === printedChoiceBinding && !draft.busy
@@ -279,7 +287,7 @@ function AdmittedIntakeDocumentsPage({ caseId: exactCaseId, configuredCaseIds, o
       onReceiptSaved={acknowledgeReceipt} />
     </div>;
   }
-  return <ClientIntakePage reviewClient={options.reviewClient} businessRecordVersions={businessRecordVersions}
+  return <ClientIntakePage reviewClient={reviewClient} businessRecordVersions={businessRecordVersions}
     spouseInvitationEnabled={options.spouseCaseIds?.includes(caseId)}
     renderQuestionDocuments={(upload, close) => renderDocuments(upload, close)}
     initialDocuments={Boolean(pickerReturn || admittedSelection || cameraPermissionReturn(cameraBinding))}

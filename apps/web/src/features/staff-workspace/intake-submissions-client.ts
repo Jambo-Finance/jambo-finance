@@ -1,7 +1,7 @@
 import { isUuidV4 } from '@/lib/route-identifiers';
 import { isIntakeReview } from '@/features/client-account/intake-client';
 import type {
-  IntakeReviewConfirmation, StaffIntakeSubmissionDetail, StaffIntakeSubmissionList, StaffIntakeSubmissionSummary,
+  StaffIntakeSubmissionConfirmation, StaffIntakeSubmissionDetail, StaffIntakeSubmissionList, StaffIntakeSubmissionSummary,
 } from '@/features/client-account/intake-contracts';
 import { createWorkspaceClient, WorkspaceRequestError } from './http-client';
 
@@ -18,17 +18,34 @@ const instant = (value: unknown): value is string => typeof value === 'string' &
 const viewer = (value: unknown) => exact(value, ['userId', 'sessionId']) && opaque(value.userId) && opaque(value.sessionId);
 const unavailable = (): never => { throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502); };
 
+export type IntakeSubmissionCursor = { createdAt: string; id: string };
+export type SpousePermissionCursor = { id: string };
+export type StaffIntakeSubmissionPage = StaffIntakeSubmissionList & { nextCursor: IntakeSubmissionCursor | null };
+export type StaffSpousePermissionPage = StaffSpousePermissionList & { nextCursor: SpousePermissionCursor | null };
+
+function submissionCursor(value: unknown): value is IntakeSubmissionCursor {
+  if (!exact(value, ['createdAt', 'id']) || !identifier(value.id) || typeof value.createdAt !== 'string'
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value.createdAt)) return false;
+  return instant(value.createdAt.replace(/(\.\d{3})\d{3}Z$/, '$1Z'));
+}
+function spouseCursor(value: unknown): value is SpousePermissionCursor {
+  return exact(value, ['id']) && identifier(value.id);
+}
+
 function summary(value: unknown): value is StaffIntakeSubmissionSummary {
   return exact(value, ['id', 'taxFilingCaseId', 'taxYear', 'revision', 'sentAt', 'mode',
     'ruleSetVersionId', 'taxSlayerMappingVersionId']) && identifier(value.id) && identifier(value.taxFilingCaseId)
-    && value.taxYear === 2026 && revision(value.revision) && instant(value.sentAt) && value.mode === 'local-rehearsal'
+    && value.taxYear === 2026 && revision(value.revision) && instant(value.sentAt)
+    && (value.mode === 'local-rehearsal' || value.mode === 'ordinary' && value.taxSlayerMappingVersionId === null)
     && identifier(value.ruleSetVersionId) && (value.taxSlayerMappingVersionId === null || identifier(value.taxSlayerMappingVersionId));
 }
-function confirmation(value: unknown): value is IntakeReviewConfirmation {
+function confirmation(value: unknown): value is StaffIntakeSubmissionConfirmation {
   return exact(value, ['id', 'requestId', 'taxFilingCaseId', 'revision', 'reviewToken', 'sentAt', 'mode', 'caseStatus'])
     && identifier(value.id) && identifier(value.requestId) && identifier(value.taxFilingCaseId) && revision(value.revision)
     && typeof value.reviewToken === 'string' && /^[0-9a-f]{64}$/.test(value.reviewToken) && instant(value.sentAt)
-    && value.mode === 'local-rehearsal' && value.caseStatus === 'DRAFT';
+    && (value.caseStatus === 'DRAFT' && (value.mode === 'local-rehearsal' || value.mode === 'ordinary')
+      || value.caseStatus === 'READY_FOR_STAFF' && value.mode === 'ordinary'
+      || value.caseStatus === 'PREP_IN_PROGRESS' && (value.mode === 'local-rehearsal' || value.mode === 'ordinary'));
 }
 
 export function readStaffIntakeSubmissionList(value: unknown): StaffIntakeSubmissionList {
@@ -37,14 +54,43 @@ export function readStaffIntakeSubmissionList(value: unknown): StaffIntakeSubmis
     || new Set(value.submissions.map(row => row.id)).size !== value.submissions.length) return unavailable();
   return value as StaffIntakeSubmissionList;
 }
+export function readStaffIntakeSubmissionPage(value: unknown): StaffIntakeSubmissionPage {
+  if (!exact(value, ['viewer', 'submissions', 'nextCursor'])
+    || value.nextCursor !== null && !submissionCursor(value.nextCursor)) return unavailable();
+  const page = readStaffIntakeSubmissionList({ viewer: value.viewer, submissions: value.submissions });
+  if (value.nextCursor && page.submissions.at(-1)?.id !== value.nextCursor.id) return unavailable();
+  return { ...page, nextCursor: value.nextCursor };
+}
 export function readStaffIntakeSubmissionDetail(value: unknown, taxFilingCaseId: string, submissionId?: string): StaffIntakeSubmissionDetail {
   if (!exact(value, ['viewer', 'submission']) || !viewer(value.viewer)
     || !exact(value.submission, ['confirmation', 'review']) || !confirmation(value.submission.confirmation)
-    || !isIntakeReview(value.submission.review) || !value.submission.review.versionSelection) return unavailable();
+    || !isIntakeReview(value.submission.review)) return unavailable();
   const { confirmation: sent, review } = value.submission;
-  if (sent.taxFilingCaseId !== taxFilingCaseId || review.taxFilingCaseId !== taxFilingCaseId
+  const ordinary = sent.mode === 'ordinary';
+  if (!review.versionSelection || sent.taxFilingCaseId !== taxFilingCaseId || review.taxFilingCaseId !== taxFilingCaseId
     || submissionId !== undefined && sent.id !== submissionId || sent.revision !== review.revision
-    || sent.reviewToken !== review.reviewToken) return unavailable();
+    || sent.reviewToken !== review.reviewToken
+    || ordinary !== (review.checklistVersion === 'guided-office-v3')
+    || sent.caseStatus === 'PREP_IN_PROGRESS' && review.confirmation !== null) return unavailable();
+  if (ordinary) {
+    if (review.versionSelection.taxSlayerMappingVersionId !== null) return unavailable();
+    if (sent.caseStatus === 'PREP_IN_PROGRESS') {
+      // A correction has its own Send receipt, never a nested draft confirmation.
+      const [file] = review.files;
+      if (review.answers.filingStatus !== 'marriedFilingJointly' || review.answers.residenceState !== 'TX'
+        || review.files.length !== 1 || file.kind !== 'w2' || file.owner !== 'primary' || file.uploadedBy !== 'primary'
+        || file.formNumber !== 1 || file.part !== 'whole' || file.source?.type !== 'employer'
+        || file.source.record !== 'w2' || file.source.personId !== undefined
+        || review.gates.some(gate => gate.status !== 'ready')
+        || !review.requirements.some(item => item.kind === 'w2' && item.status === 'complete'
+          && item.sourceId === file.source?.id && item.versionIds.includes(file.versionId))) return unavailable();
+      return value as StaffIntakeSubmissionDetail;
+    }
+    const receipt = review.confirmation;
+    if (!receipt
+      || receipt.id !== sent.id || receipt.requestId !== sent.requestId || receipt.revision !== sent.revision
+      || receipt.reviewToken !== sent.reviewToken || receipt.sentAt !== sent.sentAt) return unavailable();
+  }
   return value as StaffIntakeSubmissionDetail;
 }
 
@@ -54,6 +100,8 @@ export function createStaffIntakeSubmissionsClient(endpoint = '/api/staff/intake
   return {
     list: (signal: AbortSignal, locale: 'en' | 'sw') => client.request<unknown>('list', {}, signal, locale)
       .then(readStaffIntakeSubmissionList),
+    listPage: (signal: AbortSignal, locale: 'en' | 'sw', cursor?: IntakeSubmissionCursor, limit?: number) =>
+      client.request<unknown>('listPage', { cursor, limit }, signal, locale).then(readStaffIntakeSubmissionPage),
     read: (input: { taxFilingCaseId: string; submissionId?: string }, signal: AbortSignal, locale: 'en' | 'sw') => {
       if (!identifier(input.taxFilingCaseId) || input.submissionId !== undefined && !identifier(input.submissionId)) {
         throw new WorkspaceRequestError('INVALID_REQUEST', 400);
@@ -95,6 +143,13 @@ export function readStaffSpousePermissionList(value: unknown): StaffSpousePermis
     || new Set(value.requests.map(row => row.taxFilingCaseId)).size !== value.requests.length) return unavailable();
   return value as StaffSpousePermissionList;
 }
+export function readStaffSpousePermissionPage(value: unknown): StaffSpousePermissionPage {
+  if (!exact(value, ['viewer', 'requests', 'nextCursor']) || value.nextCursor !== null
+    && !spouseCursor(value.nextCursor)) return unavailable();
+  const page = readStaffSpousePermissionList({ viewer: value.viewer, requests: value.requests });
+  if (value.nextCursor && page.requests.at(-1)?.taxFilingCaseId !== value.nextCursor.id) return unavailable();
+  return { ...page, nextCursor: value.nextCursor };
+}
 export function readStaffSpousePermissionDetail(value: unknown, caseId: string): StaffSpousePermissionDetail {
   if (!exact(value, ['viewer', 'request']) || !viewer(value.viewer) || !permissionRequest(value.request)
     || value.request.taxFilingCaseId !== caseId) return unavailable();
@@ -117,6 +172,8 @@ export function createStaffSpousePermissionsClient(endpoint = '/api/staff/intake
   return {
     ...client,
     list: (signal: AbortSignal, locale: 'en' | 'sw') => client.request<unknown>('list', {}, signal, locale).then(readStaffSpousePermissionList),
+    listPage: (signal: AbortSignal, locale: 'en' | 'sw', cursor?: SpousePermissionCursor, limit?: number) =>
+      client.request<unknown>('listPage', { cursor, limit }, signal, locale).then(readStaffSpousePermissionPage),
     read: (input: { taxFilingCaseId: string }, signal: AbortSignal, locale: 'en' | 'sw') => {
       if (!identifier(input.taxFilingCaseId)) throw new WorkspaceRequestError('INVALID_REQUEST', 400);
       return client.request<unknown>('read', input, signal, locale).then(value => readStaffSpousePermissionDetail(value, input.taxFilingCaseId));

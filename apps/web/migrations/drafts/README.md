@@ -74,9 +74,10 @@ supersedes the five SQL drafts. Keep Staff password reset as a separate candidat
 
 ## Identity review
 
-The [Identity review SQL](identity-review.sql) is a draft. The Identity review
-service tests apply it to the reviewed 0010 baseline in a disposable database.
-Registration and deployment require a separate decision.
+[0030](../0030_identity_review.sql) and [0031](../0031_identity_practice_authorizations.sql)
+replace the Identity SQL drafts. The Identity service tests use these numbered
+statements with their pinned 0010 baseline in a disposable database. See the
+[practice flow check](../README.md#practice-flow-migrations) for the registered upgrade.
 
 ## Initial Case Intake
 

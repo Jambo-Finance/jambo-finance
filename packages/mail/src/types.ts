@@ -16,6 +16,39 @@ export const emailTemplateIds = [
 export type EmailTemplateId = (typeof emailTemplateIds)[number];
 export type EmailLocale = 'en' | 'sw';
 
+/** Existing Client notices; a renderer does not enable their domain events. */
+export const casePostSendTemplateIds = [
+  'review-ready', 'document-request', 'replacement-needed', 'signature-request', 'filing-update',
+] as const;
+export type CasePostSendTemplateId = (typeof casePostSendTemplateIds)[number];
+export function isCasePostSendTemplateId(value: unknown): value is CasePostSendTemplateId {
+  return (casePostSendTemplateIds as readonly unknown[]).includes(value);
+}
+export type CasePostSendNoticeInput = Readonly<{
+  kind: CasePostSendTemplateId;
+  locale?: unknown;
+  taxFilingCaseId: string;
+  origin: string;
+  actionUrl: string;
+  sentAt: Date;
+  /** Exact saved request binding for replacement-needed; never an access token. */
+  replacementRequestId?: string;
+  /** Exact saved request binding for document-request; never an access token. */
+  fileRequestId?: string;
+}>;
+
+/** Rendering inputs only; the owning Identity service supplies current admission. */
+export type PracticeSigningRequestRenderInput = Readonly<{
+  deliveryMode: 'capture-only';
+  locale: EmailLocale;
+  taxFilingCaseId: string;
+  returnVersionId: string;
+  reviewRevision: number;
+  protectedPath: string;
+  origin: string;
+  sentAt: Date;
+}>;
+
 /** Localized copy with caller-resolved data; the renderer resolves only {year}. */
 export type EmailContent = Readonly<{
   subject: string;
@@ -49,17 +82,9 @@ export type EmailTemplateData = {
     senderRole: string;
     message: string;
   };
-  'document-request': {
-    caseReference: string;
-    requesterName: string;
-    message: string;
-  };
+  'document-request': { caseReference: string };
   'document-received': { caseReference: string; itemName: string };
-  'replacement-needed': {
-    caseReference: string;
-    itemName: string;
-    message: string;
-  };
+  'replacement-needed': { caseReference: string };
   'review-ready': { caseReference: string };
   'signature-request': { caseReference: string };
   'filing-update': { caseReference: string };

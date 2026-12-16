@@ -9,22 +9,18 @@ reject() { printf 'Deployment request refused: %s\n' "$1" >&2; exit 64; }
 (( EUID == 0 )) || reject 'root receiver required'
 (( $# == 0 )) || reject 'command-line arguments are forbidden'
 
-# EOF must arrive within five seconds, with fewer than 512 bytes and no NUL.
-# -d '' makes NUL a delimiter rather than silently ignoring it. Reaching a NUL
-# or the size limit succeeds (status 0), which we reject; clean EOF is status 1.
+# Check ends at EOF. Only a complete delivery header can precede binary input.
 request=''
 status=0
 IFS= read -r -d '' -n 512 -t 5 request || status=$?
-(( status == 1 )) || reject 'oversized, NUL-containing or unfinished input'
-pattern='^deploy (ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}) (ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64})( (ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}))? ([0-9a-f]{40})$'
-if [[ $request == check ]]; then
+if [[ $status == 1 && $request == check ]]; then
   mode=check
-elif [[ $request =~ $pattern ]]; then
+elif [[ $status == 0 && $request =~ ^deliver(\ [0-9a-f]{64}){3}(\ [0-9a-f]{40}){2}\ [1-9][0-9]{0,9}\ [0-9a-f]{64}$ ]]; then
   mode=deploy
-  web_image=${BASH_REMATCH[1]}
-  proxy_image=${BASH_REMATCH[2]}
-  worker_image=${BASH_REMATCH[4]:-}
-  revision=${BASH_REMATCH[5]}
+  read -r _ web nginx worker revision baseline bytes checksum <<< "$request"
+  web_image=ghcr.io/jambo-finance/web@sha256:$web
+  proxy_image=ghcr.io/jambo-finance/nginx@sha256:$nginx
+  worker_image=ghcr.io/jambo-finance/worker@sha256:$worker
 else
   reject 'expected check or the exact approved repositories, digests and commit'
 fi
@@ -57,6 +53,7 @@ if [[ $mode == check ]]; then
   baseline_revision=''
   baseline_web=''
   baseline_proxy=''
+  baseline_worker=''
   if [[ -e $state || -L $state ]]; then
     for path in /etc /etc/jambo-finance "$state" "$state/releases"; do
       protected_path "$path"
@@ -89,6 +86,9 @@ if [[ $mode == check ]]; then
           WEB_IMAGE=*)
             [[ $seen_web == false ]] || reject 'duplicate accepted web image'
             seen_web=true; baseline_web=${line#WEB_IMAGE=} ;;
+          WORKER_IMAGE=*)
+            [[ -z $baseline_worker && ${line#WORKER_IMAGE=} =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ ]] || reject 'invalid worker'
+            baseline_worker=${line#WORKER_IMAGE=} ;;
           PROXY_IMAGE=*)
             [[ $seen_proxy == false ]] || reject 'duplicate accepted proxy image'
             seen_proxy=true; baseline_proxy=${line#PROXY_IMAGE=} ;;
@@ -114,11 +114,19 @@ if [[ $mode == check ]]; then
     printf 'JAMBO_BASELINE_REVISION=%s\nJAMBO_BASELINE_WEB_IMAGE=%s\nJAMBO_BASELINE_PROXY_IMAGE=%s\n' \
       "$baseline_revision" "$baseline_web" "$baseline_proxy"
   fi
+  [[ -z $baseline_worker ]] || printf 'JAMBO_BASELINE_WORKER_IMAGE=%s\n' "$baseline_worker"
+  echo JAMBO_TRANSFER=1
   exit 0
 fi
 
 # Avoid first-adoption behavior over SSH: an administrator must own that step.
 [[ -L /etc/jambo-finance/deployment/current ]] || reject 'an accepted baseline is required'
+protected_path "$installation/transfer.py"
+exec 8<"$installation/receive.sh"
+flock -n 8 || reject 'delivery in progress'
+/usr/bin/env -i HOME=/root PATH="$PATH" LC_ALL=C /usr/bin/python3 -IB "$installation/transfer.py" \
+  "$revision" "$baseline" "$bytes" "$checksum" "$web_image" "$proxy_image" "$worker_image"
+exec </dev/null
 args=("$web_image" "$proxy_image")
 if [[ -n $worker_image ]]; then args+=("$worker_image"); fi
 args+=("$revision")

@@ -6,7 +6,8 @@ import { taxFilingCaseGuidedIntakeHandoff } from './tax-filing-case-guided-intak
 
 const workerLevels = ['junior', 'senior'] as const;
 const pickupStates = ['pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible'] as const;
-const actionOperations = ['pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign', 'admitFacts'] as const;
+const actionOperations = ['pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign', 'admitFacts',
+  'confirmCompleteness'] as const;
 const userRef = (name: string) => text(name).references(() => user.id, { onDelete: 'restrict' });
 const timestampWithZone = (name: string) => timestamp(name, { withTimezone: true });
 const instant = (name: string) => timestampWithZone(name).notNull().default(sql`clock_timestamp()`);
@@ -156,18 +157,20 @@ export const preparationAction = pgTable('tax_filing_preparation_action', {
   foreignKey({ name: 'preparation_action_pickup_fk', columns: [t.pickupId],
     foreignColumns: [preparationPickup.id] }).onDelete('restrict'),
   check('preparation_action_operation_ck', sql`
-    ${t.operation} IN ('pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign', 'admitFacts')
+    ${t.operation} IN ('pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign', 'admitFacts', 'confirmCompleteness')
     AND CASE WHEN ${t.operation} IN ('takeOver', 'reassign')
       THEN ${t.targetUserId} IS NOT NULL AND ${t.inputId} <> ${t.pickupId}
-      ELSE ${t.targetUserId} IS NULL AND (${t.operation} IN ('pickup', 'admitFacts') OR ${t.inputId} = ${t.pickupId})
+      ELSE ${t.targetUserId} IS NULL AND (${t.operation} IN ('pickup', 'admitFacts', 'confirmCompleteness') OR ${t.inputId} = ${t.pickupId})
     END
   `),
   check('preparation_action_payload_ck', sql`
-    (${t.operation} = 'admitFacts' AND ${t.payloadHash} IS NOT NULL AND ${t.payloadHash} ~ '^[0-9a-f]{64}$')
-    OR (${t.operation} <> 'admitFacts' AND ${t.payloadHash} IS NULL)`),
+    (${t.operation} IN ('admitFacts', 'confirmCompleteness') AND ${t.payloadHash} IS NOT NULL AND ${t.payloadHash} ~ '^[0-9a-f]{64}$')
+    OR (${t.operation} NOT IN ('admitFacts', 'confirmCompleteness') AND ${t.payloadHash} IS NULL)`),
   check('preparation_action_session_ck', sql`${t.actorSessionId} ~ '[^[:space:]]'`),
   check('preparation_action_time_ck', sql`isfinite(${t.occurredAt})`),
   index('preparation_action_pickup_ix').on(t.pickupId, t.occurredAt, t.requestId),
+  // A quote needs the exact completeness decision, not just any successful request.
+  uniqueIndex('preparation_action_receipt_uq').on(t.pickupId, t.operation, t.inputId, t.actorUserId, t.requestId),
 ]);
 
 // Unregistered synthetic reviewed-facts schema. Assignment, intake-package read

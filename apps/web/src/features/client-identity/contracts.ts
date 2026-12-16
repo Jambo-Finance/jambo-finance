@@ -19,7 +19,8 @@ export type IdentityStatusResult = Readonly<{
 }>;
 
 export type IdentityErrorCode = 'UNAUTHORIZED' | 'FORBIDDEN' | 'INVALID_REQUEST'
-  | 'IDENTITY_CHANGED' | 'IDENTITY_COLLECTION_UNAVAILABLE' | 'IDENTITY_UNAVAILABLE';
+  | 'IDENTITY_CHANGED' | 'IDENTITY_COLLECTION_UNAVAILABLE' | 'IDENTITY_UNAVAILABLE'
+  | 'PRACTICE_AUTHORIZATION_CHANGED' | 'PRACTICE_AUTHORIZATION_UNAVAILABLE' | 'REQUEST_KEY_REUSED';
 
 export type IdentityClient = {
   read(taxFilingCaseId: string, signal: AbortSignal): Promise<IdentityStatusResult>;

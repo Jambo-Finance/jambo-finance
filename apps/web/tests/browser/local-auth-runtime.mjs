@@ -17,22 +17,48 @@ const app = fileURLToPath(new URL('../../', import.meta.url));
 const kitRequire = createRequire(await realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
 const { build } = kitRequire('esbuild');
 
-export async function createLocalAuthRuntime({ origin, plannedEmails, disposableDatabase, additionalExports = '', acceptRecipient = (email) =>
+export const productionCustomerFixtureOrigin = 'https://auth-customer.example.test';
+
+export async function createLocalAuthRuntime({ origin, plannedEmails, disposableDatabase, additionalExports = '', productionCustomer = false, acceptRecipient = (email) =>
   /^jambo-case-[a-z0-9-]+@example.invalid$/.test(email) }) {
   const location = new URL(origin);
-  assert.ok(['localhost', '127.0.0.1'].includes(location.hostname) && location.protocol === 'http:'
-    && location.port && location.origin === origin, 'Explicit loopback test origin required.');
-  const getPlannedSignupEmails = createSyntheticSignupPlan(plannedEmails, { allowDeferred: true });
-  const stateKey = `__jamboLocalAuth${randomBytes(12).toString('hex')}`;
-  const state = globalThis[stateKey] = { messages: [], pending: new Set(), failures: 0, acceptRecipient, getPlannedSignupEmails };
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'jambo-local-auth-runtime-'));
-  const savedConsole = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug };
-  let nativeCalls = 0, nativeLogCount = 0, runtime;
-  const sourceFiles = (await Promise.all(['src/database', 'src/server'].map(async folder =>
+  if (productionCustomer) {
+    assert.equal(origin, productionCustomerFixtureOrigin, 'Reserved HTTPS fixture origin required.');
+    assert.ok(disposableDatabase, 'Owned disposable database required for the HTTPS fixture.');
+  } else {
+    assert.ok(['localhost', '127.0.0.1'].includes(location.hostname) && location.protocol === 'http:'
+      && location.port && location.origin === origin, 'Explicit loopback test origin required.');
+  }
+  const disposable = disposableDatabase === undefined ? undefined : getDisposableCaseDatabase(disposableDatabase);
+  const getPlannedSignupEmails = createSyntheticSignupPlan(plannedEmails, { allowDeferred: !productionCustomer });
+  const mountedSourceFiles = productionCustomer ? [
+    'scripts/customer-release-target.mjs',
+    'src/app/api/auth/[...all]/route.ts', 'src/app/api/onboarding/[...action]/route.ts',
+    'src/app/api/tax-filing-cases/conversation/route.ts', 'src/configuration/authentication-access.ts',
+    'src/configuration/customer-release.ts',
+    'src/features/authentication/continuation.ts', 'src/features/tax-filing-cases/client-routes.ts',
+  ] : [];
+  const serverSourceFiles = (await Promise.all(['src/database', 'src/server'].map(async folder =>
     (await readdir(path.join(app, folder), { recursive: true })).filter(name => name.endsWith('.ts'))
-      .map(name => path.join(folder, name))))).flat().sort();
+      .map(name => path.join(folder, name))))).flat();
+  const sourceFiles = [...serverSourceFiles, ...mountedSourceFiles].sort();
   const sourceHashes = Object.freeze(Object.fromEntries(await Promise.all(sourceFiles.map(async name =>
     [name, createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')]))));
+  const stateKey = `__jamboLocalAuth${randomBytes(12).toString('hex')}`;
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'jambo-local-auth-runtime-'));
+  const state = globalThis[stateKey] = { messages: [], pending: new Set(), failures: 0, acceptRecipient, getPlannedSignupEmails };
+  const savedConsole = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug };
+  const fixtureEnvironment = ['DATABASE_URL', 'BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'BETTER_AUTH_SECRETS', 'NODE_ENV',
+    'HOSTNAME', 'PORT', 'PGOPTIONS', 'PGSERVICE', 'PGHOSTADDR'];
+  const savedEnvironment = productionCustomer ? new Map(fixtureEnvironment.map(name => [name, process.env[name]])) : [];
+  const mountedRouteExports = productionCustomer ? `
+    export { POST as postNativeAuthentication, GET as getNativeAuthentication } from '../app/api/auth/[...all]/route';
+    export { POST as postOnboarding, GET as getOnboarding } from '../app/api/onboarding/[...action]/route';
+    export { POST as postClientCaseConversation } from '../app/api/tax-filing-cases/conversation/route';
+    export { clientCaseConversationPath } from '../features/tax-filing-cases/client-routes';
+    export { readAuthenticationContinuation, withAuthenticationContinuation } from '../features/authentication/continuation';
+  ` : '';
+  let nativeCalls = 0, nativeLogCount = 0, runtime;
   async function assertSourceUnchanged() {
     for (const name of sourceFiles) assert.equal(createHash('sha256').update(await readFile(path.join(app, name))).digest('hex'),
       sourceHashes[name], `The captured backend source changed: ${name}`);
@@ -51,20 +77,29 @@ export async function createLocalAuthRuntime({ origin, plannedEmails, disposable
     try { await settle(); } catch { failures.push(new Error('LOCAL_BACKGROUND_TASK_FAILED')); }
     try { if (runtime) await runtime.getDatabase().$client.end(); } catch { failures.push(new Error('LOCAL_POOL_CLOSE_FAILED')); }
     state.messages.length = 0; delete globalThis[stateKey]; Object.assign(console, savedConsole);
+    for (const [name, value] of savedEnvironment) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     try { await rm(directory, { recursive: true, force: true }); } catch { failures.push(new Error('LOCAL_RUNTIME_REMOVE_FAILED')); }
     if (failures.length) throw new AggregateError(failures, 'Local runtime cleanup incomplete.');
   }
   try {
     // A disposable target is accepted only through this process's opaque owned
     // factory handle. It never broadens the existing-local URL allowlist.
-    const disposable = disposableDatabase === undefined ? undefined : getDisposableCaseDatabase(disposableDatabase);
     const target = disposable?.settings ?? { database: 'jambo_finance_development', runtimeRole: 'jambo_web_local',
       host: '127.0.0.1', port: 5433, migrationOwner: 'jambo_finance_migrator' };
     process.env.DATABASE_URL = disposable ? disposable.runtimeUrl
       : validateLocalRuntimeUrl(parseEnv(await readFile(path.join(app, '.env.development.local'), 'utf8')).DATABASE_URL);
     process.env.BETTER_AUTH_URL = origin;
     process.env.BETTER_AUTH_SECRET = randomBytes(48).toString('base64url');
-    process.env.NODE_ENV = 'development';
+    process.env.NODE_ENV = productionCustomer ? 'production' : 'development';
+    if (productionCustomer) {
+      // Match the trusted proxy's upstream settings without opening a listener.
+      process.env.HOSTNAME = '127.0.0.1';
+      process.env.PORT = '3000';
+      delete process.env.BETTER_AUTH_SECRETS;
+    }
     delete process.env.PGOPTIONS; delete process.env.PGSERVICE; delete process.env.PGHOSTADDR;
     const output = path.join(directory, 'runtime.mjs');
     await build({ stdin: { contents: `
@@ -73,6 +108,7 @@ export async function createLocalAuthRuntime({ origin, plannedEmails, disposable
       export { getDatabase } from './database';
       export { createTaxFilingCase } from './tax-filing-cases/creation';
       export { createCaseConversationRequestHandler } from './tax-filing-cases/conversation-handler';
+      ${mountedRouteExports}
       ${additionalExports}
     `, resolveDir: path.join(app, 'src/server'), loader: 'ts', sourcefile: 'local-auth-runtime.ts' },
     outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', jsx: 'automatic', logLevel: 'silent',
@@ -89,9 +125,11 @@ export async function createLocalAuthRuntime({ origin, plannedEmails, disposable
       }[name], loader: 'js' }));
       builder.onResolve({ filter: /^[^./]/ }, async ({ path: name, namespace, importer, kind, pluginData }) => {
         if (namespace === 'fixture' || name.startsWith('node:') || pluginData?.nativeResolution) return;
-        const resolved = await builder.resolve(name, { resolveDir: path.dirname(importer || path.join(app, 'package.json')),
+        const sourceAlias = productionCustomer && name.startsWith('@/');
+        const target = sourceAlias ? path.join(app, 'src', name.slice(2)) : name;
+        const resolved = await builder.resolve(target, { resolveDir: path.dirname(importer || path.join(app, 'package.json')),
           kind, pluginData: { nativeResolution: true } });
-        return resolved.errors.length ? { errors: resolved.errors } : { path: resolved.path, external: true };
+        return resolved.errors.length ? { errors: resolved.errors } : { path: resolved.path, external: !sourceAlias };
       });
     } }] });
     runtime = await import(pathToFileURL(output));

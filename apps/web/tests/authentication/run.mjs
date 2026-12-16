@@ -19,22 +19,47 @@ const caseFile = 'tests/database/tax-filing-case-services.test.mjs';
 const syntheticBrowserFile = 'tests/database/synthetic-browser-run.test.mjs';
 const staffPageProfiles = ['workspace-http', 'session-request', 'session-http'];
 const webSuites = {
+  'tax-practice': {
+    label: 'Tax Practice checks and fictional fixtures',
+    file: 'tests/tax-practice.test.mjs',
+    sections: {
+      'table-examples': 'Tax Practice table examples',
+      'input-boundaries': 'Tax Practice input boundaries',
+      'reviewed-return-fixtures': 'Tax Practice reviewed return fixtures',
+    },
+  },
   mail: {
     label: 'Application mail',
     file: '../../packages/mail/tests/mail.test.mjs',
-    sections: { transport: 'ZeptoMail transport' },
+    sections: { transport: 'ZeptoMail transport', feedback: 'ZeptoMail feedback', 'post-send': 'Case post-Send rendering',
+      'review-ready': 'Review-ready delivery', 'replacement-needed': 'Replacement-needed delivery',
+      'filing-update': 'Filing-update delivery', 'document-request': 'Document-request delivery',
+      'practice-signing-request': 'Practice signing request capture',
+      rendering: 'General Support rendering' },
+    profileSections: {
+      'feedback-local': { profile: 'mail-feedback-local', pattern: 'ZeptoMail feedback|ZeptoMail local complaint intake' },
+    },
   },
   worker: {
     label: 'Application mail worker',
     file: '../worker/tests/delivery.test.mjs',
+    profileSections: {
+      'document-missed-wake': { profile: 'document-missed-wake', pattern: 'parked document worker recovers a job without a wake' },
+      'document-request-wake': { profile: 'document-request-wake', pattern: 'Ordinary document request wakes a parked Mail worker' },
+    },
     sections: {
       settings: 'worker validates',
       'case-delivery': 'Case delivery',
+      'review-ready': 'Review-ready worker',
+      'replacement-needed': 'Replacement-needed worker',
+      'filing-update': 'Filing-update worker',
+      'document-request': 'Document-request worker',
       'case-references': 'Case outbound references',
       'case-provider-references': 'Case provider references',
       'case-reference-capture': 'Case reference capture',
       'case-reference-jobs': 'Case reference jobs',
       'case-reference-readiness': 'Case reference readiness',
+      documents: 'Document processing jobs',
     },
   },
   'authentication-client': {
@@ -69,6 +94,7 @@ const webSuites = {
       'database-trace': 'Private request database timing' },
     commands: {
       production: { label: 'Production authentication', args: ['--production'] },
+      'production-customer': { label: 'Disposable production-shaped customer Auth', args: ['--production-customer'] },
       'group-logout': { label: 'Offline group logout', args: ['--group-logout'] },
       'passkey-credentials': { label: 'Offline passkey credentials', args: ['--passkey-credentials'] },
       'passkey-options': { label: 'Offline passkey options', args: ['--passkey-options'] },
@@ -86,10 +112,22 @@ const webSuites = {
     file: 'tests/browser/home.test.mjs',
     sections: { entry: 'Homepage entry', 'public-shell': 'Shared public page shell' },
   },
+  'tax-estimate': {
+    label: 'Public tax estimate',
+    file: 'tests/browser/tax-estimate.test.mjs',
+    sections: {
+      profile: 'Public tax estimate profile',
+      outcomes: 'Public tax estimate outcomes and privacy',
+      examples: 'Public tax estimate Tax Practice examples',
+      calculation: 'Public tax estimate private calculation',
+      entry: 'Public tax estimate quote and phone entry',
+    },
+  },
   dashboard: {
     label: 'Client Dashboard',
     file: 'tests/browser/dashboard.test.mjs',
     sections: {
+      cases: 'Dashboard case views',
       drafts: 'Dashboard draft actions',
       recovery: 'Dashboard session recovery',
     },
@@ -122,6 +160,7 @@ const webSuites = {
       'browser-intake-recovery': { label: 'Phone Intake recovery after sign-in', args: ['--browser', 'account', '--run', 'intake-recovery'] },
       'browser-joint-validation': { label: 'Joint document validation in the browser', args: ['--browser', 'account', '--run', 'joint-validation'] },
       'browser-guided-intake': { label: 'Guided Intake and saved uploads', args: ['--browser', 'account', '--run', 'guided-intake'] },
+      'browser-review-checks': { label: 'Document check status in Intake Review', args: ['--browser', 'account', '--run', 'review-checks'] },
       'browser-intake-loading': { label: 'Intake loading and stable panels', args: ['--browser', 'account', '--run', 'guided-loading'] },
       'browser-password-reset': { label: 'Account password reset request in the browser', args: ['--browser', 'account', '--run', 'password-reset'] },
       'browser-access-layout': { label: 'Dashboard and Account access layout in the browser', args: ['--browser', 'account', '--run', 'access-layout'] },
@@ -143,6 +182,8 @@ const webSuites = {
     },
     profileSections: {
       'workspace-intake': { profile: 'page', pattern: 'Staff workspace Intake submissions' },
+      'workspace-intake-saved-receipt': { profile: 'page', pattern: 'Staff workspace Intake submissions',
+        skipPattern: '^Staff workspace Intake submissions (?!Preparation Work link opens the original fictional saved receipt$)' },
       'workspace-grants': { profile: 'workspace-db', pattern: 'Runtime profile' },
       'workspace-provisioning': { profile: 'workspace-db', pattern: 'Provisioning' },
     },
@@ -169,6 +210,7 @@ const webSuites = {
       'browser-guest-flows': { label: 'Guest support flows in the browser', args: ['--browser', 'guest', '--run', '--flows-only'] },
       'browser-guest': { label: 'Guest support browser', args: ['--browser', 'guest'] },
       'browser-signed-in': { label: 'Signed-in support browser', args: ['--browser', 'signed-in'] },
+      'browser-phone-reopen': { label: 'Customer reopens a support ticket on a phone', args: ['--browser', 'phone-reopen'] },
     },
   },
   identity: {
@@ -177,6 +219,19 @@ const webSuites = {
     sections: {
       policy: 'Identity review policy',
       services: 'C2 actual identity services',
+      'signing-requests': 'Persisted practice signing requests',
+    },
+    profileSections: {
+      'joint-practice': { profile: 'joint-practice', pattern: 'C2 actual identity services',
+        skipPattern: '^C2 actual identity services .*?disposable rights (?!saved practice authorizations .*?return history(?:$| joint verification))' },
+      'durable-verification': { profile: 'durable-verification', pattern: 'C2 actual identity services',
+        skipPattern: '^C2 actual identity services .*?disposable rights (?!saved practice authorizations .*?return history(?:$| durable verification))' },
+      'practice-intake': { profile: 'practice-intake', pattern: 'C2 actual identity services',
+        skipPattern: '^C2 actual identity services .*?disposable rights (?!saved practice authorizations .*?return history(?:$| protected adult inputs))' },
+      'filing-details': { profile: 'filing-details', pattern: 'C2 actual identity services' },
+      'executed-copy': { profile: 'filing-details', pattern: 'Fictional completed Form 8879' },
+      'practice-signing': { profile: 'filing-details', pattern: 'Fictional three-person signing' },
+      'practice-signing-invitation': { profile: 'practice-signing-invitation', pattern: 'Persisted practice signing requests' },
     },
   },
   cases: {
@@ -186,7 +241,11 @@ const webSuites = {
       'client-writes': 'Client writes',
       'staff-writes': 'Staff writes',
       'preparation-pickup': 'Preparation pickup rehearsal',
+      'joint-w2-replacement-client': 'Preparation pickup rehearsal Texas joint W-2 replacement Client replies',
+      'preparation-quote-start': 'Preparation pickup rehearsal saved preparation quote opens assigned Start through protected routes',
       'guided-intake': 'Guided intake persistence',
+      documents: 'Document safety and preview',
+      'reviewed-facts': 'Reviewed preparation facts',
       inbox: 'Inbox',
       'support-team': 'Support team',
       'conversation-facade': 'Conversation facade',
@@ -194,8 +253,35 @@ const webSuites = {
       'account-route': 'Account route',
       http: 'HTTP transport',
       notifications: 'Case notifications',
+      'document-request-reader': 'Ordinary document request notice reader',
       'notification-content': 'Case notification content',
       'conversation-requests': 'Client conversation requests',
+    },
+    profileSections: {
+      'joint-w2-app': {
+        profile: 'joint-w2-app',
+        pattern: 'Preparation pickup rehearsal Texas joint W-2 checked replacement in the actual Staff app',
+      },
+      'joint-w2-worker': {
+        profile: 'joint-w2-worker',
+        pattern: 'Preparation pickup rehearsal Texas joint W-2 worker',
+      },
+      'joint-w2-replacement': {
+        profile: 'joint-w2-replacement',
+        pattern: 'Preparation pickup rehearsal Texas joint W-2 replacement',
+      },
+      'joint-w2-notice': {
+        profile: 'joint-w2-notice',
+        pattern: 'Preparation pickup rehearsal Texas joint W-2 notice',
+      },
+      'manual-filing-registrar': {
+        profile: 'manual-filing-registrar',
+        pattern: 'synthetic W-2 facts bind native authority, exact sources and append-only review outcomes',
+      },
+      'review-send-checkout-mail': {
+        profile: 'review-send-checkout-mail',
+        pattern: 'synthetic W-2 facts bind native authority, exact sources and append-only review outcomes',
+      },
     },
     commands: {
       'conversation-host': { label: 'Native Case conversation fixture', args: ['--conversation-host'] },
@@ -218,11 +304,15 @@ const webSuites = {
       chain: 'real migration chain and restricted-role tax filing case flow',
       'case-schema': 'Case schema',
       'case-history': 'Case migration history',
+      'preparation-quote-history': 'Preparation quote history',
       'staff-command': 'Staff migration command',
       'staff-upgrade': 'Staff workspace upgrade',
       'support-mail': 'Support and mail migrations',
       'case-mail': 'Case mail upgrade',
       passkey: 'Passkey migration',
+      documents: 'Document safety and preparation migration',
+      'practice-flow': 'Practice flow migrations',
+      'office-fee-release': 'Office preparation fee release catalog',
     },
   },
   founders: {
@@ -237,8 +327,20 @@ const webSuites = {
   'ci-runtime': {
     label: 'Runtime configuration and release recovery',
     file: '../../scripts/ci/check-runtime.test.mjs',
+    profileSections: {
+      'transfer-browser': { profile: 'transfer-browser', pattern: 'Public transfer browser timings' },
+      'document-scanner-linux': { profile: 'document-scanner-linux', pattern: 'Native x86-64 packaged document scanner' },
+      'document-worker-release': { profile: 'document-worker-release', pattern: 'Document worker release' },
+    },
     sections: {
       'saved-release': 'Saved mail release and rollback',
+      'customer-release-target': 'Customer release target',
+      'registration-hold': 'Customer registration hold',
+      'intake-document-release-config': 'Intake document release config',
+      'intake-document-wake': 'Intake document wake config',
+      'review-ready-mail-release': 'Review-ready mail release',
+      'office-preparation-fee-release': 'Office preparation fee release',
+      'case-notice-reader': 'Case notice reader release',
       'reference-config': 'actual compiled Case reference settings',
       'env-presence': 'Owner runtime setting presence',
     },
@@ -248,6 +350,7 @@ const webSuites = {
     file: profileFile,
     sections: {
       'grant-shape': 'runtime profile cannot render injected roles',
+      'ordinary-intake-staff-handoff': 'Ordinary Intake Staff handoff permissions',
       'effective-grants': 'PostgreSQL18 migration baseline',
       intake: 'Intake runtime profile',
       passkeys: 'Passkey permissions',
@@ -269,6 +372,7 @@ const webSuites = {
       'guest-proof': 'Guest proof',
       'mail-worker': 'Mail worker control',
       'mail-origin': 'Mail origin',
+      'reply-notification-policy': 'Reply notification policy',
     },
   },
   'support-migrations': {
@@ -403,11 +507,12 @@ async function runFixture(args) {
   }
 }
 
-function runChecks(files, { profile, pattern, env, timeout } = {}) {
+function runChecks(files, { profile, pattern, skipPattern, env, timeout } = {}) {
   const childEnvironment = { ...(env ?? process.env) };
   delete childEnvironment.JAMBO_TEST_SECTION;
   if (profile) childEnvironment.JAMBO_TEST_SECTION = profile;
   const filter = pattern ? ['--test-name-pattern', pattern] : [];
+  if (skipPattern) filter.push('--test-skip-pattern', skipPattern);
   return runNode(['--test', ...filter, ...files], { env: childEnvironment, timeout });
 }
 
@@ -466,7 +571,9 @@ async function runWeb(args) {
     ? suite.allPattern
     : Object.entries(suite.sections).find(([name, label]) => name === section || label === section)?.[1]);
   if (section && section !== 'all' && !pattern && !profile) return usageError(`Unknown section for ${group}: ${section}`, webUsage);
-  process.exitCode = runChecks([suite.file], { profile: profileSection?.profile ?? profile ?? suite.profile, pattern });
+  process.exitCode = runChecks([suite.file], {
+    profile: profileSection?.profile ?? profile ?? suite.profile, pattern, skipPattern: profileSection?.skipPattern,
+  });
 }
 
 async function selectAuth(args) {

@@ -202,6 +202,23 @@
     "dependentDisabilityHint": "Choose Not sure if you need help. The tax team will check what applies.",
     "dependentSupportHint": "Include housing, food, clothing, education and medical care.",
     "dependentReview": "The tax team will check who you can claim.",
+    "householdConfirmation": {
+      "heading": "Check your household for {year}",
+      "provisional": "Answer using what you know today.",
+      "prompt": "Does any of this apply to anyone listed below?",
+      "claim": "Someone else could claim them as a dependent.",
+      "custody": "There’s a custody agreement or a signed form about who may claim them.",
+      "jointReturn": "They plan to file a joint return with their spouse.",
+      "none": "None of these apply",
+      "applies": "At least one applies",
+      "chooseIssue": "Choose the person and the item.",
+      "otherClaimant": "Another person’s claim",
+      "custodyRelease": "Custody or release",
+      "jointFiling": "Joint return",
+      "custodyQuestion": "Is there a custody agreement for this person, or a signed release for another parent to claim them as a dependent?",
+      "remaining": "Only list what applies or what you’re unsure about. Everything else will be recorded as No.",
+      "reviewAgain": "Review the list and confirm again."
+    },
     "dependentsUnsure": "The tax team will help you check whether you can claim anyone as a dependent.",
     "forms1099Hint": "Include forms from work, banks, payment apps, retirement plans or government benefits.",
     "form1099TypeHint": "Look for the form number near the top. Choose Not sure if you cannot tell.",
@@ -345,7 +362,8 @@
     "completedChecks": "Checks complete: {count}",
     "dependentCount": "Dependents: {count}",
     "checksHelp": "Why can’t I send yet?",
-    "waitingFileChecks": "Your files have arrived. Their checks are still pending."
+    "waitingFileChecks": "Your files have arrived. Their checks are still pending.",
+    "filesNeedAttention": "Go back to Documents to see which files need attention."
   },
   "Questions": {
     "case": "Your tax questions",
@@ -640,6 +658,13 @@
     "formSender": "From {name}",
     "uploadFile": "Upload file",
     "uploadFileHint": "Choosing a file uploads it to your draft.",
+    "requestedFiles": {
+      "choose": "Choose a file",
+      "chooseHelp": "Choose a file for a requested item, then select “Send file”.",
+      "receiptHelp": "Open this link again to see your saved receipts. Select “Refresh file status” to see the latest checks.",
+      "linkDescription": "Open your case to read the request and the next steps.",
+      "unavailable": "This upload link is unavailable."
+    },
     "uploadingFile": "Uploading file…",
     "uploadUnconfirmed": "We could not confirm the upload. Try again without choosing the file again."
   },

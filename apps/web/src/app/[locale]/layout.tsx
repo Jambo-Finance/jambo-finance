@@ -6,6 +6,7 @@ import { notFound } from 'next/navigation';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import { routing } from '@/localization/routing';
 import { FaviconTheme } from '@/components/branding/favicon-theme';
+import { publicSiteOrigin } from '@/components/public/page-alternates';
 import { outfitFont } from '@/components/branding/outfit-font';
 import { getNotFoundMetadata } from '@/components/error-pages/error-metadata';
 import '@/app/globals.css';
@@ -40,7 +41,7 @@ export async function generateMetadata({
   const t = await getTranslations({ locale, namespace: 'Metadata' });
 
   return {
-    metadataBase: new URL('https://jambofinance.com'),
+    metadataBase: new URL(publicSiteOrigin),
     title: t('title'),
     description: t('description'),
     icons: {

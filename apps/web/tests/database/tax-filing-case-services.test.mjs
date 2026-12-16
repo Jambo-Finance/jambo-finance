@@ -8,17 +8,21 @@ import process from 'node:process';
 import test, { describe } from 'node:test';
 import { clearTimeout, setImmediate, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL, URL } from 'node:url';
-import { buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
+import { fileURLToPath, pathToFileURL, URL, URLSearchParams } from 'node:url';
+import { buildFinanceRegistrarGrantStatements, buildManualFilingRegistrarGrantStatements, buildNeonDocumentGrantStatements,
+  buildNeonRuntimeGrantStatements, getNeonDocumentProfile } from '../../scripts/neon-runtime-profile.mjs';
 import {
   clientConversationPreferenceStatements,
   createClientCaseConversationRuntime,
   loadSources,
+  recordFounder,
+  seedConversationActor,
 } from './client-case-conversation-runtime.mjs';
 import { createFixture } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
+import { applyIdentityReviewFixtureDraft, applyPracticeAuthorizationFixtureDraft } from './identity-review-fixture.mjs';
 import { Buffer } from 'node:buffer';
-import { buildGeneralSupportMailGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
+import { buildGeneralSupportMailGrantStatements, buildPgBossQueueGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
 import { buildCaseNotificationGrantStatements } from '../../scripts/case-notification-permissions.mjs';
 import { createGeneralSupportFixture } from './general-support-fixture.mjs';
 import { loadCaseNotificationEngine, prepareCaseNotificationMail } from './case-notification-runtime.mjs';
@@ -37,61 +41,264 @@ if (mode) {
 
 const { Headers, AbortController, AbortSignal } = globalThis;
 
+async function denied(work, status = 403, code) {
+  await assert.rejects(work, error => {
+    assert.equal(error.statusCode, status, error.message);
+    if (code) assert.equal(error.body?.code, code);
+    return true;
+  });
+}
+
+async function outcome(operation, ok, status, code) {
+  const result = await operation.done;
+  assert.equal(result.ok, ok, result.error?.message);
+  if (status) assert.equal(result.error?.statusCode, status);
+  if (code) assert.equal(result.error?.body?.code, code);
+  return ok ? result.value : result.error;
+}
+
+function individualCaseInput(fields = {}) {
+  return { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(), ...fields };
+}
+
+async function createIndividualCase(runtime, person, policy) {
+  const result = await runtime.createTaxFilingCase(person.headers, individualCaseInput(), policy);
+  return result.taxFilingCase;
+}
+
+async function conversationCounts(pool, caseId) {
+  const { rows } = await pool.query(`SELECT revision, last_message_number,
+    (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
+    (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits
+    FROM tax_filing_case WHERE id=$1`, [caseId]);
+  return rows[0];
+}
+
+// Observe the actual blocking connection. A delay alone cannot establish lock order.
+async function waitForBlock(pool, operation, blockerPid, pollMs = 5, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const pid of operation.pids) {
+      if (pid === blockerPid) continue;
+      const { rows: [row] } = await pool.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid]);
+      if (row.blocked) return pid;
+    }
+    await delay(pollMs);
+  }
+  assert.fail('Expected PostgreSQL to report a lock held by ' + blockerPid);
+}
+
+async function holdLock(pool, acquire) {
+  const connection = await pool.connect();
+  try {
+    await connection.query('BEGIN');
+    await acquire?.(connection);
+  } catch (error) {
+    try { await connection.query('ROLLBACK'); } finally { connection.release(); }
+    throw error;
+  }
+  let released = false;
+  return { connection, pid: connection.processID, async release(commit = true) {
+    if (released) return;
+    released = true;
+    try { await connection.query(commit ? 'COMMIT' : 'ROLLBACK'); }
+    finally { connection.release(); }
+  } };
+}
+
+function holdCaseLock(pool, caseId, { shareUser, updateUser } = {}) {
+  return holdLock(pool, async connection => {
+    if (shareUser) await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [shareUser]);
+    if (updateUser) await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [updateUser]);
+    await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+  });
+}
+
+async function withLock(lock, work) {
+  const gate = await lock;
+  let commit = false;
+  try {
+    const result = await work(gate.connection);
+    commit = true;
+    return result;
+  } finally { await gate.release(commit); }
+}
+
+const sessionRevocations = ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions'];
+
+async function waitForSessionExpiry(pool, person, pollMs = 5) {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const row = (await pool.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1', [person.sessionId])).rows[0];
+    assert.ok(row);
+    if (row.expired) return;
+    await delay(pollMs);
+  }
+  assert.fail('Expected database-observed session expiry');
+}
+
+// Establish order with PostgreSQL's actual blockers. Each test checks the effects after commit.
+function lockChecks(pool, runtime) {
+  async function queueBehind(work, blockerPid) {
+    const operation = runtime.observe(work);
+    const pid = await waitForBlock(pool, operation, blockerPid);
+    return { operation, pid };
+  }
+
+  function inOrder(lock, first, second) {
+    return withLock(lock, async connection => {
+      const leading = await queueBehind(first, connection.processID);
+      const waiting = await queueBehind(second, leading.pid);
+      return [leading.operation, waiting.operation];
+    });
+  }
+
+  function whileBlocked(lock, work, change) {
+    return withLock(lock, async connection => {
+      const { operation } = await queueBehind(work, connection.processID);
+      await change?.(connection);
+      return operation;
+    });
+  }
+
+  // Pause only after the real SHARE query has returned, while its lock is still held.
+  async function afterShare(pattern, read, change, writerPid) {
+    const locked = Promise.withResolvers(), resume = Promise.withResolvers();
+    let held = false, committed = false, mutation;
+    const reading = runtime.observe(read, async (query, run) => {
+      const result = await run();
+      if (!held && pattern.test(query.sql)) {
+        held = true;
+        locked.resolve(query.processId);
+        await resume.promise;
+      }
+      if (/^commit\b/i.test(query.sql)) committed = true;
+      return result;
+    });
+    const timeout = setTimeout(() => locked.reject(new Error('Missing SHARE lock for ' + pattern)), 4000);
+    reading.done.then(({ error }) => {
+      if (!held) locked.reject(error ?? new Error('Read finished before the SHARE lock'));
+    });
+    try {
+      const pid = await locked.promise;
+      mutation = runtime.observe(change);
+      if (writerPid) mutation.pids.add(writerPid);
+      await waitForBlock(pool, mutation, pid);
+      resume.resolve();
+      const value = await outcome(reading, true);
+      const changed = await outcome(mutation, true);
+      assert.ok(held);
+      return { value, changed, committed, queries: reading.queries };
+    } finally {
+      clearTimeout(timeout);
+      resume.resolve();
+      await reading.done;
+      if (mutation) await mutation.done;
+    }
+  }
+
+  return {
+    inOrder, whileBlocked,
+    afterCaseRead: (read, change) => afterShare(/"tax_filing_case"[\s\S]*\bfor share\b/i, read, change),
+    afterUserRead: (read, change, pid) => afterShare(/^select\b[\s\S]*\bfrom "user"[\s\S]*\bfor share\b/i, read, change, pid),
+  };
+}
+// Dispose in reverse order so a failed shutdown never skips the database.
+async function closeCaseFixture(fixture, { runtime, pool, mail }) {
+  const cleanup = new globalThis.AsyncDisposableStack();
+  cleanup.defer(async () => {
+    await fixture.close();
+    await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+  });
+  if (pool) cleanup.defer(() => pool.end());
+  if (runtime) cleanup.defer(() => runtime.close());
+  if (mail) cleanup.defer(() => mail.close());
+  await cleanup.disposeAsync();
+}
+
 async function createCaseServiceFixture(t) {
   const fixture = await createFixture({ workspace: true });
+  const pool = fixture.pool;
   let runtime;
-  t.after(async () => {
-    runtime?.close();
-    await fixture.close();
+  t.after(() => closeCaseFixture(fixture, { runtime }));
+  runtime = await createRuntime(pool);
+  async function newStaff({ manager = false, founder = false } = {}) {
+    const person = await runtime.seed();
+    await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+    VALUES($1,'active',true,$2)`, [person.userId, founder || manager]);
+    if (founder) await recordFounder(pool, person);
+    return person;
+  }
+  const { inOrder, whileBlocked, afterCaseRead } = lockChecks(pool, runtime);
+  const caseLock = (caseId, person) => holdCaseLock(pool, caseId, { shareUser: person?.userId });
+  const staffLock = person => holdLock(pool, async connection => {
+    await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
+    await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [person.userId]);
   });
-  runtime = await createRuntime(fixture.pool);
-  return { fixture, pool: fixture.pool, runtime };
+  const suspendStaff = (connection, person) =>
+    connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [person.userId]);
+
+  async function expectSuspensionFirst(person, work, code) {
+    const waiting = await whileBlocked(staffLock(person), work, connection => suspendStaff(connection, person));
+    await outcome(waiting, false, 403, code);
+  }
+
+  async function expectDeletionFirst(person, method, work) {
+    const lock = holdLock(pool, connection => connection.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [person.sessionId]));
+    const [revocation, waiting] = await inOrder(lock, () => runtime.native(method, person), work);
+    assert.equal((await outcome(revocation, true)).status, 200);
+    await outcome(waiting, false, 401);
+  }
+
+  function expireSoon(person) {
+    return pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
+  }
+
+  async function expectExpiryDuringWait(person, acquire, work, pollMs) {
+    await expireSoon(person);
+    const waiting = await whileBlocked(acquire(), work, () => waitForSessionExpiry(pool, person, pollMs));
+    await outcome(waiting, false, 401);
+  }
+
+  function membershipWriter(founder, reason) {
+    return (person, filing, active = false) => withLock(caseLock(filing.taxFilingCase.id, person), async connection => {
+      const row = active
+        ? (await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
+          WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`, [filing.taxFilingCase.id, person.userId])).rows[0]
+        : (await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason=$4
+          WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`, [filing.taxFilingCase.id, person.userId, founder.userId, reason])).rows[0];
+      assert.ok(row);
+      return row.revision;
+    });
+  }
+
+  return { fixture, pool, runtime, newStaff, caseLock, inOrder, whileBlocked, afterCaseRead, membershipWriter,
+    expectSuspensionFirst, expectDeletionFirst, expireSoon, expectExpiryDuringWait,
+    suspend: person => withLock(staffLock(person), connection => suspendStaff(connection, person)) };
 }
 
 describe('Client writes', () => {
   test('client tax filing cases: creation, replies, retries and revocation', { timeout: 120000 }, async (t) => {
-    const { fixture, pool, runtime } = await createCaseServiceFixture(t);
+    const { fixture, pool, runtime, newStaff, membershipWriter, caseLock, inOrder, whileBlocked, expireSoon, expectExpiryDuringWait } =
+      await createCaseServiceFixture(t);
     const client = await runtime.seed();
     const otherClient = await runtime.seed();
-    const founder = await runtime.seed();
-    const staff = await runtime.seed();
+    const founder = await newStaff({ founder: true });
+    const staff = await newStaff();
     const unverified = await runtime.seed({ emailVerified: false });
-    for (const person of [founder, staff]) {
-      await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-      VALUES($1,'active',true,$2)`, [person.userId, person === founder]);
-    }
-    async function bootstrap(person) {
-      await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-      revision,staff_status,can_handle_support,can_manage_support)
-      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
-    }
-    await bootstrap(founder);
 
     t.diagnostic(`Client-service fixture: ${fixture.directory}; synthetic users, no routes or external email`);
 
-    function creation(fields = {}) {
-      return { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(), ...fields };
-    }
     async function newTaxFilingCase(person = client, fields = {}) {
-      return runtime.createTaxFilingCase(person.headers, creation(fields));
+      return runtime.createTaxFilingCase(person.headers, individualCaseInput(fields));
     }
     function reply(filing, fields = {}) {
       return { taxFilingCaseId: filing.taxFilingCase.id, membershipRevision: filing.access.membershipRevision,
         clientRequestId: randomUUID(), body: 'Synthetic client reply', ...fields };
     }
-    async function denied(work, status = 403, code) {
-      await assert.rejects(work, (error) => {
-        assert.equal(error.statusCode, status, error.message);
-        if (code) assert.equal(error.body.code, code);
-        return true;
-      });
-    }
-    async function taxFilingCaseState(taxFilingCaseId) {
-      return (await pool.query(`SELECT revision,last_message_number,
-      (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
-      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits
-      FROM tax_filing_case WHERE id=$1`, [taxFilingCaseId])).rows[0];
-    }
+    const taxFilingCaseState = taxFilingCaseId => conversationCounts(pool, taxFilingCaseId);
     async function creationState(person, requestId) {
       return (await pool.query(`SELECT
       (SELECT count(*)::int FROM tax_filing_case WHERE created_by_user_id=$1 AND creation_request_id=$2) AS "taxFilingCases",
@@ -100,69 +307,7 @@ describe('Client writes', () => {
       (SELECT count(*)::int FROM audit_event WHERE actor_user_id=$1 AND request_id=$2) AS audits`,
       [person.userId, requestId])).rows[0];
     }
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if (pid === blockerPid) continue;
-          const row = (await pool.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0];
-          if (row.blocked) return pid;
-        }
-        await delay(5); // Observe PostgreSQL's ordering; never pick a winner by sleeping.
-      }
-      assert.fail('Expected an observed client-service lock wait');
-    }
-    async function outcome(operation, ok, status) {
-      const result = await operation.done;
-      assert.equal(result.ok, ok, result.error?.message);
-      if (status) assert.equal(result.error?.statusCode, status);
-      return result.value;
-    }
-    async function taxFilingCaseGate(taxFilingCaseId) {
-      const connection = await pool.connect();
-      await connection.query('BEGIN');
-      await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [taxFilingCaseId]);
-      let released = false;
-      return { pid: connection.processID, async release() {
-        if (released) return;
-        released = true;
-        try { await connection.query('COMMIT'); }
-        finally { connection.release(); }
-      } };
-    }
-    // Test-only policy writer. Every membership mutation follows account→tax filing case
-    // ordering and increments its generation. No product revoke/regrant API is added.
-    async function membership(person, filing, active = false) {
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.taxFilingCase.id]);
-        const row = active
-          ? (await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-            revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
-            WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`, [filing.taxFilingCase.id, person.userId])).rows[0]
-          : (await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-            revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic client revoke'
-            WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`, [filing.taxFilingCase.id, person.userId, founder.userId])).rows[0];
-        assert.ok(row);
-        await connection.query('COMMIT');
-        return row.revision;
-      } finally {
-        try { await connection.query('ROLLBACK'); }
-        finally { connection.release(); }
-      }
-    }
-    async function awaitExpiry(person) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        const row = (await pool.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1', [person.sessionId])).rows[0];
-        assert.ok(row);
-        if (row.expired) return;
-        await delay(5);
-      }
-      assert.fail('Expected database-observed session expiry');
-    }
+    const membership = membershipWriter(founder, 'Synthetic client revoke');
     async function auditFailure(requestId, action, work) {
       // Generated UUID and fixed action are trusted fixture constants, never input.
       await pool.query(`CREATE FUNCTION fail_client_audit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -174,7 +319,7 @@ describe('Client writes', () => {
     }
 
     await t.test('creation derives the creator and self membership, defaults to draft and audits both writes', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       const saved = await runtime.createTaxFilingCase(client.headers, command);
       assert.deepEqual(saved, { taxFilingCase: { id: saved.taxFilingCase.id, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
         access: { kind: 'client', membershipRevision: 1 } });
@@ -194,7 +339,7 @@ describe('Client writes', () => {
       assert.doesNotThrow(() => JSON.stringify(saved));
     });
     await t.test('creation rejects absent/unverified sessions and forged or malformed input without writes', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       await denied(() => runtime.createTaxFilingCase(new Headers(), command), 401);
       await denied(() => runtime.createTaxFilingCase(unverified.headers, command));
       for (const fields of [{ taxYear: '2026' }, { taxYear: 1899 }, { taxYear: 10000 }, { taxYear: 2026.5 },
@@ -205,14 +350,14 @@ describe('Client writes', () => {
       assert.deepEqual(await creationState(client, command.creationRequestId), { taxFilingCases: 0, memberships: 0, audits: 0 });
     });
     await t.test('creation retries return one receipt; changed year with the same key conflicts', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       const first = await runtime.createTaxFilingCase(client.headers, command);
       assert.deepEqual(await runtime.createTaxFilingCase(client.headers, command), first);
       await denied(() => runtime.createTaxFilingCase(client.headers, { ...command, taxYear: 2025 }), 409, 'REQUEST_KEY_REUSED');
       assert.deepEqual(await creationState(client, command.creationRequestId), { taxFilingCases: 1, memberships: 1, audits: 2 });
     });
     await t.test('creation retry keys are scoped to the authenticated creator', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       const first = await runtime.createTaxFilingCase(client.headers, command);
       const second = await runtime.createTaxFilingCase(otherClient.headers, command);
       assert.notEqual(first.taxFilingCase.id, second.taxFilingCase.id);
@@ -226,13 +371,13 @@ describe('Client writes', () => {
       assert.equal(first.taxFilingCase.taxYear, second.taxFilingCase.taxYear);
     });
     await t.test('simultaneous creation retries commit exactly one tax filing case, membership and audit pair', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       const results = await Promise.all([runtime.createTaxFilingCase(client.headers, command), runtime.createTaxFilingCase(client.headers, command)]);
       assert.deepEqual(results[0], results[1]);
       assert.deepEqual(await creationState(client, command.creationRequestId), { taxFilingCases: 1, memberships: 1, audits: 2 });
     });
     await t.test('a second creation-audit failure rolls back the tax filing case, membership and first audit', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       await auditFailure(command.creationRequestId, 'client.granted', async () => {
         await denied(() => runtime.createTaxFilingCase(client.headers, command), 500, 'TAX_FILING_CASE_OPERATION_UNAVAILABLE');
         assert.deepEqual(await creationState(client, command.creationRequestId), { taxFilingCases: 0, memberships: 0, audits: 0 });
@@ -240,7 +385,7 @@ describe('Client writes', () => {
       await runtime.createTaxFilingCase(client.headers, command);
     });
     await t.test('creation retries check current membership before payload comparison and never regrant revoked access', async () => {
-      const command = creation();
+      const command = individualCaseInput();
       const filing = await runtime.createTaxFilingCase(client.headers, command);
       await membership(client, filing);
       await denied(() => runtime.createTaxFilingCase(client.headers, command));
@@ -250,7 +395,7 @@ describe('Client writes', () => {
     });
     await t.test('creation denies a revoked session but permits a new same-user sign-in', async () => {
       const person = await runtime.seed();
-      const command = creation();
+      const command = individualCaseInput();
       assert.equal((await runtime.native('sign-out', person)).status, 200);
       await denied(() => runtime.createTaxFilingCase(person.headers, command), 401);
       assert.deepEqual(await creationState(person, command.creationRequestId), { taxFilingCases: 0, memberships: 0, audits: 0 });
@@ -260,17 +405,10 @@ describe('Client writes', () => {
     });
     await t.test('creation retry expiry after a tax filing case-lock wait returns no stale receipt or writes', async () => {
       const person = await runtime.seed();
-      const command = creation();
+      const command = individualCaseInput();
       const filing = await runtime.createTaxFilingCase(person.headers, command);
-      await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
-      const gate = await taxFilingCaseGate(filing.taxFilingCase.id);
-      try {
-        const request = runtime.observe(() => runtime.createTaxFilingCase(person.headers, command));
-        await blocked(request, gate.pid);
-        await awaitExpiry(person);
-        await gate.release();
-        await outcome(request, false, 401);
-      } finally { await gate.release(); }
+      await expectExpiryDuringWait(person, () => caseLock(filing.taxFilingCase.id),
+        () => runtime.createTaxFilingCase(person.headers, command));
       assert.deepEqual(await creationState(person, command.creationRequestId), { taxFilingCases: 1, memberships: 1, audits: 2 });
     });
     await t.test('client reply uses current membership, canonical text, server actor and a JSON-safe receipt', async () => {
@@ -348,24 +486,17 @@ describe('Client writes', () => {
       const filing = await newTaxFilingCase();
       const oldRequest = reply(filing);
       await runtime.replyAsClient(client.headers, oldRequest);
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [client.userId]);
-        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.taxFilingCase.id]);
-        const queued = runtime.observe(() => runtime.replyAsClient(client.headers, oldRequest));
-        await blocked(queued, connection.processID);
-        // Test-only revoke/regrant under the same ordered policy lock. By the time
-        // the old send resumes, membership is active again but its generation differs.
-        await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-        revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic revoke'
-        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, client.userId, founder.userId]);
-        await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-        revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
-        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, client.userId]);
-        await connection.query('COMMIT');
-        await outcome(queued, false, 403);
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+      const queued = await whileBlocked(caseLock(filing.taxFilingCase.id, client),
+        () => runtime.replyAsClient(client.headers, oldRequest), async connection => {
+          // Restore access before the reply resumes, with a new generation.
+          await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic revoke'
+          WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, client.userId, founder.userId]);
+          await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
+          WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, client.userId]);
+        });
+      await outcome(queued, false, 403);
       assert.equal((await taxFilingCaseState(filing.taxFilingCase.id)).messages, 1);
       await denied(() => runtime.replyAsClient(client.headers, oldRequest));
       const saved = await runtime.replyAsClient(client.headers, reply(filing, { membershipRevision: 3 }));
@@ -374,31 +505,21 @@ describe('Client writes', () => {
     });
     await t.test('client revocation winning the tax filing case lock denies a queued reply', async () => {
       const filing = await newTaxFilingCase();
-      const gate = await taxFilingCaseGate(filing.taxFilingCase.id);
-      try {
-        const revocation = runtime.observe(() => membership(client, filing));
-        const revokerPid = await blocked(revocation, gate.pid);
-        const response = runtime.observe(() => runtime.replyAsClient(client.headers, reply(filing)));
-        await blocked(response, revokerPid);
-        await gate.release();
-        await outcome(revocation, true);
-        await outcome(response, false, 403);
-      } finally { await gate.release(); }
+      const [revocation, response] = await inOrder(caseLock(filing.taxFilingCase.id),
+        () => membership(client, filing),
+        () => runtime.replyAsClient(client.headers, reply(filing)));
+      await outcome(revocation, true);
+      await outcome(response, false, 403);
       assert.equal((await taxFilingCaseState(filing.taxFilingCase.id)).messages, 0);
     });
     await t.test('client reply winning the tax filing case lock commits before revocation and later retries fail', async () => {
       const filing = await newTaxFilingCase();
       const command = reply(filing);
-      const gate = await taxFilingCaseGate(filing.taxFilingCase.id);
-      try {
-        const response = runtime.observe(() => runtime.replyAsClient(client.headers, command));
-        const replierPid = await blocked(response, gate.pid);
-        const revocation = runtime.observe(() => membership(client, filing));
-        await blocked(revocation, replierPid);
-        await gate.release();
-        await outcome(response, true);
-        await outcome(revocation, true);
-      } finally { await gate.release(); }
+      const [response, revocation] = await inOrder(caseLock(filing.taxFilingCase.id),
+        () => runtime.replyAsClient(client.headers, command),
+        () => membership(client, filing));
+      await outcome(response, true);
+      await outcome(revocation, true);
       await denied(() => runtime.replyAsClient(client.headers, command));
       assert.equal((await taxFilingCaseState(filing.taxFilingCase.id)).messages, 1);
     });
@@ -412,7 +533,7 @@ describe('Client writes', () => {
       assert.equal((await runtime.replyAsClient(client.headers, command)).number, '1');
     });
     await t.test('native single/all/other-session revocation denies client reads, replies and retries', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+      for (const method of sessionRevocations) {
         const person = await runtime.seed();
         const filing = await newTaxFilingCase(person);
         const command = reply(filing);
@@ -421,33 +542,26 @@ describe('Client writes', () => {
         assert.equal((await runtime.native(method, person)).status, 200);
         await denied(() => runtime.replyAsClient(person.headers, command), 401);
         await denied(() => runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.taxFilingCase.id }), 401);
-        await denied(() => runtime.createTaxFilingCase(person.headers, creation()), 401);
+        await denied(() => runtime.createTaxFilingCase(person.headers, individualCaseInput()), 401);
         assert.deepEqual(await taxFilingCaseState(filing.taxFilingCase.id), before);
       }
     });
     await t.test('client session expiry after a tax filing case-lock wait denies the queued write', async () => {
       const person = await runtime.seed();
       const filing = await newTaxFilingCase(person);
-      await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
-      const gate = await taxFilingCaseGate(filing.taxFilingCase.id);
-      try {
-        const response = runtime.observe(() => runtime.replyAsClient(person.headers, reply(filing)));
-        await blocked(response, gate.pid);
-        await awaitExpiry(person);
-        await gate.release();
-        await outcome(response, false, 401);
-      } finally { await gate.release(); }
+      await expectExpiryDuringWait(person, () => caseLock(filing.taxFilingCase.id),
+        () => runtime.replyAsClient(person.headers, reply(filing)));
       assert.deepEqual(await taxFilingCaseState(filing.taxFilingCase.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
     });
     await t.test('expiry at the final client write rolls back previously inserted message and audit', async () => {
       const person = await runtime.seed();
       const filing = await newTaxFilingCase(person);
-      await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
+      await expireSoon(person);
       let observed = false;
       const response = runtime.observe(() => runtime.replyAsClient(person.headers, reply(filing)), async (details, run) => {
         if (/^insert into "audit_event"/i.test(details.sql)) {
           observed = true;
-          await awaitExpiry(person);
+          await waitForSessionExpiry(pool, person);
         }
         return run();
       });
@@ -471,25 +585,15 @@ describe('Client writes', () => {
 
 describe('Staff writes', () => {
   test('tax filing case services: permissions, atomic writes and revocation races', { timeout: 120000 }, async (t) => {
-    const { fixture, pool, runtime } = await createCaseServiceFixture(t);
+    const { fixture, pool, runtime, newStaff, caseLock, inOrder, expectSuspensionFirst, expectDeletionFirst, expectExpiryDuringWait } =
+      await createCaseServiceFixture(t);
     const { assignSupport, revokeSupport, replyAsStaff, readTaxFilingCaseConversation } = runtime;
-    const founder = await runtime.seed();
-    const staff = await runtime.seed();
-    const secondStaff = await runtime.seed();
+    const founder = await newStaff({ founder: true });
+    const staff = await newStaff();
+    const secondStaff = await newStaff();
     const customer = await runtime.seed();
     const stranger = await runtime.seed();
     const unverified = await runtime.seed({ emailVerified: false });
-    for (const person of [founder, staff, secondStaff]) {
-      await pool.query(`INSERT INTO staff_access (user_id, status, can_handle_support, can_manage_support)
-      VALUES ($1, 'active', true, $2)`, [person.userId, person === founder]);
-    }
-
-    async function bootstrap(person) {
-      await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-      revision,staff_status,can_handle_support,can_manage_support)
-      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
-    }
-    await bootstrap(founder);
 
     async function newTaxFilingCase(person = customer) {
       const { rows: [row] } = await pool.query(`INSERT INTO tax_filing_case
@@ -516,13 +620,6 @@ describe('Staff writes', () => {
         expectedTaxFilingCaseRevision: filing.grant.taxFilingCaseRevision,
         requestId: randomUUID(), reason: 'Synthetic founder revocation', ...fields };
     }
-    async function denied(work, status, code) {
-      await assert.rejects(work, (error) => {
-        assert.equal(error.statusCode, status, error.message);
-        if (code) assert.equal(error.body.code, code);
-        return true;
-      });
-    }
     async function counts(taxFilingCaseId) {
       const { rows: [row] } = await pool.query(`SELECT c.revision, c.last_message_number,
       (SELECT count(*)::int FROM tax_filing_case_message m WHERE m.tax_filing_case_id = c.id) AS messages,
@@ -530,36 +627,6 @@ describe('Staff writes', () => {
       (SELECT count(*)::int FROM tax_filing_case_support_grant g WHERE g.tax_filing_case_id = c.id) AS grants
       FROM tax_filing_case c WHERE c.id = $1`, [taxFilingCaseId]);
       return row;
-    }
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if (pid === blockerPid) continue;
-          const { rows: [row] } = await pool.query('SELECT $1 = ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid]);
-          if (row.blocked) return pid;
-        }
-        // Polling merely observes PostgreSQL locks; it does not choose the winner.
-        await delay(5);
-      }
-      assert.fail('Expected an observed PostgreSQL lock wait');
-    }
-    async function taxFilingCaseGate(taxFilingCaseId) {
-      const connection = await pool.connect();
-      await connection.query('BEGIN');
-      await connection.query('SELECT id FROM tax_filing_case WHERE id = $1 FOR UPDATE', [taxFilingCaseId]);
-      let released = false;
-      return { pid: connection.processID, async release() {
-        if (released) return;
-        released = true;
-        try { await connection.query('COMMIT'); } finally { connection.release(); }
-      } };
-    }
-    async function expectOutcome(operation, ok, status) {
-      const result = await operation.done;
-      assert.equal(result.ok, ok, result.error?.message);
-      if (status) assert.equal(result.error?.statusCode, status);
-      return result.value;
     }
 
     await t.test('founder assignment captures eligibility and audits server-owned identity', async () => {
@@ -581,8 +648,7 @@ describe('Staff writes', () => {
     });
 
     await t.test('management capability without retained founder evidence cannot grant or revoke', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)", [person.userId]);
+      const person = await newStaff({ manager: true });
       const filing = await assignedTaxFilingCase();
       const before = await counts(filing.row.id);
       await denied(() => assignSupport(person.headers, assignment(filing.row, secondStaff, {
@@ -706,32 +772,22 @@ describe('Staff writes', () => {
 
     await t.test('revocation winning the tax filing case lock denies a queued reply', async () => {
       const filing = await assignedTaxFilingCase();
-      const gate = await taxFilingCaseGate(filing.row.id);
-      try {
-        const revocation = runtime.observe(() => revokeSupport(founder.headers, revoke(filing)));
-        const revokerPid = await blocked(revocation, gate.pid);
-        const response = runtime.observe(() => replyAsStaff(staff.headers, reply(filing)));
-        await blocked(response, revokerPid);
-        await gate.release();
-        await expectOutcome(revocation, true);
-        await expectOutcome(response, false, 403);
-      } finally { await gate.release(); }
+      const [revocation, response] = await inOrder(caseLock(filing.row.id),
+        () => revokeSupport(founder.headers, revoke(filing)),
+        () => replyAsStaff(staff.headers, reply(filing)));
+      await outcome(revocation, true);
+      await outcome(response, false, 403);
       assert.equal((await counts(filing.row.id)).messages, 0);
     });
 
     await t.test('reply winning the tax filing case lock commits before revocation, then retries are denied', async () => {
       const filing = await assignedTaxFilingCase();
       const command = reply(filing);
-      const gate = await taxFilingCaseGate(filing.row.id);
-      try {
-        const response = runtime.observe(() => replyAsStaff(staff.headers, command));
-        const replierPid = await blocked(response, gate.pid);
-        const revocation = runtime.observe(() => revokeSupport(founder.headers, revoke(filing)));
-        await blocked(revocation, replierPid);
-        await gate.release();
-        await expectOutcome(response, true);
-        await expectOutcome(revocation, true);
-      } finally { await gate.release(); }
+      const [response, revocation] = await inOrder(caseLock(filing.row.id),
+        () => replyAsStaff(staff.headers, command),
+        () => revokeSupport(founder.headers, revoke(filing)));
+      await outcome(response, true);
+      await outcome(revocation, true);
       await denied(() => replyAsStaff(staff.headers, command), 403);
       assert.equal((await counts(filing.row.id)).messages, 1);
     });
@@ -776,9 +832,8 @@ describe('Staff writes', () => {
     });
 
     await t.test('native session revocation winning first denies replies and saved retries', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
-        const person = await runtime.seed();
-        await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      for (const method of sessionRevocations) {
+        const person = await newStaff();
         const filing = await assignedTaxFilingCase(person);
         const command = reply(filing);
         await replyAsStaff(person.headers, command);
@@ -791,88 +846,40 @@ describe('Staff writes', () => {
     });
 
     await t.test('native session deletion waits for an authorized reply transaction', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
-        const person = await runtime.seed();
-        await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      for (const method of sessionRevocations) {
+        const person = await newStaff();
         const filing = await assignedTaxFilingCase(person);
         const command = reply(filing);
-        const gate = await taxFilingCaseGate(filing.row.id);
-        try {
-          const response = runtime.observe(() => replyAsStaff(person.headers, command));
-          const replierPid = await blocked(response, gate.pid);
-          const logout = runtime.observe(() => runtime.native(method, person));
-          await blocked(logout, replierPid);
-          await gate.release();
-          await expectOutcome(response, true);
-          assert.equal((await expectOutcome(logout, true)).status, 200);
-        } finally { await gate.release(); }
+        const [response, logout] = await inOrder(caseLock(filing.row.id),
+          () => replyAsStaff(person.headers, command),
+          () => runtime.native(method, person));
+        await outcome(response, true);
+        assert.equal((await outcome(logout, true)).status, 200);
         await denied(() => replyAsStaff(person.headers, command), 401);
       }
     });
 
     await t.test('queued native deletion wins before a reply can acquire the actor session', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
-        const person = await runtime.seed();
-        await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      for (const method of sessionRevocations) {
+        const person = await newStaff();
         const filing = await assignedTaxFilingCase(person);
-        const connection = await pool.connect();
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM session WHERE id = $1 FOR UPDATE', [person.sessionId]);
-        let revocation;
-        let response;
-        try {
-          revocation = runtime.observe(() => runtime.native(method, person));
-          const revokerPid = await blocked(revocation, connection.processID);
-          response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
-          await blocked(response, revokerPid);
-          await connection.query('COMMIT');
-        } finally {
-          await connection.query('ROLLBACK'); connection.release();
-        }
-        assert.equal((await expectOutcome(revocation, true)).status, 200);
-        await expectOutcome(response, false, 401);
+        await expectDeletionFirst(person, method, () => replyAsStaff(person.headers, reply(filing)));
         assert.equal((await counts(filing.row.id)).messages, 0);
       }
     });
 
     await t.test('expiry while waiting for the tax filing case lock rejects without a partial reply', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      const person = await newStaff();
       const filing = await assignedTaxFilingCase(person);
-      await pool.query("UPDATE session SET expires_at = clock_timestamp() + interval '1 second' WHERE id = $1", [person.sessionId]);
-      const gate = await taxFilingCaseGate(filing.row.id);
-      try {
-        const response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
-        await blocked(response, gate.pid);
-        for (;;) {
-          const { rows: [time] } = await pool.query('SELECT expires_at <= clock_timestamp() AS expired FROM session WHERE id = $1', [person.sessionId]);
-          if (time.expired) break;
-          await delay(10);
-        }
-        await gate.release();
-        await expectOutcome(response, false, 401);
-      } finally { await gate.release(); }
+      await expectExpiryDuringWait(person, () => caseLock(filing.row.id),
+        () => replyAsStaff(person.headers, reply(filing)), 10);
       assert.equal((await counts(filing.row.id)).messages, 0);
     });
 
     await t.test('global staff suspension winning first denies a queued reply', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      const person = await newStaff();
       const filing = await assignedTaxFilingCase(person);
-      const connection = await pool.connect();
-      await connection.query('BEGIN');
-      await connection.query('SELECT id FROM "user" WHERE id = $1 FOR SHARE', [person.userId]);
-      await connection.query('SELECT user_id FROM staff_access WHERE user_id = $1 FOR UPDATE', [person.userId]);
-      let response;
-      try {
-        response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
-        await blocked(response, connection.processID);
-        await connection.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [person.userId]);
-        await connection.query('COMMIT');
-      } finally {
-        await connection.query('ROLLBACK'); connection.release();
-      }
-      await expectOutcome(response, false, 403);
+      await expectSuspensionFirst(person, () => replyAsStaff(person.headers, reply(filing)));
       assert.equal((await counts(filing.row.id)).messages, 0);
       // Reactivation is a new eligibility generation, never a resurrection.
       await pool.query("UPDATE staff_access SET status = 'active', revision = revision + 1 WHERE user_id = $1", [person.userId]);
@@ -882,22 +889,14 @@ describe('Staff writes', () => {
     });
 
     await t.test('reply winning first makes suspension wait, then later access is denied', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      const person = await newStaff();
       const filing = await assignedTaxFilingCase(person);
       const command = reply(filing);
-      const gate = await taxFilingCaseGate(filing.row.id);
-      try {
-        const response = runtime.observe(() => replyAsStaff(person.headers, command));
-        const replierPid = await blocked(response, gate.pid);
-        // This fixture-only eligibility writer tests the row-lock boundary; a
-        // production staff-administration service is not implemented here.
-        const suspension = runtime.observe(() => pool.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [person.userId]));
-        await blocked(suspension, replierPid);
-        await gate.release();
-        await expectOutcome(response, true);
-        await expectOutcome(suspension, true);
-      } finally { await gate.release(); }
+      const [response, suspension] = await inOrder(caseLock(filing.row.id),
+        () => replyAsStaff(person.headers, command),
+        () => pool.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [person.userId]));
+      await outcome(response, true);
+      await outcome(suspension, true);
       await denied(() => replyAsStaff(person.headers, command), 403);
       await denied(() => readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.row.id }), 403);
       assert.equal((await counts(filing.row.id)).messages, 1);
@@ -915,9 +914,7 @@ describe('Staff writes', () => {
     });
 
     await t.test('removing founder capability also denies assignment retries', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support, can_manage_support) VALUES ($1, 'active', true, true)", [person.userId]);
-      await bootstrap(person);
+      const person = await newStaff({ founder: true });
       const row = await newTaxFilingCase();
       const command = assignment(row);
       await assignSupport(person.headers, command);
@@ -942,34 +939,17 @@ describe('Staff writes', () => {
     });
 
     await t.test('expiry at the final write rolls back even after earlier checks passed', async () => {
-      const person = await runtime.seed();
-      await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
+      const person = await newStaff();
       const filing = await assignedTaxFilingCase(person);
-      await pool.query("UPDATE session SET expires_at = clock_timestamp() + interval '1 second' WHERE id = $1", [person.sessionId]);
-      const connection = await pool.connect();
-      await connection.query('BEGIN');
-      await connection.query('LOCK TABLE audit_event IN SHARE MODE');
-      let response;
-      try {
-        response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
-        await blocked(response, connection.processID);
-        for (;;) {
-          const { rows: [time] } = await pool.query('SELECT expires_at <= clock_timestamp() AS expired FROM session WHERE id = $1', [person.sessionId]);
-          if (time.expired) break;
-          await delay(10);
-        }
-        await connection.query('COMMIT');
-      } finally {
-        await connection.query('ROLLBACK'); connection.release();
-      }
-      await expectOutcome(response, false, 401);
+      await expectExpiryDuringWait(person, () => holdLock(pool, connection => connection.query('LOCK TABLE audit_event IN SHARE MODE')),
+        () => replyAsStaff(person.headers, reply(filing)), 10);
       assert.deepEqual(await counts(filing.row.id), { revision: 2, last_message_number: '0', messages: 0, audits: 1, grants: 1 });
     });
 
-    await t.test('ordinary staff get uniform denial even when an assignment snapshot changes', async () => {
+    async function denyChangedAssignment(actor) {
       const row = await newTaxFilingCase();
       let changedSnapshot = false;
-      const operation = runtime.observe(() => assignSupport(staff.headers, assignment(row)), async (details, run) => {
+      const operation = runtime.observe(() => assignSupport(actor.headers, assignment(row)), async (details, run) => {
         const result = await run();
         if (!changedSnapshot && /from "tax_filing_case_support_grant"/.test(details.sql)) {
           changedSnapshot = true;
@@ -977,31 +957,22 @@ describe('Staff writes', () => {
         }
         return result;
       });
-      await expectOutcome(operation, false, 403);
+      await outcome(operation, false, 403);
       assert.equal(changedSnapshot, true);
+    }
+
+    await t.test('ordinary staff get uniform denial even when an assignment snapshot changes', async () => {
+      await denyChangedAssignment(staff);
     });
 
     await t.test('a nonfounder manager gets denial before a changed assignment snapshot is disclosed', async () => {
-      const manager = await runtime.seed();
-      await pool.query("INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)", [manager.userId]);
-      const row = await newTaxFilingCase();
-      let changedSnapshot = false;
-      const operation = runtime.observe(() => assignSupport(manager.headers, assignment(row)), async (details, run) => {
-        const result = await run();
-        if (!changedSnapshot && /from "tax_filing_case_support_grant"/.test(details.sql)) {
-          changedSnapshot = true;
-          await assignSupport(founder.headers, assignment(row));
-        }
-        return result;
-      });
-      await expectOutcome(operation, false, 403);
-      assert.equal(changedSnapshot, true);
+      await denyChangedAssignment(await newStaff({ manager: true }));
     });
 
     await t.test('tax filing case writes use ordered locks and one connection without session cleanup inside', async () => {
       const filing = await assignedTaxFilingCase();
       const operation = runtime.observe(() => replyAsStaff(staff.headers, reply(filing)));
-      await expectOutcome(operation, true);
+      await outcome(operation, true);
       const queries = operation.queries;
       const userLock = queries.findIndex(({ sql }) => /from "user"/.test(sql) && /for share/.test(sql));
       const sessionLock = queries.findIndex(({ sql }) => /from "session"/.test(sql) && /for share/.test(sql));
@@ -1021,13 +992,962 @@ describe('Staff writes', () => {
   });
 });
 
+const sourcePath = name => fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url));
+const preparationSchema = [
+  'authentication', 'staff-access', 'audit-events', 'staff-workspace', 'general-support', 'tax-filing-cases',
+  'tax-filing-case-preparation', 'tax-filing-case-intake', 'tax-filing-case-guided-intake',
+  'tax-filing-case-ordinary-intake-authority', 'tax-filing-case-document-safety',
+  'tax-filing-case-intake-submissions', 'tax-filing-case-intake-versions',
+].map(name => 'database/' + name);
+
+function preparationDependencies(runtime, extra = []) {
+  return new Map([
+    ['server/database', { getDatabase: () => runtime.database }],
+    ['server/authentication/current-session', runtime], ['server/authentication/session-access', runtime],
+    ['server/staff-session/policy-selection', runtime], ['server/staff-session/founder-evidence', runtime],
+    ...extra,
+  ].map(([name, value]) => [sourcePath(name), value]));
+}
+
 describe('Preparation pickup rehearsal', () => {
+  async function readTexasReceipt() {
+    const file = new URL('../../../../docs/output/.tmp/account-browser/run-4ivty0/review.json', import.meta.url);
+    return JSON.parse(await readFile(file, 'utf8'));
+  }
+
+  async function savedStaffFixture(t, publicOrigin, options = {}) {
+    const { startSavedOrdinaryStaffIntakeBackend } = await import('./tax-filing-case-intake-fixture.mjs');
+    const saved = await startSavedOrdinaryStaffIntakeBackend({ publicOrigin, report: await readTexasReceipt(), preassignedEligibility: true, ...options });
+    t.after(async () => {
+      await saved.close();
+      await assert.rejects(access(saved.fixtureDirectory), { code: 'ENOENT' });
+    });
+    return saved;
+  }
+
+  test('Texas joint W-2 replacement Client replies keep the case, request, employer and receipt together', async t => {
+    const { initialTexasReviewSendProof2026 } = await import('../tax-practice.test.mjs');
+    const { flows: [{ registration, uploads: [{ source }], submission }] } = await readTexasReceipt();
+    const load = await loadSources(['features/staff-session/http-client', ...['account-client', 'intake-client', 'intake-contracts',
+      'intake-flow-model', 'intake-review-model', 'residence-states'].map(name => 'features/client-account/' + name)], new Map());
+    const { createIntakeReplacementClient } = load('features/client-account/intake-client');
+    const { resolveGuidedIntakeReview } = load('features/client-account/intake-review-model');
+    const client = createIntakeReplacementClient(), signal = AbortSignal.timeout(5000);
+    const scope = { taxFilingCaseId: registration.caseId, replacementRequestId: randomUUID() };
+    const answers = globalThis.structuredClone(initialTexasReviewSendProof2026.answers);
+    answers.guided.employers[0].id = source.id;
+    const versionId = randomUUID(), reviewToken = 'a'.repeat(64), requestId = randomUUID();
+    const files = [{ kind: 'w2', source, owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole', caption: null,
+      contentType: 'application/pdf', versionId, receipt: { documentId: randomUUID(), versionId, sizeBytes: 512, sha256: 'e'.repeat(64), state: 'received' } }];
+    const review = { ...scope, viewerUserId: 'fictional-primary', taxYear: 2026, revision: submission.revision, files, answers,
+      ...resolveGuidedIntakeReview({ intake: { answers }, files, checks: { identityApproved: true, consentAccepted: true,
+        currentVersionIds: [versionId], failedUpload: false, fileChecks: { [versionId]: 'safe' } } }),
+      reviewToken, checklistVersion: 'guided-office-v3', draftFilesHash: 'b'.repeat(64), confirmation: null,
+      versionSelection: { id: randomUUID(), ruleSetVersionId: randomUUID(), ruleKey: 'fictional-texas', ruleVersion: 1,
+        questionnaireVersion: 3, taxSlayerMappingVersionId: null, mappingKey: null, mappingVersion: null } };
+    let data = review;
+    t.mock.method(globalThis, 'fetch', async () => globalThis.Response.json({ data }));
+    assert.deepEqual(await client.review(scope, signal), review);
+    for (const patch of [{ replacementRequestId: randomUUID() }, { answers: { ...answers, residenceState: 'CA' } },
+      { files: [{ ...files[0], source: { ...source, id: randomUUID() } }] }]) {
+      data = { ...review, ...patch };
+      await assert.rejects(client.review(scope, signal), { statusCode: 502 });
+    }
+    const intent = { ...scope, reviewToken, requestId, confirmed: true, expectedRevision: submission.revision };
+    const confirmation = { id: randomUUID(), taxFilingCaseId: scope.taxFilingCaseId, revision: submission.revision,
+      requestId, reviewToken, mode: 'ordinary', caseStatus: 'PREP_IN_PROGRESS', sentAt: new Date().toISOString() };
+    data = { viewerUserId: review.viewerUserId, replacementRequestId: scope.replacementRequestId, confirmation };
+    assert.deepEqual(await client.send(intent, signal), data);
+    data = { ...data, confirmation: { ...confirmation, caseStatus: 'DRAFT' } };
+    await assert.rejects(client.send(intent, signal), { statusCode: 502 });
+  });
+
+  async function loopbackPort(server) {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const { port } = server.address();
+    assert.notEqual(port, 3000);
+    return port;
+  }
+
+  async function isolatedStaffOrigin() {
+    const marker = (await import('node:net')).createServer();
+    const port = await loopbackPort(marker);
+    await new Promise(resolve => marker.close(resolve));
+    return 'http://localhost:' + port;
+  }
+
+  function jointW2Upload(link, file, source, replacesVersionId) {
+    return { ...link, requestId: randomUUID(), kind: 'w2', owner: 'primary', caption: null, formNumber: 1, part: 'whole',
+      contentType: 'application/pdf', sizeBytes: file.length, sha256: createHash('sha256').update(file).digest('hex'),
+      fileData: file.toString('base64'), source, replacesVersionId };
+  }
+
+  // Installed only in the disposable Next copy via its client instrumentation hook.
+  // Include two paint frames. Hash the already displayed blob after timing stops.
+  function observeW2Opens() {
+    const { document, performance, requestAnimationFrame } = globalThis;
+    const path = globalThis.location.origin + '/api/staff-workspace/preparation';
+    performance.setResourceTimingBufferSize(2000);
+    document.addEventListener('click', event => {
+      const version = event.target.closest?.('[data-staff-submitted-preview-open]')?.dataset.staffSubmittedPreviewOpen;
+      if (!version) return;
+      const start = event.timeStamp;
+      async function onLoad({ target: image }) {
+        const dialog = image.closest?.('[data-staff-submitted-preview]');
+        if (image.tagName !== 'IMG' || dialog?.dataset.staffSubmittedPreview !== version) return;
+        document.removeEventListener('load', onLoad, true);
+        await image.decode();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const end = performance.now();
+        const box = image.getBoundingClientRect();
+        const resources = performance.getEntriesByName(path, 'resource')
+          .filter(row => row.startTime >= start && row.responseEnd <= end && row.initiatorType === 'fetch');
+        const [request] = resources;
+        const bytes = await (await globalThis.fetch(image.src)).arrayBuffer();
+        const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+        const timing = JSON.stringify({ version, start: performance.timeOrigin + start, requests: resources.length,
+          width: globalThis.innerWidth, height: globalThis.innerHeight,
+          visible: document.visibilityState === 'visible' && image.checkVisibility() && image.naturalWidth > 0
+            && box.top < globalThis.innerHeight && box.bottom > 0 && box.left < globalThis.innerWidth && box.right > 0,
+          sha256: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join(''),
+          beforeMs: request?.startTime - start, requestMs: request?.responseEnd - request?.startTime,
+          paintMs: end - request?.responseEnd, totalMs: end - start });
+        dialog.dataset.checkedTiming = timing;
+        globalThis.console.warn('W2_PERFORMANCE ' + timing);
+      }
+      document.addEventListener('load', onLoad, true);
+    }, true);
+  }
+
+  async function verifyW2Timings(tracePath, versionId, checked, samples) {
+    const traces = (await readFile(tracePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      .filter(row => row.operation === 'staff_preparation' && row.protectedFile?.length);
+    assert.equal(samples.length, 3, 'First open and two reopens required.');
+    assert.equal(traces.length, samples.length);
+    const digest = createHash('sha256').update(checked).digest('hex');
+    for (const [index, sample] of samples.entries()) {
+      const trace = traces[index];
+      const { version, sha256, ...timing } = sample;
+      assert.equal(version, versionId);
+      assert.equal(sha256, digest);
+      assert.ok(sample.visible && sample.requests === 1 && trace.status === 200 && !trace.omitted);
+      assert.deepEqual(trace.protectedFile.map(row => row.phase), ['initial_admission', 'private_file_read', 'final_admission']);
+      assert.ok(trace.protectedFile.every(row => !row.failed));
+      assert.ok([sample.beforeMs, sample.requestMs, sample.paintMs].every(ms => Number.isFinite(ms) && ms >= 0));
+      const entered = Date.parse(trace.startedAt) - sample.start;
+      assert.ok(entered >= -2 && entered + trace.durationMs <= sample.totalMs + 2, 'Match the preview by its browser time interval.');
+      process.stdout.write('Matched preview ' + JSON.stringify({ open: index + 1, ...timing, handlerMs: trace.durationMs,
+        statements: trace.statements.length, phases: trace.protectedFile }) + '\n');
+    }
+    assert.ok(samples.every(sample => sample.totalMs < 2000), 'Each checked W-2 must be visible in under two seconds.');
+  }
+
+  // Start stock Next from the current application sources, without an .env file or a request relay.
+  async function walkJointReplacementApp(saved, secret, command, file, before) {
+    const { cp, symlink } = await import('node:fs/promises');
+    const { once } = await import('node:events');
+    const { spawn } = await import('node:child_process');
+    const { createServer, request } = await import('node:http');
+    const { stripVTControlCharacters } = await import('node:util');
+    const { fixtureDirectory, taxFilingCaseId, submissionId, versionId: documentVersionId, sourceId, viewer } = saved;
+    const { app: login, approvalId, origin } = saved.jointW2;
+    const timing = process.env.JAMBO_CASE_JOINT_PREVIEW_TIMING === '3';
+    const samples = [];
+    const trace = join(fixtureDirectory, 'application', '.local', 'auth-trace');
+    const runId = randomUUID().replaceAll('-', '').slice(0, 16);
+    const source = fileURLToPath(new URL('../..', import.meta.url));
+    const app = join(fixtureDirectory, 'application', 'apps', 'web');
+    await mkdir(app, { recursive: true });
+    for (const item of ['src', 'message-catalogs', 'public', 'package.json', 'tsconfig.json', 'next.config.ts',
+      'postcss.config.mjs', 'scripts/customer-release-target.mjs']) {
+      await cp(join(source, item), join(app, item), { recursive: true });
+    }
+    await symlink(join(source, 'node_modules'), join(app, 'node_modules'), 'dir');
+    if (timing) {
+      await writeFile(join(app, 'src', 'instrumentation-client.js'), '(' + observeW2Opens.toString() + ')();', { flag: 'wx' });
+      await mkdir(trace, { recursive: true, mode: 0o700 });
+    }
+    const port = new URL(origin).port;
+    const { processorProfilePath, processorProfileSha256 } = saved.jointW2;
+    const scope = { approvalId, taxFilingCaseId, submissionId, sourceId, documentVersionId, processorProfilePath, processorProfileSha256 };
+    const env = { PATH: process.env.PATH, HOME: fixtureDirectory, TMPDIR: fixtureDirectory, LANG: 'en_US.UTF-8',
+      NODE_ENV: 'development', NEXT_TELEMETRY_DISABLED: '1', NEXT_TELEMETRY_DEBUG: '1',
+      BETTER_AUTH_URL: origin, BETTER_AUTH_SECRET: secret,
+      DATABASE_URL: login.databaseUrl, JAMBO_LOCAL_AUTH_ENABLED: 'true', JAMBO_LOCAL_PREPARATION_ENABLED: 'true',
+      JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true', JAMBO_LOCAL_JOINT_W2_REPLACEMENT: JSON.stringify(scope) };
+    const next = spawn(process.execPath, [createRequire(import.meta.url).resolve('next/dist/bin/next'),
+      'dev', '--webpack', '-H', '127.0.0.1', '-p', port], { cwd: app, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const exited = once(next, 'exit');
+    function report(chunk) {
+      for (const line of stripVTControlCharacters(chunk.toString()).split('\n')) {
+        const status = /^\s*(GET|POST) (\/[a-zA-Z0-9/-]+)(?:\?\S*)? (\d{3}) in (\d+(?:\.\d+)?m?s)/.exec(line);
+        if (status) process.stdout.write(status.slice(1).join(' ').replace(/[a-f0-9-]{36}/gi, '[record]') + '\n');
+        const observation = timing && line.match(/W2_PERFORMANCE (\{[^\n]*?\})/);
+        if (observation) {
+          samples.push(JSON.parse(observation[1]));
+          process.stdout.write('Observed preview ' + samples.length + ' in ' + samples.at(-1).totalMs + ' ms\n');
+        }
+        const missing = line.match(/Module not found: Can't resolve '[\w./@-]+'/);
+        if (missing) process.stdout.write(missing[0] + '\n');
+      }
+    }
+    next.stdout.on('data', report);
+    next.stderr.on('data', report);
+    // The operator enters the fictional password and second factor on the regular sign-in page.
+    // This short-lived authenticator cannot make requests to Next or return a session.
+    const key = '/' + randomUUID();
+    const reads = { client: 0, staff: 0 };
+    const codes = createServer(async (req, res) => {
+      const name = req.url === key + '/client' ? 'client' : req.url === key + '/staff' ? 'staff' : null;
+      if (!name || req.headers.host !== '127.0.0.1:' + codes.address().port || req.method !== 'GET'
+        || req.headers['sec-fetch-site'] !== 'none' || req.headers['sec-fetch-mode'] !== 'navigate'
+        || req.headers.origin || req.headers.referer || ++reads[name] > 10) return res.writeHead(404).end();
+      const { email, password, getTotpCode } = name === 'client' ? login.primary : login;
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'private, no-store',
+        'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" });
+      res.end(JSON.stringify({ email, password, code: await getTotpCode() }));
+    });
+    const finish = join(fixtureDirectory, 'finish-app');
+    const deadline = Date.now() + 15 * 60_000;
+    const preparation = '/api/staff-workspace/preparation', intake = '/api/account/intake';
+    const actor = { taxFilingCaseId, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+    async function post(pathname, payload, cookie, image = false, status = 200) {
+      const body = JSON.stringify(payload);
+      const response = await new Promise((resolve, reject) => {
+        request({ hostname: '127.0.0.1', port, path: pathname, method: 'POST', signal: AbortSignal.timeout(60_000),
+          headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+            'content-length': Buffer.byteLength(body), cookie } }, resolve).once('error', reject).end(body);
+      });
+      const parts = [];
+      for await (const part of response) parts.push(part);
+      const bytes = Buffer.concat(parts);
+      const png = response.headers['content-type'] === 'image/png';
+      const result = !png && response.headers['content-type']?.includes('application/json') ? JSON.parse(bytes) : null;
+      assert.equal(response.statusCode, status, payload.operation + ' returned ' + response.statusCode + ' ' + (result?.code ?? ''));
+      assert.equal(response.headers['cache-control'], 'private, no-store');
+      assert.equal(png, image);
+      return image ? bytes : result?.data;
+    }
+    async function waitFor(label, read) {
+      while (Date.now() < deadline && next.exitCode === null && !next.signalCode) {
+        const result = await read();
+        if (result) return result;
+        await delay(500);
+      }
+      assert.fail('Local Staff walkthrough ended waiting for ' + label);
+    }
+    try {
+      const { connect } = await import('node:net');
+      await waitFor('the app listener', () => new Promise(resolve => {
+        const socket = connect(Number(port), '127.0.0.1');
+        socket.once('error', () => resolve(false));
+        socket.once('connect', () => { socket.destroy(); resolve(true); });
+      }));
+      const primaryCookie = saved.recipient.browserCookie;
+      const client = (operation, fields) => post(intake, { operation, input: { taxFilingCaseId, ...fields } }, primaryCookie);
+      const staff = (operation, fields, image, status) =>
+        post(preparation, { operation, input: { ...actor, ...fields } }, saved.browserCookie, image, status);
+      const issued = await staff('requestReplacement', { submissionId, ...command });
+      const link = { replacementRequestId: issued.replacementRequestId };
+      assert.equal((await client('read-replacement', link)).status, 'requested');
+      const authPort = await loopbackPort(codes);
+      const entry = 'http://127.0.0.1:' + authPort + key;
+      const documents = intake + '/documents?caseId=' + taxFilingCaseId + '&replacementRequestId=' + link.replacementRequestId;
+      if (timing) {
+        await post(documents, { operation: 'upload-replacement',
+          ...jointW2Upload(link, file, saved.jointW2.fileReceipt.source, documentVersionId) }, primaryCookie);
+      } else {
+        const pdf = join(fixtureDirectory, 'corrected-primary-w2.pdf');
+        await writeFile(pdf, file, { mode: 0o600, flag: 'wx' });
+        process.stdout.write('Fictional authenticator ' + entry + ' (append /client or /staff)\n' +
+          'Client ' + origin + '/en/dashboard/tax-filing-cases/' + taxFilingCaseId + '/intake?replacementRequestId=' +
+          link.replacementRequestId + '\nReplacement PDF ' + pdf + '\n');
+      }
+      const responseFor = async kind => {
+        const { rows } = await saved.jointW2.owner.query('SELECT command_id, replacement_version_id, handoff_id FROM ' +
+          'tax_filing_case_intake_page_response WHERE tax_filing_case_id=$1 AND replacement_request_id=$2 AND kind=$3',
+        [taxFilingCaseId, link.replacementRequestId, kind]);
+        assert.ok(rows.length < 2);
+        return rows[0];
+      };
+      const upload = await waitFor('the primary filer upload', () => responseFor('upload'));
+      const versionId = upload.replacement_version_id;
+      assert.notEqual(versionId, documentVersionId);
+      process.stdout.write('Checking the saved replacement with the restricted processor.\n');
+      await saved.checkAttachment(upload.command_id, versionId);
+      const { safety, replacementFile } = await client('read-replacement', link);
+      assert.equal(safety.status, 'safe');
+      assert.equal(safety.versionId, versionId);
+      assert.equal(replacementFile.receipt.sha256, createHash('sha256').update(file).digest('hex'));
+      const page = { versionId, previewId: safety.preview.id, page: 1 };
+      const checked = await post(documents, { operation: 'preview-replacement', ...link, ...page }, primaryCookie, true);
+      if (timing) {
+        const review = await client('review-replacement', link);
+        assert.deepEqual(review.files.map(row => row.versionId), [versionId]);
+        await client('send-replacement', { ...link, requestId: randomUUID(), reviewToken: review.reviewToken,
+          confirmed: true, expectedRevision: before.confirmation.revision });
+      } else process.stdout.write('The primary filer can review the checked replacement and explicitly Send it.\n');
+      const sent = await waitFor('the replacement Send', () => responseFor('send'));
+      const childId = sent.handoff_id;
+      assert.equal(sent.replacement_version_id, versionId);
+      assert.ok(childId && childId !== submissionId);
+      const { confirmation } = await client('read-replacement', link);
+      assert.equal(confirmation.id, childId);
+      assert.equal(confirmation.requestId, sent.command_id);
+      const { id, revision, sentAt, mode } = confirmation;
+      const reopened = await client('read-submission-receipt', { submissionId: childId });
+      assert.deepEqual(reopened.confirmation, { id, taxFilingCaseId, revision, sentAt, mode });
+      const wanted = { submissionId: childId, ...page };
+      await staff('previewAttachment', wanted, false, 403);
+      await saved.grantAttachmentPreview(versionId);
+      if (timing) {
+        await writeFile(join(trace, 'active.json'), JSON.stringify({ runId, expiresAt: deadline }), { mode: 0o600, flag: 'wx' });
+        process.stdout.write('Fictional Staff authenticator ' + entry + '/staff\n');
+      }
+      const worksheet = origin + '/en/staff/work/intake/' + taxFilingCaseId + '?submissionId=' + childId;
+      process.stdout.write('Worksheet ' + worksheet + '\nFinish ' + finish + '\nOriginal ' + submissionId +
+        ' revision 9. Replacement ' + versionId + ' checked PNG ' + checked.length + ' bytes SHA-256 ' +
+        createHash('sha256').update(checked).digest('hex') + '\n');
+      await waitFor('the Staff preview', () => access(finish).then(() => true, () => false));
+      if (timing) {
+        assert.ok(reads.staff);
+        await verifyW2Timings(join(trace, runId + '-requests.ndjson'), versionId, checked, samples);
+      } else {
+        assert.ok(reads.client && reads.staff, 'Use the two separate fictional accounts.');
+        assert.ok(checked.equals(await staff('previewAttachment', wanted, true)), 'Staff must receive the exact checked Client PNG.');
+      }
+      assert.deepEqual(await client('read-submission-receipt', { submissionId }), before);
+      assert.deepEqual(await client('read-submission-receipt', { submissionId: childId }), reopened);
+    } finally {
+      if (codes.listening) await new Promise(resolve => codes.close(resolve));
+      if (next.exitCode === null && !next.signalCode) next.kill('SIGTERM');
+      const timer = setTimeout(() => next.kill('SIGKILL'), 8000);
+      try { await exited; } finally { clearTimeout(timer); }
+    }
+  }
+
+  const actualApp = process.env.JAMBO_TEST_SECTION === 'joint-w2-app';
+  const noticeOnly = process.env.JAMBO_TEST_SECTION === 'joint-w2-notice';
+  const workerOnly = process.env.JAMBO_TEST_SECTION === 'joint-w2-worker';
+  // The same revision 9 receipt is restored independently for each worker path.
+  for (const jointWorkerMode of workerOnly ? ['wake', 'missed'] : [undefined]) {
+    test(workerOnly ? `Texas joint W-2 worker ${jointWorkerMode === 'wake' ? 'receives the saved wake' : 'recovers a missed wake'}`
+    : actualApp ? 'Texas joint W-2 checked replacement in the actual Staff app'
+    : noticeOnly ? 'Texas joint W-2 notice reaches the verified primary filer through the private reader'
+    : 'Texas joint W-2 replacement keeps the original receipt and needs both adults and a new preview grant',
+    { skip: !actualApp && !noticeOnly && !workerOnly && process.env.JAMBO_TEST_SECTION !== 'joint-w2-replacement',
+      timeout: actualApp ? 1_200_000 : workerOnly ? 330_000 : 180_000 }, async t => {
+      assert.ok(process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE && process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE_SHA256,
+        'Supply the current verified local scanner profile and its SHA-256.');
+      const { fictionalFixturePdf } = await import('./tax-filing-case-intake-fixture.mjs');
+      const isolatedAppSecret = actualApp ? (await import('node:crypto')).randomBytes(48).toString('base64url') : undefined;
+      const saved = await savedStaffFixture(t, actualApp ? await isolatedStaffOrigin() : 'http://localhost:43891', {
+        ordinaryFileRequest: true, jointW2Replacement: true, isolatedAppSecret, jointWorkerMode,
+        processorProfilePath: process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+        processorProfileSha256: process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE_SHA256,
+      });
+      const { taxFilingCaseId, submissionId, sourceId, versionId: documentVersionId, jointW2 } = saved;
+      const { owner, load, client, spouse, staff, unassigned, storage, origin, profile, pickupPolicy } = jointW2;
+      const service = name => load('server/tax-filing-cases/' + name);
+      const jointReplacement = await service('intake-document-runtime').createJointReplacementRuntime({
+        ...jointW2, profile, scope: { ...jointW2, submissionId, sourceId, documentVersionId },
+      });
+      const intake = service('intake-handler').createIntakeRequestHandler({ origin, jointReplacement });
+      const documents = workerOnly ? saved.documentsRoute
+        : service('intake-documents-handler').createIntakeDocumentsHandler({ jointReplacement });
+      let replacementNotice;
+      if (noticeOnly) {
+        const { prepareReplacementNeededBrowserMail } = await import('./case-notification-runtime.mjs');
+        const database = load('server/database').getDatabase();
+        await prepareReplacementNeededBrowserMail({ owner, webRole: database.$client.options.user });
+        const { mail } = await loadCaseNotificationEngine();
+        const { enqueueReplacementNeededNotice, fromDrizzle } = mail.get('@jambo-finance/mail/queue');
+        const { sql } = createRequire(import.meta.url)('drizzle-orm');
+        replacementNotice = { caseId: taxFilingCaseId, origin, enqueue: (transaction, publication) =>
+          enqueueReplacementNeededNotice(fromDrizzle(transaction, sql), publication) };
+      }
+      const preparation = service('preparation-handler').createPreparationRequestHandler({ origin, jointReplacement,
+        ordinaryPickup: pickupPolicy, replacementNotice, getOrdinaryPreviewStorage: async () => storage });
+
+      async function post(handler, actor, operation, fields, status = 200) {
+        const headers = new Headers(actor.headers);
+        headers.set('host', new URL(origin).host);
+        headers.set('origin', origin);
+        headers.set('content-type', 'application/json');
+        headers.set('sec-fetch-site', 'same-origin');
+        const input = handler === preparation
+          ? { taxFilingCaseId, submissionId, expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId, ...fields }
+          : { taxFilingCaseId, ...fields };
+        const pathname = handler === preparation ? '/api/staff-workspace/preparation' : handler === intake
+          ? '/api/account/intake' : `/api/account/intake/documents?caseId=${taxFilingCaseId}&replacementRequestId=${fields.replacementRequestId}`;
+        const body = handler === documents ? { operation, ...fields } : { operation, input };
+        const response = await handler(new globalThis.Request(origin + pathname, { method: 'POST', headers, body: JSON.stringify(body) }));
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        if (response.headers.get('content-type') === 'image/png') {
+          assert.equal(response.status, status, operation);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+          return bytes;
+        }
+        const result = await response.json();
+        assert.equal(response.status, status, `${operation} returned ${response.status} ${result.code ?? ''}`);
+        if (status !== 200) assert.deepEqual(Object.keys(result), ['code']);
+        return handler === documents ? result : result.data;
+      }
+
+      const original = async () => (await owner.query(`SELECT h.*,v.version_snapshot,s.authority_sha256 FROM tax_filing_case_guided_intake_handoff h
+        JOIN tax_filing_case_intake_submission_versions v ON v.handoff_id=h.id
+        JOIN tax_filing_case_intake_staff_handoff s ON s.submission_id=h.id WHERE h.tax_filing_case_id=$1`, [taxFilingCaseId])).rows;
+      const initial = await original();
+      assert.deepEqual(initial.map(row => [row.id, row.revision, row.snapshot.files[0].versionId]), [[submissionId, 9, documentVersionId]]);
+      const receipt = id => post(intake, client, 'read-submission-receipt', { submissionId: id });
+      const before = noticeOnly || workerOnly ? undefined : await receipt(submissionId);
+      const request = { sourceId, documentVersionId, pageDocumentVersionId: documentVersionId,
+        expectedSourceToken: initial[0].review_token, requestId: randomUUID(), instruction: 'Replace the primary filer’s W-2.' };
+      const replacementPdf = () => fictionalFixturePdf(['FICTIONAL TEXAS 2026', 'Corrected W-2 for the primary filer']);
+      if (actualApp) {
+        await walkJointReplacementApp(saved, isolatedAppSecret, request, replacementPdf(), before);
+        assert.deepEqual(await original(), initial);
+        t.diagnostic('The mounted Staff image matched the checked replacement. Both receipts were preserved.');
+        return;
+      }
+      if (!noticeOnly && !workerOnly) await post(preparation, unassigned, 'requestReplacement', request, 403);
+      const issued = await post(preparation, staff, 'requestReplacement', request);
+      if (!workerOnly) assert.deepEqual(await post(preparation, staff, 'requestReplacement', request), issued);
+      const link = { replacementRequestId: issued.replacementRequestId };
+      if (noticeOnly) {
+        const { captureReplacementNeededBrowserMail } = await import('./case-notification-runtime.mjs');
+        const { getConfiguredProtectedNoticeRead, listenForProtectedNoticeReader } = load('server/mail-worker/protected-notice-listener');
+        const readNotice = await getConfiguredProtectedNoticeRead(false, false, jointReplacement);
+        let attempted;
+        const protectedReader = { listen: listenForProtectedNoticeReader, async read(input, signal) {
+          if (!attempted) {
+            attempted = input;
+            assert.throws(() => saved.readNotice(input), /policy unavailable/);
+            assert.equal(await readNotice({ ...input, attemptToken: randomUUID() }, signal), null);
+            await whileUnverified(spouse, async () => assert.equal(await readNotice(input, signal), null));
+          } else assert.deepEqual(input, attempted);
+          return readNotice(input, signal);
+        } };
+        const captured = await captureReplacementNeededBrowserMail({ owner, protectedReader, fixtureDirectory: saved.fixtureDirectory,
+          caseId: taxFilingCaseId, userId: client.userId, expected: link, origin });
+        assert.equal(captured.count, 1);
+        assert.equal(await readNotice(attempted, AbortSignal.timeout(5000)), null, 'The completed delivery cannot be reused');
+        assert.deepEqual(await original(), initial);
+        t.diagnostic('One saved request, one queued job, two private checks and one capture. No upload or Send.');
+        return;
+      }
+      const read = () => post(intake, client, 'read-replacement', link);
+      if (!workerOnly) assert.equal((await read()).status, 'requested');
+      const file = replacementPdf();
+      const upload = jointW2Upload(link, file, jointW2.fileReceipt.source, documentVersionId);
+      const { sha256 } = upload;
+      if (workerOnly) {
+        const timing = await saved.runJointDocumentWorker(upload.requestId,
+          () => post(documents, client, 'upload-replacement', upload));
+        assert.deepEqual(await original(), initial);
+        t.diagnostic(`${jointWorkerMode} · one job, one safe result, no retry or Send · ${JSON.stringify(timing)}`);
+        return;
+      }
+      await post(documents, spouse, 'upload-replacement', upload, 403);
+      await post(documents, client, 'upload-replacement', { ...upload, source: { ...upload.source, id: randomUUID() } }, 403);
+      const stored = await post(documents, client, 'upload-replacement', upload);
+      const { versionId } = stored.receipt;
+      assert.notEqual(versionId, documentVersionId);
+      assert.equal(stored.receipt.sha256, sha256);
+      assert.deepEqual(await post(documents, client, 'retry-replacement', { ...link, requestId: upload.requestId }), stored);
+      assert.equal((await read()).safety.status, 'pending');
+      await post(intake, client, 'review-replacement', link, 409);
+      await saved.checkAttachment(upload.requestId, versionId);
+      const { safety } = await read();
+      assert.equal(safety.status, 'safe');
+      const page = { versionId, previewId: safety.preview.id, page: 1 };
+      const checked = await post(documents, client, 'preview-replacement', { ...link, ...page });
+      const review = await post(intake, client, 'review-replacement', link);
+      assert.deepEqual(review.files.map(row => row.versionId), [versionId]);
+      const send = { ...link, requestId: randomUUID(), reviewToken: review.reviewToken, confirmed: true, expectedRevision: 9 };
+      await post(intake, client, 'send-replacement', { ...send, reviewToken: initial[0].review_token }, 409);
+      async function whileUnverified(actor, check) {
+        const setVerified = async state => assert.equal((await owner.query('UPDATE "user" SET email_verified=$2 WHERE id=$1 AND email_verified<>$2',
+          [actor.userId, state])).rowCount, 1);
+        await setVerified(false);
+        try { await check(); } finally { await setVerified(true); }
+      }
+      await whileUnverified(spouse, () => post(intake, client, 'send-replacement', send, 403));
+      const sent = await post(intake, client, 'send-replacement', send);
+      assert.deepEqual(await post(intake, client, 'send-replacement', send), sent);
+      const child = { submissionId: sent.confirmation.id };
+      assert.notEqual(child.submissionId, submissionId);
+      assert.equal(sent.confirmation.mode, 'ordinary');
+      assert.deepEqual((await read()).confirmation, sent.confirmation);
+      const preview = (actor, status) => post(preparation, actor, 'previewAttachment', { ...child, ...page }, status);
+      await preview(staff, 403);
+      await saved.grantAttachmentPreview(versionId);
+      await preview(unassigned, 403);
+      await whileUnverified(client, () => preview(staff, 403));
+      await whileUnverified(spouse, () => preview(staff, 403));
+      const listed = await post(preparation, staff, 'listAttachments', child);
+      assert.deepEqual(listed.attachments.map(row => [row.tag, row.versionId, row.canPreview]), [['w2', versionId, true]]);
+      const opened = await preview(staff, 200);
+      assert.ok(Buffer.isBuffer(checked));
+      assert.deepEqual(opened, checked);
+      assert.deepEqual(await original(), initial);
+      assert.deepEqual(await receipt(submissionId), before);
+      assert.equal((await receipt(child.submissionId)).confirmation.id, child.submissionId);
+      assert.equal((await owner.query(`UPDATE tax_filing_case_document_preview_grant
+        SET revoked_at=clock_timestamp(),revoked_by_user_id=granted_by_user_id,revocation_reason='Fictional access withdrawn'
+        WHERE tax_filing_case_id=$1 AND version_id=$2 AND user_id=$3 AND revoked_at IS NULL`,
+      [taxFilingCaseId, versionId, staff.userId])).rowCount, 1);
+      await preview(staff, 403);
+      t.diagnostic(`Revision 9 retained. The assigned senior and Client opened the same ${opened.length}-byte checked PNG, SHA-256 ` +
+        createHash('sha256').update(opened).digest('hex'));
+    });
+  }
+
+  test('preparation quote requires a separate approval and the named payer on the current terms', async () => {
+    const { matchesPreparationQuote, readCurrentPreparationQuote } =
+      await import('../../src/server/tax-filing-cases/preparation-quote-model.ts');
+    const scope = { caseId: randomUUID(), submissionId: randomUUID(), assignmentId: randomUUID(), completenessRequestId: randomUUID(),
+      assignedSeniorUserId: randomUUID(), payerUserId: randomUUID(), payerAccessRevision: 1 };
+    const termsText = 'Fictional terms for preparing this return.';
+    const currentTerms = { termsId: randomUUID(), termsSha256: createHash('sha256').update(termsText).digest('hex') };
+    const proposal = { ...currentTerms, termsText, scope, quoteId: randomUUID(), revision: 1, amountCents: 15000, currency: 'USD',
+      proposerUserId: scope.assignedSeniorUserId };
+    const approval = { id: randomUUID(), quoteId: proposal.quoteId, founderUserId: randomUUID() };
+    const acceptance = { approvalId: approval.id, payerUserId: scope.payerUserId, payerAccessRevision: scope.payerAccessRevision };
+    const draft = { scope, currentTerms, proposal, approval: null, acceptance: null };
+    assert.equal(readCurrentPreparationQuote(draft)?.state, 'proposed');
+    for (const founderUserId of [scope.assignedSeniorUserId, scope.payerUserId]) {
+      assert.equal(readCurrentPreparationQuote({ ...draft, approval: { ...approval, founderUserId }, acceptance })?.state, 'proposed');
+    }
+    const offered = { ...draft, approval };
+    assert.equal(readCurrentPreparationQuote(offered)?.state, 'approved');
+    for (const wrongAcceptance of [{ payerUserId: randomUUID() }, { payerAccessRevision: 2 }, { approvalId: randomUUID() }]) {
+      assert.equal(readCurrentPreparationQuote({ ...offered, acceptance: { ...acceptance, ...wrongAcceptance } })?.state, 'approved');
+    }
+    const accepted = { ...offered, acceptance };
+    const current = readCurrentPreparationQuote(accepted);
+    assert.equal(current?.state, 'accepted');
+    assert.equal(matchesPreparationQuote(proposal, current.reference), true);
+    assert.equal(matchesPreparationQuote({ ...proposal, amountCents: 15100 }, current.reference), false);
+    assert.equal(matchesPreparationQuote({ ...proposal, termsId: randomUUID() }, current.reference), false);
+    const revised = { ...proposal, quoteId: randomUUID(), revision: 2, amountCents: 17500 };
+    assert.equal(readCurrentPreparationQuote({ ...accepted, proposal: revised })?.state, 'proposed');
+    assert.equal(readCurrentPreparationQuote({ ...accepted, proposal: revised,
+      approval: { ...approval, id: randomUUID(), quoteId: revised.quoteId } })?.state, 'approved');
+    for (const scopeChange of [{ caseId: randomUUID() }, { submissionId: randomUUID() }, { assignmentId: randomUUID() },
+      { completenessRequestId: randomUUID() }, { payerAccessRevision: 2 }]) {
+      assert.equal(readCurrentPreparationQuote({ ...accepted, scope: { ...scope, ...scopeChange } }), null);
+    }
+    assert.equal(readCurrentPreparationQuote({ ...accepted, currentTerms: { ...currentTerms, termsId: randomUUID() } }), null);
+    assert.equal(readCurrentPreparationQuote({ ...accepted, proposal: { ...proposal, termsText: 'Changed terms.' } }), null);
+    assert.equal(readCurrentPreparationQuote({ ...accepted, proposal: { ...proposal, amountCents: 15000.5 } }), null);
+  });
+
+  async function savedPreparationQuoteFixture(t, { routes = false } = {}) {
+    const { createSubmissionIntakeFixture, createIntakeRuntime, installPreparationQuoteFixture, preparationQuoteFixtureTerms } =
+      await import('./tax-filing-case-intake-fixture.mjs');
+    const fixture = await createSubmissionIntakeFixture({ documentSafety: true });
+    const owner = fixture.pool;
+    let runtime;
+    t.after(() => closeCaseFixture(fixture, { runtime }));
+    runtime = await createRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, nativeBrowserOrigin: 'http://localhost:43891' });
+    const people = new Map();
+    const seed = runtime.seed, enroll = runtime.prepareBrowserSignIn;
+    runtime.seed = async (...args) => {
+      const person = await seed(...args);
+      people.set(person.userId, person);
+      return person;
+    };
+    runtime.prepareBrowserSignIn = async (...args) => {
+      const enrolled = await enroll(...args);
+      people.set(enrolled.person.userId, enrolled.person);
+      return enrolled;
+    };
+    let quoteDeployment;
+    const { ordinaryProof, intakeRoute } = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, currentRuntime: runtime,
+      questions: true, realDocumentConfiguration: { freshCustomer: true, ordinaryStaffHandoff: true,
+        savedStaffReceipt: true, preassignedEligibility: true, caseIds: [],
+        ...(routes ? { readPreparationQuoteDeployment: () => quoteDeployment } : {}) } });
+    const saved = await ordinaryProof.restoreSavedStaffReceipt(await readTexasReceipt());
+    const { taxFilingCaseId } = saved;
+    const [{ founderId, payerId }] = (await owner.query(`SELECT p.primary_approver_id AS "founderId", c.created_by_user_id AS "payerId"
+      FROM tax_filing_preparation_case p JOIN tax_filing_case c ON c.id=p.case_id WHERE c.id=$1`, [taxFilingCaseId])).rows;
+    const [senior, founder, payer, otherStaff] = [saved.viewer.userId, founderId, payerId, saved.unassigned.viewer.userId]
+      .map(userId => people.get(userId));
+    assert.equal(new Set([senior.userId, founder.userId, payer.userId, otherStaff.userId]).size, 4);
+    // The archived receipt supplies Staff sessions. Set up the fictional payer too.
+    await seedRouteAssurance(owner, payer);
+    await installPreparationQuoteFixture(owner, fixture.runtimePool.options.user, { routes });
+    const terms = preparationQuoteFixtureTerms();
+    const actors = { saved, senior, founder, payer, otherStaff, owner };
+    if (routes) return { ...actors, intakeRoute, staffRequest: ordinaryProof.ordinaryStaffRequest, origin: runtime.caseRequestOrigin,
+      settings: { approvalId: ordinaryProof.approvalId, founderUserId: founder.userId, ...terms },
+      setQuoteDeployment(settings) { quoteDeployment = JSON.stringify(settings); } };
+    const { sql } = createRequire(import.meta.url)('drizzle-orm');
+    const load = await loadSources([
+      ...preparationSchema, 'database/tax-filing-case-preparation-quote',
+      'features/client-account/intake-contracts', 'server/authentication/account-session-policy',
+      'server/general-support/capabilities', 'server/staff-workspace/validation',
+      ...['preparation-pickup', 'preparation-quote', 'preparation-quote-model', 'document-model', 'transactions',
+        'ordinary-intake-authority'].map(name => `server/tax-filing-cases/${name}`),
+    ], preparationDependencies(runtime, [['server/staff-workspace/access', runtime]]));
+    const service = load('server/tax-filing-cases/preparation-quote');
+    const { ordinaryPreparationCaseAuthority } = load('server/tax-filing-cases/ordinary-intake-authority');
+    const policy = { caseId: taxFilingCaseId, founderUserId: founder.userId,
+      terms,
+      ordinary: { currentCaseAuthority(_transaction, caseId, sent) {
+        return ordinaryPreparationCaseAuthority(ordinaryProof.approvalId, caseId, sql`${sent}`);
+      } } };
+    return { ...actors, policy, service };
+  }
+
+  test('saved preparation quotes bind native approval and acceptance to the latest offer', {
+    skip: process.env.JAMBO_CASE_PREPARATION_QUOTE_HISTORY !== '1', timeout: 90_000,
+  }, async t => {
+    const { saved, senior, founder, payer, otherStaff, owner, policy, service } = await savedPreparationQuoteFixture(t);
+    const { taxFilingCaseId, submissionId, assignmentId } = saved;
+    const { termsText } = policy.terms;
+    const completeness = randomUUID();
+    // Restore the earlier completeness decision without another Send.
+    await owner.query(`WITH changed_case AS (UPDATE tax_filing_case SET workflow_state='READY_FOR_MANUAL_PREP',
+      revision=revision+1 WHERE id=$1 AND workflow_state='STAFF_REVIEW' RETURNING id)
+      INSERT INTO tax_filing_preparation_action (actor_user_id,actor_session_id,request_id,operation,input_id,pickup_id,payload_hash)
+      SELECT $2,$3,$4,'confirmCompleteness',$5,$6,repeat('a',64) FROM changed_case`,
+    [taxFilingCaseId, senior.userId, senior.sessionId, completeness, submissionId, assignmentId]);
+    const call = async (name, actor, fields = {}, selectedPolicy = policy) => service[name](actor.headers, {
+      taxFilingCaseId, submissionId, expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId, ...fields,
+    }, selectedPolicy);
+    const client = () => call('readOwnPreparationQuote', payer);
+    const propose = (fields, actor = senior) => call('proposePreparationQuote', actor, fields);
+    const decide = (name, actor, quote, requestId = randomUUID()) => call(name, actor, { quote, requestId, confirmed: true });
+    await denied(() => call('readOwnPreparationQuote', payer, {}, { ...policy, caseId: randomUUID() }), 403);
+    const firstInput = { requestId: randomUUID(), expectedLatestQuoteId: null, amountCents: 15000 };
+    await denied(() => propose(firstInput, otherStaff), 403);
+    const first = await propose(firstInput);
+    assert.deepEqual(await propose(firstInput), first);
+    await denied(() => propose({ ...firstInput, amountCents: 15100 }), 409);
+    assert.equal(await client(), null);
+    const { quote: draft } = await call('readFounderPreparationQuote', founder);
+    assert.equal(draft.state, 'proposed');
+    assert.equal(draft.reference.amountCents, 15000);
+    await denied(() => decide('approvePreparationQuote', senior, draft.reference), 403);
+    await denied(() => decide('acceptOwnPreparationQuote', payer, draft.reference), 403);
+    await decide('approvePreparationQuote', founder, draft.reference);
+    const offered = await client();
+    assert.equal(offered.state, 'approved');
+    assert.equal(offered.termsText, termsText);
+    await denied(() => decide('acceptOwnPreparationQuote', otherStaff, offered.reference), 403);
+    const acceptanceRequest = randomUUID();
+    const accepted = await decide('acceptOwnPreparationQuote', payer, offered.reference, acceptanceRequest);
+    assert.deepEqual(await decide('acceptOwnPreparationQuote', payer, offered.reference, acceptanceRequest), accepted);
+    assert.equal((await client()).state, 'accepted');
+    const revised = await propose({ requestId: randomUUID(), expectedLatestQuoteId: draft.reference.quoteId, amountCents: 17500 });
+    assert.equal(revised.quoteRevision, 2);
+    assert.equal(await client(), null);
+    await denied(() => decide('acceptOwnPreparationQuote', payer, offered.reference), 409);
+    const { quote: replacement } = await call('readFounderPreparationQuote', founder);
+    await decide('approvePreparationQuote', founder, replacement.reference);
+    assert.equal((await client()).state, 'approved');
+    await decide('acceptOwnPreparationQuote', payer, replacement.reference);
+    const { rows } = await owner.query(`SELECT quote.revision, quote.kind, quote.actor_user_id, quote.terms_text,
+      quote.amount_cents::int, quote.previous_id, quote.id, quote.completeness_request_id, filing.workflow_state
+      FROM tax_filing_preparation_quote_event quote JOIN tax_filing_case filing ON filing.id=quote.case_id
+      WHERE quote.case_id=$1 AND quote.submission_id=$2 AND quote.assignment_id=$3
+      ORDER BY quote.revision, CASE quote.kind WHEN 'proposal' THEN 1 WHEN 'approval' THEN 2 ELSE 3 END`,
+    [taxFilingCaseId, submissionId, assignmentId]);
+    assert.deepEqual(rows.map(row => [row.revision, row.kind, row.actor_user_id, row.amount_cents, row.terms_text]), [
+      [1, 'proposal', senior.userId, 15000, termsText], [1, 'approval', founder.userId, null, null],
+      [1, 'acceptance', payer.userId, null, null], [2, 'proposal', senior.userId, 17500, termsText],
+      [2, 'approval', founder.userId, null, null], [2, 'acceptance', payer.userId, null, null],
+    ]);
+    assert.deepEqual(rows.map(row => row.previous_id), [null, rows[0].id, rows[1].id, null, rows[3].id, rows[4].id]);
+    assert.ok(rows.every(row => row.completeness_request_id === completeness && row.workflow_state === 'READY_FOR_MANUAL_PREP'));
+    await saved.withdrawAuthority();
+    await denied(client, 403);
+    await denied(() => decide('acceptOwnPreparationQuote', payer, replacement.reference), 403);
+  });
+
+  test('saved preparation quote opens assigned Start through protected routes', {
+    skip: process.env.JAMBO_CASE_PREPARATION_QUOTE_START !== '1', timeout: 90_000,
+  }, async t => {
+    const { saved, senior, founder, payer, otherStaff, owner, intakeRoute, staffRequest, origin, settings, setQuoteDeployment } =
+      await savedPreparationQuoteFixture(t, { routes: true });
+    const { taxFilingCaseId, submissionId, assignmentId, sourceId, versionId: documentVersionId } = saved;
+    const sent = async () => (await owner.query(`SELECT to_jsonb(h) AS receipt, to_jsonb(v) AS versions, to_jsonb(s) AS handoff
+      FROM tax_filing_case_guided_intake_handoff h JOIN tax_filing_case_intake_submission_versions v ON v.handoff_id=h.id
+      JOIN tax_filing_case_intake_staff_handoff s ON s.submission_id=h.id WHERE h.tax_filing_case_id=$1`, [taxFilingCaseId])).rows;
+    const before = await sent();
+    assert.deepEqual(before.map(({ receipt }) => [receipt.id, receipt.revision]), [[submissionId, 9]]);
+    const staff = '/api/staff-workspace/preparation', client = '/api/account/intake';
+    async function post(pathname, actor, operation, command = {}, status = 200) {
+      const headers = new Headers(actor.headers);
+      headers.set('host', new URL(origin).host);
+      headers.set('origin', origin);
+      headers.set('content-type', 'application/json');
+      headers.set('sec-fetch-site', 'same-origin');
+      const input = { taxFilingCaseId, submissionId, expectedViewerUserId: actor.userId,
+        expectedViewerSessionId: actor.sessionId, ...command };
+      const body = JSON.stringify({ operation, input });
+      let response;
+      if (pathname === staff) {
+        response = await staffRequest({ pathname, method: 'POST', headers, body });
+      } else {
+        const reply = await intakeRoute.POST(new globalThis.Request(origin + pathname, { method: 'POST', headers, body }));
+        response = { status: reply.status, headers: Object.fromEntries(reply.headers), value: await reply.json() };
+      }
+      const result = response.value;
+      assert.equal(response.status, status, `${operation} returned ${response.status} ${result.code ?? ''}`);
+      assert.equal(response.headers['cache-control'], 'private, no-store');
+      if (status !== 200) assert.deepEqual(Object.keys(result), ['code']);
+      return result.data;
+    }
+    const file = { sourceId, documentVersionId };
+    const { caseRevision, reviewToken } = await post(staff, senior, 'readFactsAdmission', file);
+    const review = { ...file, assignmentId, expectedReviewToken: reviewToken, confirmed: true };
+    const complete = await post(staff, senior, 'confirmCompleteness', {
+      ...review, expectedCaseRevision: caseRevision, requestId: randomUUID(),
+    });
+    const ready = await post(staff, senior, 'readFactsAdmission', file);
+    assert.equal(ready.caseRevision, caseRevision + 1);
+    await post(staff, senior, 'readStaffPreparationQuote', {}, 403);
+    await post(client, payer, 'read-preparation-quote', {}, 403);
+    setQuoteDeployment(settings);
+    const { latestQuoteId } = await post(staff, senior, 'readStaffPreparationQuote');
+    assert.equal(latestQuoteId, null);
+    const proposal = { requestId: randomUUID(), expectedLatestQuoteId: latestQuoteId, amountCents: 15000 };
+    await post(staff, otherStaff, 'proposePreparationQuote', proposal, 403);
+    const proposed = await post(staff, senior, 'proposePreparationQuote', proposal);
+    assert.equal(await post(client, payer, 'read-preparation-quote'), null);
+    const { quote: draft } = await post(staff, founder, 'readFounderPreparationQuote');
+    assert.equal(draft.reference.quoteId, proposed.eventId);
+    const approve = { requestId: randomUUID(), confirmed: true, quote: draft.reference };
+    await post(staff, senior, 'approvePreparationQuote', approve, 403);
+    const approved = await post(staff, founder, 'approvePreparationQuote', approve);
+    const offer = await post(client, payer, 'read-preparation-quote');
+    assert.equal(offer.state, 'approved');
+    assert.deepEqual(offer.reference, draft.reference);
+    assert.equal(offer.termsText, settings.termsText);
+    const accept = { requestId: randomUUID(), confirmed: true, quote: offer.reference };
+    const start = { ...review, expectedCaseRevision: ready.caseRevision, requestId: randomUUID(), quote: offer.reference };
+    await post(staff, senior, 'startPreparing', start, 403);
+    await post(client, otherStaff, 'accept-preparation-quote', accept, 403);
+    const revisedText = settings.termsText + ' Revised.';
+    setQuoteDeployment({ ...settings, termsId: randomUUID(), termsText: revisedText,
+      termsSha256: createHash('sha256').update(revisedText).digest('hex') });
+    await post(client, payer, 'accept-preparation-quote', accept, 409);
+    setQuoteDeployment(settings);
+    const accepted = await post(client, payer, 'accept-preparation-quote', accept);
+    assert.deepEqual(await post(client, payer, 'accept-preparation-quote', accept), accepted);
+    const acceptedOffer = await post(client, payer, 'read-preparation-quote');
+    assert.equal(acceptedOffer.state, 'accepted');
+    assert.deepEqual(acceptedOffer.reference, start.quote);
+    await post(staff, otherStaff, 'startPreparing', start, 403);
+    await post(staff, senior, 'startPreparing', { ...start, quote: { ...start.quote, amountCents: 15001 } }, 409);
+    await saved.verify(complete);
+    const receipt = await post(staff, senior, 'startPreparing', start);
+    assert.deepEqual(receipt, { taxFilingCaseId, submissionId, assignmentId, requestId: start.requestId,
+      caseRevision: ready.caseRevision + 1, workflowState: 'PREP_IN_PROGRESS', admittedAt: receipt.admittedAt,
+      quoteId: proposed.eventId });
+    assert.deepEqual(await post(staff, senior, 'startPreparing', start), receipt);
+    await post(staff, senior, 'startPreparing', { ...start, requestId: randomUUID() }, 409);
+
+    // A later open request must also stop an exact replay. Leave the request pending in the disposable database.
+    const request = await owner.query(`WITH pending AS (
+      INSERT INTO tax_filing_case_file_request (id,tax_filing_case_id,submission_id,assignment_id,
+        staff_user_id,staff_session_id,staff_membership_revision,client_user_id,client_access_revision)
+      SELECT $1,$2,$3,p.id,p.worker_id,$4,p.worker_revision,c.user_id,c.revision
+      FROM tax_filing_preparation_pickup p JOIN tax_filing_case_client_access c ON c.tax_filing_case_id=p.case_id
+      WHERE p.case_id=$2 AND p.id=$5 AND p.worker_id=$6 AND c.user_id=$7 AND c.revoked_at IS NULL RETURNING id)
+      INSERT INTO tax_filing_case_file_request_slot (id,tax_filing_case_id,request_id,position,tag,allowed_content_types)
+      SELECT $8,$2,id,1,'supporting-document',ARRAY['application/pdf'] FROM pending`,
+    [randomUUID(), taxFilingCaseId, submissionId, senior.sessionId, assignmentId, senior.userId, payer.userId, randomUUID()]);
+    assert.equal(request.rowCount, 1);
+    await post(staff, senior, 'startPreparing', start, 403);
+    const { rows } = await owner.query(`SELECT c.workflow_state,c.revision,a.actor_user_id,a.actor_session_id,a.request_id,
+        a.payload_hash,a.occurred_at,e.id AS acceptance,e.previous_id AS approval,q.previous_id AS proposal
+      FROM tax_filing_case c JOIN tax_filing_preparation_action a ON a.pickup_id=$2 AND a.operation='admitFacts'
+      LEFT JOIN tax_filing_preparation_quote_event e ON e.id=a.input_id AND e.case_id=c.id AND e.submission_id=$3
+        AND e.assignment_id=$2 AND e.kind='acceptance' AND e.completeness_request_id=$4 AND e.actor_user_id=$5
+      LEFT JOIN tax_filing_preparation_quote_event q ON q.id=e.previous_id AND q.kind='approval' AND q.actor_user_id=$6
+      WHERE c.id=$1`, [taxFilingCaseId, assignmentId, submissionId, complete.requestId, payer.userId, founder.userId]);
+    assert.equal(rows.length, 1);
+    const [{ payload_hash: hash, occurred_at: occurredAt, ...action }] = rows;
+    assert.match(hash, /^[a-f0-9]{64}$/);
+    assert.equal(occurredAt.toISOString(), receipt.admittedAt);
+    assert.deepEqual(action, { workflow_state: 'PREP_IN_PROGRESS', revision: ready.caseRevision + 1,
+      actor_user_id: senior.userId, actor_session_id: senior.sessionId, request_id: start.requestId,
+      acceptance: accepted.eventId, approval: approved.eventId, proposal: proposed.eventId });
+    assert.deepEqual(await sent(), before);
+    t.diagnostic('Both actual POST route exports used the private fixture release status and native Case authority. ' +
+      'The assigned preparer started once on the accepted offer. The saved Send and checked version stayed unchanged.');
+  });
+
+  test('running Next forwards eligibility and refuses Start on the exact saved ordinary submission', {
+    skip: process.env.JAMBO_CASE_ORDINARY_PREPARATION_NEXT_READ !== '1', timeout: 90_000,
+  }, async t => {
+    const [{ createServer, request: postLocal }, { connect }, { startWorkspaceHost }] =
+      await Promise.all([import('node:http'), import('node:net'), import('../browser/workspace-host.mjs')]);
+    const origin = await isolatedStaffOrigin();
+    const port = Number(new URL(origin).port);
+    const saved = await savedStaffFixture(t, origin);
+    const { taxFilingCaseId, submissionId, sourceId, versionId: documentVersionId, assignmentId, viewer } = saved;
+    const input = { taxFilingCaseId, submissionId, sourceId, documentVersionId, expectedViewerUserId: viewer.userId,
+      expectedViewerSessionId: viewer.sessionId };
+    const pathname = '/api/staff-workspace/preparation', capability = randomUUID() + randomUUID();
+    const forwarded = [], bridgeErrors = [];
+    const bridge = createServer(async (request, response) => {
+      const reply = (status, value) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+      if (request.method !== 'POST' || request.url !== pathname || request.headers['x-jambo-local-capability'] !== capability
+        || request.headers.cookie !== saved.browserCookie) return reply(403, { code: 'FIXTURE_REQUEST_REFUSED' });
+      try {
+        let raw = '';
+        for await (const chunk of request) { raw += chunk; assert.ok(raw.length <= 4096); }
+        const { operation } = JSON.parse(raw);
+        assert.ok(operation === 'readFactsAdmission' || operation === 'admitFacts');
+        const result = await saved.request({ pathname, method: 'POST', headers: { cookie: request.headers.cookie }, body: raw });
+        forwarded.push([operation, result.status]);
+        return reply(result.status, result.value);
+      } catch (error) {
+        bridgeErrors.push(error);
+        return reply(500, { code: 'FIXTURE_REQUEST_FAILED' });
+      }
+    });
+    await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+    const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+    let temporaryApp;
+    try {
+      await startWorkspaceHost({ fixtureFile: fileURLToPath(new URL('../browser/general-support-fixture.tsx', import.meta.url)),
+        hostname: 'localhost', port, nativeAuth: true, bridge: { origin: bridgeOrigin, capability },
+        async onReady({ publicOrigin, child, temporaryDirectory }) {
+          temporaryApp = temporaryDirectory;
+          try {
+            for (let attempt = 0; ; attempt++) {
+              assert.ok(attempt < 120 && child.exitCode === null && child.signalCode === null, 'The isolated Next listener must start.');
+              const listening = await new Promise(resolve => {
+                const probe = connect(port, '127.0.0.1');
+                probe.once('connect', () => { probe.destroy(); resolve(true); });
+                probe.once('error', () => resolve(false));
+              });
+              if (listening) break;
+              await delay(125);
+            }
+            assert.equal(publicOrigin, origin);
+            // The database fixture still disables global fetch. Send only to
+            // this owned listener, without following redirects or reading an environment target.
+            const post = (operation, command = {}) => new Promise((resolve, reject) => {
+              const body = JSON.stringify({ operation, input: { ...input, ...command } });
+              const outgoing = postLocal({ hostname: '127.0.0.1', port, path: pathname, method: 'POST',
+                signal: AbortSignal.timeout(20_000), headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin',
+                  'content-type': 'application/json', 'content-length': Buffer.byteLength(body), cookie: saved.browserCookie } }, response => {
+                void (async () => {
+                  let raw = '';
+                  for await (const part of response) { raw += part; assert.ok(raw.length <= 16_384); }
+                  resolve({ status: response.statusCode, headers: response.headers, value: JSON.parse(raw) });
+                })().catch(reject);
+              });
+              outgoing.once('error', reject).end(body);
+            });
+            const allowed = await post('readFactsAdmission');
+            assert.equal(allowed.status, 200);
+            assert.equal(allowed.headers['cache-control'], 'private, no-store');
+            const { data } = allowed.value;
+            assert.deepEqual([data.mode, data.viewer, data.taxFilingCaseId, data.submissionId, data.documentVersionId,
+              data.assignmentId, data.canAdmit, data.status], ['ordinary', viewer, taxFilingCaseId, submissionId, documentVersionId,
+              assignmentId, false, 'human-review-required']);
+            const start = await post('admitFacts', { requestId: randomUUID(), expectedReviewToken: data.reviewToken,
+              expectedSourceToken: data.reviewToken, confirmed: true });
+            assert.equal(start.status, 403);
+            assert.deepEqual(start.value, { code: 'FORBIDDEN' });
+            await saved.verify();
+            await saved.withdrawAuthority();
+            const withdrawn = await post('readFactsAdmission');
+            assert.equal(withdrawn.status, 403);
+            assert.deepEqual(withdrawn.value, { code: 'FORBIDDEN' });
+            assert.deepEqual(forwarded, [['readFactsAdmission', 200], ['admitFacts', 403], ['readFactsAdmission', 403]]);
+            assert.deepEqual(bridgeErrors, []);
+            await saved.verify();
+          } finally { child.kill('SIGTERM'); }
+        } });
+    } finally {
+      await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
+    }
+    assert.equal(bridge.listening, false);
+    assert.ok(temporaryApp);
+    await assert.rejects(access(temporaryApp), { code: 'ENOENT' });
+    t.diagnostic('Disposable Next HTTP bridge forwarded every request to the real ordinary Staff handler. Exact revision 9 receipt, ' +
+      'file and assignment matched. Start was refused with current access, and eligibility was refused after withdrawal. No Case transition or action was saved.');
+  });
+
+  test('ordinary preparation eligibility follows the saved assignment and current authority through completeness', {
+    skip: process.env.JAMBO_CASE_ORDINARY_PREPARATION_ELIGIBILITY !== '1', timeout: 60_000,
+  }, async t => {
+    const saved = await savedStaffFixture(t, 'http://localhost:43891');
+    const { taxFilingCaseId, submissionId, sourceId, versionId: documentVersionId, assignmentId, viewer } = saved;
+    const request = (actor, operation, command = {}) => saved.request({ pathname: '/api/staff-workspace/preparation', method: 'POST',
+      headers: { cookie: actor.browserCookie }, body: { operation, input: {
+        taxFilingCaseId, submissionId, sourceId, documentVersionId, expectedViewerUserId: actor.viewer.userId,
+        expectedViewerSessionId: actor.viewer.sessionId, ...command,
+      } } });
+    const read = actor => request(actor, 'readFactsAdmission');
+    const allowed = await read(saved);
+    assert.equal(allowed.status, 200, JSON.stringify(allowed.value));
+    assert.equal(allowed.headers['cache-control'], 'private, no-store');
+    const { caseRevision, reviewToken, ...eligibility } = allowed.value.data;
+    assert.ok(Number.isInteger(caseRevision) && caseRevision > 0);
+    assert.match(reviewToken, /^[a-f0-9]{64}$/);
+    assert.deepEqual(eligibility, { mode: 'ordinary', viewer, taxFilingCaseId, submissionId, sourceId,
+      documentVersionId, assignmentId, canAdmit: false, status: 'human-review-required' });
+    const unassigned = await read(saved.unassigned);
+    assert.equal(unassigned.status, 403);
+    assert.equal(unassigned.value.code, 'TAX_FILING_CASE_ACCESS_DENIED');
+    const command = { assignmentId, expectedCaseRevision: caseRevision, expectedReviewToken: reviewToken,
+      requestId: randomUUID(), confirmed: true };
+    assert.equal((await request(saved.unassigned, 'confirmCompleteness', command)).status, 403);
+    assert.equal((await request(saved, 'confirmCompleteness', { ...command, assignmentId: randomUUID() })).status, 409);
+    assert.equal((await request(saved, 'confirmCompleteness', { ...command, confirmed: false })).status, 400);
+    const start = () => request(saved, 'admitFacts', { requestId: randomUUID(), expectedReviewToken: reviewToken,
+      expectedSourceToken: reviewToken, confirmed: true });
+    assert.equal((await start()).status, 403);
+    await saved.verify();
+    const confirmed = await request(saved, 'confirmCompleteness', command);
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.value));
+    const receipt = confirmed.value.data;
+    assert.deepEqual(receipt, { mode: 'ordinary', viewer, taxFilingCaseId, submissionId, assignmentId,
+      requestId: command.requestId, confirmedAt: receipt.confirmedAt, canAdmit: false, status: 'human-review-complete' });
+    assert.equal(new Date(receipt.confirmedAt).toISOString(), receipt.confirmedAt);
+    const replay = await request(saved, 'confirmCompleteness', command);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(replay.value, confirmed.value);
+    assert.equal((await request(saved, 'confirmCompleteness', { ...command, expectedCaseRevision: caseRevision + 1 })).status, 409);
+    const finished = await read(saved);
+    assert.equal(finished.status, 200);
+    assert.deepEqual(finished.value, { data: { ...eligibility, caseRevision: caseRevision + 1, reviewToken, status: 'human-review-complete' } });
+    assert.equal((await start()).status, 403);
+    await saved.verify(receipt);
+    await saved.withdrawAuthority();
+    const withdrawn = await read(saved);
+    assert.equal(withdrawn.status, 403);
+    assert.deepEqual(withdrawn.value, { code: 'FORBIDDEN' });
+    assert.equal((await request(saved, 'confirmCompleteness', command)).status, 403);
+    await saved.verify(receipt);
+    t.diagnostic('One confirmation for revision 9. Replay matched. Wrong Staff, stale input and revoked access failed. Start stayed blocked. Send, assignment and facts stayed unchanged.');
+  });
+
   test('D-019 preparation services enforce the approved local workflow', { timeout: 60_000 }, async (t) => {
     assert.notEqual(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
     assert.notEqual(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
     const { fixture, pool, runtime } = await createCaseServiceFixture(t);
     const draft = await readFile(new URL('../../migrations/drafts/tax-filing-case-preparation.sql', import.meta.url), 'utf8');
     await pool.query(draft);
+    // This legacy fixture owns only the original six preparation tables. Reuse
+    // the current registered migration for its Case/action changes, preserving
+    // the dated draft and the separate reviewed-facts fixture/schema lifetime.
+    const currentPreparation = (await readFile(new URL('../../migrations/0024_admin_preparation_self_review.sql', import.meta.url), 'utf8'))
+      .split('--> statement-breakpoint').map(statement => statement.trim()).filter(Boolean)
+      .filter(statement => /^ALTER TABLE "tax_filing_preparation_(?:action|case)" /.test(statement));
+    assert.equal(currentPreparation.length, 8);
+    for (const statement of currentPreparation) await pool.query(statement);
     const generalSupportMigration = await readFile(new URL('../../migrations/0011_general_support.sql', import.meta.url), 'utf8');
     const generalSupportApproval = generalSupportMigration.split('--> statement-breakpoint').map(statement => statement.trim())
       .filter(statement => /^(?:CREATE|ALTER) TABLE "general_support_staff_access"\s/.test(statement));
@@ -1036,20 +1956,23 @@ describe('Preparation pickup rehearsal', () => {
     const service = 'server/tax-filing-cases/preparation-pickup';
     const handler = 'server/tax-filing-cases/preparation-handler';
     const pilot = 'server/tax-filing-cases/preparation-pilot';
-    const sourcePath = name => fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url));
-    const dependencies = new Map([
-      ['server/database', { getDatabase: () => runtime.database }],
-      ['server/authentication/current-session', runtime],
-      ['server/authentication/session-access', runtime],
-      ['server/staff-session/policy-selection', runtime],
-      ['server/staff-session/founder-evidence', runtime],
+    const dependencies = preparationDependencies(runtime, [
       ['server/tax-filing-cases/case-lists', runtime],
-    ].map(([name, value]) => [sourcePath(name), value]));
+      // This pickup fixture deliberately excludes facts and document access.
+      ['server/tax-filing-cases/intake-mock-runtime', { getIntakeMockRuntime: async () => undefined }],
+      ['server/tax-filing-cases/preparation-facts', {
+        readPreparationFacts: () => { throw new Error('Facts capability disabled in pickup fixture'); },
+        recordPreparationFactReview: () => { throw new Error('Facts capability disabled in pickup fixture'); },
+        createPreparationDocumentPreviewAdmission: () => { throw new Error('Preview capability disabled in pickup fixture'); },
+      }],
+    ]);
     const load = await loadSources([
-      service, handler, pilot, 'server/tax-filing-cases/request', 'server/tax-filing-cases/transactions', 'server/staff-workspace/access',
+      service, handler, pilot, 'server/tax-filing-cases/request', 'server/tax-filing-cases/transactions', 'server/tax-filing-cases/document-model', 'server/staff-workspace/access',
       'server/staff-workspace/validation', 'server/general-support/capabilities',
-      ...['authentication', 'staff-access', 'audit-events', 'staff-workspace', 'general-support',
-        'tax-filing-cases', 'tax-filing-case-preparation'].map(name => `database/${name}`),
+      'server/tax-filing-cases/intake-guided', 'features/client-account/intake-contracts',
+      'features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
+      'features/client-account/residence-states',
+      ...preparationSchema, 'database/session-references',
     ], dependencies);
     const { readPreparationQueue, readPreparationTransferCandidates, mutatePreparationPickup } = load(service);
     const transportOrigin = runtime.caseRequestOrigin;
@@ -1802,13 +2725,4347 @@ describe('Preparation pickup rehearsal', () => {
   });
 });
 
+// Both fixtures store synthetic check results. Each supplies its own page and custody metadata.
+async function seedDocumentCheck(owner, receipt, { processorId, evidence, state = 'safe' }) {
+  if (state === 'pending') return null;
+  const { versionId } = receipt;
+  const { rows: [source] } = await owner.query('SELECT * FROM tax_filing_case_document_version WHERE id=$1', [versionId]);
+  assert.ok(source);
+  const attemptId = randomUUID(), leaseToken = randomUUID();
+  const binding = [attemptId, versionId, source.sha256, source.source_binding_sha256, source.policy_sha256, processorId, leaseToken];
+  await owner.query(`INSERT INTO tax_filing_case_document_processing_attempt
+    (id,version_id,source_sha256,source_binding_sha256,attempt_number,policy_sha256,processor_id,lease_token,deadline_at)
+    VALUES($1,$2,$3,$4,1,$5,$6,$7,clock_timestamp()+interval '120 seconds')`, binding);
+  if (state === 'processing') return { attemptId, leaseToken };
+  const { rows: [{ now }] } = await owner.query('SELECT clock_timestamp() AS now');
+  const { page, provenance } = evidence(source, receipt, attemptId, now);
+  await owner.query(`INSERT INTO tax_filing_case_document_processing_result
+    (attempt_id,version_id,source_sha256,source_binding_sha256,policy_sha256,processor_id,lease_token,
+      outcome,reason,valid_until,provenance,derivative_manifest)
+    VALUES($1,$2,$3,$4,$5,$6,$7,'safe','clean',clock_timestamp()+interval '1 hour',$8,$9)`,
+  [...binding, JSON.stringify(provenance), JSON.stringify([page])]);
+  return { attemptId, leaseToken, page };
+}
+
+describe('Reviewed preparation facts', () => {
+  test('reviewed returns preserve exact versions, scoped results and immutable review decisions', async () => {
+    const modelName = 'server/tax-filing-cases/reviewed-return-model';
+    const load = await loadSources([modelName, 'features/tax-filing-cases/reviewed-return-contract',
+      'features/client-account/residence-states'], new Map());
+    const { ReturnReviewFailure, validateReturnResults, parseReturnReviewCommand, buildPreparedReturnVersion,
+      advanceReturnReview, returnContentsReadyForSigning } = load(modelName);
+    const rejects = (work, code = 'INVALID_RETURN') => assert.throws(work,
+      error => error instanceof ReturnReviewFailure && error.code === code);
+    const clone = value => globalThis.structuredClone(value);
+    const caseId = randomUUID(), sourceSubmissionId = randomUUID();
+    const source = { sourceSubmissionId, sourceReviewToken: '1'.repeat(64),
+      sourceDocumentVersionIds: [randomUUID(), randomUUID()] };
+    const copy = { artifactId: randomUUID(), artifactVersionId: randomUUID(), sha256: '2'.repeat(64),
+      sizeBytes: 2048, contentType: 'application/pdf' };
+    const form = { artifactId: randomUUID(), artifactVersionId: randomUUID(), sha256: '3'.repeat(64),
+      sizeBytes: 1024, contentType: 'application/pdf' };
+    const select = artifact => artifact === null ? null
+      : { artifactId: artifact.artifactId, artifactVersionId: artifact.artifactVersionId };
+    const federal = { jurisdiction: 'federal', outcome: 'refund', amountCents: 152345 };
+    const california = { jurisdiction: 'state', stateCode: 'CA', outcome: 'due', amountCents: 1200 };
+    const initial = { taxFilingCaseId: caseId, expectedViewerUserId: 'fictional-reviewer',
+      expectedViewerSessionId: 'fictional-session', expectedCaseRevision: 7, expectedReviewRevision: 0,
+      expectedReturnVersionId: null };
+    const recordCommand = (patch = {}) => parseReturnReviewCommand({ ...initial, requestId: randomUUID(),
+      action: 'record', sourceSubmissionId, returnCopy: select(copy), form8879: select(form),
+      results: [federal], agreedPreparationFeeCents: 12500, ...patch });
+    const command = (snapshot, action, patch = {}) => parseReturnReviewCommand({ ...initial,
+      expectedReviewRevision: snapshot.reviewRevision, expectedReturnVersionId: snapshot.version.returnVersionId,
+      requestId: randomUUID(), action, ...patch });
+    const verified = (patch = {}) => ({ taxYear: 2026, source: clone(source), requiredStateCodes: [],
+      returnCopy: clone(copy), form8879: clone(form), returnVersionId: randomUUID(), ...patch });
+    const transition = (patch = {}) => ({ currentCaseRevision: 7, currentSource: clone(source),
+      allowedActions: ['record', 'submit-review', 'approve', 'request-changes', 'decline'],
+      eventId: randomUUID(), actorKind: 'staff', actorUserId: 'fictional-reviewer', recordedAt: '2026-12-07T12:00:00.000Z', ...patch });
+    const clientTransition = (patch = {}) => transition({ actorKind: 'client', actorUserId: 'fictional-client', ...patch });
+
+    // Scope is supplied by the admitted case, not inferred from a residence answer.
+    assert.deepEqual(validateReturnResults([federal], []), [federal], 'The Texas rehearsal has no state return row');
+    assert.deepEqual(validateReturnResults([california, federal], ['CA']), [federal, california]);
+    for (const [rows, states] of [
+      [[federal, federal], []], [[federal, california, california], ['CA']],
+      [[federal], ['CA']], [[federal, california], []], [[california], ['CA']],
+      [[federal, { ...california, stateCode: 'TX' }], ['CA']],
+      [[{ ...federal, stateCode: 'CA' }], []], [[federal, { ...california, stateCode: 'ZZ' }], ['CA']],
+      [[federal, california], ['CA', 'CA']], [[federal], ['ZZ']],
+    ]) rejects(() => validateReturnResults(rows, states));
+    for (const row of [federal, { ...federal, outcome: 'due', amountCents: 55 },
+      { ...federal, outcome: 'even', amountCents: 0 }, { ...federal, outcome: 'unknown', amountCents: null }]) {
+      assert.deepEqual(validateReturnResults([row], []), [row]);
+    }
+    for (const row of [{ ...federal, outcome: 'unknown', amountCents: 0 },
+      { ...federal, outcome: 'even', amountCents: 1 }, { ...federal, amountCents: 0 },
+      { ...federal, outcome: 'due', amountCents: -1 }, { ...federal, amountCents: 1.5 },
+      { ...federal, amountCents: Number.MAX_SAFE_INTEGER + 1 }, { ...federal, amountCents: null },
+      { ...federal, outcome: 'paid' }, { ...federal, approved: true }]) {
+      rejects(() => validateReturnResults([row], []));
+    }
+    for (const fee of [null, 0, 12500]) assert.equal(recordCommand({ agreedPreparationFeeCents: fee }).agreedPreparationFeeCents, fee);
+    for (const fee of [-1, 1.5, '12500', Number.MAX_SAFE_INTEGER + 1]) {
+      rejects(() => recordCommand({ agreedPreparationFeeCents: fee }));
+    }
+
+    // Callers select artifacts; they cannot supply verified bytes, approval or case scope.
+    for (const patch of [{ approvalState: 'approved' }, { taxYear: 2026 }, { requiredStateCodes: [] },
+      { sourceReviewToken: source.sourceReviewToken }, { sourceDocumentVersionIds: source.sourceDocumentVersionIds },
+      { returnCopy: { ...select(copy), sha256: copy.sha256 } },
+      { form8879: { ...select(form), contentType: 'application/pdf' } },
+      { expectedReviewRevision: 1 }, { expectedReturnVersionId: randomUUID() },
+      { expectedCaseRevision: 0 }, { expectedViewerUserId: ' ' }, { action: 'sign' }]) {
+      rejects(() => recordCommand(patch));
+    }
+    const recordedCommand = recordCommand();
+    const trustedVersion = verified();
+    const version = buildPreparedReturnVersion(recordedCommand, null, trustedVersion);
+    assert.equal(version.returnRevision, 1);
+    assert.deepEqual(version.source, source);
+    assert.deepEqual(version.returnCopy, copy);
+    assert.deepEqual(version.form8879, form);
+    assert.notEqual(version.returnCopy.artifactId, version.form8879.artifactId);
+    assert.equal(version.agreedPreparationFeeCents, 12500);
+    assert.deepEqual(buildPreparedReturnVersion(recordCommand({ results: [california, federal] }), null,
+      verified({ requiredStateCodes: ['CA'] })).results, [federal, california]);
+    rejects(() => buildPreparedReturnVersion(recordCommand({ results: [california, federal] }), null, verified()));
+    for (const sourcePatch of [{ sourceSubmissionId: randomUUID() }, { sourceReviewToken: 'bad' },
+      { sourceDocumentVersionIds: [] }, { sourceDocumentVersionIds: [source.sourceDocumentVersionIds[0], source.sourceDocumentVersionIds[0]] },
+      { sourceDocumentVersionIds: ['not-a-version'] }]) {
+      rejects(() => buildPreparedReturnVersion(recordedCommand, null,
+        verified({ source: { ...clone(source), ...sourcePatch } })), 'RETURN_CHANGED');
+    }
+    for (const artifactPatch of [{ artifactId: randomUUID() }, { artifactVersionId: randomUUID() },
+      { sha256: 'invalid' }, { sizeBytes: 0 }, { contentType: 'image/png' }]) {
+      rejects(() => buildPreparedReturnVersion(recordedCommand, null,
+        verified({ returnCopy: { ...copy, ...artifactPatch } })), 'RETURN_CHANGED');
+      rejects(() => buildPreparedReturnVersion(recordedCommand, null,
+        verified({ form8879: { ...form, ...artifactPatch } })), 'RETURN_CHANGED');
+    }
+    rejects(() => buildPreparedReturnVersion(recordedCommand, null, verified({ returnCopy: null })), 'RETURN_CHANGED');
+    const sameArtifact = { ...form, artifactId: copy.artifactId };
+    rejects(() => buildPreparedReturnVersion(recordCommand({ form8879: select(sameArtifact) }), null,
+      verified({ form8879: sameArtifact })), 'RETURN_CHANGED');
+
+    const draft = advanceReturnReview(null, recordedCommand, transition({ newVersion: version }));
+    assert.equal(draft.phase, 'draft');
+    assert.equal(draft.reviewRevision, 1);
+    assert.equal(draft.approval, null);
+    rejects(() => advanceReturnReview(draft, command(draft, 'approve'), transition()), 'RETURN_NOT_READY');
+    rejects(() => advanceReturnReview(draft, command(draft, 'request-changes', { reason: 'Check the income figure.' }), transition()), 'RETURN_NOT_READY');
+    rejects(() => advanceReturnReview(draft, command(draft, 'decline'), clientTransition()), 'RETURN_NOT_READY');
+    const submitted = advanceReturnReview(draft, command(draft, 'submit-review'), transition());
+    assert.equal(submitted.phase, 'in-review');
+    assert.equal(submitted.reviewRevision, 2);
+    const approved = advanceReturnReview(submitted, command(submitted, 'approve'), transition());
+    const retainedApproval = clone(approved);
+    assert.equal(approved.phase, 'approved');
+    assert.equal(approved.reviewRevision, 3);
+    assert.deepEqual(approved.approval, approved.lastEvent);
+    assert.equal(approved.approval.returnVersionId, version.returnVersionId);
+    assert.equal(returnContentsReadyForSigning(approved, source), true);
+    assert.equal(returnContentsReadyForSigning(draft, source), false);
+    assert.equal(returnContentsReadyForSigning({ ...approved, approval: null }, source), false);
+    assert.equal(returnContentsReadyForSigning({ ...approved,
+      approval: { ...approved.approval, returnVersionId: randomUUID() } }, source), false);
+    for (const currentSource of [{ ...source, sourceSubmissionId: randomUUID() },
+      { ...source, sourceReviewToken: '4'.repeat(64) },
+      { ...source, sourceDocumentVersionIds: [...source.sourceDocumentVersionIds].reverse() },
+      { ...source, sourceDocumentVersionIds: [source.sourceDocumentVersionIds[0], randomUUID()] }]) {
+      assert.equal(returnContentsReadyForSigning(approved, currentSource), false);
+      rejects(() => advanceReturnReview(approved, command(approved, 'decline'),
+        clientTransition({ currentSource })), 'RETURN_CHANGED');
+    }
+    for (const patch of [{ expectedCaseRevision: 6 }, { expectedReviewRevision: 2 },
+      { expectedReturnVersionId: randomUUID() }, { taxFilingCaseId: randomUUID() }]) {
+      rejects(() => advanceReturnReview(approved, command(approved, 'decline', patch), clientTransition()), 'RETURN_CHANGED');
+    }
+    rejects(() => advanceReturnReview(approved, command(approved, 'decline'),
+      clientTransition({ allowedActions: ['request-changes'] })), 'RETURN_ACTION_DENIED');
+    rejects(() => advanceReturnReview(null, recordedCommand,
+      transition({ allowedActions: [], newVersion: version })), 'RETURN_ACTION_DENIED');
+    rejects(() => advanceReturnReview(null, recordedCommand,
+      clientTransition({ newVersion: version })), 'RETURN_ACTION_DENIED');
+    rejects(() => advanceReturnReview(approved, command(approved, 'decline'), transition()), 'RETURN_ACTION_DENIED');
+    rejects(() => advanceReturnReview(submitted, command(submitted, 'approve'), clientTransition()), 'RETURN_ACTION_DENIED');
+    rejects(() => advanceReturnReview(approved, command(approved, 'request-changes', { reason: 'Please review.' }),
+      transition()), 'RETURN_NOT_READY');
+    rejects(() => advanceReturnReview(submitted, command(submitted, 'request-changes', { reason: 'Please review.' }),
+      clientTransition()), 'RETURN_NOT_READY');
+
+    const withoutCopy = recordCommand({ returnCopy: null, form8879: null });
+    const noCopyVersion = buildPreparedReturnVersion(withoutCopy, null, verified({ returnCopy: null, form8879: null }));
+    const noCopyDraft = advanceReturnReview(null, withoutCopy, transition({ newVersion: noCopyVersion }));
+    rejects(() => advanceReturnReview(noCopyDraft, command(noCopyDraft, 'submit-review'), transition()), 'RETURN_NOT_READY');
+    const pendingCommand = recordCommand({ form8879: null,
+      results: [{ jurisdiction: 'federal', outcome: 'unknown', amountCents: null }], agreedPreparationFeeCents: null });
+    const pendingVersion = buildPreparedReturnVersion(pendingCommand, null, verified({ form8879: null }));
+    const pendingDraft = advanceReturnReview(null, pendingCommand, transition({ newVersion: pendingVersion }));
+    const pendingReview = advanceReturnReview(pendingDraft, command(pendingDraft, 'submit-review'), transition());
+    const visibleUnknown = advanceReturnReview(pendingReview, command(pendingReview, 'approve'), transition());
+    assert.equal(visibleUnknown.version.results[0].amountCents, null);
+    assert.equal(visibleUnknown.version.agreedPreparationFeeCents, null);
+    assert.equal(returnContentsReadyForSigning(visibleUnknown, source), false,
+      'Approval to view an unknown result is not permission or readiness to sign');
+    assert.equal(returnContentsReadyForSigning({ ...approved, version: { ...approved.version, form8879: null } }, source), false);
+    assert.equal(returnContentsReadyForSigning({ ...approved, version: { ...approved.version,
+      results: [{ jurisdiction: 'federal', outcome: 'unknown', amountCents: null }] } }, source), false);
+
+    const revisedCommand = recordCommand({ expectedReviewRevision: approved.reviewRevision,
+      expectedReturnVersionId: approved.version.returnVersionId });
+    rejects(() => buildPreparedReturnVersion(revisedCommand, approved,
+      verified({ returnVersionId: approved.version.returnVersionId })), 'RETURN_CHANGED');
+    const revisedVersion = buildPreparedReturnVersion(revisedCommand, approved, verified());
+    const revised = advanceReturnReview(approved, revisedCommand, transition({ newVersion: revisedVersion }));
+    assert.equal(revised.phase, 'draft');
+    assert.equal(revised.version.returnRevision, 2);
+    assert.equal(revised.reviewRevision, 4);
+    assert.equal(revised.approval, null);
+    assert.equal(returnContentsReadyForSigning(revised, source), false);
+    assert.deepEqual(approved, retainedApproval, 'The earlier approved version and its decision remain unchanged');
+
+    const changeCommand = command(approved, 'request-changes', { reason: '  Check the income figure.  ' });
+    assert.equal(changeCommand.reason, 'Check the income figure.');
+    const changesRequested = advanceReturnReview(approved, changeCommand, clientTransition());
+    assert.equal(changesRequested.phase, 'changes-requested');
+    assert.equal(changesRequested.approval, null);
+    assert.equal(returnContentsReadyForSigning(changesRequested, source), false);
+    rejects(() => advanceReturnReview(changesRequested, command(changesRequested, 'decline'), clientTransition()), 'RETURN_NOT_READY');
+    const declined = advanceReturnReview(approved, command(approved, 'decline'), clientTransition());
+    assert.equal(declined.phase, 'declined');
+    assert.equal(declined.approval, null);
+    assert.deepEqual(declined.version, approved.version, 'Declining retains the exact return rather than erasing it');
+    assert.equal(returnContentsReadyForSigning(declined, source), false);
+    rejects(() => advanceReturnReview(changesRequested, command(changesRequested, 'approve'), transition()), 'RETURN_NOT_READY');
+    rejects(() => advanceReturnReview(declined, command(declined, 'approve'), transition()), 'RETURN_NOT_READY');
+    const afterDecline = recordCommand({ expectedReviewRevision: declined.reviewRevision,
+      expectedReturnVersionId: declined.version.returnVersionId });
+    rejects(() => advanceReturnReview(declined, afterDecline,
+      transition({ newVersion: buildPreparedReturnVersion(afterDecline, declined, verified()) })), 'RETURN_CHANGED');
+    for (const reason of ['', ' ', 'x'.repeat(1025), 'not\0valid']) {
+      rejects(() => command(approved, 'request-changes', { reason }));
+    }
+    rejects(() => command(approved, 'approve', { approvedAt: '2026-12-07T12:00:00.000Z' }));
+    rejects(() => command(approved, 'decline', { reason: '', results: [federal] }));
+    assert.deepEqual(approved, retainedApproval);
+  });
+
+  test('synthetic W-2 facts bind native authority, exact sources and append-only review outcomes', { timeout: 180_000 }, async t => {
+    const manualFilingOnly = process.env.JAMBO_CASE_MANUAL_FILING_EVIDENCE === '1';
+    const manualFilingRegistrarOnly = process.env.JAMBO_TEST_SECTION === 'manual-filing-registrar';
+    const preparationFeeEvidence = manualFilingOnly && process.env.JAMBO_CASE_PREPARATION_FEE_EVIDENCE === '1';
+    const joinedOrdinarySend = process.env.JAMBO_TEST_SECTION === 'review-send-checkout-mail';
+    const officeFeeWithdrawalOnly = joinedOrdinarySend && process.env.JAMBO_CASE_OFFICE_FEE_WITHDRAWAL === '1';
+    const officeFeeClosureOnly = joinedOrdinarySend && process.env.JAMBO_CASE_OFFICE_FEE_WITHDRAWAL === 'closure';
+    const officeFeeOnly = officeFeeWithdrawalOnly || officeFeeClosureOnly;
+    const ordinaryReviewOnly = joinedOrdinarySend || process.env.JAMBO_CASE_ORDINARY_REVIEW_PREFLIGHT === '1';
+    assert.ok(!ordinaryReviewOnly || !(manualFilingOnly || manualFilingRegistrarOnly));
+    assert.notEqual(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
+    assert.notEqual(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
+    const { createSubmissionIntakeFixture, createIntakeRuntime, fictionalFixturePdf, fixturePdfFromStream } =
+      await import('./tax-filing-case-intake-fixture.mjs');
+    const reviewedFactsRequire = createRequire(new URL('../../package.json', import.meta.url));
+    const { sql } = reviewedFactsRequire('drizzle-orm');
+    const { drizzle } = reviewedFactsRequire('drizzle-orm/node-postgres');
+    const { APIError } = reviewedFactsRequire('better-auth/api');
+    const { generateDrizzleJson, generateMigration } = reviewedFactsRequire('drizzle-kit/api');
+    const { enqueueFilingUpdateNotice, enqueueReplacementNeededNotice, fromDrizzle: noticeDatabase } =
+      reviewedFactsRequire('@jambo-finance/mail/queue');
+    const fixture = await createSubmissionIntakeFixture({ runtimeRole: 'fixture_preparation_facts_runtime' });
+    const owner = fixture.pool, pool = fixture.runtimePool;
+    const cases = new Map(), uploads = new Map();
+    let runtime, resolveReviewModel, financeRegistrarPool;
+    t.after(() => closeCaseFixture(fixture, { runtime, pool: financeRegistrarPool }));
+    const ruleId = randomUUID(), mappingId = randomUUID();
+    const normalMock = {
+      initialVersions: { ruleSetVersionId: ruleId, taxSlayerMappingVersionId: mappingId },
+      accessPredicate({ taxFilingCaseId, userId }) {
+        const configured = cases.get(taxFilingCaseId);
+        return configured ? sql`${userId} = ${configured.client.userId}` : sql`false`;
+      },
+      async assertCase({ taxFilingCaseId, userId, transaction }) {
+        const configured = cases.get(taxFilingCaseId);
+        if (!configured || configured.client.userId !== userId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        const { rows } = await transaction.execute(sql`SELECT c.id FROM tax_filing_case c
+          JOIN "user" u ON u.id=c.created_by_user_id
+          WHERE c.id=${taxFilingCaseId} AND c.created_by_user_id=${userId}
+            AND c.tax_year=2026 AND u.email_verified=true`);
+        if (rows.length !== 1) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      },
+      async resolveCompletedUpload({ taxFilingCaseId, userId, uploadRequestId }) {
+        const retained = uploads.get(uploadRequestId);
+        assert.ok(retained, 'Only a configured fictional upload can resolve');
+        assert.equal(retained.taxFilingCaseId, taxFilingCaseId);
+        assert.equal(retained.userId, userId);
+        assert.equal(retained.receipt.receipt.sizeBytes, retained.bytes.length);
+        assert.equal(retained.receipt.receipt.sha256, createHash('sha256').update(retained.bytes).digest('hex'));
+        return globalThis.structuredClone(retained.receipt);
+      },
+      documentSafetyPredicate: (id, file, proof) => safetyService.documentSafetyPredicate(id, file, proof),
+      async readDocuments({ intake, userId, transaction }) {
+        const items = intake.documentReceipts ?? [];
+        return { taxFilingCaseId: intake.taxFilingCaseId, viewerUserId: userId, actor: 'primary',
+          revision: intake.revision, onBehalfAllowed: false, failedUpload: null, items,
+          safety: await safetyService.readDocumentSafety(transaction, intake.taxFilingCaseId, items) };
+      },
+      async resolveReview({ intake, files, transaction }) {
+        for (const file of files) {
+          const retained = [...uploads.values()].find(value => value.taxFilingCaseId === intake.taxFilingCaseId
+            && value.receipt.versionId === file.versionId);
+          assert.ok(retained);
+          assert.deepEqual(file, retained.receipt);
+          assert.equal(file.receipt.sha256, createHash('sha256').update(retained.bytes).digest('hex'));
+        }
+        // Fictional checks only: no real identity, consent, scanner or custody claim.
+        const safety = await safetyService.readDocumentSafety(transaction, intake.taxFilingCaseId, files);
+        const currentIds = new Set(safety.filter(row => row.current).map(row => row.documentId));
+        const inactiveVersionIds = safety.filter(row => !row.current && currentIds.has(row.documentId)).map(row => row.versionId);
+        return resolveReviewModel({ intake, files, checks: { identityApproved: true, consentAccepted: true,
+          failedUpload: false, inactiveVersionIds, fileChecks: Object.fromEntries(files.map(file => [file.versionId, 'simulated-safe'])) } });
+      },
+    };
+    const nativeBrowserOrigin = joinedOrdinarySend ? 'http://localhost:43891' : undefined;
+    const currentRuntime = joinedOrdinarySend
+      ? await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, nativeBrowserOrigin }) : undefined;
+    runtime = await createIntakeRuntime(pool, { fixtureOwnerPool: owner, normalMock, nativeBrowserOrigin, currentRuntime });
+    const replacements = preparationDependencies(runtime, [['server/tax-filing-cases/case-lists', runtime]]);
+    const service = 'server/tax-filing-cases/preparation-facts';
+    const names = [service, 'server/tax-filing-cases/reviewed-return', 'server/tax-filing-cases/reviewed-return-model',
+      'server/tax-filing-cases/reviewed-return-handler', 'server/tax-filing-cases/reviewed-return-custody', 'server/tax-filing-cases/request',
+      'server/tax-filing-cases/preparation-notice-issues',
+      'server/tax-filing-cases/document-original-export', 'server/tax-filing-cases/document-original-export-custody',
+      'database/tax-filing-case-document-original-export',
+      'server/tax-filing-cases/filing-attempts', 'database/tax-filing-case-filing', 'server/tax-filing-cases/replacement-notices',
+      'server/tax-filing-cases/manual-filing', 'database/tax-filing-case-manual-filing',
+      ...(preparationFeeEvidence || joinedOrdinarySend
+        ? ['server/tax-filing-cases/preparation-fee', 'database/tax-filing-case-preparation-fee'] : []),
+      ...(ordinaryReviewOnly ? ['server/tax-filing-cases/ordinary-intake-review', 'server/tax-filing-cases/intake-handler',
+        'server/tax-filing-cases/intake-admission', 'server/authentication/session-policy-handler', 'server/authentication/own-account'] : []),
+      'features/tax-filing-cases/client-routes',
+      'server/tax-filing-cases/preparation-pilot', 'lib/route-identifiers',
+      'server/identity-review/practice-authorization', 'server/identity-review/practice-reviewed-return', 'server/identity-review/errors',
+      'features/tax-filing-cases/reviewed-return-contract', 'server/tax-filing-cases/preparation-pickup', 'server/tax-filing-cases/intake',
+      'server/tax-filing-cases/intake-submissions', 'server/tax-filing-cases/intake-guided',
+      'server/tax-filing-cases/intake-versions', 'server/tax-filing-cases/transactions', 'server/tax-filing-cases/document-model',
+      'server/tax-filing-cases/document-safety', 'server/tax-filing-cases/document-processing',
+      'server/staff-workspace/access', 'server/staff-workspace/validation', 'server/general-support/capabilities',
+      'server/authentication/account-session-policy', 'server/authentication/session-policy', 'features/client-account/intake-contracts',
+      'features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
+      'features/client-account/residence-states', ...preparationSchema,
+      ...['session-references', 'sign-in-policy', 'tax-filing-case-messages', 'tax-filing-case-notifications',
+        'tax-filing-case-reviewed-return', 'identity-review', 'identity-practice-authorizations'].map(name => 'database/' + name)];
+    const load = await loadSources(names, replacements);
+    resolveReviewModel = load('features/client-account/intake-review-model').resolveGuidedIntakeReview;
+    const { readPreparationFacts, recordPreparationFactReview, readPreparationDocumentPreviewMetadata, createPreparationDocumentPreviewAdmission,
+      readPreparationFactsAdmission, admitPreparationFacts, requestPreparationFactReplacement } = load(service);
+    const { readStaffReviewedReturn, recordStaffReviewedReturn, readClientReviewedReturn,
+      readClientReviewedReturnCopy, respondToReviewedReturn, readApprovedReturnInTransaction,
+      readReviewReadyPublicationInTransaction, readDashboardReviewedReturnInTransaction,
+      reviewedReturnStaffReadGrantPredicate } = load('server/tax-filing-cases/reviewed-return');
+    const { readPreparationNoticeIssues } = load('server/tax-filing-cases/preparation-notice-issues');
+    const { createReviewedReturnRequestHandler } = load('server/tax-filing-cases/reviewed-return-handler');
+    const safetyService = load('server/tax-filing-cases/document-safety');
+    const ownerDatabase = drizzle({ client: owner });
+    const preparation = generateDrizzleJson(load('database/tax-filing-case-preparation'));
+    assert.equal(Object.keys(preparation.tables).length, 8);
+    const statements = await generateMigration(generateDrizzleJson({}), preparation);
+    assert.ok(statements.every(statement => /^(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/.test(statement)));
+    // Drizzle emits foreign keys before standalone unique indexes. Establish
+    // referenced unique keys first; preserve every generated DDL statement.
+    const beforeReferences = statements.filter(statement => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(statement));
+    const afterReferences = statements.filter(statement => !/^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(statement));
+    for (const statement of [...beforeReferences, ...afterReferences]) await owner.query(statement);
+    const safetySchema = generateDrizzleJson(load('database/tax-filing-case-document-safety'));
+    assert.equal(Object.keys(safetySchema.tables).length, 5);
+    const safetyStatements = await generateMigration(generateDrizzleJson({}), safetySchema);
+    assert.ok(safetyStatements.every(statement => /^(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/.test(statement)));
+    for (const statement of [...safetyStatements.filter(value => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value)),
+      ...safetyStatements.filter(value => !/^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value))]) await owner.query(statement);
+    const returnSchema = generateDrizzleJson(load('database/tax-filing-case-reviewed-return'));
+    assert.equal(Object.keys(returnSchema.tables).length, 4);
+    const returnStatements = await generateMigration(generateDrizzleJson({}), returnSchema);
+    assert.ok(returnStatements.every(statement => /^(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/.test(statement)));
+    for (const statement of [...returnStatements.filter(value => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value)),
+      ...returnStatements.filter(value => !/^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value))]) await owner.query(statement);
+    await owner.query(await readFile(new URL('../../migrations/0033_tax_filing_case_practice_filing.sql', import.meta.url), 'utf8'));
+    const replacementSchema = generateDrizzleJson(Object.fromEntries(
+      ['taxFilingCaseIntakePageRequest', 'taxFilingCaseIntakePageResponse']
+        .map(name => [name, load('database/tax-filing-case-intake-submissions')[name]])));
+    assert.deepEqual(Object.keys(replacementSchema.tables).sort(),
+      ['public.tax_filing_case_intake_page_request', 'public.tax_filing_case_intake_page_response']);
+    const replacementStatements = await generateMigration(generateDrizzleJson({}), replacementSchema);
+    assert.ok(replacementStatements.every(statement => /^(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/.test(statement)));
+    for (const statement of [...replacementStatements.filter(value => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value)),
+      ...replacementStatements.filter(value => !/^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(value))]) await owner.query(statement);
+    const role = pool.options.user;
+    assert.match(role, /^fixture_[a-z_]+$/);
+    for (const migration of ['0032_review_ready_mail.sql', '0035_replacement_needed_mail.sql', '0036_filing_update_mail.sql']) {
+      await owner.query(await readFile(new URL(`../../migrations/${migration}`, import.meta.url), 'utf8'));
+    }
+    const captureNoticeColumns = 'id,kind,source_id,tax_filing_case_id,requester_user_id,membership_revision,recipient_email,locale,origin,'
+      + 'case_return_client_grant_id,case_replacement_request_id';
+    await owner.query(`GRANT INSERT (${captureNoticeColumns}) ON mail_delivery TO ${role}`);
+    await owner.query(`GRANT SELECT (${captureNoticeColumns},state,lease_expires_at,last_failure_code) ON mail_delivery TO ${role}`);
+    for (const table of ['tax_filing_preparation_worker', 'tax_filing_preparation_access_review',
+      'tax_filing_preparation_case', 'tax_filing_preparation_pickup', 'tax_filing_preparation_contributor',
+      'tax_filing_preparation_action', 'tax_filing_preparation_fact_review_grant']) {
+      await owner.query(`GRANT SELECT ON ${table} TO ${role}`);
+    }
+    await owner.query(`GRANT SELECT,INSERT ON tax_filing_preparation_fact_review TO ${role}`);
+    await owner.query(`GRANT SELECT ON tax_filing_case_reviewed_return_artifact,tax_filing_case_reviewed_return_grant TO ${role}`);
+    await owner.query(`GRANT SELECT,INSERT ON tax_filing_case_reviewed_return_version,tax_filing_case_reviewed_return_event TO ${role}`);
+    const releaseReads = buildNeonDocumentGrantStatements(role, 'web', { reviewedReturn: true })
+      .filter(statement => statement.includes('"tax_filing_case_filing_practice_event"'));
+    assert.equal(releaseReads.length, 1);
+    await owner.query(releaseReads[0]);
+    await pool.query('SELECT case_id, action FROM tax_filing_case_filing_practice_event WHERE false');
+    await assert.rejects(pool.query('SELECT status FROM tax_filing_case_filing_practice_event WHERE false'), { code: '42501' });
+    await assert.rejects(pool.query('INSERT INTO tax_filing_case_filing_practice_event DEFAULT VALUES'), { code: '42501' });
+    await owner.query(`GRANT SELECT ON tax_filing_case_notification_preference TO ${role}`);
+    await owner.query(`GRANT SELECT,INSERT ON tax_filing_case_intake_page_request,tax_filing_case_intake_page_response TO ${role}`);
+    const admissionProfile = getNeonDocumentProfile('web', { adminSelfPreparation: true });
+    for (const table of ['tax_filing_preparation_case', 'tax_filing_preparation_pickup', 'tax_filing_preparation_action']) {
+      const capability = admissionProfile.tables.find(row => row.table === table);
+      assert.ok(Array.isArray(capability?.insert) && capability.insert.length > 0);
+      for (const column of capability.insert) assert.match(column, /^[a-z_]+$/);
+      // Drizzle includes DEFAULT-valued columns in its INSERT. Use the owning
+      // exact-column profile, retaining all excluded table and mutation rights.
+      await owner.query(`GRANT INSERT(${capability.insert.map(column => `"${column}"`).join(',')}) ON ${table} TO ${role}`);
+    }
+    await owner.query(`GRANT UPDATE(workflow_state,revision,updated_at) ON tax_filing_case TO ${role}`);
+    await owner.query(`GRANT SELECT ON tax_filing_case_document_version,tax_filing_case_document_current,
+      tax_filing_case_document_processing_attempt,tax_filing_case_document_processing_result,
+      tax_filing_case_document_preview_grant TO ${role}`);
+    const effective = (await pool.query(`SELECT current_user AS role,session_user AS login,
+      inet_server_addr() AS address,(SELECT rolsuper FROM pg_roles WHERE rolname=current_user) AS superuser`)).rows[0];
+    assert.deepEqual(effective, { role, login: role, address: null, superuser: false });
+    await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+      (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+      VALUES($1,'mock:reviewed-w2',1,2026,3,'guided-local-v3','["TX","CA"]',$3::jsonb,$2,'local-rehearsal','mock:w2-facts')`,
+    [ruleId, JSON.stringify(runtime.createLocalIntakeRuleDefinition(3)),
+      JSON.stringify(ordinaryReviewOnly ? ['marriedFilingJointly'] : ['single'])]);
+    await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+      (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+      VALUES($1,'mock:reviewed-w2-proweb',1,$2,'proweb',NULL,'mock:office',$3,'local-rehearsal','mock:mapping')`,
+    [mappingId, ruleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: 'mock.status' }] })]);
+
+    async function person(role, { founderEvidence = true } = {}) {
+      const actor = await runtime.seed();
+      await seedRouteAssurance(owner, actor);
+      if (role) await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`,
+        [actor.userId, role]);
+      if (role === 'admin') {
+        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+          VALUES($1,'active',true,true)`, [actor.userId]);
+        if (founderEvidence) await recordFounder(owner, actor);
+      }
+      return actor;
+    }
+    const administrator = await person('admin'), backup = await person('admin');
+    // This helper is an OWNER-SEEDED METADATA AUTHORITY FIXTURE. It exercises
+    // exact catalogue/policy/source relationships, never claims these fictional
+    // PDF labels or PNG descriptors passed a real parser, renderer or scanner.
+    const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    async function registerMetadata(prepared, receipt, requestId, replacesVersionId, custody) {
+      const input = { taxFilingCaseId: prepared.caseId, uploaderUserId: prepared.client.userId,
+        uploadRequestId: requestId, documentReceipt: receipt,
+        ...(replacesVersionId === undefined ? {} : { replacesVersionId }), ...(custody ? { custody } : {}) };
+      await ownerDatabase.transaction(async transaction => {
+        await transaction.execute(sql`SELECT id FROM tax_filing_case WHERE id=${prepared.caseId} FOR UPDATE`);
+        await safetyService.registerDocumentVersion(transaction, input);
+      });
+      return input;
+    }
+    function fictionalProcessingEvidence(source, receipt, attemptId, now) {
+      const pageBytes = Buffer.from('FICTIONAL PAGE METADATA; no renderer acceptance');
+      const page = { id: digest([attemptId, 1]), page: 1,
+        sha256: createHash('sha256').update(pageBytes).digest('hex'), sizeBytes: pageBytes.length, contentType: 'image/png' };
+      const originalCustody = source.source_metadata.custody;
+      if (originalCustody) page.custody = { provider: originalCustody.provider, storeId: originalCustody.storeId,
+        key: 'synthetic/quarantine/derivative/' + page.id, versionId: 'fictional-checked-' + attemptId,
+        sha256: page.sha256, sizeBytes: page.sizeBytes, contentType: page.contentType };
+      const provenance = { schema: 1, inputSha256: source.sha256, inputSizeBytes: Number(source.size_bytes),
+        sourceContentType: receipt.contentType, content: { verdict: 'valid', encrypted: false },
+        scanner: { engine: 'clamav', version: 'synthetic-fixture-not-engine-proof', executableSha256: '1'.repeat(64),
+          signatureSha256: '2'.repeat(64), signatureReceiptSha256: '3'.repeat(64),
+          signatureVerifiedAt: now.toISOString(), signaturePublishedAt: new Date(now.getTime() - 1000).toISOString(), verdict: 'clean' },
+        renderer: { name: 'synthetic-fixture-not-renderer', version: '1', executableSha256: '4'.repeat(64) },
+        pages: [{ id: page.id, sha256: page.sha256, verdict: 'clean', parsed: true }] };
+      return { page, provenance };
+    }
+    async function grantPreview(prepared, connection = owner) {
+      const id = randomUUID();
+      await connection.query(`INSERT INTO tax_filing_case_document_preview_grant
+        (id,tax_filing_case_id,version_id,user_id,membership_revision,purpose,granted_by_user_id,grant_reason,expires_at)
+        VALUES($1,$2,$3,$4,1,'preview',$5,'Fictional exact-version preview permission',clock_timestamp()+interval '1 hour')`,
+      [id, prepared.caseId, prepared.file.versionId, prepared.worker.userId, administrator.userId]);
+      prepared.previewGrantId = id;
+      return id;
+    }
+    async function addUpload(prepared, label = 'original', options = {}) {
+      const requestId = randomUUID(), versionId = randomUUID();
+      const bytes = prepared.actualSourceBytes ? Buffer.from(prepared.actualSourceBytes)
+        : options.part ? Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==', 'base64')
+        : Buffer.from(`%PDF-1.4\nSYNTHETIC W-2 ${label}; ${prepared.sourceLegend}; simulated safety, no taxpayer data\n%%EOF`);
+      const receipt = { versionId, receipt: { documentId: options.documentId ?? randomUUID(), versionId, sizeBytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'), state: 'received' }, kind: 'w2', owner: 'primary',
+      uploadedBy: 'primary', formNumber: options.formNumber ?? 1, part: options.part ?? 'whole', caption: 'Fictional W-2 with simulated safety',
+      contentType: options.part ? 'image/png' : 'application/pdf', source: { type: 'employer', id: prepared.sourceId, record: 'w2' } };
+      const custody = options.fictionalProviderCustody ? { provider: 's3-development',
+        storeId: 's3-development-' + 'a'.repeat(64), key: 'synthetic/quarantine/original/' + versionId,
+        versionId: 'fictional-original-' + versionId, sha256: receipt.receipt.sha256,
+        sizeBytes: bytes.length, contentType: receipt.contentType } : undefined;
+      uploads.set(requestId, { taxFilingCaseId: prepared.caseId, userId: prepared.client.userId, bytes, receipt });
+      const uploaded = await prepared.intakeRuntime.recordOwnIntakeUpload(prepared.client.headers, {
+        taxFilingCaseId: prepared.caseId, uploadRequestId: requestId, requestId: randomUUID() });
+      const registration = await registerMetadata(prepared, receipt, requestId, options.replacesVersionId, custody);
+      const safety = await seedDocumentCheck(owner, receipt, {
+        processorId: 'synthetic-metadata-fixture', evidence: fictionalProcessingEvidence, state: options.safety,
+      });
+      return { receipt, result: uploaded, registration, safety };
+    }
+    async function submit(prepared, selectedVersionIds) {
+      const selection = { taxFilingCaseId: prepared.caseId, ...(selectedVersionIds ? { selectedVersionIds } : {}) };
+      const review = await prepared.intakeRuntime.reviewOwnGuidedIntake(prepared.client.headers, selection);
+      const sent = await prepared.intakeRuntime.sendOwnGuidedIntake(prepared.client.headers, { ...selection,
+        expectedRevision: review.revision, reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+      return { review, id: sent.confirmation.id };
+    }
+    async function assign(prepared, { enrollment = true, level = 'senior', scopeKey = `mock:w2:${prepared.caseId}` } = {}) {
+      const worker = prepared.worker;
+      if (enrollment) {
+        await owner.query(`INSERT INTO tax_filing_preparation_worker(user_id,membership_revision,scope_key,level)
+          VALUES($1,1,$2,$3)`, [worker.userId, scopeKey, level]);
+        prepared.qualificationId = randomUUID();
+        await owner.query(`INSERT INTO tax_filing_preparation_access_review(id,user_id,membership_revision,scope_key,
+          reference,worksite,expires_at,approved_at,approved_by_user_id,approved_by_session_id,approval_request_id)
+          VALUES($1,$2,1,$3,'mock:qualification','Fictional local worksite',clock_timestamp()+interval '1 day',
+            clock_timestamp(),$4,$5,$6)`,
+        [prepared.qualificationId, worker.userId, scopeKey, administrator.userId, administrator.sessionId, randomUUID()]);
+      }
+      prepared.assignmentId = randomUUID();
+      await owner.query(`INSERT INTO tax_filing_preparation_case(case_id,scope_key,consent_current,readiness_current,
+        primary_approver_id,backup_approver_id,operations_user_id) VALUES($1,$2,true,true,$3,$4,$3)`,
+      [prepared.caseId, scopeKey, administrator.userId, backup.userId]);
+      await owner.query(`INSERT INTO tax_filing_preparation_pickup(id,case_id,worker_id,worker_revision,state,requested_at,decided_at)
+        SELECT $1,$2,$3,1,'assigned',instant,instant FROM (SELECT clock_timestamp() AS instant) moment`, [prepared.assignmentId, prepared.caseId, worker.userId]);
+      await owner.query(`UPDATE tax_filing_case SET workflow_state='PREP_IN_PROGRESS' WHERE id=$1`, [prepared.caseId]);
+      await grantReviewPermissions(prepared);
+    }
+    async function grantReviewPermissions(prepared) {
+      prepared.packageGrantId = randomUUID();
+      await owner.query(`INSERT INTO tax_filing_case_intake_review_grant(id,tax_filing_case_id,reviewer_user_id,
+        membership_revision,granted_by_user_id,grant_reason) VALUES($1,$2,$3,1,$4,'Fictional package-read grant')`,
+      [prepared.packageGrantId, prepared.caseId, prepared.worker.userId, administrator.userId]);
+      await grant(prepared);
+      await grantPreview(prepared);
+    }
+    async function grant(prepared, connection = owner, reason = 'Fictional scoped review grant') {
+      prepared.grantId = randomUUID();
+      await connection.query(`INSERT INTO tax_filing_preparation_fact_review_grant(id,case_id,reviewer_user_id,
+        membership_revision,person,source_id,form_number,can_record,can_correct,can_approve,
+        granted_by_user_id,grant_reason,expires_at)
+        VALUES($1,$2,$3,1,'primary',$4,$6,true,true,true,$5,$7,clock_timestamp()+interval '1 hour')`,
+      [prepared.grantId, prepared.caseId, prepared.worker.userId, prepared.sourceId, administrator.userId, prepared.file.formNumber, reason]);
+    }
+    async function prepare({ assignNow = true, submitNow = true, jointProof, role = 'staff', enrollment = true, level = 'senior', founderEvidence = true,
+      sourceLegend = 'Box 1=30000.00; Box 2=1650.00; Box 10=blank', safety = 'safe', actualSourceBytes,
+      residenceState = 'TX', filingStatus = 'single', intakeRuntime = runtime, fictionalProviderCustody = false,
+      ordinaryDraft = false } = {}) {
+      const client = await person(), worker = await person(role, { founderEvidence });
+      const sourceId = jointProof?.answers.guided.employers[0].id ?? randomUUID();
+      const request = { taxYear: 2026, requestId: randomUUID() };
+      const questions = { guided: { questionnaireMode: 'questions-only' } };
+      const native = load('server/tax-filing-cases/intake');
+      const draft = ordinaryDraft
+        ? await native.createOrResumeOwnIntake(client.headers, request, questions)
+        : await openLegacyDraft();
+      const prepared = { caseId: draft.intake.taxFilingCaseId, client, worker, sourceId, sourceLegend, actualSourceBytes, intakeRuntime };
+      cases.set(prepared.caseId, prepared);
+      const answers = { filingStatus, residenceState, dependentCount: 0 };
+      // Rehearsal cases predate the ordinary questions-only editor and need
+      // its existing explicit rehearsal rule adoption.
+      const v3 = ordinaryDraft ? draft : await adoptLegacyRules(draft);
+      const joint = filingStatus === 'marriedFilingJointly' ? {
+        spouseId: v3.intake.answers.guided?.joint?.spouseId ?? randomUUID(), spouseName: 'Fictional Joint Spouse',
+        agreement: 'yes', maritalChange: 'no', differentStates: 'no', uploadChoice: 'primary',
+        spouseIncome: { wages: 'no', business: 'no', has1099Forms: 'no' },
+      } : undefined;
+      const save = { taxFilingCaseId: prepared.caseId, expectedRevision: v3.intake.revision, requestId: randomUUID(), answers: jointProof ? {
+          ...jointProof.answers, guided: { ...jointProof.answers.guided,
+            joint: { ...jointProof.answers.guided.joint, spouseId: joint.spouseId } },
+        } : {
+          ...answers, guided: { questionnaireVersion: 3,
+            hasDependents: 'no', wages: 'yes', employers: [{ id: sourceId, name: 'Fictional W-2 Employer' }],
+            business: 'no', has1099Forms: 'no', ...(joint ? { joint } : {}) } } };
+      if (ordinaryDraft) await native.saveOwnIntake(client.headers, save, questions);
+      else await intakeRuntime.saveOwnIntake(client.headers, save);
+      const upload = await addUpload(prepared, 'original', { safety, fictionalProviderCustody });
+      prepared.file = upload.receipt; prepared.registration = upload.registration; prepared.processing = upload.safety;
+      if (submitNow) prepared.submission = await submit(prepared, joint ? [prepared.file.versionId] : undefined);
+      prepared.policy = { mockCaseIds: [prepared.caseId] };
+      if (assignNow) {
+        assert.ok(submitNow, 'Assignment requires a saved submission.');
+        await assign(prepared, { enrollment, level });
+      }
+      return prepared;
+
+      async function openLegacyDraft() {
+        const filing = await runtime.createTaxFilingCase(client.headers, {
+          taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID() });
+        cases.set(filing.taxFilingCase.id, { client });
+        const opened = await intakeRuntime.createOrResumeOwnIntake(client.headers, request);
+        assert.equal(opened.intake.taxFilingCaseId, filing.taxFilingCase.id);
+        return opened;
+      }
+
+      async function adoptLegacyRules(opened) {
+        const target = { taxFilingCaseId: prepared.caseId, requestId: randomUUID() };
+        const profile = await intakeRuntime.saveOwnIntake(client.headers, {
+          ...target, expectedRevision: opened.intake.revision, answers,
+        });
+        return intakeRuntime.upgradeOwnConfiguredIntakeVersions(client.headers, { ...target, requestId: randomUUID(),
+          expectedRevision: profile.intake.revision, expectedSelectionId: null });
+      }
+    }
+    const common = prepared => ({ taxFilingCaseId: prepared.caseId, submissionId: prepared.submission.id,
+      sourceId: prepared.sourceId, documentVersionId: prepared.file.versionId,
+      ...(prepared.file.formNumber === 1 ? {} : { formNumber: prepared.file.formNumber }),
+      expectedViewerUserId: prepared.worker.userId, expectedViewerSessionId: prepared.worker.sessionId });
+    const read = (prepared, input = {}, policy = prepared.policy) => readPreparationFacts(prepared.worker.headers,
+      { ...common(prepared), ...input }, policy);
+    const observed = (box1 = { state: 'amount', value: '30000.00' }, box2 = { state: 'amount', value: '1650.00' },
+      box10 = { state: 'blank' }) => ({ box1, box2, box10 });
+    function command(prepared, snapshot, action = 'check', extra = {}) {
+      return { ...common(prepared), action, requestId: randomUUID(), expectedSourceToken: snapshot.source.token,
+        expectedReviewRevision: snapshot.revision, ...(action === 'approve' ? {} : { readings: observed() }), ...extra };
+    }
+    const write = (prepared, input) => recordPreparationFactReview(prepared.worker.headers, input, prepared.policy);
+    const history = async prepared => (await owner.query(`SELECT id,revision,action,observations,result,payload_hash,
+      grant_id,assignment_id,eligibility_kind,qualification_id,actor_user_id,actor_session_id,membership_revision,policy_version,
+      source_snapshot,source_token FROM tax_filing_preparation_fact_review WHERE case_id=$1 ORDER BY revision`, [prepared.caseId])).rows;
+
+    if (manualFilingRegistrarOnly) {
+      await t.test('restricted ProWeb registrar binds verified office evidence and exact native filing actions', verifyDeployedReviewedReturn);
+      return;
+    }
+    if (manualFilingOnly) {
+      await t.test('manual ProWeb evidence binds two checks, exact transmission and separate jurisdiction acknowledgments', runFilingScenarios);
+      return;
+    }
+    if (ordinaryReviewOnly) {
+      const name = officeFeeClosureOnly ? 'withdrawn office invoice closure prevents replacement checkout and another issue'
+        : officeFeeWithdrawalOnly ? 'office fee evidence withdrawal closes checkout and hides settlement with history retained'
+        : 'ordinary Texas joint Send binds current evidence and reopens the exact assigned Staff receipt';
+      await t.test(name, verifyOrdinaryReview);
+      return;
+    }
+
+    async function verifyOrdinaryReview() {
+      const { initialTexasReviewSendProof2026: jointProof, jointTexasExample2026 } = await import('../tax-practice.test.mjs');
+      const { createOrdinaryIntakeReviewAdapter, createOrdinaryIntakeReviewPreflight, ordinaryIntakeRuleDigest } =
+        load('server/tax-filing-cases/ordinary-intake-review');
+      const { createOrdinaryIntakeVersionSnapshot, readSelectedIntakeRule } = load('server/tax-filing-cases/intake-versions');
+      const { createIntakeRequestHandler } = load('server/tax-filing-cases/intake-handler');
+      const { createMockQuestionsOnlyGuidedIntakeAdapter } = load('server/tax-filing-cases/intake-guided');
+      const { readStaffIntakeSubmission, listStaffIntakeSubmissionsPage } = load('server/tax-filing-cases/intake-submissions');
+      const { primaryW2 } = jointTexasExample2026;
+      const money = cents => (cents / 100).toFixed(2);
+      const w2 = fictionalFixturePdf(['FICTIONAL 2026 TEXAS JOINT W-2', 'Primary taxpayer only',
+        `Box 1 wages: ${money(primaryW2.box1Cents)}`, `Box 2 withholding: ${money(primaryW2.box2Cents)}`, 'Box 10: blank']);
+      const prepared = await prepare({ filingStatus: 'marriedFilingJointly', jointProof, assignNow: false, submitNow: false,
+        actualSourceBytes: w2, ordinaryDraft: !joinedOrdinarySend });
+      const { client, caseId, file, worker } = prepared;
+      const spouse = await person();
+      const { intake } = await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId });
+      const binding = await runtime.resolveCurrentSession(client.headers);
+      const fingerprint = value => createHash('sha256').update(value).digest('hex');
+      const terms = { engagement: { policyVersion: 'fixture-engagement-v1', contentSha256: fingerprint('Fictional engagement terms') },
+        consent: { policyVersion: 'fixture-consent-v1', contentSha256: fingerprint('Fictional consent terms') } };
+      const accepts = { engagement: randomUUID(), consent: randomUUID() };
+      const subject = (userId, role) => ({ taxpayerUserId: userId, role, inputRevision: 1,
+        taxpayerSubjectId: randomUUID(), decisionId: randomUUID(), evidenceVersionId: randomUUID() });
+      const roles = { primary: subject(client.userId, 'primary'), spouse: subject(spouse.userId, 'spouse') };
+      const seededSelectionId = joinedOrdinarySend ? randomUUID() : null;
+      let ordinaryReview;
+      await ownerDatabase.transaction(async tx => {
+        await tx.execute(sql`SELECT id FROM "user" WHERE id=${client.userId} FOR SHARE`);
+        const { assertCurrent } = await runtime.lockDashboardSessionAccess(tx, binding);
+        assert.ok(assertCurrent);
+        await tx.execute(sql`SELECT id FROM tax_filing_case WHERE id=${caseId} FOR UPDATE`);
+        await tx.execute(sql`SELECT tax_filing_case_id FROM tax_filing_case_intake WHERE tax_filing_case_id=${caseId} FOR UPDATE`);
+        const [safe] = await safetyService.readDocumentSafety(tx, caseId, [file]);
+        assert.equal(safe.status, 'safe');
+        const checkedFileProof = safetyService.documentSafetyPredicate(caseId, file, safe);
+        const scope = { transaction: tx, intake, actorUserId: client.userId, clientAccessRevision: 1,
+          selectedFiles: [file], checkedFileProof };
+        const local = await readSelectedIntakeRule(tx, ruleId);
+        const localRule = { ...jointProof.ruleAttributes, definition: local.definition };
+        async function register(rule) {
+          await tx.execute(sql`INSERT INTO tax_filing_case_intake_rule_version
+            (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+            VALUES(${rule.id},${rule.key},${rule.version},${rule.taxYear},${rule.questionnaireVersion},${rule.checklistVersion},
+              ${JSON.stringify(rule.states)}::jsonb,${JSON.stringify(rule.filingStatuses)}::jsonb,
+              ${JSON.stringify(rule.definition)}::jsonb,${rule.reviewStatus},${rule.reviewReference})`);
+        }
+        await register(localRule);
+        const rejectLocal = createOrdinaryIntakeReviewPreflight({
+          ruleSetVersionId: localRule.id, ruleSha256: ordinaryIntakeRuleDigest(localRule), ...terms,
+        }, {
+          readAcceptance() { assert.fail('The local rule cannot use ordinary engagement evidence'); },
+          readTaxpayerIdentity() { assert.fail('The local rule cannot use ordinary identity evidence'); },
+        });
+        await denied(() => rejectLocal(scope), 409, 'INTAKE_CHANGED');
+
+        // This separate test-only approval row never leaves this fixture.
+        const fixtureRule = { ...localRule, id: randomUUID(), key: 'fixture-ordinary-tx-joint', checklistVersion: 'guided-office-v3',
+          reviewStatus: 'approved', reviewReference: 'fictional-fixture-only:scope-review' };
+        await register(fixtureRule);
+        await tx.execute(sql`CREATE TABLE fixture_ordinary_intake_evidence
+          (evidence_id uuid PRIMARY KEY, case_id uuid NOT NULL, scope_sha256 text, active boolean NOT NULL DEFAULT true)`);
+        await tx.execute(sql.raw(`GRANT SELECT ON fixture_ordinary_intake_evidence TO ${role}`));
+        for (const id of [...Object.values(accepts), roles.primary.decisionId, roles.spouse.decisionId]) {
+          await tx.execute(sql`INSERT INTO fixture_ordinary_intake_evidence(evidence_id,case_id) VALUES (${id},${caseId})`);
+        }
+        let scopeSha256, missingSpouse = false;
+        const active = (id, scope) => sql`EXISTS(SELECT 1 FROM fixture_ordinary_intake_evidence
+          WHERE evidence_id=${id} AND case_id=${scope.taxFilingCaseId} AND scope_sha256=${scope.scopeSha256} AND active)`;
+        const readers = {
+          async readAcceptance(transaction, evidenceScope, kind) {
+            assert.equal(evidenceScope.taxFilingCaseId, caseId);
+            assert.equal(evidenceScope.taxSlayerMappingVersionId, null);
+            if (scopeSha256 === undefined) {
+              assert.equal(transaction, tx);
+              scopeSha256 = evidenceScope.scopeSha256;
+              await tx.execute(sql`UPDATE fixture_ordinary_intake_evidence SET scope_sha256=${scopeSha256} WHERE case_id=${caseId}`);
+            }
+            assert.equal(evidenceScope.scopeSha256, scopeSha256);
+            return { id: accepts[kind], revision: 1, kind, scopeSha256, ...terms[kind], proof: active(accepts[kind], evidenceScope) };
+          },
+          async readTaxpayerIdentity(transaction, evidenceScope, role) {
+            assert.ok(transaction);
+            assert.equal(evidenceScope.scopeSha256, scopeSha256);
+            return role === 'spouse' && missingSpouse ? null
+              : { ...roles[role], scopeSha256, proof: active(roles[role].decisionId, evidenceScope) };
+          },
+        };
+        const preflight = createOrdinaryIntakeReviewPreflight({
+          ruleSetVersionId: fixtureRule.id, ruleSha256: ordinaryIntakeRuleDigest(fixtureRule), ...terms,
+        }, readers);
+        const saved = await preflight(scope);
+        assert.match(saved.authoritySha256, /^[a-f0-9]{64}$/);
+        assert.equal((await preflight(scope)).authoritySha256, saved.authoritySha256);
+        await assertCurrent(saved.proof);
+        missingSpouse = true;
+        await denied(() => preflight(scope), 409, 'INTAKE_CHANGED');
+        missingSpouse = false;
+        await denied(() => preflight({ ...scope, clientAccessRevision: 2 }));
+        for (const id of [accepts.engagement, accepts.consent, roles.spouse.decisionId]) {
+          await tx.execute(sql`UPDATE fixture_ordinary_intake_evidence SET active=false WHERE evidence_id=${id}`);
+          assert.equal((await tx.execute(sql`SELECT (${saved.proof}) AS current`)).rows[0]?.current, false);
+          await denied(() => preflight(scope), 409, 'INTAKE_CHANGED');
+          await tx.execute(sql`UPDATE fixture_ordinary_intake_evidence SET active=true WHERE evidence_id=${id}`);
+        }
+        await denied(() => preflight({ ...scope, checkedFileProof: sql`false` }), 409, 'INTAKE_CHANGED');
+        await assertCurrent(saved.proof);
+        ordinaryReview = createOrdinaryIntakeReviewAdapter(preflight);
+        if (seededSelectionId) await tx.execute(sql`INSERT INTO tax_filing_case_intake_rule_selection
+          (id,tax_filing_case_id,sequence,previous_selection_id,rule_set_version_id,tax_slayer_mapping_version_id,
+            actor_user_id,actor_session_id,request_id,answer_revision,snapshot)
+          SELECT ${seededSelectionId},${caseId},sequence+1,id,${fixtureRule.id},NULL,${client.userId},${client.sessionId},
+            ${randomUUID()},${intake.revision},${JSON.stringify(createOrdinaryIntakeVersionSnapshot(intake, fixtureRule))}::jsonb
+          FROM tax_filing_case_intake_rule_selection WHERE tax_filing_case_id=${caseId} ORDER BY sequence DESC LIMIT 1`);
+      });
+      assert.ok(ordinaryReview);
+      const guided = createMockQuestionsOnlyGuidedIntakeAdapter({ ...normalMock, initialVersions: undefined,
+        resolveReview() { assert.fail('Ordinary Send cannot use the local mock readiness'); } });
+      const initialGuided = { questionnaireMode: 'questions-only' };
+      const origin = runtime.caseRequestOrigin;
+      const disabled = createIntakeRequestHandler({ origin, guided: initialGuided });
+      const handler = createIntakeRequestHandler({ origin, guided: initialGuided,
+        async forOwnReview(headers, selected) {
+          const viewer = await runtime.resolveCurrentSession(headers);
+          return selected === caseId && viewer.userId === client.userId ? { viewerUserId: viewer.userId, guided, ordinaryReview } : null;
+        } });
+      async function command(person, operation, input, status = 200, route = handler) {
+        const headers = new Headers(person.headers);
+        headers.set('origin', origin); headers.set('host', new URL(origin).host);
+        headers.set('content-type', 'application/json'); headers.set('sec-fetch-site', 'same-origin');
+        const response = await route(new globalThis.Request(`${origin}/api/account/intake`, { method: 'POST', headers,
+          body: JSON.stringify({ operation, input }) }));
+        const result = await response.json();
+        assert.equal(response.status, status, JSON.stringify(result.code ?? {}));
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        return result.data ?? result;
+      }
+      const target = { taxFilingCaseId: caseId, selectedVersionIds: [file.versionId] };
+      const opened = await command(client, 'read', { taxFilingCaseId: caseId });
+      assert.equal(opened.intake.ordinaryReviewEnabled, true);
+      assert.equal((await command(client, 'read', { taxFilingCaseId: caseId }, 200, disabled)).intake.ordinaryReviewEnabled, undefined);
+      await command(client, 'review', target, 400, disabled);
+      await command(spouse, 'review', target, 403);
+      if (!seededSelectionId) {
+        await command(client, 'send-review', { ...target, expectedRevision: opened.intake.revision,
+          requestId: randomUUID(), reviewToken: '0'.repeat(64), confirmed: true }, 409);
+        const { rows } = await owner.query('SELECT id FROM tax_filing_case_intake_rule_selection WHERE tax_filing_case_id=$1', [caseId]);
+        assert.deepEqual(rows, []);
+      }
+      const reviewed = await command(client, 'review', target);
+      assert.equal(reviewed.checklistVersion, 'guided-office-v3');
+      const selectionId = reviewed.versionSelection.id;
+      if (seededSelectionId) assert.equal(selectionId, seededSelectionId);
+      else {
+        assert.deepEqual(await command(client, 'review', target), reviewed);
+        const { rows } = await owner.query(`SELECT id,sequence,answer_revision,tax_slayer_mapping_version_id
+          FROM tax_filing_case_intake_rule_selection WHERE tax_filing_case_id=$1`, [caseId]);
+        assert.deepEqual(rows, [{ id: selectionId, sequence: 1, answer_revision: reviewed.revision, tax_slayer_mapping_version_id: null }]);
+      }
+      assert.equal(reviewed.versionSelection.taxSlayerMappingVersionId, null);
+      assert.deepEqual(reviewed.files.map(receipt => receipt.versionId), [file.versionId]);
+      assert.ok(reviewed.gates.every(gate => gate.status === 'ready'));
+      const send = { ...target, expectedRevision: reviewed.revision, requestId: randomUUID(),
+        reviewToken: reviewed.reviewToken, confirmed: true };
+      await owner.query('UPDATE fixture_ordinary_intake_evidence SET active=false WHERE evidence_id=$1', [roles.spouse.decisionId]);
+      await command(client, 'send-review', send, 409);
+      assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1',
+        [caseId])).rows[0].count, 0);
+      await owner.query('UPDATE fixture_ordinary_intake_evidence SET active=true WHERE evidence_id=$1', [roles.spouse.decisionId]);
+      const saved = await command(client, 'send-review', send);
+      assert.equal(saved.confirmation.mode, 'ordinary');
+      assert.deepEqual(await command(client, 'send-review', send), saved);
+      const [handoff] = (await owner.query(`SELECT h.snapshot, v.rule_selection_id, v.tax_slayer_mapping_version_id
+        FROM tax_filing_case_guided_intake_handoff h JOIN tax_filing_case_intake_submission_versions v ON v.handoff_id=h.id
+        WHERE h.tax_filing_case_id=$1`, [caseId])).rows;
+      assert.equal(handoff.rule_selection_id, selectionId);
+      assert.equal(handoff.tax_slayer_mapping_version_id, null);
+      assert.match(handoff.snapshot.ordinaryAuthority.sha256, /^[a-f0-9]{64}$/);
+      const scopeKey = 'fixture:ordinary-2026-tx-joint';
+      await assign(prepared, { scopeKey });
+      const staffScope = { mockCaseIds: [], ordinaryCaseIds: [caseId] };
+      const receipt = { taxFilingCaseId: caseId, submissionId: saved.confirmation.id };
+      const staff = await readStaffIntakeSubmission(worker.headers, receipt, staffScope);
+      assert.deepEqual(staff.submission.confirmation, saved.confirmation);
+      assert.deepEqual(staff.submission.review.files, reviewed.files);
+      await denied(() => readStaffIntakeSubmission(backup.headers, receipt, staffScope), 403);
+      const reopened = await command(client, 'read-submission-receipt', receipt);
+      assert.deepEqual(reopened, { viewerUserId: client.userId, receivedFileCount: 1, confirmation: {
+        taxFilingCaseId: caseId, id: saved.confirmation.id, revision: saved.confirmation.revision,
+        sentAt: saved.confirmation.sentAt, mode: 'ordinary',
+      } });
+      if (!joinedOrdinarySend) {
+        const releaseScope = { mockCaseIds: [], ordinaryScopeKeys: [scopeKey] };
+        const list = () => listStaffIntakeSubmissionsPage(worker.headers, { limit: 25 }, releaseScope);
+        assert.deepEqual((await list()).submissions.map(row => [row.id, row.mode]), [[receipt.submissionId, 'ordinary']]);
+        assert.deepEqual(await readStaffIntakeSubmission(worker.headers, receipt, releaseScope), staff);
+        await denied(() => readStaffIntakeSubmission(worker.headers, receipt,
+          { ...releaseScope, ordinaryScopeKeys: ['fixture:different-office'] }), 403);
+        await ownerDatabase.transaction(async tx => {
+          await tx.execute(sql`SELECT id FROM tax_filing_case WHERE id=${caseId} FOR UPDATE`);
+          await tx.execute(sql`UPDATE tax_filing_preparation_case SET consent_current=false WHERE case_id=${caseId}`);
+        });
+        assert.deepEqual((await list()).submissions, []);
+        await denied(() => readStaffIntakeSubmission(worker.headers, receipt, releaseScope), 403);
+      }
+      if (joinedOrdinarySend) await verifyJoinedApprovalNoticeAndFee({ prepared, scopeKey, submission: saved.confirmation, jointTexasExample2026 });
+    }
+
+    function returnFixture(caseId, submission) {
+      const operator = work => ownerDatabase.transaction(async tx => {
+        await tx.execute(sql`SELECT id FROM tax_filing_case WHERE id=${caseId} FOR UPDATE`);
+        return work(tx);
+      });
+      const viewer = actor => ({ taxFilingCaseId: caseId, expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId });
+      async function grantReturn(tx, actor, scope, id = randomUUID()) {
+        await tx.execute(sql`INSERT INTO tax_filing_case_reviewed_return_grant
+          (id,case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
+          VALUES(${id},${caseId},${actor.userId},${scope},${scope === 'client' ? null : 1},
+            ${administrator.userId},clock_timestamp()+interval '1 hour')`);
+        return id;
+      }
+      async function saveArtifact(tx, kind, packageId, { artifactId, artifactVersionId, sha256 }, bytes, locator) {
+        sha256 ??= createHash('sha256').update(bytes).digest('hex');
+        await tx.execute(sql`INSERT INTO tax_filing_case_reviewed_return_artifact
+          (case_id,source_submission_id,prepared_package_id,artifact_id,artifact_version_id,kind,sha256,size_bytes,content_type,storage_locator,checked_at,retention_active)
+          VALUES(${caseId},${submission.id},${packageId},${artifactId},${artifactVersionId},${kind},
+            ${sha256},${bytes.length},'application/pdf',${JSON.stringify(locator)}::jsonb,clock_timestamp(),true)`);
+        return sha256;
+      }
+      return { operator, viewer, grantReturn, saveArtifact };
+    }
+
+    function returnCommand(viewer, snapshot, action, extra = {}) {
+      return { ...viewer, action, requestId: randomUUID(), expectedCaseRevision: snapshot.caseRevision,
+        expectedReviewRevision: snapshot.record?.reviewRevision ?? 0,
+        expectedReturnVersionId: snapshot.record?.version.returnVersionId ?? null, ...extra };
+    }
+
+    function returnRequests(origin, route) {
+      function request(person, pathname, body, originHeader = origin) {
+        const headers = new Headers(person.headers);
+        headers.set('host', new URL(origin).host); headers.set('origin', originHeader);
+        headers.set('sec-fetch-site', 'same-origin'); headers.set('content-type', 'application/json');
+        return new globalThis.Request(new URL(pathname, origin), body
+          ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+      }
+      async function post(actor, operation, input, status = 200, code, handler = route) {
+        const response = await handler(request(actor, '/api/tax-filing-cases/reviewed-return', { operation, input }));
+        const result = await response.json();
+        assert.equal(response.status, status, JSON.stringify(result.code ?? {}));
+        if (code) assert.equal(result.code, code);
+        return result.data;
+      }
+      return { request, post };
+    }
+
+    function dashboardRead(binding, readCurrent, ...inputs) {
+      return runtime.database.transaction(async tx => {
+        await tx.execute(sql`SELECT id FROM "user" WHERE id=${binding.userId} FOR SHARE`);
+        const { assertCurrent } = await runtime.lockDashboardSessionAccess(tx, binding);
+        assert.ok(assertCurrent);
+        return readCurrent(tx, binding, assertCurrent, ...inputs);
+      });
+    }
+
+    async function grantAdditionalWebAccess(options) {
+      const base = new Set(buildNeonDocumentGrantStatements(role, 'web'));
+      for (const statement of buildNeonDocumentGrantStatements(role, 'web', options)) {
+        if (!base.has(statement)) await owner.query(statement);
+      }
+    }
+
+    async function prepareManualFiling() {
+      await owner.query(await readFile(new URL('../../migrations/0042_tax_filing_case_manual_filing.sql', import.meta.url), 'utf8'));
+      await grantAdditionalWebAccess({ manualFiling: true });
+    }
+
+    function loadNoticeReader(names) {
+      return loadSources(names, new Map([
+        ...replacements,
+        ...['features/tax-filing-cases/client-routes', 'lib/route-identifiers', 'server/tax-filing-cases/reviewed-return']
+          .map(name => [sourcePath(name), load(name)]),
+        [sourcePath('server/tax-filing-cases/private-file-requests'), {
+          readDocumentRequestLinkInTransaction() { assert.fail('A review-ready fixture cannot admit a document request'); },
+        }],
+      ]));
+    }
+
+    async function verifyJoinedApprovalNoticeAndFee({ prepared, scopeKey, submission, jointTexasExample2026 }) {
+      const { caseId, client, worker } = prepared;
+      const origin = runtime.caseRequestOrigin;
+      const { Readable } = await import('node:stream');
+      let notice;
+      if (!officeFeeOnly) {
+        const { captureReviewReadyBrowserMail, prepareReviewReadyBrowserMail } = await import('./case-notification-runtime.mjs');
+        const { checkReviewReadyMail } = await import('../../scripts/check-runtime.mjs');
+        await prepareReviewReadyBrowserMail({ owner, webRole: role });
+        assert.deepEqual(await checkReviewReadyMail(pool), { schema: true, privileges: true });
+        const { mail } = await loadCaseNotificationEngine();
+        const { enqueueReviewReadyNotice, fromDrizzle } = mail.get('@jambo-finance/mail/queue');
+        const noticeModule = 'server/tax-filing-cases/protected-notice-read';
+        const loadNotice = await loadNoticeReader([noticeModule]);
+        const { readProtectedNoticeLink } = loadNotice(noticeModule);
+        notice = { capture: captureReviewReadyBrowserMail, readProtectedNoticeLink, reviewReadyNotice: {
+          origin, enqueue: (transaction, publication) => enqueueReviewReadyNotice(fromDrizzle(transaction, sql), publication),
+        } };
+      }
+
+      const { createReviewedReturnS3Custody, reviewedReturnStoreId } = load('server/tax-filing-cases/reviewed-return-custody');
+      const storage = { region: 'us-east-2', bucket: 'fictional-joint-reviewed-return', expectedBucketOwner: '123456789012',
+        kmsKeyArn: `arn:aws:kms:us-east-2:123456789012:key/${randomUUID()}` };
+      const storeId = reviewedReturnStoreId(storage);
+      const { operator, viewer, grantReturn, saveArtifact } = returnFixture(caseId, submission);
+      const { recordValues, expected, primaryW2 } = jointTexasExample2026;
+      const feeCents = 15000;
+      const dollars = cents => (cents / 100).toFixed(2);
+      const packageId = randomUUID(), readerObjects = new Map();
+      const definitions = {
+        'return-copy': ['FICTIONAL 2026 TEXAS JOINT RETURN - NOT FOR FILING', 'Two taxpayers filing jointly; no dependents',
+          `Wages and adjusted gross income: $${dollars(primaryW2.box1Cents)}`,
+          `Standard deduction: $${dollars(expected.standardDeductionCents)}`,
+          `Taxable income: $${dollars(expected.taxableIncomeCents)}`,
+          `Federal tax: $${dollars(expected.federalIncomeAndTotalTaxCents)}`,
+          `Withholding: $${dollars(primaryW2.box2Cents)}`,
+          `Federal refund: $${dollars(recordValues.results[0].amountCents)}`, 'No state filing or agency transmission.'],
+        'form-8879': ['FICTIONAL TEXAS JOINT AUTHORIZATION - UNSIGNED', 'Practice copy. No signatures or taxpayer PINs.',
+          `Adjusted gross income: $${dollars(primaryW2.box1Cents)}`,
+          `Federal tax: $${dollars(expected.federalIncomeAndTotalTaxCents)}`,
+          `Federal withholding: $${dollars(primaryW2.box2Cents)}`,
+          `Federal refund: $${dollars(recordValues.results[0].amountCents)}`],
+      };
+      const clientGrantId = randomUUID();
+      const reconciler = await person('staff');
+      const artifacts = await operator(async tx => {
+        for (const [id, actor, scope] of [[randomUUID(), worker, 'record'], [randomUUID(), worker, 'review'], [clientGrantId, client, 'client']]) {
+          await grantReturn(tx, actor, scope, id);
+        }
+        const selected = {};
+        for (const [kind, lines] of Object.entries(definitions)) {
+          const artifactId = randomUUID(), artifactVersionId = randomUUID(), bytes = fictionalFixturePdf(lines);
+          const location = { provider: 's3-reviewed-return', storeId, versionId: randomUUID(),
+            key: `reviewed-return/${artifactVersionId}.pdf` };
+          const sha256 = await saveArtifact(tx, kind, packageId, { artifactId, artifactVersionId }, bytes, location);
+          selected[kind] = { artifactId, artifactVersionId, sha256 };
+          readerObjects.set(location.key, { bytes, version: location.versionId });
+        }
+        return selected;
+      });
+      const custody = createReviewedReturnS3Custody(storage, {
+        async send(command, { abortSignal }) {
+          assert.equal(command.constructor.name, 'GetObjectCommand');
+          const { Key, VersionId, Bucket, ExpectedBucketOwner } = command.input;
+          const stored = readerObjects.get(Key);
+          assert.ok(stored && stored.version === VersionId);
+          assert.equal(Bucket, storage.bucket);
+          assert.equal(ExpectedBucketOwner, storage.expectedBucketOwner);
+          assert.equal(abortSignal.aborted, false);
+          return { Body: Readable.from([stored.bytes]), VersionId, ContentType: 'application/pdf',
+            ContentLength: stored.bytes.length, ServerSideEncryption: 'aws:kms', SSEKMSKeyId: storage.kmsKeyArn };
+        },
+      });
+      const policy = { practiceCases: [], deployment: { scopes: [{ scopeKey, taxYear: 2026, requiredStateCodes: [] }],
+        admitsArtifact: custody.admitsArtifact },
+        ...(notice ? { reviewReadyNotice: notice.reviewReadyNotice } : {}) };
+      const route = createReviewedReturnRequestHandler({ origin, policy, custody });
+      const { request, post } = returnRequests(origin, route);
+      const readStaff = () => post(worker, 'staffRead', viewer(worker));
+      const action = (snapshot, action, extra) => returnCommand(viewer(worker), snapshot, action, extra);
+      const selectArtifact = ({ artifactId, artifactVersionId }) => ({ artifactId, artifactVersionId });
+      const first = await readStaff();
+      assert.equal(first.sourceSubmissionId, submission.id);
+      await post(worker, 'staffWrite', action(first, 'record', { ...recordValues, sourceSubmissionId: submission.id,
+        returnCopy: selectArtifact(artifacts['return-copy']), form8879: selectArtifact(artifacts['form-8879']),
+        agreedPreparationFeeCents: feeCents }));
+      await post(worker, 'staffWrite', action(await readStaff(), 'submit-review'));
+      const approve = action(await readStaff(), 'approve');
+      const { receipt: original } = await post(worker, 'staffWrite', approve);
+      if (officeFeeOnly) {
+        await prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original,
+          feeCents, post, origin, custody, settleWhileCurrent: true, withdrawOfficeEvidence: officeFeeWithdrawalOnly,
+          checkOfficeClosure: officeFeeClosureOnly });
+        return;
+      }
+      assert.deepEqual((await post(worker, 'staffWrite', approve)).receipt, original);
+      const capture = await notice.capture({ owner, database: runtime.database, origin,
+        fixtureDirectory: owner.options.host, caseId, userId: client.userId, expected: {
+          eventId: original.eventId, returnVersionId: original.returnVersionId, reviewRevision: original.reviewRevision, clientGrantId,
+        }, policy, readProtectedNoticeLink: notice.readProtectedNoticeLink });
+      assert.equal(capture.count, 1);
+      const fromMail = new URL(capture.href);
+      assert.equal(fromMail.origin, origin);
+      assert.equal(fromMail.pathname, `/en/dashboard/tax-filing-cases/${caseId}/conversation`);
+      const result = await runtime.clientConversationRoute.POST(request(client, '/api/tax-filing-cases/conversation', {
+        operation: 'read', input: viewer(client),
+      }));
+      assert.equal(result.status, 200);
+      const opened = await result.json();
+      assert.equal(opened.viewerUserId, client.userId);
+      assert.equal(opened.viewerSessionId, client.sessionId);
+      assert.equal(opened.workspace.taxFilingCase.id, caseId);
+      const clientView = await post(client, 'clientRead', { taxFilingCaseId: caseId });
+      assert.equal(clientView.returnVersionId, original.returnVersionId);
+      assert.equal(clientView.reviewRevision, original.reviewRevision);
+      const copy = artifacts['return-copy'];
+      assert.equal(clientView.published.returnCopy.artifactVersionId, copy.artifactVersionId);
+      assert.equal(clientView.published.returnCopy.sha256, copy.sha256);
+      const casePdf = new URLSearchParams({ taxFilingCaseId: caseId, returnVersionId: original.returnVersionId,
+        reviewRevision: String(original.reviewRevision), artifactVersionId: copy.artifactVersionId });
+      const pdf = await route(request(client, '/api/tax-filing-cases/reviewed-return?' + casePdf));
+      assert.equal(pdf.status, 200);
+      assert.equal(createHash('sha256').update(Buffer.from(await pdf.arrayBuffer())).digest('hex'), copy.sha256);
+      await prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original,
+        feeCents, post, origin, custody, settleWhileCurrent: true });
+    }
+
+    await t.test('runtime privileges cannot grant authority or rewrite retained review evidence', async () => {
+      for (const statement of [
+        'INSERT INTO tax_filing_preparation_fact_review_grant DEFAULT VALUES',
+        'UPDATE tax_filing_preparation_fact_review_grant SET can_approve=true WHERE false',
+        'DELETE FROM tax_filing_preparation_fact_review_grant WHERE false',
+        'UPDATE tax_filing_preparation_worker SET level=level WHERE false',
+        'UPDATE tax_filing_preparation_access_review SET approved_at=approved_at WHERE false',
+        'UPDATE tax_filing_preparation_fact_review SET revision=revision WHERE false',
+        'DELETE FROM tax_filing_preparation_fact_review WHERE false',
+        'TRUNCATE tax_filing_preparation_fact_review',
+        'INSERT INTO tax_filing_case_document_version DEFAULT VALUES',
+        'UPDATE tax_filing_case_document_version SET receipt=receipt WHERE false',
+        'UPDATE tax_filing_case_document_current SET version_id=version_id WHERE false',
+        'UPDATE tax_filing_case_document_processing_attempt SET deadline_at=deadline_at WHERE false',
+        'INSERT INTO tax_filing_case_document_processing_result DEFAULT VALUES',
+        'UPDATE tax_filing_case_document_processing_result SET provenance=provenance WHERE false',
+        'DELETE FROM tax_filing_case_document_processing_result WHERE false',
+        'INSERT INTO tax_filing_case_document_preview_grant DEFAULT VALUES',
+        'UPDATE tax_filing_case_document_preview_grant SET purpose=purpose WHERE false',
+        'DELETE FROM tax_filing_case_document_preview_grant WHERE false',
+        'INSERT INTO tax_filing_case_reviewed_return_grant DEFAULT VALUES',
+        'UPDATE tax_filing_case_reviewed_return_grant SET expires_at=expires_at WHERE false',
+        'DELETE FROM tax_filing_case_reviewed_return_grant WHERE false',
+        'INSERT INTO tax_filing_case_reviewed_return_artifact DEFAULT VALUES',
+        'UPDATE tax_filing_case_reviewed_return_artifact SET retention_active=true WHERE false',
+        'DELETE FROM tax_filing_case_reviewed_return_artifact WHERE false',
+        'UPDATE tax_filing_case_reviewed_return_version SET snapshot=snapshot WHERE false',
+        'DELETE FROM tax_filing_case_reviewed_return_version WHERE false',
+        'UPDATE tax_filing_case_reviewed_return_event SET snapshot=snapshot WHERE false',
+        'DELETE FROM tax_filing_case_reviewed_return_event WHERE false',
+      ]) await assert.rejects(pool.query(statement), error => error.code === '42501');
+    });
+    await t.test('deployed reviewed returns use persisted preparation scope and serve only the authorized exact PDF version', verifyDeployedReviewedReturn);
+    async function verifyDeployedReviewedReturn() {
+      const { Readable } = await import('node:stream');
+      const { readReviewedReturnDeploymentProfile } = await import('../../src/configuration/reviewed-return-deployment.ts');
+      const { createReviewedReturnS3Custody, reviewedReturnStoreId } = load('server/tax-filing-cases/reviewed-return-custody');
+      const scopeKey = 'fixture:individual-2026-tx';
+      const prepared = await prepare({ assignNow: false });
+      const { caseId, worker, client, submission } = prepared;
+      await assign(prepared, { scopeKey });
+      const profile = readReviewedReturnDeploymentProfile(JSON.stringify({
+        scopes: [{ scopeKey, taxYear: 2026, requiredStateCodes: [] }],
+        storage: { bucket: 'fictional-reviewed-return-fixture', expectedBucketOwner: '123456789012', region: 'us-east-2',
+          kmsKeyArn: `arn:aws:kms:us-east-2:123456789012:key/${randomUUID()}` },
+      }));
+      assert.ok(profile);
+      const { storage } = profile;
+      const storeId = reviewedReturnStoreId(storage);
+      const { operator, viewer: forActor, grantReturn, saveArtifact } = returnFixture(caseId, submission);
+      const packageId = randomUUID();
+      async function registerArtifact(tx, kind, { compatible = true } = {}) {
+        const artifactId = randomUUID(), artifactVersionId = randomUUID();
+        const bytes = Buffer.from(`%PDF-1.4\nFictional ${kind} custody fixture\n%%EOF`);
+        const locator = { provider: 's3-reviewed-return', storeId, versionId: randomUUID(),
+          key: `${compatible ? 'reviewed-return' : 'outside-reviewed-return'}/${artifactVersionId}.pdf` };
+        const preparedPackageId = compatible ? packageId : randomUUID();
+        const selection = { artifactId, artifactVersionId };
+        const sha256 = await saveArtifact(tx, kind, preparedPackageId, selection, bytes, locator);
+        return { selection, bytes, locator, sha256 };
+      }
+      const { copy, form, incompatible } = await operator(async tx => ({
+        copy: await registerArtifact(tx, 'return-copy'), form: await registerArtifact(tx, 'form-8879'),
+        incompatible: await registerArtifact(tx, 'return-copy', { compatible: false }),
+      }));
+      let clientGrantId;
+      let replaceClientGrant = false;
+      let reads = 0;
+      const custody = createReviewedReturnS3Custody(storage, {
+        async send(command, { abortSignal }) {
+          reads++;
+          assert.equal(command.constructor.name, 'GetObjectCommand');
+          assert.deepEqual(command.input, { Bucket: storage.bucket, ExpectedBucketOwner: storage.expectedBucketOwner,
+            Key: copy.locator.key, VersionId: copy.locator.versionId });
+          assert.equal(abortSignal.aborted, false);
+          if (replaceClientGrant) await operator(async tx => {
+            await tx.execute(sql`UPDATE tax_filing_case_reviewed_return_grant
+              SET revoked_at=clock_timestamp(),revoked_by_user_id=${administrator.userId} WHERE id=${clientGrantId}`);
+            clientGrantId = await grantReturn(tx, client, 'client');
+          });
+          return { Body: Readable.from([copy.bytes]), VersionId: copy.locator.versionId, ContentType: 'application/pdf',
+            ContentLength: copy.bytes.length, ServerSideEncryption: 'aws:kms', SSEKMSKeyId: storage.kmsKeyArn };
+        },
+      });
+      const policy = { practiceCases: [], deployment: { scopes: profile.scopes, admitsArtifact: custody.admitsArtifact } };
+      const origin = 'https://example.invalid', route = createReviewedReturnRequestHandler({ origin, policy, custody });
+      const viewer = forActor(worker);
+      const { post: submitAs } = returnRequests(origin, route);
+      const post = (...args) => submitAs(worker, ...args);
+      await post('staffRead', viewer, 403);
+      await operator(async tx => {
+        await grantReturn(tx, worker, 'record');
+        await grantReturn(tx, worker, 'review');
+        clientGrantId = await grantReturn(tx, client, 'client');
+      });
+      const wrongScope = { ...policy, deployment: { ...policy.deployment,
+        scopes: [{ ...profile.scopes[0], scopeKey: scopeKey + ':unconfigured' }] } };
+      await denied(() => readStaffReviewedReturn(worker.headers, viewer, wrongScope));
+      const initial = await post('staffRead', viewer);
+      assert.equal(initial.taxYear, 2026);
+      assert.equal(initial.sourceSubmissionId, submission.id);
+      assert.deepEqual(initial.requiredStateCodes, []);
+      assert.deepEqual(initial.artifacts.map(({ artifact }) => artifact.artifactVersionId).sort(),
+        [copy.selection.artifactVersionId, form.selection.artifactVersionId].sort());
+      assert.ok(!JSON.stringify(initial.artifacts).includes(storeId));
+      const command = (snapshot, action, extra) => returnCommand(viewer, snapshot, action, extra);
+      const results = [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 22700 }];
+      const record = command(initial, 'record', { sourceSubmissionId: submission.id,
+        returnCopy: copy.selection, form8879: form.selection, results, agreedPreparationFeeCents: null });
+      await post('staffWrite', { ...record, requestId: randomUUID(), returnCopy: incompatible.selection, form8879: null },
+        409, 'RETURN_ARTIFACT_UNAVAILABLE');
+      await post('staffWrite', record);
+      await post('staffWrite', command(await post('staffRead', viewer), 'submit-review'));
+      const { receipt: approved } = await post('staffWrite', command(await post('staffRead', viewer), 'approve'));
+      if (manualFilingRegistrarOnly) {
+        await verifyOfficeManualFilingRegistrar({ caseId, worker, copy, approved, policy, operator, getReads: () => reads });
+        return;
+      }
+      const binding = await runtime.resolveCurrentSession(client.headers);
+      const readDashboard = currentPolicy => dashboardRead(binding, readDashboardReviewedReturnInTransaction, currentPolicy);
+      const dashboard = await readDashboard(policy);
+      assert.ok(dashboard);
+      assert.equal(dashboard.submission.id, submission.id);
+      assert.equal(dashboard.review.returnVersionId, approved.returnVersionId);
+      assert.equal(dashboard.review.reviewRevision, approved.reviewRevision);
+      assert.deepEqual(dashboard.review.published?.results, results);
+      assert.equal(dashboard.review.published?.returnCopy.artifactVersionId, copy.selection.artifactVersionId);
+      assert.equal(dashboard.review.published?.returnCopy.sha256, copy.sha256);
+
+      const input = { taxFilingCaseId: caseId, returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision,
+        artifactVersionId: copy.selection.artifactVersionId };
+      const readCopy = () => readClientReviewedReturnCopy(client.headers, input, policy, custody);
+      assert.equal(reads, 0, 'Staff and Dashboard reads never access private storage');
+      assert.deepEqual(await readCopy(), { bytes: copy.bytes, artifactVersionId: input.artifactVersionId, contentType: 'application/pdf' });
+      replaceClientGrant = true;
+      await denied(readCopy, 409, 'RETURN_CHANGED');
+      assert.equal(reads, 2, 'A replacement grant cannot authorize bytes read under the old grant');
+
+      // Use the registered schema and operator-only fictional office evidence. This fixture never submits a return.
+      await prepareManualFiling();
+      const officeId = randomUUID(), grantId = randomUUID(), packageEvidenceId = randomUUID();
+      const transmissionBindingId = randomUUID(), attemptId = randomUUID();
+      const office = { caseId, officeId, lane: 'office', jurisdictions: ['federal'] };
+      const officePolicy = { ...policy, officeFilingRelease: { officeId }, dashboardOffice: { manualFiling: office } };
+      await operator(async tx => {
+        await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_grant
+          (id,case_id,office_id,lane,jurisdiction,user_id,membership_revision,scope,granted_by_user_id,expires_at)
+          VALUES(${grantId},${caseId},${officeId},'office','federal',${administrator.userId},1,'release',${backup.userId},clock_timestamp()+interval '1 hour')`);
+        await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_evidence
+          (id,case_id,office_id,lane,jurisdiction,return_version_id,review_revision,kind,artifact_version_id,artifact_sha256,
+           authorization_reference,source_sha256,custody_id,occurred_at,verified_at,verified_by_user_id)
+          VALUES(${packageEvidenceId},${caseId},${officeId},'office','federal',${approved.returnVersionId},${approved.reviewRevision},
+            'release-package',${copy.selection.artifactVersionId},${copy.sha256},${randomUUID()},${copy.sha256},${randomUUID()},
+            clock_timestamp(),clock_timestamp(),${backup.userId})`);
+      });
+      async function saveTransmission(id, revision, outcome) {
+        const evidenceId = randomUUID();
+        await operator(async tx => {
+          await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_evidence
+            (id,case_id,office_id,lane,jurisdiction,return_version_id,review_revision,kind,package_evidence_id,outcome,
+             transmission_binding_id,source_sha256,custody_id,occurred_at,verified_at,verified_by_user_id)
+            VALUES(${evidenceId},${caseId},${officeId},'office','federal',${approved.returnVersionId},${approved.reviewRevision},
+              'transmission',${packageEvidenceId},${outcome},${transmissionBindingId},${copy.sha256},${randomUUID()},
+              clock_timestamp(),clock_timestamp(),${backup.userId})`);
+          await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_event
+            (id,case_id,office_id,lane,jurisdiction,revision,package_evidence_id,evidence_id,return_version_id,review_revision,
+             grant_id,action,outcome,attempt_id,attempt_number,transmission_binding_id,actor_user_id,actor_session_id,request_id,payload_hash)
+            VALUES(${id},${caseId},${officeId},'office','federal',${revision},${packageEvidenceId},${evidenceId},${approved.returnVersionId},
+              ${approved.reviewRevision},${grantId},'record-transmission',${outcome},${attemptId},1,${transmissionBindingId},
+              ${administrator.userId},${administrator.sessionId},${randomUUID()},${copy.sha256})`);
+        });
+      }
+      await saveTransmission(attemptId, 1, 'TRANSMISSION_UNCONFIRMED');
+      const uncertain = await readDashboard(officePolicy);
+      assert.deepEqual(uncertain.review.allowedActions, ['request-changes', 'decline']);
+      assert.equal(uncertain.verifiedFiling, undefined);
+      await saveTransmission(randomUUID(), 2, 'SUBMITTED');
+      const sent = await readDashboard(officePolicy);
+      assert.deepEqual(sent.review.allowedActions, []);
+      assert.equal(sent.review.filingReleased, true);
+      assert.equal(sent.review.published.returnCopy.sha256, copy.sha256);
+      assert.equal(sent.verifiedFiling.source, 'verified-agency');
+      assert.equal(sent.verifiedFiling.taxFilingCaseId, caseId);
+      assert.deepEqual(sent.verifiedFiling.jurisdictions.map(({ jurisdiction, status, transmission }) =>
+        [jurisdiction.kind, status, transmission.returnVersionId, transmission.reviewRevision]),
+      [['federal', 'SUBMITTED', approved.returnVersionId, approved.reviewRevision]]);
+      const otherOffice = { ...officePolicy, officeFilingRelease: { officeId: randomUUID() } };
+      const unrelated = await readDashboard(otherOffice);
+      assert.equal(unrelated.verifiedFiling, undefined);
+      assert.deepEqual(unrelated.review.allowedActions, ['request-changes', 'decline']);
+      for (const action of ['request-changes', 'decline']) {
+        await denied(() => respondToReviewedReturn(client.headers, { taxFilingCaseId: caseId, expectedViewerUserId: client.userId,
+          expectedViewerSessionId: client.sessionId, action, requestId: randomUUID(), expectedCaseRevision: sent.review.caseRevision,
+          expectedReturnVersionId: approved.returnVersionId, expectedReviewRevision: approved.reviewRevision,
+          reason: 'Fictional client follow-up.' }, officePolicy), 409, 'RETURN_FILING_RELEASED');
+      }
+    }
+
+    async function verifyOfficeManualFilingRegistrar({ caseId, worker, copy, approved, policy, operator, getReads }) {
+      const { registerOfficeManualFilingEvidenceInTransaction, recordManualFilingEvidence, readStaffManualFiling } =
+        load('server/tax-filing-cases/manual-filing');
+      await prepareManualFiling();
+      const registrarRole = 'fixture_manual_filing_registrar';
+      await owner.query(`CREATE ROLE ${registrarRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      for (const statement of buildManualFilingRegistrarGrantStatements(registrarRole)) await owner.query(statement);
+      const { Pool } = reviewedFactsRequire('pg');
+      const applicationName = 'manual_filing_registrar_fixture';
+      const registrarPool = new Pool({ ...owner.options, user: registrarRole, max: 1, application_name: applicationName });
+      try {
+        const registrarDatabase = drizzle({ client: registrarPool });
+        const identity = (await registrarPool.query(`SELECT current_user AS role,session_user AS login,
+          inet_server_addr() AS address,NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls) AS restricted
+          FROM pg_roles WHERE rolname=current_user`)).rows[0];
+        assert.deepEqual(identity, { role: registrarRole, login: registrarRole, address: null, restricted: true });
+        for (const statement of ['INSERT INTO tax_filing_case_manual_filing_evidence DEFAULT VALUES',
+          'SELECT custody_id FROM tax_filing_case_manual_filing_evidence WHERE false',
+          'UPDATE tax_filing_case_manual_filing_event SET outcome=outcome WHERE false']) {
+          await assert.rejects(pool.query(statement), { code: '42501' }, statement);
+        }
+        for (const statement of ['INSERT INTO tax_filing_case_manual_filing_grant DEFAULT VALUES',
+          'INSERT INTO tax_filing_case_manual_filing_event DEFAULT VALUES',
+          'UPDATE tax_filing_case_manual_filing_evidence SET source_sha256=source_sha256 WHERE false',
+          'DELETE FROM tax_filing_case_manual_filing_evidence WHERE false',
+          'TRUNCATE tax_filing_case_manual_filing_evidence', 'SELECT password FROM account WHERE false']) {
+          await assert.rejects(registrarPool.query(statement), { code: '42501' }, statement);
+        }
+        const officeId = randomUUID(), reconciler = await person('staff');
+        const binding = await runtime.resolveCurrentSession(backup.headers);
+        const reviewedReturn = { ...policy, officeFilingRelease: { officeId } };
+        const verified = new Map();
+        const registrarPolicy = { caseId, officeId, jurisdictions: ['federal'], reviewedReturn,
+          registrar: { userId: backup.userId, role: 'admin', membershipRevision: 1,
+            expiresAt: new Date(Date.now() + 3_600_000) },
+          async readVerifiedEvidence(_transaction, selection) {
+            const proof = verified.get(selection.evidenceId);
+            return proof ? { proof, current: sql`true` } : null;
+          } };
+        const register = (input, selectedPolicy = registrarPolicy, selectedBinding = binding) =>
+          registrarDatabase.transaction(tx => registerOfficeManualFilingEvidenceInTransaction(tx, selectedBinding, input, selectedPolicy));
+        const evidenceRows = async () => (await owner.query(`SELECT * FROM tax_filing_case_manual_filing_evidence
+          WHERE case_id=$1 ORDER BY id`, [caseId])).rows;
+        const eventRows = async () => (await owner.query(`SELECT * FROM tax_filing_case_manual_filing_event
+          WHERE case_id=$1 ORDER BY revision`, [caseId])).rows;
+        const approvedRows = (await owner.query(`SELECT * FROM tax_filing_case_reviewed_return_version
+          WHERE case_id=$1 ORDER BY return_revision`, [caseId])).rows;
+        const providerReturnId = 'fictional-proweb-return-' + randomUUID();
+        const providerTransmissionId = 'fictional-proweb-transmission-' + randomUUID();
+        async function evidenceInput(kind, details = {}) {
+          const evidenceId = randomUUID();
+          const input = { evidenceId, taxFilingCaseId: caseId, officeId, jurisdiction: 'federal',
+            returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision, kind,
+            sourceSha256: createHash('sha256').update('Fictional ProWeb evidence ' + evidenceId).digest('hex') };
+          const occurredAt = (await owner.query("SELECT date_trunc('milliseconds',clock_timestamp()) AS at")).rows[0].at;
+          verified.set(evidenceId, { ...input, custodyId: randomUUID(), occurredAt,
+            packageEvidenceId: null, outcome: null, artifactVersionId: null, artifactSha256: null,
+            authorizationReference: null, transmissionBindingId: null, attemptId: null,
+            providerReturnId, providerTransmissionId: null, reasonCode: null, followUpUserId: null, dueAt: null,
+            ...details });
+          return input;
+        }
+        const packet = await evidenceInput('release-package', { artifactVersionId: copy.selection.artifactVersionId,
+          artifactSha256: copy.sha256, authorizationReference: randomUUID() });
+        await denied(() => register(packet, { ...registrarPolicy, registrar: { ...registrarPolicy.registrar, role: 'staff' } }));
+        await denied(() => register(packet, { ...registrarPolicy, registrar: { ...registrarPolicy.registrar, membershipRevision: 2 } }));
+        await denied(() => register({ ...packet, officeId: randomUUID() }));
+        await denied(() => register({ ...packet, sourceSha256: '0'.repeat(64) }));
+        await denied(() => register({ ...packet, verifiedAt: new Date().toISOString() }), 400);
+        await denied(() => register(packet, { ...registrarPolicy, async readVerifiedEvidence() { return null; } }));
+        await denied(() => register(packet, { ...registrarPolicy, async readVerifiedEvidence() {
+          return { proof: verified.get(packet.evidenceId), current: sql`false` };
+        } }));
+        assert.deepEqual(await evidenceRows(), []);
+        assert.deepEqual(await eventRows(), []);
+        const packetReceipt = await register(packet);
+        assert.equal(packetReceipt.evidenceId, packet.evidenceId);
+        assert.equal(packetReceipt.kind, 'release-package');
+        assert.ok(Number.isFinite(Date.parse(packetReceipt.verifiedAt)));
+        const retainedPacket = await evidenceRows();
+        assert.deepEqual(await register(packet), packetReceipt);
+        assert.deepEqual(await evidenceRows(), retainedPacket);
+        await denied(() => register({ ...packet, sourceSha256: 'f'.repeat(64) }));
+        const originalProof = verified.get(packet.evidenceId);
+        verified.set(packet.evidenceId, { ...originalProof, providerReturnId: 'conflicting-fictional-reference' });
+        await denied(() => register(packet), 409, 'REQUEST_KEY_REUSED');
+        verified.set(packet.evidenceId, originalProof);
+        const duplicate = { ...packet, evidenceId: randomUUID() };
+        verified.set(duplicate.evidenceId, { ...originalProof, ...duplicate });
+        await denied(() => register(duplicate), 409, 'FILING_EVIDENCE_ALREADY_REGISTERED');
+        assert.deepEqual(await evidenceRows(), retainedPacket);
+
+        const grants = new Map(), signerAuthorities = new Set();
+        await operator(async tx => {
+          for (const [actor, scope] of [[worker, 'check'], [administrator, 'release'], [reconciler, 'reconcile']]) {
+            const id = randomUUID(); grants.set(actor.userId, id);
+            await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_grant
+              (id,case_id,office_id,lane,jurisdiction,user_id,membership_revision,scope,granted_by_user_id,expires_at)
+              VALUES(${id},${caseId},${officeId},'office','federal',${actor.userId},1,${scope},${backup.userId},clock_timestamp()+interval '1 hour')`);
+          }
+        });
+        const filingPolicy = { caseId, officeId, lane: 'office', jurisdictions: ['federal'], reviewedReturn,
+          async readSignerAuthority(_transaction, selection) {
+            assert.equal(selection.artifactVersionId, copy.selection.artifactVersionId);
+            assert.equal(selection.artifactSha256, copy.sha256);
+            return signerAuthorities.has(selection.authorizationReference) ? sql`true` : sql`false`;
+          } };
+        const commandFor = (actor, revision, action, input, attemptId = null) => ({ taxFilingCaseId: caseId,
+          expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId, jurisdiction: 'federal',
+          expectedGrantId: grants.get(actor.userId), expectedRevision: revision, action, evidenceId: input.evidenceId,
+          requestId: randomUUID(), attemptId, previousAttemptId: null });
+        const record = (actor, input) => recordManualFilingEvidence(actor.headers, input, filingPolicy);
+        const firstCheck = commandFor(worker, 0, 'confirm-check', packet);
+        await denied(() => record(worker, firstCheck));
+        assert.deepEqual(await eventRows(), [], 'A registered package is not signer authority.');
+        signerAuthorities.add(verified.get(packet.evidenceId).authorizationReference);
+        const checked = await record(worker, firstCheck);
+        assert.deepEqual(await record(worker, firstCheck), checked);
+        await record(administrator, commandFor(administrator, 1, 'confirm-check', packet));
+        const transmissionBindingId = randomUUID();
+        const transmission = await evidenceInput('transmission', { packageEvidenceId: packet.evidenceId,
+          outcome: 'SUBMITTED', transmissionBindingId, providerTransmissionId });
+        const transmissionReceipt = await register(transmission);
+        assert.equal(transmissionReceipt.kind, 'transmission');
+        assert.deepEqual(await register(transmission), transmissionReceipt);
+        const sentCommand = commandFor(administrator, 2, 'record-transmission', transmission);
+        const sent = await record(administrator, sentCommand);
+        assert.equal(sent.outcome, 'SUBMITTED');
+        const acknowledgment = await evidenceInput('acknowledgment', { packageEvidenceId: packet.evidenceId,
+          outcome: 'ACCEPTED', transmissionBindingId, attemptId: sent.attemptId, providerTransmissionId });
+        const mismatchedAcknowledgment = await evidenceInput('acknowledgment', { packageEvidenceId: packet.evidenceId,
+          outcome: 'ACCEPTED', transmissionBindingId: randomUUID(), attemptId: sent.attemptId, providerTransmissionId });
+        await denied(() => register(mismatchedAcknowledgment), 409, 'FILING_EVIDENCE_CHANGED');
+        const ackReceipt = await register(acknowledgment);
+        assert.equal(ackReceipt.kind, 'acknowledgment');
+        assert.deepEqual(await register(acknowledgment), ackReceipt);
+        const acceptedCommand = commandFor(reconciler, 3, 'record-acknowledgment', acknowledgment, sent.attemptId);
+        const accepted = await record(reconciler, acceptedCommand);
+        assert.equal(accepted.outcome, 'ACCEPTED');
+        assert.equal(accepted.attemptId, sent.attemptId);
+        assert.deepEqual(await record(reconciler, acceptedCommand), accepted);
+        const finalEvidence = await evidenceRows(), finalEvents = await eventRows();
+        assert.equal(finalEvidence.length, 3);
+        assert.deepEqual(finalEvents.map(row => [row.revision, row.action, row.outcome]),
+          [[1, 'confirm-check', null], [2, 'confirm-check', null], [3, 'record-transmission', 'SUBMITTED'],
+            [4, 'record-acknowledgment', 'ACCEPTED']]);
+        assert.deepEqual(await register(packet), packetReceipt);
+        assert.deepEqual(await register(transmission), transmissionReceipt);
+        assert.deepEqual(await register(acknowledgment), ackReceipt);
+        assert.deepEqual(await evidenceRows(), finalEvidence);
+        assert.deepEqual(await eventRows(), finalEvents);
+        const current = await readStaffManualFiling(reconciler.headers, { taxFilingCaseId: caseId,
+          expectedViewerUserId: reconciler.userId, expectedViewerSessionId: reconciler.sessionId, jurisdiction: 'federal',
+          returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision }, filingPolicy);
+        assert.equal(current.history[0].outcome, 'ACCEPTED');
+        assert.equal(current.history[0].attemptId, sent.attemptId);
+        assert.deepEqual((await owner.query(`SELECT * FROM tax_filing_case_reviewed_return_version
+          WHERE case_id=$1 ORDER BY return_revision`, [caseId])).rows, approvedRows);
+        assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_filing_practice_event WHERE case_id=$1', [caseId])).rows[0].n, 0);
+        assert.equal(getReads(), 0, 'Registrar and filing evidence never fetch protected PDF bytes.');
+      } finally {
+        await registrarPool.end();
+        assert.equal((await owner.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name=$1',
+          [applicationName])).rows[0].n, 0);
+      }
+    }
+    await t.test('reviewed returns require separate authority and retain exact practice copies and every decision', async t => {
+      assert.ok(!process.env.MAIL_WAKE_SOCKET_PATH && !process.env.MAIL_WAKE_RELAY_SECRET,
+        'The disposable review-ready fixture must not wake a running worker');
+      const prepared = await prepare(), { caseId, worker, client, submission } = prepared;
+      const origin = 'https://example.invalid';
+      const engine = await loadCaseNotificationEngine();
+      const { startWorker } = await import(pathToFileURL(join(engine.root, 'apps/worker/dist/main.js')).href);
+      const { createCaseNoticeReader } = await import(pathToFileURL(join(engine.root, 'apps/worker/dist/case-notice-reader.js')).href);
+      const [{ createConnection }, { realpath }] = await Promise.all([import('node:net'), import('node:fs/promises')]);
+      const noticeReader = 'server/tax-filing-cases/protected-notice-read';
+      const noticeListener = 'server/mail-worker/protected-notice-listener';
+      const loadNotice = await loadNoticeReader([noticeReader, noticeListener]);
+      const { listenForProtectedNoticeReader } = loadNotice(noticeListener);
+      const { readProtectedNoticeLink } = loadNotice(noticeReader);
+      const { enqueueReviewReadyNotice, fromDrizzle } = engine.mail.get('@jambo-finance/mail/queue');
+      const { renderQueueConstruction } = engine.mail.get('@jambo-finance/mail/migrations');
+      if (!(await owner.query("SELECT to_regclass('application_jobs.job') AS name")).rows[0].name) {
+        await owner.query(renderQueueConstruction());
+      }
+      await owner.query('SELECT application_jobs.create_queue($1,$2::jsonb)', [
+        'application-mail', JSON.stringify({ policy: 'standard', notify: false }),
+      ]);
+      assert.match(role, /^fixture_[a-z_]+$/);
+      const producerColumns = 'id,kind,source_id,tax_filing_case_id,case_return_review_event_id,case_return_version_id,'
+        + 'case_return_review_revision,case_return_client_grant_id,requester_user_id,membership_revision,recipient_email,locale,origin';
+      await owner.query(`GRANT INSERT (${producerColumns}) ON mail_delivery TO ${role}`);
+      await owner.query(`GRANT SELECT (${producerColumns},state,attempt_token,lease_expires_at,last_failure_code) ON mail_delivery TO ${role}`);
+      for (const grant of buildPgBossQueueGrantStatements(role, 'producer')) await owner.query(grant);
+      const workerRole = 'fixture_review_ready_mail';
+      await owner.query(`CREATE ROLE ${workerRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      for (const grant of buildGeneralSupportMailGrantStatements(workerRole, 'worker')) await owner.query(grant);
+      const { Pool } = reviewedFactsRequire('pg');
+      const deliveryPool = new Pool({ ...owner.options, user: workerRole, max: 1 });
+      const deliveryKey = Buffer.alloc(32, 73);
+      t.after(async () => { deliveryKey.fill(0); await deliveryPool.end(); });
+      assert.deepEqual((await deliveryPool.query('SELECT current_user AS role, inet_server_addr() AS address')).rows,
+        [{ role: workerRole, address: null }]);
+      await assert.rejects(deliveryPool.query('SELECT snapshot FROM tax_filing_case_reviewed_return_event'),
+        { code: '42501' });
+      const queued = [];
+      const deliveryIds = [];
+      const captures = [];
+      let rollbackAfterEnqueue = true;
+      let injectedEnqueueRollback = false;
+      const policy = { practiceCases: [{ taxFilingCaseId: caseId, requiredStateCodes: [] }], reviewReadyNotice: {
+        origin, async enqueue(transaction, input) {
+          const result = await transaction.execute(sql`SELECT id FROM tax_filing_case_reviewed_return_event WHERE id=${input.event.eventId}`);
+          assert.equal(result.rows[0]?.id, input.event.eventId, 'The approval already exists on the same transaction');
+          const deliveryId = await enqueueReviewReadyNotice(fromDrizzle(transaction, sql), input);
+          if (rollbackAfterEnqueue) {
+            injectedEnqueueRollback = true;
+            throw new Error('Injected failure after durable review-ready enqueue');
+          }
+          queued.push(input);
+          deliveryIds.push(deliveryId);
+        },
+      } };
+      await t.test('Web instrumentation leaves the notice listener off without a configured socket', async () => {
+        const ts = reviewedFactsRequire('typescript');
+        const source = await readFile(new URL('../../src/instrumentation.ts', import.meta.url), 'utf8');
+        const { outputText } = ts.transpileModule(source, {
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+        });
+        const compiledModule = { exports: {} };
+        new Function('require', 'module', 'exports', 'process', outputText)(
+          () => assert.fail('Default-off instrumentation loaded the listener'), compiledModule, compiledModule.exports,
+          { env: { NEXT_RUNTIME: 'nodejs' } });
+        await compiledModule.exports.register();
+      });
+
+      async function runMailWorker(deliveryId, expectedState, beforeSecondLookup) {
+        const pending = await owner.query(`SELECT data FROM application_jobs.job
+          WHERE name='application-mail' AND state IN ('created','retry','active')`);
+        assert.deepEqual(pending.rows, [{ data: { deliveryId } }], 'The capture worker may consume only its fixture notice');
+        const database = new URL(`postgresql://${workerRole}@localhost:${owner.options.port}/postgres`);
+        database.searchParams.set('host', owner.options.host);
+        const socketPath = join(fixture.directory, 'review-ready-mail.sock');
+        const readerPath = join(await realpath(fixture.directory), 'review-ready-reader.sock');
+        const readNotice = createCaseNoticeReader(readerPath, origin);
+        let workerLookup = false;
+        let responseBytes = null;
+        let lookups = 0;
+        const listener = await listenForProtectedNoticeReader(readerPath, async (input, signal) => {
+          if (workerLookup) {
+            assert.deepEqual(Object.keys(input).sort(), ['attemptToken', 'deliveryId', 'kind']);
+            assert.equal(input.kind, 'review-ready');
+            assert.equal(input.deliveryId, deliveryId);
+            if (++lookups === 2) await beforeSecondLookup?.();
+          }
+          const href = await readProtectedNoticeLink(input, { reviewReady: { origin, policy } }, signal);
+          if (responseBytes === null || href === null) return href;
+          const actualBytes = Buffer.byteLength(JSON.stringify({ ok: true, href }) + '\n');
+          return href + 'a'.repeat(responseBytes - actualBytes);
+        });
+        let capturedWorker;
+        try {
+          const socket = await stat(readerPath);
+          assert.ok(socket.isSocket());
+          assert.equal(socket.mode & 0o777, 0o600);
+          if (expectedState === 'accepted') await t.test('private Web socket checks the exact live attempt and limits each frame', async () => {
+            const attemptToken = randomUUID();
+            const input = { kind: 'review-ready', deliveryId, attemptToken };
+            const body = JSON.stringify(input);
+            const frame = size => body + ' '.repeat(size - Buffer.byteLength(body) - 1) + '\n';
+            const exchange = request => new Promise((resolve, reject) => {
+              const connection = createConnection(readerPath);
+              const chunks = [];
+              connection.setTimeout(4_000, () => connection.destroy(new Error('Private notice fixture socket did not close')));
+              connection.once('connect', () => connection.write(request));
+              connection.on('data', chunk => chunks.push(chunk));
+              connection.once('error', error => { if (error.code !== 'ECONNRESET') reject(error); });
+              connection.once('close', () => resolve(Buffer.concat(chunks)));
+            });
+            await owner.query(`UPDATE mail_delivery SET state='sending', attempt_token=$2,
+              lease_expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1`, [deliveryId, attemptToken]);
+            try {
+              const href = new URL(`/${queued[0].locale}/dashboard/tax-filing-cases/${caseId}/conversation`, origin).href;
+              assert.equal(await readNotice(input.kind, input), href);
+              assert.equal(await readNotice(input.kind, { ...input, attemptToken: randomUUID() }), null);
+              assert.deepEqual(JSON.parse(await exchange(frame(256))), { ok: true, href });
+              assert.equal((await exchange(frame(257))).length, 0, 'Oversized requests cannot get a response');
+              responseBytes = 2_048;
+              assert.equal((await exchange(body + '\n')).length, 2_048);
+              responseBytes++;
+              assert.equal((await exchange(body + '\n')).toString(), '{"ok":false}\n');
+              responseBytes = null;
+              await owner.query(`UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, [deliveryId]);
+              assert.equal(await readNotice(input.kind, input), null);
+            } finally {
+              responseBytes = null;
+              await owner.query(`UPDATE mail_delivery SET state='pending', attempt_token=NULL, lease_expires_at=NULL WHERE id=$1`, [deliveryId]);
+            }
+          });
+          workerLookup = true;
+          capturedWorker = await startWorker({
+            NODE_ENV: 'test', DATABASE_URL: database.href, PUBLIC_APP_ORIGIN: origin,
+            MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: socketPath, CASE_NOTICE_READER_SOCKET_PATH: readerPath,
+            MAIL_DELIVERY_KEY: deliveryKey.toString('base64'),
+            ZEPTOMAIL_FROM_ADDRESS: 'fixture@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key',
+            ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+          }, () => {}, {
+            async send(message) {
+              assert.equal(message.clientReference, deliveryId);
+              captures.push(message);
+              return 'zeptomail:synthetic-review-ready';
+            },
+          });
+          const deadline = Date.now() + 12_000;
+          for (;;) {
+            const status = capturedWorker.snapshot();
+            assert.notEqual(status.phase, 'degraded', 'The capture worker failed before native settlement');
+            const { rows: [state] } = await owner.query(`SELECT d.state AS delivery, j.state AS job
+              FROM mail_delivery d JOIN application_jobs.job j ON j.name='application-mail' AND j.id=d.id
+              WHERE d.id=$1`, [deliveryId]);
+            if (state?.job === 'completed' && status.phase === 'idle') {
+              assert.equal(state.delivery, expectedState);
+              assert.equal(status.lastOutcome?.state, expectedState);
+              break;
+            }
+            assert.ok(Date.now() < deadline, 'The capture worker did not finish its fixture job');
+            await delay(20);
+          }
+          assert.equal(lookups, 2, 'Publication is checked before rendering and before dispatch');
+        } finally {
+          try { await capturedWorker?.stop(); }
+          finally { await listener.close(); }
+        }
+        await assert.rejects(access(socketPath), { code: 'ENOENT' });
+        await assert.rejects(access(readerPath), { code: 'ENOENT' });
+        assert.equal((await owner.query(`SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE usename=$1 AND application_name IN ('jambo-finance-mail-delivery','jambo-finance-mail-queue')`,
+        [workerRole])).rows[0].count, 0);
+      }
+      const mailJobs = async () => (await owner.query(`SELECT j.data FROM application_jobs.job j
+        JOIN mail_delivery d ON j.data->>'deliveryId'=d.id::text
+        WHERE j.name='application-mail' AND d.kind='review-ready' AND d.tax_filing_case_id=$1`, [caseId])).rows;
+      const { operator, viewer, grantReturn: grantInTransaction, saveArtifact } = returnFixture(caseId, submission);
+      const staffRead = () => readStaffReviewedReturn(worker.headers, viewer(worker), policy);
+      const clientRead = () => readClientReviewedReturn(client.headers, caseId, policy);
+      const staffWrite = (value, actor = worker) => recordStaffReviewedReturn(actor.headers, value, policy);
+      const clientWrite = value => respondToReviewedReturn(client.headers, value, policy);
+      const receipts = async () => (await owner.query(`SELECT id,action,phase,actor_kind,return_version_id,review_revision,snapshot
+        FROM tax_filing_case_reviewed_return_event WHERE case_id=$1 ORDER BY review_revision`, [caseId])).rows;
+      const versions = async () => (await owner.query(`SELECT id,snapshot FROM tax_filing_case_reviewed_return_version
+        WHERE case_id=$1 ORDER BY return_revision`, [caseId])).rows;
+      const grantReturn = (actor, scope) => operator(tx => grantInTransaction(tx, actor, scope));
+      async function revokeReturn(id) {
+        await operator(transaction => transaction.execute(sql`UPDATE tax_filing_case_reviewed_return_grant
+          SET revoked_at=clock_timestamp(),revoked_by_user_id=${administrator.userId} WHERE id=${id}`));
+      }
+      async function register(kind, preparedPackageId, label) {
+        const artifactId = randomUUID(), artifactVersionId = randomUUID();
+        // Explicit trusted metadata only. Neither this descriptor nor the
+        // earlier source-safety fixture claims a real PDF/scanner acceptance.
+        const bytes = Buffer.from(`%PDF-1.4\nFictional ${kind} ${label}; metadata acceptance only\n%%EOF`);
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        const locator = { provider: 'fixture', key: `private/${randomUUID()}`, versionId: randomUUID(), sha256, sizeBytes: bytes.length, contentType: 'application/pdf' };
+        const artifact = { artifactId, artifactVersionId, sha256, sizeBytes: bytes.length, contentType: 'application/pdf' };
+        await operator(tx => saveArtifact(tx, kind, preparedPackageId, artifact, bytes, locator));
+        return { artifact, bytes, locator, selection: { artifactId, artifactVersionId } };
+      }
+      const makePair = async label => {
+        const bundle = randomUUID();
+        return { copy: await register('return-copy', bundle, label), form: await register('form-8879', bundle, label) };
+      };
+      const first = await makePair('initial'), other = await makePair('different package');
+      const expect = (snapshot, actor, action, extra = {}) => ({ ...viewer(actor), action, requestId: randomUUID(),
+        expectedCaseRevision: snapshot.caseRevision, expectedReviewRevision: snapshot.record?.reviewRevision ?? snapshot.reviewRevision ?? 0,
+        expectedReturnVersionId: snapshot.record?.version.returnVersionId ?? snapshot.returnVersionId ?? null, ...extra });
+      const results = [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 22700 }];
+      const record = (snapshot, pair = first, values = results) => expect(snapshot, worker, 'record', { sourceSubmissionId: submission.id,
+        returnCopy: pair.copy.selection, form8879: pair.form.selection, results: values, agreedPreparationFeeCents: null });
+
+      // Existing package/fact/assigned-case rights cannot stand in for return rights.
+      await denied(staffRead); await denied(clientRead);
+      await grantReturn(worker, 'record');
+      let clientGrant = await grantReturn(client, 'client');
+      const initial = await staffRead();
+      assert.equal(initial.record, null);
+      assert.equal(initial.sourceSubmissionId, submission.id);
+      assert.deepEqual(initial.allowedActions, ['record']);
+      assert.ok(!JSON.stringify(initial.artifacts).includes('private/'));
+      assert.equal((await clientRead()).published, null);
+      await denied(() => readStaffReviewedReturn(administrator.headers, viewer(administrator), policy));
+      await denied(() => readClientReviewedReturn(administrator.headers, caseId, policy));
+      await denied(() => staffWrite(record(initial, { copy: first.copy, form: other.form })), 409);
+      assert.deepEqual(await receipts(), []);
+      const input = record(initial), firstReceipt = await staffWrite(input), draft = await staffRead();
+      assert.equal(draft.record.phase, 'draft');
+      assert.equal(firstReceipt.receipt.returnVersionId, draft.record.version.returnVersionId);
+      assert.deepEqual(draft.record.version.source.sourceDocumentVersionIds, submission.review.files.map(file => file.versionId));
+      assert.equal(draft.record.version.source.sourceReviewToken, submission.review.reviewToken);
+      assert.deepEqual(await staffWrite(input), firstReceipt);
+      await denied(() => staffWrite({ ...input, agreedPreparationFeeCents: 1 }), 409, 'REQUEST_KEY_REUSED');
+      const submitted = await staffWrite(expect(draft, worker, 'submit-review'));
+      assert.equal(submitted.receipt.phase, 'in-review');
+      const review = await staffRead(), approval = expect(review, worker, 'approve');
+      await denied(() => staffWrite(approval));
+      assert.equal((await clientRead()).published, null);
+      const reviewerGrant = await grantReturn(worker, 'review');
+      const queueRows = async () => (await owner.query("SELECT id FROM application_jobs.job WHERE name='application-mail' ORDER BY id")).rows;
+      const beforeFailedApproval = await queueRows();
+      await denied(() => staffWrite(approval), 503, 'WORKSPACE_UNAVAILABLE');
+      assert.equal(injectedEnqueueRollback, true, 'The approval failed after the notice was enqueued');
+      assert.deepEqual((await receipts()).map(row => row.phase), ['draft', 'in-review']);
+      assert.deepEqual((await owner.query("SELECT id FROM mail_delivery WHERE kind='review-ready' AND tax_filing_case_id=$1", [caseId])).rows, []);
+      assert.deepEqual(await queueRows(), beforeFailedApproval);
+      rollbackAfterEnqueue = false;
+      const approved = await staffWrite(approval);
+      assert.deepEqual(await staffWrite(approval), approved);
+      assert.equal(queued.length, 1, 'An exact approval retry never requests another notice');
+      assert.equal(queued[0].clientGrantId, clientGrant);
+      const publication = { ...queued[0], ...queued[0].event };
+      const publicationCurrent = () => operator(transaction => readReviewReadyPublicationInTransaction(transaction, publication, policy));
+      assert.equal(await publicationCurrent(), true);
+      const published = await clientRead(), saved = await receipts();
+      assert.equal(published.phase, 'approved');
+      assert.equal(published.returnVersionId, approved.receipt.returnVersionId);
+      assert.deepEqual(published.published.results, results);
+      assert.deepEqual(published.published.returnCopy, first.copy.artifact);
+      assert.equal(published.published.agreedPreparationFeeCents, null);
+      assert.ok(!JSON.stringify(published).includes('private/'));
+      assert.deepEqual(saved.map(row => row.phase), ['draft', 'in-review', 'approved']);
+      assert.deepEqual(await mailJobs(), [{ data: { deliveryId: deliveryIds[0] } }]);
+      const noticePolicy = { taxFilingCaseId: caseId, reviewedReturnStaffRead: reviewedReturnStaffReadGrantPredicate };
+      const noticeInput = { ...viewer(worker), submissionId: submission.id };
+      const readNotice = async (actor = worker, input = noticeInput) => readPreparationNoticeIssues(actor.headers, input, noticePolicy);
+      const publicNotice = noticeIssues => ({ viewer: { userId: worker.userId, sessionId: worker.sessionId },
+        taxFilingCaseId: caseId, submissionId: submission.id, noticeIssues });
+      await t.test('assigned Staff sees current failed or uncertain notice status without private mail fields', async () => {
+        const delivery = deliveryIds[0];
+        const sourceId = (await owner.query('SELECT source_id FROM mail_delivery WHERE id=$1', [delivery])).rows[0].source_id;
+        assert.deepEqual(await readNotice(), publicNotice([]));
+        try {
+          await owner.query(`UPDATE mail_delivery SET state='failed', failed_at=clock_timestamp(), last_failure_code='payload-invalid' WHERE id=$1`, [delivery]);
+          assert.deepEqual(await readNotice(), publicNotice([{ kind: 'review-ready', status: 'failed' }]));
+          await denied(() => readNotice(administrator, { ...viewer(administrator), submissionId: submission.id }));
+          await denied(() => readNotice(worker, { ...noticeInput, submissionId: randomUUID() }));
+          await owner.query('UPDATE mail_delivery SET last_failure_code=$2 WHERE id=$1', [delivery, 'transport-failed']);
+          assert.deepEqual(await readNotice(), publicNotice([{ kind: 'review-ready', status: 'needs-review' }]));
+          await owner.query('UPDATE mail_delivery SET tax_filing_case_id=$2 WHERE id=$1', [delivery, randomUUID()]);
+          assert.deepEqual(await readNotice(), publicNotice([]));
+          await owner.query('UPDATE mail_delivery SET tax_filing_case_id=$2,source_id=$3 WHERE id=$1', [delivery, caseId, randomUUID()]);
+          assert.deepEqual(await readNotice(), publicNotice([]));
+          await owner.query(`UPDATE mail_delivery SET source_id=$2,state='pending',failed_at=NULL WHERE id=$1`, [delivery, sourceId]);
+          assert.deepEqual(await readNotice(), publicNotice([{ kind: 'review-ready', status: 'needs-review' }]));
+          await owner.query(`UPDATE mail_delivery SET state='sending',attempt_token=$2,
+            lease_expires_at=clock_timestamp()+interval '1 hour',last_failure_code=NULL WHERE id=$1`, [delivery, randomUUID()]);
+          assert.deepEqual(await readNotice(), publicNotice([]));
+          await owner.query(`UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, [delivery]);
+          assert.deepEqual(await readNotice(), publicNotice([{ kind: 'review-ready', status: 'needs-review' }]));
+        } finally {
+          await owner.query(`UPDATE mail_delivery SET tax_filing_case_id=$2,source_id=$3,state='pending',failed_at=NULL,
+            last_failure_code=NULL,attempt_token=NULL,lease_expires_at=NULL WHERE id=$1`, [delivery, caseId, sourceId]);
+        }
+      });
+      await runMailWorker(deliveryIds[0], 'accepted');
+      assert.equal(captures.length, 1);
+      assert.equal(captures[0].clientReference, deliveryIds[0]);
+      assert.equal(captures[0].to, publication.recipientEmail);
+      assert.equal(captures[0].caseDeliveryId, undefined);
+      assert.ok(captures[0].text.includes(`${origin}/${publication.locale}/dashboard/tax-filing-cases/${caseId}/conversation`));
+      assert.deepEqual((await owner.query('SELECT state,provider_message_id FROM mail_delivery WHERE id=$1', [deliveryIds[0]])).rows,
+        [{ state: 'accepted', provider_message_id: 'zeptomail:synthetic-review-ready' }]);
+      assert.deepEqual(await readNotice(), publicNotice([]));
+      const copyInput = { taxFilingCaseId: caseId, returnVersionId: published.returnVersionId,
+        reviewRevision: published.reviewRevision, artifactVersionId: first.copy.artifact.artifactVersionId };
+      let reads = 0;
+      const exactCustody = { async readExact(selected) {
+        reads++;
+        assert.deepEqual(selected, { storageLocator: first.copy.locator, artifactVersionId: copyInput.artifactVersionId,
+          sha256: first.copy.artifact.sha256, sizeBytes: first.copy.bytes.length, contentType: 'application/pdf' });
+        return first.copy.bytes;
+      } };
+      const readCopy = (input = copyInput, custody = exactCustody, actor = client, signal) =>
+        readClientReviewedReturnCopy(actor.headers, input, policy, custody, signal);
+      const returned = await readCopy();
+      assert.deepEqual(returned, { bytes: first.copy.bytes, artifactVersionId: copyInput.artifactVersionId, contentType: 'application/pdf' });
+      assert.equal(reads, 1);
+      await denied(() => readCopy({ ...copyInput, artifactVersionId: first.form.artifact.artifactVersionId }), 409);
+      await denied(() => readCopy({ ...copyInput, reviewRevision: published.reviewRevision - 1 }), 409);
+      await denied(() => readCopy(copyInput, exactCustody, administrator));
+      assert.equal(reads, 1, 'Unadmitted requests never reach exact storage');
+      await denied(() => readCopy(copyInput, { readExact: async () => Buffer.from(first.copy.bytes).fill(0, 8, 9) }), 409);
+      const aborted = new AbortController(); aborted.abort();
+      await assert.rejects(readCopy(copyInput, exactCustody, client, aborted.signal), { name: 'AbortError' });
+      assert.equal(reads, 1);
+      // Actual mounted handler contract uses the same reviewed-return service and
+      // restricted native fixture. No separate read grant or byte path.
+      const routePath = `${origin}/api/tax-filing-cases/reviewed-return`;
+      let routeReads = 0;
+      const handler = createReviewedReturnRequestHandler({ origin, policy, custody: { async readExact(selected) {
+        routeReads++;
+        assert.equal(selected.artifactVersionId, copyInput.artifactVersionId);
+        return first.copy.bytes;
+      } } });
+      const { request } = returnRequests(origin, handler);
+      const postReturn = (actor, operation, input, originHeader) =>
+        handler(request(actor, routePath, { operation, input }, originHeader));
+      const getReturn = (actor, input = copyInput, suffix = '') => {
+        const headers = new Headers(actor.headers);
+        headers.set('host', new URL(origin).host); headers.delete('origin'); headers.set('sec-fetch-site', 'same-origin');
+        const query = new globalThis.URLSearchParams(Object.entries(input).map(([key, value]) => [key, String(value)]));
+        return handler(new globalThis.Request(`${routePath}?${query}${suffix}`, { headers }));
+      };
+      const readResponse = await postReturn(client, 'clientRead', { taxFilingCaseId: caseId });
+      assert.equal(readResponse.status, 200);
+      assert.deepEqual((await readResponse.json()).data, published);
+      assert.equal(readResponse.headers.get('cache-control'), 'private, no-store');
+      assert.equal((await postReturn(administrator, 'clientRead', { taxFilingCaseId: caseId })).status, 403);
+      assert.equal((await postReturn(client, 'clientRead', { taxFilingCaseId: caseId }, 'https://elsewhere.invalid')).status, 403);
+      const staffResponse = await postReturn(worker, 'staffRead', viewer(worker));
+      assert.equal(staffResponse.status, 200);
+      assert.deepEqual((await staffResponse.json()).data.record.approval, approved.receipt);
+      const exactRetry = await postReturn(worker, 'staffWrite', approval);
+      assert.equal(exactRetry.status, 200);
+      assert.deepEqual((await exactRetry.json()).data, approved);
+      assert.equal(queued.length, 1);
+      assert.equal((await getReturn(client, copyInput, '&reviewRevision=1')).status, 400);
+      assert.equal((await getReturn(client, { ...copyInput, artifactVersionId: first.form.artifact.artifactVersionId })).status, 409);
+      assert.equal((await getReturn(administrator)).status, 403);
+      assert.equal(routeReads, 0);
+      const downloaded = await getReturn(client);
+      assert.equal(downloaded.status, 200);
+      assert.equal(downloaded.headers.get('content-type'), 'application/pdf');
+      assert.equal(downloaded.headers.get('cache-control'), 'private, no-store');
+      assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), first.copy.bytes);
+      assert.equal(routeReads, 1);
+      const dashboardBinding = await runtime.resolveCurrentSession(client.headers);
+      const dashboard = await runtime.database.transaction(async transaction => {
+        await transaction.execute(sql`SELECT id FROM "user" WHERE id=${dashboardBinding.userId} FOR SHARE`);
+        const { assertCurrent } = await runtime.lockDashboardSessionAccess(transaction, dashboardBinding);
+        assert.ok(assertCurrent);
+        return readDashboardReviewedReturnInTransaction(transaction, dashboardBinding, assertCurrent, policy);
+      });
+      assert.deepEqual(dashboard?.review, published);
+      assert.equal(dashboard?.submission.id, submission.id);
+      assert.equal(dashboard?.receivedFileCount, submission.review.files.length);
+      // Replacing the publication grant while bytes are in flight never revives
+      // the old read, even when the same case owner has a fresh valid grant.
+      await denied(() => readCopy(copyInput, { async readExact(selected) {
+        const bytes = await exactCustody.readExact(selected);
+        await revokeReturn(clientGrant);
+        clientGrant = await grantReturn(client, 'client');
+        return bytes;
+      } }), 409);
+      assert.deepEqual(await readCopy(), returned);
+      assert.equal(await publicationCurrent(), false, 'The old queued grant cannot be revived by regranting access');
+      // The internal signing prerequisite uses the held Case transaction.
+      // It is not a real signature, identity proof or signer grant.
+      const current = await operator(transaction => readApprovedReturnInTransaction(transaction,
+        { taxFilingCaseId: caseId, returnVersionId: published.returnVersionId, reviewRevision: published.reviewRevision }, policy));
+      assert.deepEqual(current.record.version.form8879, first.form.artifact);
+      await applyIdentityReviewFixtureDraft(owner, role);
+      await applyPracticeAuthorizationFixtureDraft(owner, role);
+      const practiceSubjectId = randomUUID(), practiceGrantId = randomUUID();
+      // Explicit fictional permission only. No ID approval or signature is seeded.
+      await operator(async transaction => {
+        await transaction.execute(sql`INSERT INTO identity_review_subject
+          (id,tax_filing_case_id,taxpayer_user_id,created_by_user_id)
+          VALUES(${practiceSubjectId},${caseId},${client.userId},${client.userId})`);
+        await transaction.execute(sql`INSERT INTO identity_practice_signer_grant
+          (id,tax_filing_case_id,taxpayer_subject_id,actor_user_id,return_version_id,authorization_document_version_id,identity_input_revision)
+          VALUES(${practiceGrantId},${caseId},${practiceSubjectId},${client.userId},
+            ${current.record.version.returnVersionId},${current.record.version.form8879.artifactVersionId},0)`);
+      });
+      const practiceAuthorization = load('server/identity-review/practice-authorization').createPracticeAuthorizationService(
+        load('server/identity-review/practice-reviewed-return').createPracticeReviewedReturnReader(policy));
+      const practiceScope = { taxFilingCaseId: caseId, taxpayerSubjectId: practiceSubjectId,
+        signerGrantId: practiceGrantId, expectedViewer: { userId: client.userId, sessionId: client.sessionId } };
+      const practiceReady = await practiceAuthorization.readOwnPracticeAuthorization(client.headers, practiceScope);
+      assert.equal(practiceReady.state, 'ready');
+      const practiceInput = { taxFilingCaseId: caseId, taxpayerSubjectId: practiceSubjectId,
+        expectedViewer: practiceScope.expectedViewer, requestId: randomUUID(), expected: practiceReady.expected, confirmed: true };
+      const practiceSaved = await practiceAuthorization.confirmOwnPracticeAuthorization(client.headers, practiceInput);
+      assert.equal(practiceSaved.requestId, practiceInput.requestId);
+      assert.equal(practiceSaved.receipt.kind, 'practice-only');
+      assert.equal(practiceSaved.receipt.identityProofing, 'not-performed');
+      assert.equal(practiceSaved.receipt.signature, 'not-created');
+      assert.deepEqual(practiceSaved.receipt.expected.returnCopy, first.copy.artifact);
+      assert.deepEqual(practiceSaved.receipt.expected.form8879, first.form.artifact);
+      assert.deepEqual(practiceSaved.receipt.expected.source, current.record.version.source);
+      assert.equal(practiceSaved.status.state, 'practice-recorded');
+      const practiceRows = async () => (await owner.query(`SELECT id,expected,first_request_id,kind,identity_proofing,signature
+        FROM identity_practice_authorization WHERE tax_filing_case_id=$1 ORDER BY confirmed_at,id`, [caseId])).rows;
+      const retainedPractice = await practiceRows();
+      assert.equal(retainedPractice.length, 1);
+      const change = expect(published, client, 'request-changes', { reason: 'Please check the income figure.' });
+      const changed = await clientWrite(change);
+      assert.equal(changed.receipt.phase, 'changes-requested');
+      assert.equal((await clientRead()).currentClientChangeRequestedAt, changed.receipt.recordedAt);
+      const practiceChanged = await practiceAuthorization.readOwnPracticeAuthorization(client.headers, practiceScope);
+      assert.equal(practiceChanged.state, 'return-changed');
+      assert.equal(practiceChanged.currentReceipt, null);
+      assert.deepEqual(practiceChanged.latestReceipt, practiceSaved.receipt);
+      const practiceRetry = await practiceAuthorization.confirmOwnPracticeAuthorization(client.headers, practiceInput);
+      assert.deepEqual(practiceRetry.receipt, practiceSaved.receipt);
+      assert.equal(practiceRetry.status.currentReceipt, null);
+      await denied(() => practiceAuthorization.confirmOwnPracticeAuthorization(client.headers,
+        { ...practiceInput, requestId: randomUUID() }), 409, 'PRACTICE_AUTHORIZATION_CHANGED');
+      assert.deepEqual(await practiceRows(), retainedPractice);
+      assert.deepEqual(await clientWrite(change), changed);
+      assert.equal((await clientRead()).published, null);
+      await denied(() => readCopy(), 409);
+      await denied(() => operator(transaction => readApprovedReturnInTransaction(transaction,
+        { taxFilingCaseId: caseId, returnVersionId: published.returnVersionId, reviewRevision: published.reviewRevision }, policy)), 409);
+      assert.equal((await staffWrite(approval)).matchesCurrent, false);
+      assert.deepEqual((await receipts()).slice(0, 3), saved);
+      const afterChange = await staffRead(), replacement = await staffWrite(record(afterChange, other));
+      assert.notEqual(replacement.receipt.returnVersionId, approved.receipt.returnVersionId);
+      const replacementDraft = await staffRead();
+      await staffWrite(expect(replacementDraft, worker, 'submit-review'));
+      await revokeReturn(reviewerGrant);
+      const replacementReview = await staffRead(), replacementApproval = expect(replacementReview, worker, 'approve');
+      await denied(() => staffWrite(replacementApproval));
+      await grantReturn(worker, 'review');
+      await staffWrite(replacementApproval);
+      assert.equal(queued.length, 2);
+      const secondPublished = await clientRead();
+      assert.deepEqual(secondPublished.published.returnCopy, other.copy.artifact);
+      assert.equal((await practiceAuthorization.readOwnPracticeAuthorization(client.headers, practiceScope)).currentReceipt, null);
+      await denied(() => practiceAuthorization.confirmOwnPracticeAuthorization(client.headers,
+        { ...practiceInput, requestId: randomUUID() }), 409, 'PRACTICE_AUTHORIZATION_CHANGED');
+      assert.deepEqual(await practiceRows(), retainedPractice);
+      await runMailWorker(deliveryIds[1], 'skipped', async () => {
+        await revokeReturn(clientGrant);
+        clientGrant = await grantReturn(client, 'client');
+      });
+      assert.equal(captures.length, 1, 'Replacing the exact grant after rendering prevents a new send');
+      const decline = expect(secondPublished, client, 'decline');
+      await revokeReturn(clientGrant);
+      await denied(clientRead); await denied(() => clientWrite(decline));
+      await grantReturn(client, 'client');
+      const declined = await clientWrite(decline);
+      assert.equal(declined.receipt.phase, 'declined');
+      assert.equal((await clientRead()).published, null);
+      assert.deepEqual((await receipts()).slice(0, 3), saved);
+      const history = await versions();
+      assert.deepEqual(history.map(row => row.id), [approved.receipt.returnVersionId, replacement.receipt.returnVersionId]);
+      assert.deepEqual(history[0].snapshot.returnCopy, first.copy.artifact);
+      assert.deepEqual(history[1].snapshot.returnCopy, other.copy.artifact);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [caseId])).rows[0].workflow_state,
+        'PREP_IN_PROGRESS', 'A practice return decision is not an authorized workflow release, real signature or filing');
+    });
+    await t.test('practice federal and California filing keeps exact attempts, corrections and late evidence', runFilingScenarios);
+    async function runFilingScenarios(t) {
+      const previousGrants = new Set(buildNeonDocumentGrantStatements(role, 'web'));
+      for (const statement of buildNeonDocumentGrantStatements(role, 'web', { practiceFiling: true })) {
+        if (!previousGrants.has(statement)) await owner.query(statement);
+      }
+      for (const statement of ['INSERT INTO tax_filing_case_filing_practice_grant DEFAULT VALUES',
+        'UPDATE tax_filing_case_filing_practice_artifact SET sha256=sha256 WHERE false',
+        'UPDATE tax_filing_case_filing_practice_event SET status=status WHERE false',
+        'DELETE FROM tax_filing_case_filing_practice_event WHERE false']) await assert.rejects(pool.query(statement), { code: '42501' });
+
+      const origin = 'https://example.invalid';
+      const federal = { kind: 'federal' }, california = { kind: 'state', stateCode: 'CA' };
+      const due = () => new Date(Date.now() + 86_400_000).toISOString();
+      async function raceAfterInsert(first, table, second) {
+        const inserted = Promise.withResolvers();
+        const finishFirst = Promise.withResolvers();
+        const winner = runtime.observe(first, async (details, run) => {
+          const result = await run();
+          if (details.sql.toLowerCase().startsWith(`insert into "${table}"`)) {
+            inserted.resolve(details.processId);
+            await finishFirst.promise;
+          }
+          return result;
+        });
+        let contender;
+        try {
+          const blocker = await Promise.race([inserted.promise, winner.done.then(result => {
+            assert.fail(result.error?.message ?? 'The winning command completed without inserting its event.');
+          })]);
+          contender = runtime.observe(second);
+          const deadline = Date.now() + 3_000;
+          let waiting = false;
+          while (!waiting && Date.now() < deadline) {
+            for (const pid of contender.pids) {
+              if (pid === blocker) continue;
+              const { rows: [row] } = await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blocker, pid]);
+              if (row.blocked) { waiting = true; break; }
+            }
+            if (!waiting) await delay(10);
+          }
+          assert.equal(waiting, true, 'The second command must wait on the first Case transaction in PostgreSQL.');
+        } finally {
+          finishFirst.resolve();
+          await Promise.all([winner.done, contender?.done]);
+        }
+        const [saved, blocked] = await Promise.all([winner.done, contender.done]);
+        if (!saved.ok) throw saved.error;
+        if (!blocked.ok) throw blocked.error;
+        return saved.value;
+      }
+      const scenarios = manualFilingOnly ? ['California correction'] : ['Texas clean', 'California correction', 'Texas validation failure'];
+      for (const scenario of scenarios) await t.test(scenario, async () => {
+        const hasState = scenario === 'California correction';
+        const { caseId, worker, client, submission } = await prepare({ residenceState: hasState ? 'CA' : 'TX' });
+        const reconciler = await person('staff');
+        const releaseGrant = randomUUID(), evidenceGrant = randomUUID();
+        const policy = { practiceCases: [{ taxFilingCaseId: caseId, requiredStateCodes: hasState ? ['CA'] : [] }] };
+        let rejectNotice = false;
+        const publications = [];
+        const enabled = { ...policy, filingPracticeEnabled: true, ...(hasState ? { filingUpdateNotice: { origin,
+          async enqueue(transaction, publication) {
+            const observed = await transaction.execute(sql`SELECT id FROM tax_filing_case_filing_practice_event WHERE id=${publication.filingEventId}`);
+            assert.equal(observed.rows[0]?.id, publication.filingEventId, 'The publication is offered inside the saved event transaction');
+            if (rejectNotice) throw new Error('Fictional notice intent failure');
+            await enqueueFilingUpdateNotice(noticeDatabase(transaction, sql), publication, 'capture-only');
+            publications.push(publication);
+          },
+        } } : {}) };
+        const readFilingLink = publication => runtime.database.transaction(transaction =>
+          load('server/tax-filing-cases/filing-attempts').readFilingUpdateLinkInTransaction(transaction, publication, enabled));
+        const custody = { readExact() { assert.fail('Filing status must not read protected PDF bytes'); } };
+        const route = createReviewedReturnRequestHandler({ origin, policy: enabled, custody });
+        const disabled = createReviewedReturnRequestHandler({ origin, policy, custody });
+        const { operator, viewer, saveArtifact } = returnFixture(caseId, submission);
+        const { post } = returnRequests(origin, route);
+        await operator(async tx => {
+          for (const [actor, scope, membership] of [[worker, 'record', 1], [worker, 'review', 1], [client, 'client', null]]) {
+            await tx.execute(sql`INSERT INTO tax_filing_case_reviewed_return_grant
+              (case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
+              VALUES(${caseId},${actor.userId},${scope},${membership},${administrator.userId},clock_timestamp()+interval '1 hour')`);
+          }
+          for (const [grantId, actor, scope] of [[releaseGrant, administrator, 'release'], [evidenceGrant, reconciler, 'reconcile']]) {
+            await tx.execute(sql`INSERT INTO tax_filing_case_filing_practice_grant
+              (id,case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
+              VALUES(${grantId},${caseId},${actor.userId},${scope},1,${backup.userId},clock_timestamp()+interval '1 hour')`);
+          }
+        });
+        async function approve(label, stateResult, agreedPreparationFeeCents = null) {
+          const pair = await operator(async tx => {
+            const packageId = randomUUID(), artifacts = [];
+            for (const kind of ['return-copy', 'form-8879']) {
+              const artifactId = randomUUID(), artifactVersionId = randomUUID();
+              const bytes = Buffer.from(`Fictional filing fixture only: ${label}, ${kind}`);
+              const selection = { artifactId, artifactVersionId };
+              await saveArtifact(tx, kind, packageId, selection, bytes, { provider: 'fixture', artifactVersionId });
+              artifacts.push(selection);
+            }
+            return artifacts;
+          });
+          const staff = () => readStaffReviewedReturn(worker.headers, viewer(worker), enabled);
+          const write = async (action, extra) => {
+            const snapshot = await staff();
+            return recordStaffReviewedReturn(worker.headers, returnCommand(viewer(worker), snapshot, action, extra), enabled);
+          };
+          const results = [{ jurisdiction: 'federal', outcome: 'refund', amountCents: hasState ? 100000 : 22700 }];
+          if (stateResult) results.push({ jurisdiction: 'state', stateCode: 'CA', ...stateResult });
+          await write('record', { sourceSubmissionId: submission.id, returnCopy: pair[0], form8879: pair[1], results, agreedPreparationFeeCents });
+          await write('submit-review');
+          return (await write('approve')).receipt;
+        }
+        if (manualFilingOnly) {
+          await verifyManualFiling({ caseId, client, worker, reconciler, policy, viewer, operator, approve, post, origin, custody });
+          return;
+        }
+        async function register(approved, jurisdiction, label) {
+          const artifactVersionId = randomUUID(), { returnVersionId, reviewRevision } = approved;
+          const sha256 = createHash('sha256').update(`Fictional filing artifact ${label}`).digest('hex');
+          await operator(tx => tx.execute(sql`INSERT INTO tax_filing_case_filing_practice_artifact
+            (artifact_version_id,case_id,jurisdiction,return_version_id,review_revision,sha256,authorization_reference,checked_at,expires_at,registered_by_user_id)
+            VALUES(${artifactVersionId},${caseId},${jurisdiction},${returnVersionId},${reviewRevision},${sha256},${randomUUID()},
+              clock_timestamp(),clock_timestamp()+interval '1 hour',${backup.userId})`));
+          return { artifactVersionId, returnVersionId, reviewRevision, sha256 };
+        }
+        const read = (actor, beforeRevision = null) => post(actor, 'filingStaffRead', { ...viewer(actor), beforeRevision });
+        const write = (actor, command, status, code) => post(actor, 'filingStaffWrite', command, status, code);
+        const release = (artifact, jurisdiction, expectedRevision, previousAttemptId = null) => ({ ...viewer(administrator),
+          action: 'release', jurisdiction, expectedRevision, requestId: randomUUID(), expectedGrantId: releaseGrant,
+          returnVersionId: artifact.returnVersionId, reviewRevision: artifact.reviewRevision, artifactVersionId: artifact.artifactVersionId,
+          previousAttemptId });
+        const observe = (attempt, expectedRevision, outcome) => ({ ...viewer(reconciler), action: 'observe',
+          jurisdiction: attempt.jurisdiction, expectedRevision, requestId: randomUUID(), expectedGrantId: evidenceGrant,
+          attemptId: attempt.attemptId, occurredAt: attempt.occurredAt, evidenceReference: randomUUID(), outcome,
+          ...(outcome === 'ACCEPTED' ? {} : { reason: 'Synthetic withholding correction required', practiceDueAt: due() }) });
+        const releaseOption = (artifact, jurisdiction, previousAttemptId = null) => ({ jurisdiction,
+          returnVersionId: artifact.returnVersionId, reviewRevision: artifact.reviewRevision,
+          artifactVersionId: artifact.artifactVersionId, artifactSha256: artifact.sha256, previousAttemptId });
+        const observationOption = ({ jurisdiction, attemptId, attemptNumber, occurredAt }) => ({ jurisdiction, attemptId, attemptNumber, occurredAt });
+        const clientReview = () => post(client, 'clientRead', { taxFilingCaseId: caseId }, 200, undefined, disabled);
+        const correction = snapshot => ({ ...viewer(client), action: 'request-changes', requestId: randomUUID(),
+          expectedCaseRevision: snapshot.caseRevision, expectedReviewRevision: snapshot.reviewRevision,
+          expectedReturnVersionId: snapshot.returnVersionId, reason: 'Please check this fictional return.' });
+        const correct = (command, status = 200, code) => post(client, 'clientRespond', command, status, code, disabled);
+        const reviewHistory = async () => (await owner.query(`SELECT id, action, return_version_id, review_revision
+          FROM tax_filing_case_reviewed_return_event WHERE case_id=$1 ORDER BY review_revision`, [caseId])).rows;
+        async function dashboard(actor = client, currentPolicy = enabled) {
+          const binding = await runtime.resolveCurrentSession(actor.headers);
+          return dashboardRead(binding, readDashboardReviewedReturnInTransaction, currentPolicy);
+        }
+        await post(administrator, 'filingStaffRead', { ...viewer(administrator), beforeRevision: null }, 400, 'INVALID_REQUEST', disabled);
+        const initial = await read(administrator);
+        assert.deepEqual(initial.grantIds, { release: releaseGrant });
+        assert.deepEqual(initial.releaseOptions, []);
+        assert.deepEqual(initial.observationOptions, []);
+        await post(worker, 'filingStaffRead', { ...viewer(worker), beforeRevision: null }, 403);
+        const starting = await approve('original', hasState ? { outcome: 'due', amountCents: 100000 } : undefined);
+        let federalArtifact = await register(starting, 'federal', 'original federal');
+        assert.deepEqual((await read(administrator)).releaseOptions, [releaseOption(federalArtifact, federal)]);
+        assert.deepEqual((await read(reconciler)).releaseOptions, []);
+        let priorCorrection;
+        if (scenario === 'Texas clean') {
+          const original = await clientReview();
+          assert.ok(original.allowedActions.includes('request-changes'));
+          assert.equal(original.filingReleased, undefined);
+          const command = correction(original);
+          const staleRelease = release(federalArtifact, federal, 0);
+          const saved = await raceAfterInsert(() => correct(command), 'tax_filing_case_reviewed_return_event',
+            () => write(administrator, staleRelease, 409, 'RETURN_CHANGED'));
+          assert.equal(saved.receipt.phase, 'changes-requested');
+          assert.deepEqual(await correct(command), saved);
+          assert.equal((await clientReview()).currentClientChangeRequestedAt, saved.receipt.recordedAt);
+          assert.equal((await dashboard(client, policy)).review.currentClientChangeRequestedAt, saved.receipt.recordedAt);
+          assert.deepEqual((await read(administrator)).entries, []);
+          const corrected = await approve('reviewed after Client correction');
+          assert.notEqual(corrected.returnVersionId, starting.returnVersionId);
+          federalArtifact = await register(corrected, 'federal', 'reapproved federal');
+          priorCorrection = { command, receipt: saved.receipt };
+        }
+        const federalCommand = release(federalArtifact, federal, 0);
+        if (scenario === 'Texas validation failure') {
+          const warning = { ...federalCommand, action: 'validation-failed', reason: 'Synthetic validation failed before sending', practiceDueAt: due() };
+          const failed = await write(administrator, warning);
+          assert.equal(failed.status, 'VALIDATION_FAILED');
+          assert.deepEqual(await write(administrator, warning), failed);
+          await write(reconciler, observe(failed, 1, 'ACCEPTED'), 409, 'FILING_ATTEMPT_UNAVAILABLE');
+          assert.equal((await dashboard()).filingSummary.jurisdictions[0].nextAction, 'staff-correction');
+          assert.equal((await read(administrator)).entries.length, 1);
+          const ready = await clientReview();
+          assert.ok(ready.allowedActions.includes('request-changes'));
+          assert.equal(ready.filingReleased, undefined);
+          assert.equal((await correct(correction(ready))).receipt.phase, 'changes-requested');
+          return;
+        }
+        await write(administrator, { ...federalCommand, jurisdiction: california }, hasState ? 409 : 403,
+          hasState ? 'FILING_ARTIFACT_UNAVAILABLE' : undefined);
+        await write(reconciler, { ...federalCommand, ...viewer(reconciler), expectedGrantId: evidenceGrant }, 403);
+        const beforeRelease = await clientReview();
+        const nextCorrection = correction(beforeRelease);
+        const historyBeforeRelease = await reviewHistory();
+        const submittedFederal = priorCorrection
+          ? await raceAfterInsert(() => write(administrator, federalCommand), 'tax_filing_case_filing_practice_event',
+            () => correct(nextCorrection, 409, 'RETURN_FILING_RELEASED'))
+          : await write(administrator, federalCommand);
+        assert.equal(submittedFederal.status, 'SUBMITTED');
+        const afterRelease = await clientReview();
+        assert.equal(afterRelease.filingReleased, true);
+        assert.deepEqual(afterRelease.allowedActions, []);
+        assert.equal(afterRelease.returnVersionId, beforeRelease.returnVersionId);
+        assert.deepEqual(afterRelease.published, beforeRelease.published);
+        const dashboardWithoutFiling = await dashboard(client, policy);
+        assert.equal(dashboardWithoutFiling.filingSummary, undefined);
+        assert.deepEqual(dashboardWithoutFiling.review, afterRelease);
+        await correct(correction(afterRelease), 409, 'RETURN_FILING_RELEASED');
+        await correct({ ...correction(afterRelease), action: 'decline' }, 409, 'RETURN_FILING_RELEASED');
+        if (priorCorrection) {
+          assert.deepEqual(await correct(priorCorrection.command), { receipt: priorCorrection.receipt, matchesCurrent: false });
+          await correct({ ...priorCorrection.command, reason: 'Different reason.' }, 409, 'REQUEST_KEY_REUSED');
+        }
+        assert.deepEqual(await reviewHistory(), historyBeforeRelease);
+        assert.deepEqual((await read(administrator)).releaseOptions, []);
+        assert.deepEqual((await read(reconciler)).observationOptions, [observationOption(submittedFederal)]);
+        assert.equal((await dashboard()).filingSummary.jurisdictions[0].nextAction, 'await-acknowledgment');
+        assert.equal(await dashboard(reconciler), null);
+        if (!hasState) {
+          const acknowledgment = observe(submittedFederal, 1, 'ACCEPTED');
+          const accepted = await write(reconciler, acknowledgment);
+          assert.deepEqual(await write(reconciler, acknowledgment), accepted);
+          assert.deepEqual((await read(reconciler)).observationOptions, []);
+          assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(item => [item.jurisdiction, item.status]), [[federal, 'ACCEPTED']]);
+          await operator(tx => tx.execute(sql`UPDATE tax_filing_case_reviewed_return_grant
+            SET revoked_at=clock_timestamp(), revoked_by_user_id=${administrator.userId}
+            WHERE case_id=${caseId} AND user_id=${client.userId} AND scope='client' AND revoked_at IS NULL`));
+          assert.ok(priorCorrection);
+          await correct(priorCorrection.command, 403);
+          await post(client, 'clientRead', { taxFilingCaseId: caseId }, 403, undefined, disabled);
+          assert.deepEqual(await reviewHistory(), historyBeforeRelease);
+          return;
+        }
+        const earlierState = await register(starting, 'CA', 'original California');
+        assert.deepEqual((await read(administrator)).releaseOptions, [releaseOption(earlierState, california)]);
+        const submittedState = await write(administrator, release(earlierState, california, 1));
+        const acknowledgedFederal = observe(submittedFederal, 2, 'ACCEPTED');
+        rejectNotice = true;
+        await write(reconciler, acknowledgedFederal, 503, 'REVIEWED_RETURN_UNAVAILABLE');
+        assert.deepEqual((await read(administrator)).entries.map(row => row.revision), [2, 1]);
+        assert.deepEqual(publications, []);
+        rejectNotice = false;
+        const acceptedFederal = await write(reconciler, acknowledgedFederal);
+        assert.equal(publications.length, 1);
+        const [publishedFederal] = publications;
+        assert.equal(publishedFederal.filingEventId, acceptedFederal.eventId);
+        assert.equal(publishedFederal.taxFilingCaseId, caseId);
+        assert.equal(publishedFederal.recipientUserId, client.userId);
+        const expectedLink = `${origin}/en/dashboard/tax-filing-cases/${caseId}/conversation`;
+        assert.equal(await readFilingLink(publishedFederal), expectedLink);
+        assert.equal(await readFilingLink({ ...publishedFederal, deliveryId: randomUUID(), attemptToken: randomUUID() }), expectedLink);
+        assert.equal(await readFilingLink({ ...publishedFederal, clientGrantId: randomUUID() }), null);
+        assert.equal(await readFilingLink({ ...publishedFederal, membershipRevision: publishedFederal.membershipRevision + 1 }), null);
+        const reject = observe(submittedState, 3, 'REJECTED_RETRYABLE');
+        await write(reconciler, { ...reject, evidenceReference: acknowledgedFederal.evidenceReference }, 409, 'FILING_EVIDENCE_ALREADY_RECORDED');
+        const rejectedState = await write(reconciler, reject);
+        assert.deepEqual(await write(reconciler, reject), rejectedState);
+        assert.deepEqual((await read(reconciler)).observationOptions, []);
+        assert.deepEqual((await read(administrator)).releaseOptions, []);
+        assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(row => [row.status, row.nextAction]),
+          [['ACCEPTED', 'none'], ['REJECTED_RETRYABLE', 'staff-correction']]);
+        await write(administrator, release(earlierState, california, 4, submittedState.attemptId), 409, 'FILING_CORRECTION_REQUIRED');
+        const unknown = await approve('state unknown', { outcome: 'unknown', amountCents: null });
+        const unknownState = await register(unknown, 'CA', 'unknown California');
+        assert.deepEqual((await read(administrator)).releaseOptions, []);
+        await write(administrator, release(unknownState, california, 4, submittedState.attemptId), 409, 'RETURN_CHANGED');
+        const corrected = await approve('corrected California', { outcome: 'even', amountCents: 0 });
+        const correctedRead = await clientReview();
+        assert.equal(correctedRead.filingReleased, true);
+        assert.equal(correctedRead.returnVersionId, corrected.returnVersionId);
+        assert.equal(correctedRead.allowedActions.includes('request-changes'), false);
+        await correct(correction(correctedRead), 409, 'RETURN_FILING_RELEASED');
+        const correctedState = await register(corrected, 'CA', 'corrected California version 2');
+        assert.deepEqual((await read(administrator)).releaseOptions, [releaseOption(correctedState, california, submittedState.attemptId)]);
+        const correctedCommand = release(correctedState, california, 4, submittedState.attemptId);
+        const correctedAttempt = await write(administrator, correctedCommand);
+        assert.equal(correctedAttempt.attemptNumber, 2);
+        assert.equal(correctedAttempt.previousAttemptId, submittedState.attemptId);
+        assert.equal(correctedAttempt.artifactSha256, correctedState.sha256);
+        assert.deepEqual(await write(administrator, correctedCommand), correctedAttempt);
+        await write(administrator, { ...correctedCommand, expectedRevision: 5 }, 409, 'REQUEST_KEY_REUSED');
+        const lateCommand = observe(submittedState, 5, 'ACCEPTED');
+        const late = await write(reconciler, lateCommand);
+        assert.equal(late.action, 'evidence-conflict');
+        assert.equal(late.status, 'REJECTED_RETRYABLE'); assert.equal(late.reportedStatus, 'ACCEPTED');
+        assert.equal(late.artifactVersionId, earlierState.artifactVersionId);
+        assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(row => row.status), ['ACCEPTED', 'SUBMITTED']);
+        assert.deepEqual((await read(reconciler)).observationOptions, [observationOption(correctedAttempt)]);
+        const stateAccepted = await write(reconciler, observe(correctedAttempt, 6, 'ACCEPTED'));
+        assert.equal(stateAccepted.artifactVersionId, correctedState.artifactVersionId);
+        assert.deepEqual(await write(reconciler, acknowledgedFederal), acceptedFederal);
+        assert.deepEqual(publications, [publishedFederal], 'State activity and an exact federal retry add no notice');
+        assert.equal(await readFilingLink(publishedFederal), expectedLink, 'The notice still points to the original federal acceptance');
+        const failedNotice = await owner.query(`UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='payload-invalid'
+          WHERE tax_filing_case_id=$1 AND kind='filing-update' AND source_id=$2 RETURNING id`, [caseId, acceptedFederal.eventId]);
+        assert.equal(failedNotice.rowCount, 1);
+        const readFilingNotice = () => readPreparationNoticeIssues(worker.headers, { ...viewer(worker), submissionId: submission.id },
+          { taxFilingCaseId: caseId, filingPracticeEnabled: true });
+        assert.deepEqual((await readFilingNotice()).noticeIssues, [], 'An assigned preparer without filing scope cannot see the delivery issue.');
+        await operator(tx => tx.execute(sql`INSERT INTO tax_filing_case_filing_practice_grant
+          (case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
+          VALUES(${caseId},${worker.userId},'reconcile',1,${backup.userId},clock_timestamp()+interval '1 hour')`));
+        assert.deepEqual((await readFilingNotice()).noticeIssues, [{ kind: 'filing-update', status: 'failed' }]);
+        const retained = (await read(administrator)).entries;
+        assert.deepEqual(retained.filter(row => row.jurisdiction.kind === 'federal'), [acceptedFederal, submittedFederal]);
+        assert.deepEqual((await read(administrator, 4)).entries.map(row => row.revision), [3, 2, 1]);
+        assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(row => [row.status, row.attemptNumber]), [['ACCEPTED', 1], ['ACCEPTED', 2]]);
+        await assert.rejects(owner.query('UPDATE tax_filing_case_filing_practice_artifact SET sha256=$2 WHERE artifact_version_id=$1',
+          [federalArtifact.artifactVersionId, '0'.repeat(64)]), { code: '23503' });
+        await operator(async tx => {
+          await tx.execute(sql`UPDATE tax_filing_case_filing_practice_grant SET revoked_at=clock_timestamp() WHERE id=${evidenceGrant}`);
+          await tx.execute(sql`INSERT INTO tax_filing_case_filing_practice_grant
+            (case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
+            VALUES(${caseId},${reconciler.userId},'reconcile',1,${backup.userId},clock_timestamp()+interval '1 hour')`);
+        });
+        await write(reconciler, acknowledgedFederal, 409, 'FILING_GRANT_CHANGED');
+        assert.deepEqual((await read(administrator)).entries, retained);
+      });
+    }
+
+    async function verifyManualFiling({ caseId, client, worker, reconciler, policy, viewer, operator, approve, post, origin, custody }) {
+      const { recordManualFilingEvidence, readDashboardManualFilingInTransaction } = load('server/tax-filing-cases/manual-filing');
+      await prepareManualFiling();
+      for (const statement of ['INSERT INTO tax_filing_case_manual_filing_grant DEFAULT VALUES',
+        'INSERT INTO tax_filing_case_manual_filing_evidence DEFAULT VALUES',
+        'SELECT custody_id FROM tax_filing_case_manual_filing_evidence WHERE false',
+        'UPDATE tax_filing_case_manual_filing_event SET outcome=outcome WHERE false',
+        'DELETE FROM tax_filing_case_manual_filing_event WHERE false']) await assert.rejects(pool.query(statement), { code: '42501' });
+      const officeId = randomUUID(), authorizations = new Set(), grantIds = new Map();
+      const lane = 'rehearsal';
+      const fingerprint = value => createHash('sha256').update(value).digest('hex');
+      const manualScope = { caseId, officeId, lane, jurisdictions: ['federal', 'CA'],
+        async readSignerAuthority(_transaction, selection, approval) {
+          assert.equal(selection.lane, lane);
+          assert.equal(selection.returnVersionId, approval.record.version.returnVersionId);
+          return authorizations.has(selection.authorizationReference) ? sql`true` : sql`false`;
+        } };
+      const manualPolicy = { ...manualScope, reviewedReturn: policy };
+      const manualRoute = createReviewedReturnRequestHandler({ origin, policy, custody, staffOperations: { manualFiling: manualScope } });
+      const closedRoute = createReviewedReturnRequestHandler({ origin, policy, custody });
+      await operator(async tx => {
+        for (const jurisdiction of manualPolicy.jurisdictions) {
+          for (const [actor, scope] of [[worker, 'check'], [administrator, 'release'], [administrator, 'reconcile'], [reconciler, 'reconcile']]) {
+            const id = randomUUID();
+            grantIds.set(`${jurisdiction}:${actor.userId}:${scope}`, id);
+            await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_grant
+              (id,case_id,office_id,lane,jurisdiction,user_id,membership_revision,scope,granted_by_user_id,expires_at)
+              VALUES(${id},${caseId},${officeId},${lane},${jurisdiction},${actor.userId},1,${scope},${backup.userId},clock_timestamp()+interval '1 hour')`);
+          }
+        }
+      });
+      async function register(approved, jurisdiction, kind, packageEvidenceId = null, outcome = null, binding = null) {
+        const id = randomUUID(), packageRecord = kind === 'release-package';
+        const authorizationReference = packageRecord ? randomUUID() : null;
+        const owned = outcome === 'REJECTED_RETRYABLE';
+        await operator(tx => tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_evidence
+          (id,case_id,office_id,lane,jurisdiction,return_version_id,review_revision,kind,package_evidence_id,outcome,
+           artifact_version_id,artifact_sha256,authorization_reference,transmission_binding_id,source_sha256,custody_id,
+           occurred_at,verified_at,verified_by_user_id,reason_code,follow_up_user_id,due_at)
+          VALUES(${id},${caseId},${officeId},${lane},${jurisdiction},${approved.returnVersionId},${approved.reviewRevision},${kind},
+           ${packageEvidenceId},${outcome},${packageRecord ? randomUUID() : null},${packageRecord ? fingerprint('Fictional artifact ' + id) : null},
+           ${authorizationReference},${binding},${fingerprint('Fictional verification ' + id)},${randomUUID()},
+           date_trunc('milliseconds',clock_timestamp()),clock_timestamp(),${backup.userId},
+           ${owned ? 'FICTIONAL-CORRECTION' : null},${owned ? worker.userId : null},
+           CASE WHEN ${owned} THEN clock_timestamp()+interval '1 day' ELSE NULL END)`));
+        return { id, authorizationReference };
+      }
+      let revision = 0;
+      const fields = (actor, jurisdiction) => ({ ...viewer(actor), jurisdiction });
+      const readInput = (actor, jurisdiction, approval) => ({ ...fields(actor, jurisdiction),
+        returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision });
+      const read = (actor, jurisdiction, approval, status = 200, handler = manualRoute) =>
+        post(actor, 'manualFilingStaffRead', readInput(actor, jurisdiction, approval), status, undefined, handler);
+      const command = (actor, jurisdiction, scope, action, record, { attemptId = null, previousAttemptId = null } = {}) =>
+        ({ ...fields(actor, jurisdiction), expectedGrantId: grantIds.get(`${jurisdiction}:${actor.userId}:${scope}`),
+          expectedRevision: revision, action, evidenceId: record.id, requestId: randomUUID(), attemptId, previousAttemptId });
+      const record = (actor, input, filingPolicy = manualPolicy) => recordManualFilingEvidence(actor.headers, input, filingPolicy);
+      async function save(actor, input) {
+        const receipt = await post(actor, 'manualFilingStaffWrite', input, 200, undefined, manualRoute);
+        assert.equal(receipt.revision, ++revision);
+        assert.equal(receipt.evidenceId, input.evidenceId);
+        return receipt;
+      }
+      async function check(jurisdiction, packet) {
+        const first = command(worker, jurisdiction, 'check', 'confirm-check', packet);
+        const checked = await save(worker, first);
+        assert.deepEqual(await record(worker, first), checked);
+        assert.equal(checked.attemptId, null);
+        await denied(() => record(worker, command(worker, jurisdiction, 'check', 'confirm-check', packet)), 409, 'FILING_CHECK_ALREADY_RECORDED');
+        await save(administrator, command(administrator, jurisdiction, 'release', 'confirm-check', packet));
+      }
+      const feeCents = preparationFeeEvidence ? 15000 : null;
+      const original = await approve('manual original', { outcome: 'due', amountCents: 100000 }, feeCents);
+      const reconcileOldFee = preparationFeeEvidence
+        ? await prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original, feeCents, post, origin, custody })
+        : undefined;
+      const federal = await register(original, 'federal', 'release-package');
+      const federalBinding = randomUUID();
+      const early = await register(original, 'federal', 'transmission', federal.id, 'SUBMITTED', federalBinding);
+      const initialCheck = command(worker, 'federal', 'check', 'confirm-check', federal);
+      await read(worker, 'federal', original, 403, closedRoute);
+      await read(client, 'federal', original, 403);
+      assert.deepEqual((await read(worker, 'federal', original)).offers, []);
+      await denied(() => record(worker, initialCheck));
+      await denied(async () => record(worker, initialCheck, { ...manualPolicy, lane: 'office' }));
+      authorizations.add(federal.authorizationReference);
+      const { offers } = await read(worker, 'federal', original);
+      assert.deepEqual(offers, [{ action: 'confirm-check', evidenceId: federal.id, expectedGrantId: initialCheck.expectedGrantId,
+        returnVersionId: original.returnVersionId, reviewRevision: original.reviewRevision, attemptId: null, previousAttemptId: null, outcome: null }]);
+      assert.deepEqual((await read(administrator, 'federal', original)).offers.map(entry => entry.action), ['confirm-check']);
+      await denied(() => record(administrator, command(administrator, 'federal', 'release', 'record-transmission', early)));
+      await check('federal', federal);
+      assert.deepEqual((await read(worker, 'federal', original)).offers, []);
+      await denied(() => record(administrator, command(administrator, 'federal', 'release', 'record-transmission', early)));
+      const uncertain = await register(original, 'federal', 'transmission', federal.id, 'TRANSMISSION_UNCONFIRMED', federalBinding);
+      assert.deepEqual((await read(administrator, 'federal', original)).offers.map(entry => [entry.action, entry.evidenceId]),
+        [['record-transmission', uncertain.id]]);
+      const pending = await save(administrator, command(administrator, 'federal', 'release', 'record-transmission', uncertain));
+      assert.equal(pending.outcome, 'TRANSMISSION_UNCONFIRMED');
+      const options = { attemptId: pending.attemptId };
+      const prematureAck = await register(original, 'federal', 'acknowledgment', federal.id, 'ACCEPTED', federalBinding);
+      await denied(() => record(reconciler, command(reconciler, 'federal', 'reconcile', 'record-acknowledgment', prematureAck, options)), 409);
+      const sent = await register(original, 'federal', 'transmission', federal.id, 'SUBMITTED', federalBinding);
+      const sentReceipt = await save(administrator, command(administrator, 'federal', 'release', 'record-transmission', sent, options));
+      assert.equal(sentReceipt.attemptId, pending.attemptId);
+      const accepted = await register(original, 'federal', 'acknowledgment', federal.id, 'ACCEPTED', federalBinding);
+      assert.deepEqual((await read(administrator, 'federal', original)).offers, []);
+      assert.deepEqual((await read(reconciler, 'federal', original)).offers.map(entry => [entry.action, entry.evidenceId, entry.attemptId]),
+        [['record-acknowledgment', accepted.id, pending.attemptId]]);
+      await denied(() => record(administrator, command(administrator, 'federal', 'reconcile', 'record-acknowledgment', accepted, options)));
+      const acceptedCommand = command(reconciler, 'federal', 'reconcile', 'record-acknowledgment', accepted, options);
+      const federalAccepted = await save(reconciler, acceptedCommand);
+
+      async function submitState(approval, previousAttemptId = null) {
+        const packet = await register(approval, 'CA', 'release-package');
+        authorizations.add(packet.authorizationReference);
+        await check('CA', packet);
+        const binding = randomUUID();
+        const transmitted = await register(approval, 'CA', 'transmission', packet.id, 'SUBMITTED', binding);
+        const attempt = await save(administrator, command(administrator, 'CA', 'release', 'record-transmission', transmitted, { previousAttemptId }));
+        return { packet, binding, attempt };
+      }
+      const state = await submitState(original);
+      const rejection = await register(original, 'CA', 'acknowledgment', state.packet.id, 'REJECTED_RETRYABLE', state.binding);
+      const rejected = await save(reconciler, command(reconciler, 'CA', 'reconcile', 'record-acknowledgment',
+        rejection, { attemptId: state.attempt.attemptId }));
+      assert.equal(rejected.outcome, 'REJECTED_RETRYABLE');
+      const olderRetry = await register(original, 'CA', 'transmission', state.packet.id, 'SUBMITTED', randomUUID());
+      await denied(() => record(administrator, command(administrator, 'CA', 'release', 'record-transmission', olderRetry,
+        { previousAttemptId: state.attempt.attemptId })), 409);
+      const stalePacket = await register(original, 'CA', 'release-package');
+      authorizations.add(stalePacket.authorizationReference);
+      const corrected = await approve('manual corrected California', { outcome: 'even', amountCents: 0 }, feeCents);
+      if (reconcileOldFee) await reconcileOldFee(corrected);
+      await denied(() => record(worker, command(worker, 'CA', 'check', 'confirm-check', stalePacket)), 409, 'RETURN_CHANGED');
+      const retry = await submitState(corrected, state.attempt.attemptId);
+      assert.equal(retry.attempt.attemptNumber, 2);
+      const stateAck = await register(corrected, 'CA', 'acknowledgment', retry.packet.id, 'ACCEPTED', retry.binding);
+      const stateAccepted = await save(reconciler, command(reconciler, 'CA', 'reconcile', 'record-acknowledgment', stateAck,
+        { attemptId: retry.attempt.attemptId }));
+      assert.equal(stateAccepted.previousAttemptId, state.attempt.attemptId);
+      assert.equal(stateAccepted.returnVersionId, corrected.returnVersionId);
+      assert.deepEqual(await record(reconciler, acceptedCommand), federalAccepted);
+      await read(reconciler, 'federal', original, 409);
+      const federalHistory = await read(reconciler, 'federal', corrected);
+      assert.deepEqual(federalHistory.history[0], federalAccepted);
+      const stateHistory = await read(reconciler, 'CA', corrected);
+      assert.equal(stateHistory.history[0].outcome, 'ACCEPTED');
+      assert.ok(stateHistory.history.some(row => row.eventId === rejected.eventId && row.attemptNumber === 1));
+      const clientBinding = await runtime.resolveCurrentSession(client.headers);
+      assert.equal(await runtime.database.transaction(tx => readDashboardManualFilingInTransaction(tx, clientBinding,
+        () => assert.fail('The rehearsal summary must never use office authority'), readInput(client, 'federal', corrected), manualPolicy)), undefined);
+      assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_filing_practice_event WHERE case_id=$1', [caseId])).rows[0].count, 0);
+    }
+
+    async function prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original,
+      feeCents, post, origin, custody, settleWhileCurrent = false, withdrawOfficeEvidence = false, checkOfficeClosure = false }) {
+      const { createPreparationFeeService, readDashboardPreparationFeeInTransaction, registerOfficePreparationFeeEvidenceInTransaction } =
+        load('server/tax-filing-cases/preparation-fee');
+      const office = Boolean(policy.deployment);
+      const usesFinanceRegistrar = withdrawOfficeEvidence || checkOfficeClosure;
+      assert.ok(!usesFinanceRegistrar || (office && settleWhileCurrent));
+      await owner.query(await readFile(new URL('../../migrations/0043_tax_filing_case_preparation_fees.sql', import.meta.url), 'utf8'));
+      if (office) await owner.query(await readFile(new URL('../../migrations/0046_tax_filing_case_preparation_fee_evidence.sql', import.meta.url), 'utf8'));
+      await grantAdditionalWebAccess({ preparationFees: true, ...(office ? { preparationFeeEvidence: true } : {}) });
+      for (const statement of ['INSERT INTO tax_filing_case_preparation_fee_grant DEFAULT VALUES',
+        'UPDATE tax_filing_case_preparation_fee_invoice SET provider_invoice_ref=provider_invoice_ref WHERE false',
+        'DELETE FROM tax_filing_case_preparation_fee_event WHERE false']) await assert.rejects(pool.query(statement), { code: '42501' });
+      if (office) for (const statement of ['INSERT INTO tax_filing_case_preparation_fee_evidence DEFAULT VALUES',
+        'UPDATE tax_filing_case_preparation_fee_evidence SET action=action WHERE false', 'DELETE FROM tax_filing_case_preparation_fee_evidence WHERE false']) {
+        await assert.rejects(pool.query(statement), { code: '42501' });
+      }
+      let registrarDatabase = ownerDatabase;
+      if (usesFinanceRegistrar) {
+        const registrarRole = 'fixture_preparation_fee_registrar';
+        const { Pool } = reviewedFactsRequire('pg');
+        await owner.query(`CREATE ROLE ${registrarRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+        for (const statement of buildFinanceRegistrarGrantStatements(registrarRole)) await owner.query(statement);
+        financeRegistrarPool = new Pool({ ...owner.options, user: registrarRole, max: 1,
+          application_name: 'preparation_fee_registrar_fixture' });
+        registrarDatabase = drizzle({ client: financeRegistrarPool });
+        const { rows: [identity] } = await financeRegistrarPool.query(`SELECT
+          current_user AS role, session_user AS login, current_database() AS database, inet_server_addr() AS address,
+          NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls OR r.rolinherit) AS restricted,
+          NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid) AS standalone,
+          has_schema_privilege(current_user,'public','CREATE') AS can_create
+          FROM pg_roles r WHERE r.rolname=current_user`);
+        assert.deepEqual(identity, { role: registrarRole, login: registrarRole, database: owner.options.database,
+          address: null, restricted: true, standalone: true, can_create: false });
+
+        const evidenceTable = 'tax_filing_case_preparation_fee_evidence';
+        const ledgerTables = ['tax_filing_case_preparation_fee_grant', 'tax_filing_case_preparation_fee_agreement',
+          'tax_filing_case_preparation_fee_invoice', 'tax_filing_case_preparation_fee_event'];
+        const { rows: permissions } = await financeRegistrarPool.query(`SELECT name,
+          has_any_column_privilege(name,'INSERT') AS insert,
+          has_any_column_privilege(name,'UPDATE') AS update,
+          has_table_privilege(name,'DELETE') AS delete,
+          has_table_privilege(name,'TRUNCATE') AS truncate
+          FROM unnest($1::text[]) WITH ORDINALITY AS targets(name,position) ORDER BY position`, [[...ledgerTables, evidenceTable]]);
+        assert.deepEqual(permissions, [...ledgerTables, evidenceTable].map(name => ({
+          name, insert: name === evidenceTable, update: false, delete: false, truncate: false,
+        })));
+        for (const statement of ['INSERT INTO tax_filing_case_preparation_fee_event DEFAULT VALUES',
+          'UPDATE tax_filing_case_preparation_fee_grant SET revoked_at=NULL WHERE false',
+          'UPDATE tax_filing_case_preparation_fee_evidence SET action=action WHERE false',
+          'DELETE FROM tax_filing_case_preparation_fee_evidence WHERE false',
+          'SELECT password FROM account WHERE false', 'SELECT secret FROM two_factor WHERE false',
+          'SELECT backup_codes FROM two_factor WHERE false']) {
+          await assert.rejects(financeRegistrarPool.query(statement), { code: '42501' }, statement);
+        }
+        const { rows: [webEvidence] } = await pool.query(`SELECT
+          current_user AS role, has_column_privilege($1,'id','SELECT') AS read_id,
+          has_column_privilege($1,'checkout_locator','SELECT') AS read_locator,
+          has_column_privilege($1,'actor_session_id','SELECT') AS read_session,
+          has_any_column_privilege($1,'INSERT') AS insert, has_any_column_privilege($1,'UPDATE') AS update,
+          has_table_privilege($1,'DELETE') AS delete`, [evidenceTable]);
+        assert.deepEqual(webEvidence, { role, read_id: true, read_locator: true, read_session: false,
+          insert: false, update: false, delete: false });
+      }
+      const issueGrant = randomUUID(), reconcileGrant = randomUUID(), issuerReconcileGrant = randomUUID();
+      await operator(async tx => {
+        for (const [id, actor, scope] of [[issueGrant, worker, 'issue'], [reconcileGrant, reconciler, 'reconcile'],
+          [issuerReconcileGrant, worker, 'reconcile']]) {
+          await tx.execute(sql`INSERT INTO tax_filing_case_preparation_fee_grant
+            (id,case_id,user_id,membership_revision,scope,granted_by_user_id,granted_at,expires_at)
+            VALUES(${id},${caseId},${actor.userId},1,${scope},${backup.userId},clock_timestamp(),clock_timestamp()+interval '1 hour')`);
+        }
+      });
+      const termsId = randomUUID(), providerAccountId = randomUUID(), invoiceRef = 'fixture-invoice-' + randomUUID();
+      const feeScope = { caseId, lane: office ? 'office' : 'rehearsal', termsId, providerAccountId,
+        ...(office ? { officeEvidence: { caseId } } : {}) };
+      const checkoutOrigin = 'https://checkout.fixture.invalid';
+      const checkoutLocator = 'fixture-checkout-' + randomUUID();
+      const termsText = 'Fictional preparation fee terms for this practice invoice.';
+      let checkoutEvidence = null;
+      const checkoutScope = { ...feeScope, termsText, checkoutOrigin, ...(office ? { resolveOfficeCheckout(invoice) {
+        assert.equal(invoice.providerAccountId, providerAccountId);
+        assert.equal(invoice.providerInvoiceRef, invoiceRef);
+        assert.equal(invoice.checkoutLocator, checkoutLocator);
+        return checkoutEvidence?.checkoutUrl ?? null;
+      } } : { async readVerifiedCheckout(_transaction, invoice) {
+        assert.equal(invoice.providerAccountId, providerAccountId);
+        assert.equal(invoice.providerInvoiceRef, invoiceRef);
+        return checkoutEvidence;
+      } }) };
+      let feeRoute = createReviewedReturnRequestHandler({ origin, policy, custody, staffOperations: { preparationFee: feeScope },
+        clientOperations: { preparationFee: checkoutScope } });
+      function mountOfficeCheckout(checkoutLinks) {
+        const { composeOfficePreparationFee } = load('server/tax-filing-cases/reviewed-return-handler');
+        const composed = composeOfficePreparationFee({ caseId, termsId, providerAccountId, termsText, checkoutOrigin, checkoutLinks });
+        feeRoute = createReviewedReturnRequestHandler({ origin, policy, custody, staffOperations: { preparationFee: composed.policy },
+          clientOperations: { preparationFee: composed.checkout } });
+        return composed.policy;
+      }
+      let dashboardFeePolicy = feeScope;
+      if (usesFinanceRegistrar) dashboardFeePolicy = mountOfficeCheckout([]);
+      const closedRoute = createReviewedReturnRequestHandler({ origin, policy, custody });
+      const readStaff = (actor, approved, status = 200, handler = feeRoute) => post(actor, 'preparationFeeStaffRead', { ...viewer(actor),
+        returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision }, status, undefined, handler);
+      let verifiedInvoice = null;
+      const verifiedEvents = new Map();
+      const { acceptOwnAgreement, recordIssuedInvoice, reconcileInvoice, readOwnInvoice } = createPreparationFeeService({
+        ...feeScope, reviewedReturn: policy,
+        ...(office ? {} : { async readVerifiedInvoice() { return verifiedInvoice; },
+          async readVerifiedEvent(_transaction, { providerEvidenceRef }) { return verifiedEvents.get(providerEvidenceRef) ?? null; } }),
+      });
+      const approval = saved => ({ ...viewer(client), returnVersionId: saved.returnVersionId, reviewRevision: saved.reviewRevision });
+      const agreementCommand = saved => ({ ...approval(saved), requestId: randomUUID(), accepted: true,
+        termsId, amountCents: feeCents, currency: 'USD' });
+      const feeAction = (operation, input, status = 200, code, handler = feeRoute, actor = client) =>
+        post(actor, `preparationFeeClient${operation}`, input, status, code, handler);
+      const readCheckout = (saved = original) => feeAction('Read', approval(saved));
+      await feeAction('Read', approval(original), 403, 'FORBIDDEN', closedRoute);
+      await feeAction('Accept', agreementCommand(original), 403, 'FORBIDDEN', closedRoute);
+      await feeAction('Open', { ...approval(original), invoiceId: randomUUID() }, 403, 'FORBIDDEN', closedRoute);
+      await feeAction('Read', { ...approval(original), ...viewer(reconciler) }, 403, undefined, feeRoute, reconciler);
+      assert.deepEqual(await readCheckout(), { amountCents: feeCents, currency: 'USD', terms: { id: termsId, text: termsText },
+        agreement: null, invoice: null });
+      assert.equal(await readOwnInvoice(client.headers, approval(original)), null);
+      await readStaff(worker, original, 403, closedRoute);
+      await readStaff(client, original, 403);
+      assert.deepEqual(await readStaff(worker, original), { viewer: { userId: worker.userId, sessionId: worker.sessionId },
+        taxFilingCaseId: caseId, returnVersionId: original.returnVersionId, reviewRevision: original.reviewRevision,
+        lane: feeScope.lane, invoice: null });
+      const consent = agreementCommand(original);
+      await denied(() => acceptOwnAgreement(client.headers, { ...consent, amountCents: feeCents + 1 }), 409, 'PREPARATION_FEE_CHANGED');
+      const agreement = await feeAction('Accept', consent);
+      async function registerOfficeEvidence({ kind, actor, grantId, providerEvidenceRef, invoiceId = null,
+        providerInvoiceRef = invoiceRef, action = 'verify', previousId = null, requestId = randomUUID(), proof = null }) {
+        const binding = await runtime.resolveCurrentSession(actor.headers);
+        assert.equal(binding.userId, actor.userId);
+        assert.equal(binding.sessionId, actor.sessionId);
+        return registrarDatabase.transaction(tx => registerOfficePreparationFeeEvidenceInTransaction(tx, binding, {
+          taxFilingCaseId: caseId, requestId, grantId, kind, action, previousId, agreementId: agreement.agreementId,
+          invoiceId, providerInvoiceRef, providerEvidenceRef,
+        }, { ...feeScope, reviewedReturn: policy, checkoutOrigin, async readVerifiedEvidence(transaction, selected) {
+          assert.equal(action, 'verify');
+          assert.deepEqual(selected, { taxFilingCaseId: caseId, returnVersionId: original.returnVersionId,
+            reviewRevision: original.reviewRevision, termsId, kind, agreementId: agreement.agreementId, invoiceId,
+            providerAccountId, providerInvoiceRef, providerEvidenceRef });
+          if (!proof) return null;
+          const { rows: [clock] } = await transaction.execute(sql`SELECT date_trunc('milliseconds', clock_timestamp()) AS verified_at`);
+          const verifiedAt = new Date(clock.verified_at);
+          return { ...selected, amountCents: feeCents, currency: 'USD', occurredAt: verifiedAt, verifiedAt,
+            status: null, checkout: null, ...proof };
+        } }));
+      }
+      assert.deepEqual(await feeAction('Accept', consent), agreement);
+      assert.deepEqual(await acceptOwnAgreement(client.headers, consent), agreement);
+      assert.deepEqual((await readCheckout()).agreement, { acceptedAt: agreement.acceptedAt });
+      const issue = { ...viewer(worker), requestId: randomUUID(), agreementId: agreement.agreementId, grantId: issueGrant,
+        providerAccountId, providerInvoiceRef: invoiceRef };
+      await denied(() => recordIssuedInvoice(worker.headers, issue), 409, 'PREPARATION_FEE_INVOICE_UNVERIFIED');
+      verifiedInvoice = { providerAccountId, providerInvoiceRef: invoiceRef, agreementId: agreement.agreementId,
+        issuedAt: new Date(), amountCents: feeCents + 1, currency: 'USD' };
+      if (office) {
+        const verifyInvoice = proof => registerOfficeEvidence({ kind: 'invoice', actor: worker, grantId: issueGrant,
+          providerEvidenceRef: invoiceRef, proof });
+        await denied(() => verifyInvoice({ amountCents: verifiedInvoice.amountCents }), 409, 'PREPARATION_FEE_EVIDENCE_UNVERIFIED');
+        await verifyInvoice({});
+      } else {
+        await denied(() => recordIssuedInvoice(worker.headers, issue), 409, 'PREPARATION_FEE_INVOICE_UNVERIFIED');
+      }
+      verifiedInvoice.amountCents = feeCents;
+      const invoice = await recordIssuedInvoice(worker.headers, issue);
+      assert.equal(invoice.status, 'issued');
+      const openCheckout = { ...approval(original), invoiceId: invoice.invoiceId };
+      await feeAction('Open', openCheckout, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+      const checkoutUrl = `${checkoutOrigin}/one-fictional-invoice`;
+      checkoutEvidence = { invoiceId: invoice.invoiceId, agreementId: agreement.agreementId, providerAccountId,
+        providerInvoiceRef: invoiceRef, amountCents: feeCents, currency: 'USD', checkoutUrl,
+        verifiedAt: new Date(), expiresAt: new Date(Date.now() + 60_000) };
+      const registerCheckout = (action, previousId = null) => registerOfficeEvidence({ kind: 'checkout', actor: worker, grantId: issueGrant,
+        invoiceId: invoice.invoiceId, providerEvidenceRef: checkoutLocator, action, previousId,
+        proof: { checkout: { origin: checkoutOrigin, locator: checkoutLocator, expiresAt: checkoutEvidence.expiresAt } } });
+      const checkoutProof = office ? await registerCheckout('verify') : null;
+      if (usesFinanceRegistrar) {
+        dashboardFeePolicy = mountOfficeCheckout([{ invoiceId: invoice.invoiceId, agreementId: agreement.agreementId,
+          providerInvoiceRef: invoiceRef, checkoutLocator, checkoutUrl }]);
+      } else {
+        await feeAction('Open', { ...openCheckout, invoiceId: randomUUID() }, 409, 'PREPARATION_FEE_INVOICE_CHANGED');
+        const validEvidence = checkoutEvidence;
+        checkoutEvidence = { ...validEvidence, checkoutUrl: 'https://other.fixture.invalid/one-fictional-invoice' };
+        await feeAction('Open', openCheckout, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+        checkoutEvidence = validEvidence;
+      }
+      assert.deepEqual(await feeAction('Open', openCheckout), { checkoutUrl });
+      const afterOpen = await readCheckout();
+      assert.deepEqual(afterOpen.invoice, { invoiceId: invoice.invoiceId, status: 'issued', receipt: null, canOpenCheckout: true });
+      assert.ok(!JSON.stringify(afterOpen).includes(invoiceRef) && !JSON.stringify(afterOpen).includes(checkoutUrl));
+      assert.deepEqual((await readStaff(reconciler, original)).invoice,
+        { amountCents: feeCents, currency: 'USD', status: 'issued', issuedAt: invoice.issuedAt });
+      assert.deepEqual(await recordIssuedInvoice(worker.headers, issue), invoice);
+      const reconcile = source => ({ ...viewer(reconciler), invoiceId: invoice.invoiceId, grantId: reconcileGrant,
+        requestId: randomUUID(), providerEvidenceRef: source });
+      async function verify(status, changes = {}) {
+        const source = 'fixture-event-' + randomUUID();
+        if (office) {
+          const evidence = await registerOfficeEvidence({ kind: 'event', actor: reconciler, grantId: reconcileGrant,
+            invoiceId: invoice.invoiceId, providerEvidenceRef: source, proof: { status, ...changes } });
+          return { command: reconcile(source), evidence };
+        }
+        verifiedEvents.set(source, { providerAccountId, providerInvoiceRef: invoiceRef, providerEvidenceRef: source,
+          status, occurredAt: new Date(), amountCents: feeCents, currency: 'USD', ...changes });
+        return { command: reconcile(source) };
+      }
+      if (checkOfficeClosure) {
+        const pending = await reconcileInvoice(reconciler.headers, (await verify('pending')).command);
+        assert.deepEqual((await readCheckout()).invoice,
+          { invoiceId: invoice.invoiceId, status: 'pending', receipt: null, canOpenCheckout: false });
+        const failure = await verify('failed');
+        const failed = await reconcileInvoice(reconciler.headers, failure.command);
+        assert.equal(failed.status, 'failed');
+
+        async function verifyReplacementInvoice() {
+          const providerInvoiceRef = 'fixture-invoice-' + randomUUID();
+          await registerOfficeEvidence({ kind: 'invoice', actor: worker, grantId: issueGrant,
+            providerInvoiceRef, providerEvidenceRef: providerInvoiceRef, proof: {} });
+          return { ...issue, requestId: randomUUID(), providerInvoiceRef };
+        }
+
+        const replace = await verifyReplacementInvoice();
+        const replacement = await recordIssuedInvoice(worker.headers, replace);
+        const replacementLocator = 'fixture-checkout-' + randomUUID();
+        const replacementUrl = `${checkoutOrigin}/replacement-fictional-invoice`;
+        const replacementBinding = { invoiceId: replacement.invoiceId, providerInvoiceRef: replace.providerInvoiceRef };
+        await registerOfficeEvidence({ ...replacementBinding, kind: 'checkout', actor: worker, grantId: issueGrant,
+          providerEvidenceRef: replacementLocator,
+          proof: { checkout: { origin: checkoutOrigin, locator: replacementLocator, expiresAt: new Date(Date.now() + 60_000) } } });
+        mountOfficeCheckout([{ ...replacementBinding, agreementId: agreement.agreementId,
+          checkoutLocator: replacementLocator, checkoutUrl: replacementUrl }]);
+        const openReplacement = { ...openCheckout, invoiceId: replacement.invoiceId };
+        assert.deepEqual(await feeAction('Open', openReplacement), { checkoutUrl: replacementUrl });
+
+        const withdrawn = await registerOfficeEvidence({ kind: 'event', actor: reconciler, grantId: reconcileGrant,
+          invoiceId: invoice.invoiceId, providerEvidenceRef: failure.command.providerEvidenceRef,
+          action: 'withdraw', previousId: failure.evidence.evidenceId });
+        assert.equal(withdrawn.action, 'withdraw');
+        assert.deepEqual((await readCheckout()).invoice,
+          { invoiceId: replacement.invoiceId, status: 'issued', receipt: null, canOpenCheckout: false });
+        await feeAction('Open', openReplacement, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+        assert.deepEqual(await recordIssuedInvoice(worker.headers, replace), replacement);
+        assert.deepEqual(await reconcileInvoice(reconciler.headers, failure.command), failed);
+
+        const cancellationRef = 'fixture-event-' + randomUUID();
+        await registerOfficeEvidence({ ...replacementBinding, kind: 'event', actor: reconciler, grantId: reconcileGrant,
+          providerEvidenceRef: cancellationRef, proof: { status: 'cancelled' } });
+        const cancelled = await reconcileInvoice(reconciler.headers,
+          { ...reconcile(cancellationRef), invoiceId: replacement.invoiceId });
+        const third = await verifyReplacementInvoice();
+        await denied(() => recordIssuedInvoice(worker.headers, third), 409, 'PREPARATION_FEE_INVOICE_OUTSTANDING');
+
+        const eventRows = async invoiceId => (await owner.query(`SELECT id, status, sequence
+          FROM tax_filing_case_preparation_fee_event WHERE invoice_id=$1 ORDER BY sequence`, [invoiceId])).rows;
+        assert.deepEqual(await eventRows(invoice.invoiceId), [
+          { id: pending.eventId, status: 'pending', sequence: 1 }, { id: failed.eventId, status: 'failed', sequence: 2 },
+        ]);
+        assert.deepEqual(await eventRows(replacement.invoiceId), [{ id: cancelled.eventId, status: 'cancelled', sequence: 1 }]);
+        assert.equal((await owner.query(`SELECT count(*)::int AS count FROM tax_filing_case_preparation_fee_invoice
+          WHERE agreement_id=$1`, [agreement.agreementId])).rows[0].count, 2);
+        return;
+      }
+      if (withdrawOfficeEvidence) {
+        async function dashboardFee() {
+          const binding = await runtime.resolveCurrentSession(client.headers);
+          return dashboardRead(binding, readDashboardPreparationFeeInTransaction, approval(original),
+            { ...dashboardFeePolicy, reviewedReturn: policy });
+        }
+        await registerCheckout('withdraw', checkoutProof.evidenceId);
+        assert.equal((await readCheckout()).invoice.canOpenCheckout, false);
+        await feeAction('Open', openCheckout, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+
+        const settlement = await verify('settled');
+        const saved = await reconcileInvoice(reconciler.headers, settlement.command);
+        assert.equal((await readCheckout()).invoice.receipt.status, 'settled');
+        assert.equal((await readStaff(worker, original)).invoice.status, 'settled');
+        assert.deepEqual(await dashboardFee(), { amountCents: feeCents, currency: 'USD', status: 'settled' });
+        const events = () => owner.query(`SELECT id, invoice_id, status, sequence FROM tax_filing_case_preparation_fee_event
+          WHERE invoice_id=$1 ORDER BY sequence`, [invoice.invoiceId]).then(({ rows }) => rows);
+        const retained = [{ id: saved.eventId, invoice_id: invoice.invoiceId, status: 'settled', sequence: 1 }];
+        assert.deepEqual(await events(), retained);
+        await registerOfficeEvidence({ kind: 'event', actor: reconciler, grantId: reconcileGrant,
+          invoiceId: invoice.invoiceId, providerEvidenceRef: settlement.command.providerEvidenceRef,
+          action: 'withdraw', previousId: settlement.evidence.evidenceId });
+        assert.equal(await readCheckout(), null);
+        assert.equal(await readOwnInvoice(client.headers, approval(original)), null);
+        assert.equal((await readStaff(worker, original)).invoice, null);
+        assert.equal(await dashboardFee(), undefined);
+        assert.deepEqual(await events(), retained);
+        return;
+      }
+      for (const changes of [{ providerInvoiceRef: 'fixture-unrelated-invoice' }, { currency: 'EUR' }]) {
+        if (office) await denied(() => verify('settled', changes), 409, 'PREPARATION_FEE_EVIDENCE_UNVERIFIED');
+        else {
+          const { command: rejected } = await verify('settled', changes);
+          await denied(() => reconcileInvoice(reconciler.headers, rejected), 409, 'PREPARATION_FEE_EVENT_UNVERIFIED');
+        }
+      }
+      await reconcileInvoice(reconciler.headers, (await verify('pending')).command);
+      const pending = await readOwnInvoice(client.headers, approval(original));
+      assert.equal(pending.status, 'pending');
+      assert.equal(pending.invoiceId, invoice.invoiceId);
+      assert.equal(JSON.stringify(pending).includes(invoiceRef), false);
+      assert.deepEqual((await readCheckout()).invoice,
+        { invoiceId: invoice.invoiceId, status: 'pending', receipt: null, canOpenCheckout: false });
+      await feeAction('Open', openCheckout, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+      if (settleWhileCurrent) {
+        const settlement = await reconcileInvoice(reconciler.headers, (await verify('settled')).command);
+        const settled = await readCheckout();
+        assert.deepEqual(settled.invoice, { invoiceId: invoice.invoiceId, status: 'settled', canOpenCheckout: false,
+          receipt: { status: 'settled', amountCents: feeCents, currency: 'USD', occurredAt: settlement.occurredAt } });
+        assert.deepEqual(await readCheckout(), settled, 'Returning to the case is a read against the same saved invoice.');
+        await feeAction('Open', openCheckout, 409, 'PREPARATION_FEE_CHECKOUT_UNAVAILABLE');
+        assert.deepEqual((await owner.query(`SELECT invoice_id,status,sequence FROM tax_filing_case_preparation_fee_event
+          WHERE invoice_id=$1 ORDER BY sequence`, [invoice.invoiceId])).rows,
+        [{ invoice_id: invoice.invoiceId, status: 'pending', sequence: 1 }, { invoice_id: invoice.invoiceId, status: 'settled', sequence: 2 }]);
+        return { agreement, checkout: { checkoutUrl }, invoice: settled.invoice };
+      }
+
+      return async corrected => {
+        await denied(() => readOwnInvoice(client.headers, approval(original)), 409, 'RETURN_CHANGED');
+        await feeAction('Read', approval(original), 409, 'RETURN_CHANGED');
+        await feeAction('Open', openCheckout, 409, 'RETURN_CHANGED');
+        assert.equal(await readOwnInvoice(client.headers, approval(corrected)), null);
+        await readStaff(worker, original, 409);
+        assert.equal((await readStaff(worker, corrected)).invoice, null);
+        const newAgreement = await acceptOwnAgreement(client.headers, agreementCommand(corrected));
+        assert.notEqual(newAgreement.agreementId, agreement.agreementId);
+        await denied(() => recordIssuedInvoice(worker.headers, { ...issue, requestId: randomUUID(),
+          agreementId: newAgreement.agreementId, providerInvoiceRef: 'fixture-corrected-invoice' }), 409, 'PREPARATION_FEE_INVOICE_OUTSTANDING');
+        const { command: settle } = await verify('settled');
+        await denied(() => reconcileInvoice(worker.headers, { ...settle, ...viewer(worker), grantId: issuerReconcileGrant }));
+        const saved = await reconcileInvoice(reconciler.headers, settle);
+        assert.deepEqual(await reconcileInvoice(reconciler.headers, settle), saved);
+        assert.equal(saved.invoiceId, invoice.invoiceId);
+        assert.equal(saved.status, 'settled');
+        assert.equal(await readOwnInvoice(client.headers, approval(corrected)), null);
+        assert.equal((await readStaff(reconciler, corrected)).invoice, null);
+        await operator(tx => tx.execute(sql`UPDATE tax_filing_case_preparation_fee_grant SET revoked_at=clock_timestamp() WHERE id=${reconcileGrant}`));
+        await readStaff(reconciler, corrected, 403);
+        const clientBinding = await runtime.resolveCurrentSession(client.headers);
+        assert.equal(await runtime.database.transaction(tx => readDashboardPreparationFeeInTransaction(tx, clientBinding,
+          () => assert.fail('Rehearsal fees must never use an office merchant policy'), approval(corrected),
+          { ...feeScope, reviewedReturn: policy })), undefined);
+        assert.deepEqual((await owner.query(`SELECT invoice_id,status,sequence FROM tax_filing_case_preparation_fee_event
+          WHERE invoice_id=$1 ORDER BY sequence`, [invoice.invoiceId])).rows,
+        [{ invoice_id: invoice.invoiceId, status: 'pending', sequence: 1 }, { invoice_id: invoice.invoiceId, status: 'settled', sequence: 2 }]);
+      };
+    }
+    const readAdmission = prepared => readPreparationFactsAdmission(prepared.worker.headers, common(prepared), prepared.policy);
+    const admitFacts = (prepared, intent) => admitPreparationFacts(prepared.worker.headers, intent, prepared.policy);
+    const admissionIntent = (prepared, status) => ({ ...common(prepared), requestId: randomUUID(),
+      expectedReviewToken: status.expectedReviewToken, expectedSourceToken: status.sourceToken, confirmed: true });
+    const previewPage = (prepared, member, overrides = {}) => readPreparationDocumentPreviewMetadata(prepared.worker.headers,
+      { ...common(prepared), pageDocumentVersionId: member.document.versionId, previewId: member.safety.preview.id,
+        page: 1, ...overrides }, prepared.policy);
+    await t.test('an assigned senior checks and self-approves exact submitted facts with optional client Box 1 absent', async () => {
+      const prepared = await prepare(), initial = await read(prepared);
+      assert.equal(initial.revision, 0); assert.equal(initial.review, null);
+      assert.equal(initial.source.binding.proposals.clientSupplied.box1, null);
+      assert.equal(initial.source.binding.proposals.simulatedExtraction, null);
+      assert.equal(initial.source.binding.document.receipt.sha256, prepared.file.receipt.sha256);
+      assert.deepEqual(initial.capabilities, { canCheck: true, canCorrect: true, canApprove: true });
+      assert.deepEqual(initial.safety, initial.source.binding.safety);
+      assert.equal(initial.safety.status, 'safe'); assert.equal(initial.safety.current, true);
+      assert.equal(initial.safety.preview.id, prepared.processing.attemptId);
+      assert.match(initial.authorityToken, /^[0-9a-f]{64}$/);
+      const checked = await write(prepared, command(prepared, initial));
+      const afterCheck = await read(prepared);
+      assert.equal(afterCheck.revision, 1); assert.equal(afterCheck.review.approved, false);
+      const approved = await write(prepared, command(prepared, afterCheck, 'approve'));
+      const current = await read(prepared), rows = await history(prepared);
+      assert.equal(current.review.approved, true); assert.equal(approved.revision, 2);
+      assert.equal(rows.length, 2); assert.equal(rows[0].id, checked.reviewId);
+      assert.equal(rows[1].actor_user_id, prepared.worker.userId);
+      assert.equal(rows[1].actor_session_id, prepared.worker.sessionId);
+      assert.equal(rows[1].assignment_id, prepared.assignmentId); assert.equal(rows[1].grant_id, prepared.grantId);
+      assert.equal(rows[1].qualification_id, prepared.qualificationId);
+      assert.equal(rows[1].policy_version, 'synthetic-w2-review-v1');
+      assert.match(rows[1].payload_hash, /^[0-9a-f]{64}$/);
+      assert.deepEqual(rows[1].result, approved);
+      assert.equal(current.source.binding.submissionId, prepared.submission.id);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [prepared.caseId])).rows[0].workflow_state,
+        'PREP_IN_PROGRESS', 'Fact approval grants no filing, signing, transfer or workflow transition');
+    });
+    await t.test('current pending metadata is visible but cannot record, correct, approve or select a preview', async () => {
+      const prepared = await prepare({ safety: 'pending' }), current = await read(prepared);
+      assert.equal(current.safety.status, 'pending'); assert.equal(current.safety.current, true);
+      assert.equal(current.safety.preview, null); assert.equal(current.review, null);
+      assert.equal(current.source.binding.document.versionId, prepared.file.versionId);
+      for (const action of ['check', 'correct', 'approve']) {
+        await denied(() => write(prepared, command(prepared, current, action,
+          action === 'correct' ? { reason: 'Fictional source remains quarantined' } : {})), 409, 'PREPARATION_SOURCE_UNAVAILABLE');
+      }
+      await denied(() => readPreparationDocumentPreviewMetadata(prepared.worker.headers,
+        { ...common(prepared), previewId: randomUUID(), page: 1 }, prepared.policy), 409, 'PREPARATION_SOURCE_UNAVAILABLE');
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('one expired safety result can be rechecked and replayed on the exact retained version', async t => {
+      const prepared = await prepare({ fictionalProviderCustody: true });
+      const { file, caseId, client, registration } = prepared;
+      const versionId = file.versionId, previousAttemptId = prepared.processing.attemptId;
+      const readVersion = async () => (await owner.query('SELECT * FROM tax_filing_case_document_version WHERE id=$1', [versionId])).rows[0];
+      const readPointer = async () => (await owner.query(`SELECT * FROM tax_filing_case_document_current
+        WHERE tax_filing_case_id=$1 AND document_id=$2`, [caseId, file.receipt.documentId])).rows[0];
+      const readAttempts = async () => (await owner.query(`SELECT * FROM tax_filing_case_document_processing_attempt
+        WHERE version_id=$1 ORDER BY attempt_number`, [versionId])).rows;
+      const readResults = async () => (await owner.query(`SELECT * FROM tax_filing_case_document_processing_result
+        WHERE version_id=$1 ORDER BY checked_at`, [versionId])).rows;
+      const source = await readVersion(), pointer = await readPointer(), custody = registration.custody;
+      assert.deepEqual(source.source_metadata.custody, custody);
+      assert.deepEqual(source.receipt, file.receipt);
+      assert.equal((await read(prepared)).safety.preview.id, previousAttemptId);
+      const recheck = load('server/tax-filing-cases/document-processing');
+      const processorRole = 'fixture_expired_document_processor';
+      await owner.query(`CREATE ROLE ${processorRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      for (const grant of buildNeonDocumentGrantStatements(processorRole, 'processor')) await owner.query(grant);
+      const { Pool: ProcessorPool } = reviewedFactsRequire('pg');
+      const processorPool = new ProcessorPool({ ...owner.options, user: processorRole, max: 1 });
+      t.after(() => processorPool.end());
+      const database = drizzle({ client: processorPool });
+      const input = { caseId, versionId, previousAttemptId, sourceSha256: source.sha256,
+        sourceBindingSha256: source.source_binding_sha256 };
+      const signal = new AbortController().signal;
+      const original = uploads.get(registration.uploadRequestId).bytes;
+      let reads = 0, processed = 0;
+      const worker = { database, processorId: 'synthetic-expired-result-recheck',
+        storage: { async read(id, context) {
+          reads++;
+          assert.equal(id, registration.uploadRequestId);
+          assert.deepEqual(context, { taxFilingCaseId: caseId, userId: client.userId });
+          return { documentReceipt: file, bytes: Buffer.from(original), custody: { ...custody } };
+        } },
+        processor: { async process(incoming, attemptId, receivedSignal, budget) {
+          processed++;
+          assert.deepEqual(incoming, { bytes: original, sha256: file.receipt.sha256,
+            sizeBytes: file.receipt.sizeBytes, contentType: file.contentType, custody });
+          assert.notEqual(attemptId, previousAttemptId);
+          assert.equal(receivedSignal, signal);
+          assert.ok(budget > 0 && budget <= 120_000);
+          const { page, provenance } = fictionalProcessingEvidence(source, file, attemptId, new Date());
+          return { outcome: 'safe', reason: 'clean', derivativeManifest: [page], provenance, validUntil: new Date(Date.now() + 3_600_000) };
+        } } };
+      const refresh = (exact = input) => recheck.recheckExpiredDocument(worker, exact, signal);
+      await denied(() => refresh());
+      assert.equal((await readAttempts()).length, 1, 'Still-current safety evidence cannot start a refresh');
+
+      // Age only this disposable seed so the original five-minute window and
+      // its safe result both expired before the separately bounded recheck.
+      const { now } = (await owner.query('SELECT clock_timestamp() AS now')).rows[0];
+      const oldStart = new Date(now.getTime() - 600_000), oldCheck = new Date(oldStart.getTime() + 1000);
+      const oldEvidence = fictionalProcessingEvidence(source, file, previousAttemptId, oldCheck);
+      await owner.query(`UPDATE tax_filing_case_document_processing_attempt SET started_at=$2,deadline_at=$3 WHERE id=$1`,
+        [previousAttemptId, oldStart, new Date(oldStart.getTime() + 120_000)]);
+      await owner.query(`UPDATE tax_filing_case_document_processing_result SET checked_at=$2,valid_until=$3,provenance=$4 WHERE attempt_id=$1`,
+        [previousAttemptId, oldCheck, new Date(now.getTime() - 1000), JSON.stringify(oldEvidence.provenance)]);
+      assert.equal((await read(prepared)).safety.status, 'failed');
+      const [retainedAttempt] = await readAttempts(), [retainedResult] = await readResults();
+      await assert.rejects(() => database.transaction(transaction => recheck.consumeDocumentProcessingAttempt(transaction,
+        { taxFilingCaseId: caseId, versionId, attemptId: randomUUID(), attemptNumber: 2, leaseToken: randomUUID(),
+          processorId: worker.processorId })), error => (error.cause ?? error).constraint === 'document_attempt_time_ck');
+      for (const changed of [{ sourceSha256: '8'.repeat(64) }, { sourceBindingSha256: '9'.repeat(64) },
+        { previousAttemptId: randomUUID() }, { versionId: randomUUID() }, { caseId: randomUUID() }]) {
+        await denied(() => refresh({ ...input, ...changed }));
+      }
+      assert.deepEqual(await readAttempts(), [retainedAttempt]);
+      assert.equal(reads, 0); assert.equal(processed, 0);
+
+      const saved = await refresh();
+      assert.deepEqual(saved, { attemptId: saved.attemptId, outcome: 'safe', replayed: false });
+      assert.deepEqual(await refresh(), { ...saved, replayed: true });
+      assert.equal(reads, 1); assert.equal(processed, 1);
+      const attempts = await readAttempts(), results = await readResults();
+      assert.deepEqual(attempts.map(row => [row.id, row.version_id, row.attempt_number]),
+        [[previousAttemptId, versionId, 1], [saved.attemptId, versionId, 2]]);
+      assert.deepEqual(attempts[0], retainedAttempt);
+      assert.equal(results.length, 2); assert.deepEqual(results[0], retainedResult);
+      assert.equal(results[1].attempt_id, saved.attemptId); assert.equal(results[1].version_id, versionId);
+      assert.deepEqual(await readVersion(), source); assert.deepEqual(await readPointer(), pointer);
+      const refreshed = await read(prepared);
+      assert.deepEqual(refreshed.source.binding.document, file);
+      assert.equal(refreshed.safety.preview.id, saved.attemptId);
+      const preview = await readPreparationDocumentPreviewMetadata(prepared.worker.headers,
+        { ...common(prepared), previewId: saved.attemptId, page: 1 }, prepared.policy);
+      assert.deepEqual(preview.derivative, results[1].derivative_manifest[0]);
+
+      const replacementId = randomUUID();
+      await registerMetadata(prepared, { ...file, versionId: replacementId,
+        receipt: { ...file.receipt, versionId: replacementId } }, randomUUID(), versionId);
+      await denied(() => refresh());
+      assert.deepEqual(await readVersion(), source); assert.deepEqual(await readResults(), results);
+      assert.equal(reads, 1); assert.equal(processed, 1);
+    });
+    await t.test('exact current replacement uses CAS and an older upload retry cannot move it back', async () => {
+      const prepared = await prepare({ assignNow: false });
+      const original = prepared.file, firstSubmission = prepared.submission, registration = prepared.registration;
+      const replacement = await addUpload(prepared, 'explicit clearer same-form replacement', {
+        documentId: original.receipt.documentId, replacesVersionId: original.versionId });
+      prepared.file = replacement.receipt; prepared.registration = replacement.registration; prepared.processing = replacement.safety;
+      prepared.submission = await submit(prepared);
+      await assign(prepared);
+      const current = await read(prepared);
+      assert.equal(current.safety.status, 'safe'); assert.equal(current.source.binding.document.versionId, prepared.file.versionId);
+      assert.equal(prepared.submission.review.files.length, 2, 'Both exact original receipts remain retained');
+      await ownerDatabase.transaction(async transaction => {
+        await transaction.execute(sql`SELECT id FROM tax_filing_case WHERE id=${prepared.caseId} FOR UPDATE`);
+        await safetyService.registerDocumentVersion(transaction, registration);
+      });
+      const pointer = (await owner.query(`SELECT version_id,revision FROM tax_filing_case_document_current
+        WHERE tax_filing_case_id=$1 AND document_id=$2`, [prepared.caseId, original.receipt.documentId])).rows[0];
+      assert.deepEqual(pointer, { version_id: prepared.file.versionId, revision: 2 });
+      const staleId = randomUUID(), stale = { ...prepared.file, versionId: staleId,
+        receipt: { ...prepared.file.receipt, versionId: staleId } };
+      await denied(() => registerMetadata(prepared, stale, randomUUID(), original.versionId), 409, 'DOCUMENT_VERSION_CHANGED');
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_document_version WHERE tax_filing_case_id=$1',
+        [prepared.caseId])).rows[0].n, 2, 'Failed CAS rolls the unselected version insert back');
+      await denied(() => read(prepared, { documentVersionId: original.versionId }), 409, 'PREPARATION_SOURCE_AMBIGUOUS');
+      await denied(() => read(prepared, { submissionId: firstSubmission.id }), 409, 'PREPARATION_SOURCE_CHANGED');
+      assert.equal((await read(prepared)).source.token, current.source.token);
+      await write(prepared, command(prepared, current));
+      assert.equal((await history(prepared)).length, 1);
+
+      // A concurrent Add targets the same page slot without a predecessor. It
+      // must leave the first version selected and cannot create a second row.
+      const pageId = randomUUID(), pageVersion = randomUUID(), requestId = randomUUID();
+      const page = { ...prepared.file, part: 'page-3', contentType: 'image/png', versionId: pageVersion,
+        receipt: { ...prepared.file.receipt, documentId: pageId, versionId: pageVersion } };
+      await registerMetadata(prepared, page, requestId);
+      await registerMetadata(prepared, page, requestId);
+      const competingId = randomUUID();
+      await denied(() => registerMetadata(prepared, { ...page, versionId: competingId,
+        receipt: { ...page.receipt, versionId: competingId } }, randomUUID()), 409, 'DOCUMENT_VERSION_CHANGED');
+      const versions = await owner.query('SELECT id FROM tax_filing_case_document_version WHERE document_id=$1', [pageId]);
+      assert.deepEqual(versions.rows, [{ id: pageVersion }]);
+      assert.deepEqual((await owner.query('SELECT version_id,revision FROM tax_filing_case_document_current WHERE document_id=$1',
+        [pageId])).rows, [{ version_id: pageVersion, revision: 1 }]);
+    });
+    await t.test('two W-2 forms under one employer bind ordered current pages and independent exact preview grants', async () => {
+      const prepared = await prepare({ assignNow: false, role: 'admin', enrollment: false,
+        sourceLegend: 'Box 1=30000.00; Box 2=1650.00; Box 10=350.08' });
+      const first = prepared.file, original = await addUpload(prepared, 'original page 2', { part: 'page-2' });
+      const third = await addUpload(prepared, 'page 3', { part: 'page-3' });
+      const retake = await addUpload(prepared, 'page 2 retake', { part: 'page-2',
+        documentId: original.receipt.receipt.documentId, replacesVersionId: original.receipt.versionId });
+      const another = await addUpload(prepared, 'separate W-2', { formNumber: 2 });
+      prepared.submission = await submit(prepared);
+      prepared.policy.syntheticSamples = [{ taxFilingCaseId: prepared.caseId, submissionId: prepared.submission.id,
+        documentVersionId: first.versionId, clientBox1: null, extraction: observed(undefined, undefined, { state: 'printed-zero' }) }];
+      const ids = prepared.submission.review.requirements.find(row => row.kind === 'w2').versionIds;
+      assert.deepEqual([...ids].sort(), [first.versionId, retake.receipt.versionId, third.receipt.versionId, another.receipt.versionId].sort());
+      assert.equal(prepared.submission.review.files.length, 5);
+      await grantReviewPermissions(prepared);
+      const pageGrant = file => grantPreview({ ...prepared, file });
+      await pageGrant(third.receipt);
+      const readiness = () => readAdmission(prepared);
+      await denied(readiness, 403);
+      await pageGrant(retake.receipt);
+      const ready = await readiness();
+      const intent = admissionIntent(prepared, ready);
+      const admission = await admitFacts(prepared, intent);
+      assert.deepEqual(await admitFacts(prepared, intent), admission);
+      const current = await read(prepared);
+      const pages = current.source.binding.pages;
+      assert.deepEqual(pages.map(member => member.document.versionId), [first.versionId, retake.receipt.versionId, third.receipt.versionId]);
+      const preview = (member, overrides) => previewPage(prepared, member, overrides);
+      assert.deepEqual((await preview(pages[1])).derivative, retake.safety.page);
+      await denied(() => preview(pages[1], { pageDocumentVersionId: original.receipt.versionId }), 403);
+      await denied(() => preview(pages[1], { pageDocumentVersionId: another.receipt.versionId }), 403);
+      await denied(() => preview(pages[1], { previewId: pages[2].safety.preview.id }), 403);
+      const secondForm = { ...prepared, file: another.receipt };
+      await denied(() => read(secondForm), 403);
+      await grant(secondForm);
+      const separate = await read(secondForm);
+      assert.equal(separate.source.binding.formNumber, 2);
+      assert.equal(separate.source.binding.pages, undefined);
+      const unsure = observed(undefined, undefined, { state: 'unreadable' });
+      await write(prepared, command(prepared, current, 'check', { readings: unsure }));
+      const unreadable = await read(prepared);
+      assert.equal(unreadable.capabilities.canApproveObservedBox10, undefined);
+      await denied(() => write(prepared, command(prepared, unreadable, 'approve')), 409, 'PREPARATION_FACTS_UNRESOLVED');
+      const verified = observed(undefined, undefined, { state: 'amount', value: '350.08' });
+      await write(prepared, command(prepared, unreadable, 'check', { readings: verified }));
+      const conflict = await read(prepared);
+      assert.equal(conflict.capabilities.canApproveObservedBox10, undefined);
+      assert.deepEqual(conflict.review.observations.unresolvedConflicts, ['box10']);
+      await denied(() => write(prepared, command(prepared, conflict, 'approve')), 409, 'PREPARATION_FACTS_UNRESOLVED');
+      await write(prepared, command(prepared, conflict, 'correct', {
+        readings: verified, reason: 'The assigned Admin checked the legible sample amount on the submitted pages.' }));
+      const readyToApprove = await read(prepared);
+      assert.equal(readyToApprove.capabilities.canApproveObservedBox10, true);
+      await write(prepared, command(prepared, readyToApprove, 'approve'));
+      const approvedForm = await read(prepared);
+      assert.deepEqual(approvedForm.review.observations.corrected.box10, verified.box10);
+      assert.equal(approvedForm.capabilities.canApproveObservedBox10, undefined);
+      assert.deepEqual((await history(prepared)).at(-1).source_snapshot.pages.map(member => member.document.versionId),
+        [first.versionId, retake.receipt.versionId, third.receipt.versionId]);
+      assert.equal((await read(secondForm)).review, null);
+      // Replacing or expiring a different page invalidates the whole form's
+      // source token, even when the anchor's own safety still matches.
+      await owner.query("UPDATE tax_filing_case_document_processing_result SET valid_until=clock_timestamp() WHERE attempt_id=$1", [third.safety.attemptId]);
+      const expired = await read(prepared);
+      assert.equal(expired.review.current, false);
+      await denied(() => write(prepared, command(prepared, expired)), 409, 'PREPARATION_SOURCE_UNAVAILABLE');
+      await denied(() => preview(pages[0]), 409, 'PREPARATION_SOURCE_UNAVAILABLE');
+      assert.equal((await read(secondForm)).source.token, separate.source.token);
+    });
+    await t.test('Staff receives only the selected form and a later upload invalidates its draft binding', async () => {
+      const prepared = await prepare({ assignNow: false, role: 'admin', enrollment: false });
+      const excluded = prepared.file;
+      const first = await addUpload(prepared, 'selected form, first page', { formNumber: 2 });
+      const second = await addUpload(prepared, 'selected form, second page', { formNumber: 2, part: 'page-2' });
+      const selected = [first.receipt.versionId, second.receipt.versionId];
+      prepared.submission = await submit(prepared, selected);
+      assert.deepEqual(prepared.submission.review.files.map(file => file.versionId), selected);
+      assert.match(prepared.submission.review.draftFilesHash, /^[a-f0-9]{64}$/);
+      prepared.file = first.receipt;
+      await grantReviewPermissions(prepared);
+      const admission = () => readAdmission(prepared);
+      await denied(admission, 403);
+      await grantPreview({ ...prepared, file: second.receipt });
+      const ready = await admission();
+      assert.equal(ready.status, 'ready-to-admit');
+      const detail = await load('server/tax-filing-cases/intake-submissions').readStaffIntakeSubmission(
+        prepared.worker.headers, { taxFilingCaseId: prepared.caseId, submissionId: prepared.submission.id }, prepared.policy);
+      assert.deepEqual(detail.submission.review.files.map(file => file.versionId), selected);
+      assert.deepEqual(detail.submission.review.requirements.flatMap(row => row.versionIds), selected);
+      assert.ok(!JSON.stringify(detail).includes(excluded.versionId));
+      // An upload has its own acknowledgement without changing the answer revision.
+      await addUpload(prepared, 'later draft upload', { formNumber: 3 });
+      await denied(admission, 409, 'PREPARATION_SOURCE_CHANGED');
+    });
+    await t.test('ordinary assigned Staff opens only the selected Form 2 pages with separate current preview grants', async () => {
+      const prepared = await prepare({ assignNow: false });
+      const excluded = prepared.file;
+      const first = await addUpload(prepared, 'ordinary Staff selected Form 2 first page', { formNumber: 2 });
+      const second = await addUpload(prepared, 'ordinary Staff selected Form 2 second page', { formNumber: 2, part: 'page-2' });
+      const selectedVersionIds = [first.receipt.versionId, second.receipt.versionId];
+      prepared.submission = await submit(prepared, selectedVersionIds);
+      prepared.file = first.receipt;
+      await assign(prepared);
+      assert.equal((await owner.query('SELECT role FROM staff_workspace_membership WHERE user_id=$1',
+        [prepared.worker.userId])).rows[0].role, 'staff');
+      const current = await read(prepared);
+      assert.equal(current.source.binding.formNumber, 2);
+      assert.equal(current.source.binding.submissionId, prepared.submission.id);
+      const pages = current.source.binding.pages;
+      assert.deepEqual(pages.map(member => member.document.versionId), selectedVersionIds);
+      assert.deepEqual(pages.map(member => member.document.part), ['whole', 'page-2']);
+      assert.equal(pages.some(member => member.document.versionId === excluded.versionId), false);
+      const preview = (member, overrides) => previewPage(prepared, member, overrides);
+      assert.deepEqual((await preview(pages[0])).derivative, first.safety.page);
+      await denied(() => preview(pages[1]), 403);
+      const secondPageGrantId = await grantPreview({ ...prepared, file: second.receipt });
+      const secondPage = await preview(pages[1]);
+      assert.deepEqual(secondPage.derivative, second.safety.page);
+      assert.equal(secondPage.sourceToken, current.source.token);
+      await denied(() => preview(pages[1], { pageDocumentVersionId: excluded.versionId }), 403);
+      await denied(() => preview(pages[1], { previewId: pages[0].safety.preview.id }), 403);
+      const unrelated = await prepare();
+      await denied(() => preview(pages[1], { taxFilingCaseId: unrelated.caseId }), 403);
+      await owner.query(`UPDATE tax_filing_case_document_preview_grant SET revoked_at=clock_timestamp(),
+        revoked_by_user_id=$2,revocation_reason='Fictional second-page preview revoked' WHERE id=$1`,
+      [secondPageGrantId, administrator.userId]);
+      await denied(() => preview(pages[1]), 403);
+      assert.deepEqual((await preview(pages[0])).derivative, first.safety.page,
+        'Revoking the second-page grant must not grant or revoke another page.');
+      assert.deepEqual((await read(prepared)).source.binding.pages.map(member => member.document.versionId), selectedVersionIds);
+      await owner.query(`UPDATE tax_filing_preparation_pickup SET ended_at=clock_timestamp()
+        WHERE id=$1`, [prepared.assignmentId]);
+      await denied(() => read(prepared), 403);
+      await denied(() => preview(pages[0]), 403);
+      assert.deepEqual(await history(prepared), [], 'Read and preview access never create a fact-review result.');
+    });
+    await t.test('assigned Staff can check and approve only the configured primary W-2 on a sent joint Texas case', async () => {
+      const jointRuleId = randomUUID(), jointMappingId = randomUUID();
+      await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+        (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+        VALUES($1,'mock:reviewed-joint-w2',1,2026,3,'guided-local-v3','["TX"]','["marriedFilingJointly"]',$2,
+          'local-rehearsal','mock:joint-w2-facts')`, [jointRuleId, JSON.stringify(runtime.createLocalIntakeRuleDefinition(3))]);
+      await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+        (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+        VALUES($1,'mock:reviewed-joint-w2-proweb',1,$2,'proweb',NULL,'mock:office',$3,'local-rehearsal','mock:mapping')`,
+      [jointMappingId, jointRuleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: 'mock.status' }] })]);
+      const intakeRuntime = await createIntakeRuntime(pool, { currentRuntime: runtime,
+        normalMock: { ...normalMock, initialVersions: { ruleSetVersionId: jointRuleId, taxSlayerMappingVersionId: jointMappingId } } });
+      const prepared = await prepare({ intakeRuntime, filingStatus: 'marriedFilingJointly' });
+      const { taxFilingCaseId, submissionId, sourceId, documentVersionId } = common(prepared);
+      const jointPrimaryW2 = { taxFilingCaseId, submissionId, sourceId, formNumber: 1, documentVersionId };
+      assert.equal(prepared.submission.review.answers.guided.joint.agreement, 'yes');
+      assert.deepEqual(prepared.submission.review.files.map(file => file.versionId), [documentVersionId]);
+      await denied(() => read(prepared), 409, 'PREPARATION_SOURCE_CHANGED');
+      await denied(() => read(prepared, {}, { ...prepared.policy, jointPrimaryW2: { ...jointPrimaryW2, documentVersionId: randomUUID() } }),
+        409, 'PREPARATION_SOURCE_CHANGED');
+      prepared.policy = { ...prepared.policy, jointPrimaryW2, replacementReceipts: true };
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_request_replacement=true WHERE id=$1', [prepared.grantId]);
+      const admission = await readAdmission(prepared);
+      assert.deepEqual({ status: admission.status, assignmentId: admission.assignmentId },
+        { status: 'admitted', assignmentId: prepared.assignmentId });
+      const initial = await read(prepared);
+      assert.equal(initial.source.binding.submissionId, submissionId);
+      assert.equal(initial.source.binding.person, 'primary');
+      assert.deepEqual(initial.source.binding.document, prepared.file);
+      assert.equal(initial.capabilities.canRequestReplacement, undefined);
+      await denied(() => requestPreparationFactReplacement(prepared.worker.headers, {
+        ...common(prepared), expectedSourceToken: initial.source.token, pageDocumentVersionId: documentVersionId,
+        requestId: randomUUID(), instruction: 'Please replace this fictional W-2.',
+      }, prepared.policy));
+      const preview = (overrides = {}) => readPreparationDocumentPreviewMetadata(prepared.worker.headers, {
+        ...common(prepared), previewId: initial.safety.preview.id, page: 1, ...overrides,
+      }, prepared.policy);
+      assert.deepEqual((await preview()).derivative, prepared.processing.page);
+      await denied(() => preview({ pageDocumentVersionId: randomUUID() }));
+
+      const check = command(prepared, initial);
+      const checked = await write(prepared, check);
+      assert.deepEqual(await write(prepared, check), checked);
+      const approve = command(prepared, await read(prepared), 'approve');
+      const approved = await write(prepared, approve);
+      assert.deepEqual(await write(prepared, approve), approved);
+      assert.equal((await read(prepared)).review.approved, true);
+      assert.deepEqual((await history(prepared)).map(row => [row.action, row.revision, row.source_snapshot.document.versionId]),
+        [['check', 1, documentVersionId], ['approve', 2, documentVersionId]]);
+
+      await owner.query(`UPDATE tax_filing_case_document_preview_grant SET revoked_at=clock_timestamp(),
+        revoked_by_user_id=$2,revocation_reason='Fictional preview withdrawn' WHERE id=$1`,
+      [prepared.previewGrantId, administrator.userId]);
+      await denied(() => preview());
+    });
+    await t.test('native request authority binds a selected saved page and refuses wrong Client, ordinary editing and revoked assignment', async () => {
+      const prepared = await prepare({ assignNow: false });
+      const legacySubmission = prepared.submission;
+      prepared.submission = await submit(prepared, [prepared.file.versionId]);
+      await assign(prepared);
+      const initial = await read(prepared);
+      const intent = { ...common(prepared), expectedSourceToken: initial.source.token,
+        pageDocumentVersionId: prepared.file.versionId, requestId: randomUUID(),
+        instruction: 'Please provide a clearer copy of the selected W-2 page.' };
+      const defaultPolicy = prepared.policy;
+      prepared.policy = { ...defaultPolicy, replacementReceipts: true, replacementNotice: { origin: 'https://example.invalid',
+        enqueue: (transaction, publication) => enqueueReplacementNeededNotice(noticeDatabase(transaction, sql), publication, 'capture-only'),
+      } };
+      const requesting = input => requestPreparationFactReplacement(prepared.worker.headers, input, prepared.policy);
+      await denied(() => requesting(intent), 403);
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_request_replacement=true WHERE id=$1', [prepared.grantId]);
+      await denied(() => requestPreparationFactReplacement(prepared.worker.headers, intent, defaultPolicy), 403);
+      const legacy = await read(prepared, { submissionId: legacySubmission.id });
+      await denied(() => requesting({ ...intent, submissionId: legacySubmission.id,
+        expectedSourceToken: legacy.source.token, requestId: randomUUID() }), 409, 'PREPARATION_SOURCE_UNAVAILABLE');
+      const requested = await requesting(intent);
+      assert.equal(requested.workflowState, 'CLIENT_ACTION_REQUIRED');
+      assert.equal(requested.submissionId, prepared.submission.id);
+      assert.equal(requested.pageDocumentVersionId, prepared.file.versionId);
+      assert.deepEqual(await requesting(intent), requested);
+      const failedNotice = await owner.query(`UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='payload-invalid'
+        WHERE tax_filing_case_id=$1 AND kind='replacement-needed' AND case_replacement_request_id=$2 RETURNING id`,
+      [prepared.caseId, requested.replacementRequestId]);
+      assert.equal(failedNotice.rowCount, 1);
+      const noticeInput = { taxFilingCaseId: prepared.caseId, submissionId: prepared.submission.id,
+        expectedViewerUserId: prepared.worker.userId, expectedViewerSessionId: prepared.worker.sessionId };
+      const readReplacementNotice = () => readPreparationNoticeIssues(prepared.worker.headers, noticeInput, { taxFilingCaseId: prepared.caseId });
+      assert.deepEqual((await readReplacementNotice()).noticeIssues, [{ kind: 'replacement-needed', status: 'failed' }]);
+      await denied(() => requesting({ ...intent, instruction: 'Different instructions cannot reuse the request.' }), 409, 'REQUEST_KEY_REUSED');
+      const input = { taxFilingCaseId: prepared.caseId, replacementRequestId: requested.replacementRequestId };
+      const intake = load('server/tax-filing-cases/intake');
+      const policy = { guided: load('server/tax-filing-cases/intake-guided').createMockQuestionsOnlyGuidedIntakeAdapter(normalMock) };
+      const clientRead = (actor = prepared.client, value = input) => intake.readOwnIntakeReplacement(actor.headers, value, policy);
+      const status = await clientRead();
+      assert.deepEqual(await clientRead(prepared.client, { taxFilingCaseId: prepared.caseId }), status,
+        'The owning Client can discover the exact active request from the Case itself.');
+      assert.equal(status.status, 'requested'); assert.equal(status.instruction, intent.instruction);
+      assert.equal(status.viewerUserId, prepared.client.userId); assert.equal(status.replacementFile, null);
+      assert.equal(status.pageDocumentVersionId, prepared.file.versionId); assert.equal(status.confirmation, null);
+      const unrelated = await person();
+      await denied(() => clientRead(unrelated), 403);
+      await denied(() => clientRead(unrelated, { taxFilingCaseId: prepared.caseId }), 403);
+      await denied(() => clientRead(prepared.client, { ...input, taxFilingCaseId: randomUUID() }), 403);
+      await denied(() => intake.saveOwnIntake(prepared.client.headers, { taxFilingCaseId: prepared.caseId,
+        expectedRevision: prepared.submission.review.revision, requestId: randomUUID(),
+        answers: prepared.submission.review.answers }, policy), 403);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_intake_page_request WHERE tax_filing_case_id=$1',
+        [prepared.caseId])).rows[0].n, 1);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_intake_page_response WHERE tax_filing_case_id=$1',
+        [prepared.caseId])).rows[0].n, 0);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1',
+        [prepared.caseId])).rows[0].n, 2);
+      await owner.query('UPDATE tax_filing_preparation_pickup SET ended_at=clock_timestamp() WHERE id=$1', [prepared.assignmentId]);
+      await denied(() => requesting(intent), 403);
+      await denied(readReplacementNotice, 403);
+      await denied(() => clientRead(), 403);
+      await denied(() => clientRead(prepared.client, { taxFilingCaseId: prepared.caseId }), 403);
+      assert.deepEqual(await history(prepared), []);
+      t.diagnostic('Native Staff and Client authority with existing owner-seeded fictional safety metadata only; no scanner, renderer, new upload, byte preview or delivery proof.');
+    });
+    await t.test('preview needs its own exact grant and a replacement grant changes the two-phase authority pin', async () => {
+      const prepared = await prepare(), current = await read(prepared);
+      // Arrange retained failed-attempt history BEFORE the protected read. This
+      // fixture-owner seed is not a production mutation or processor proof.
+      await owner.query('UPDATE tax_filing_case_document_processing_attempt SET attempt_number=2 WHERE id=$1',
+        [prepared.processing.attemptId]);
+      const failedId = randomUUID(), failedLease = randomUUID();
+      await owner.query(`INSERT INTO tax_filing_case_document_processing_attempt
+        (id,version_id,source_sha256,source_binding_sha256,attempt_number,policy_sha256,processor_id,lease_token,deadline_at)
+        SELECT $1,id,sha256,source_binding_sha256,1,policy_sha256,'synthetic-metadata-fixture',$2,
+          clock_timestamp()+interval '120 seconds' FROM tax_filing_case_document_version WHERE id=$3`,
+      [failedId, failedLease, prepared.file.versionId]);
+      await owner.query(`INSERT INTO tax_filing_case_document_processing_result
+        (attempt_id,version_id,source_sha256,source_binding_sha256,policy_sha256,processor_id,lease_token,
+          outcome,reason,valid_until,provenance,derivative_manifest)
+        SELECT id,version_id,source_sha256,source_binding_sha256,policy_sha256,processor_id,lease_token,
+          'failed','unavailable',clock_timestamp()+interval '1 hour','{"fixture":"failure history only"}'::jsonb,'[]'::jsonb
+        FROM tax_filing_case_document_processing_attempt WHERE id=$1`, [failedId]);
+      const input = { ...common(prepared), previewId: current.safety.preview.id, page: 1 };
+      const admit = createPreparationDocumentPreviewAdmission(prepared.worker.headers, input, prepared.policy);
+      const before = await admit();
+      assert.deepEqual(before.derivative, prepared.processing.page);
+      assert.equal(before.sourceToken, current.source.token);
+      assert.match(before.authorityToken, /^[0-9a-f]{64}$/);
+      // The first complete metadata transaction has returned before this
+      // synthetic file-I/O gap. HTTP byte-release behavior has its owning test.
+      await delay(5);
+      const gate = await caseGate(prepared);
+      try {
+        await gate.connection.query(`UPDATE tax_filing_case_document_preview_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Fictional permission removed during file wait' WHERE id=$1`,
+        [prepared.previewGrantId, administrator.userId]);
+        await gate.release();
+      } finally { await gate.release(false); }
+      await denied(admit);
+      assert.equal((await read(prepared)).source.token, current.source.token, 'Form/package review is distinct from byte preview');
+      const renewed = await caseGate(prepared);
+      try { await grantPreview(prepared, renewed.connection); await renewed.release(); }
+      finally { await renewed.release(false); }
+      const after = await admit();
+      assert.equal(after.sourceToken, before.sourceToken);
+      assert.notEqual(after.authorityToken, before.authorityToken, 'An in-flight consumer must not adopt replacement authority');
+      await assert.rejects(owner.query(`INSERT INTO tax_filing_case_document_preview_grant
+        (id,tax_filing_case_id,version_id,user_id,membership_revision,purpose,granted_by_user_id,grant_reason,expires_at)
+        VALUES($1,$2,$3,$4,1,'original-export',$5,'Fictional wrong purpose',clock_timestamp()+interval '1 hour')`,
+      [randomUUID(), prepared.caseId, prepared.file.versionId, prepared.worker.userId, administrator.userId]),
+      error => error.code === '23514' && error.constraint === 'document_preview_purpose_ck');
+      await write(prepared, command(prepared, current));
+      assert.equal((await history(prepared)).length, 1);
+    });
+    await t.test('only the freshly verified founder with the exact original grant can authorize a sealed export', async () => {
+      await owner.query(await readFile(new URL('../../migrations/0037_tax_filing_case_document_original_export.sql', import.meta.url), 'utf8'));
+      await owner.query(await readFile(new URL('../../migrations/0038_tax_filing_case_document_original_export_custody.sql', import.meta.url), 'utf8'));
+      const permissions = buildNeonDocumentGrantStatements(role, 'web', { originalDocumentExport: true, originalDocumentExportCustody: true })
+        .filter(statement => statement.includes('tax_filing_case_document_original_export_'));
+      assert.equal(permissions.length, 3);
+      for (const statement of permissions) await owner.query(statement);
+      await assert.rejects(pool.query('INSERT INTO tax_filing_case_document_original_export_grant DEFAULT VALUES'), { code: '42501' });
+      await assert.rejects(pool.query('SELECT id FROM tax_filing_case_document_original_export_authorization'), { code: '42501' });
+      await assert.rejects(pool.query('UPDATE tax_filing_case_document_original_export_custody SET retained=false WHERE false'), { code: '42501' });
+      const { authorizeOriginalDocumentExport, readOriginalDocumentExportOptions } = load('server/tax-filing-cases/document-original-export');
+      const { recordOriginalExportCustody, revokeOriginalExportGrant } = load('server/tax-filing-cases/document-original-export-custody');
+      const prepared = await prepare({ fictionalProviderCustody: true });
+      const custodian = await person('admin');
+      const purpose = 'fictional-preparation';
+      const reason = 'Verify the exact fictional W-2 for preparation.';
+      const { caseId, client, file, registration } = prepared;
+      const fictional = uploads.get(registration.uploadRequestId);
+      let reads = 0, lastRead, onRead;
+      const storage = {
+        async readSealedOriginal(reference, expected) {
+          assert.equal(reference, registration.uploadRequestId);
+          assert.deepEqual(expected, { taxFilingCaseId: caseId, userId: client.userId, documentReceipt: file, custody: registration.custody });
+          reads++;
+          lastRead = Buffer.from(fictional.bytes);
+          await onRead?.();
+          return { ...expected, uploadRequestId: reference, originalSessionId: client.sessionId, bytes: lastRead };
+        },
+      };
+      const policy = { caseIds: [caseId] };
+      const viewer = actor => ({ taxFilingCaseId: caseId, expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId });
+      const options = (actor = custodian) => readOriginalDocumentExportOptions(actor.headers, viewer(actor), policy);
+      const exportInput = (actor, changes = {}) => ({ ...viewer(actor), versionId: file.versionId, purpose, reason, ...changes });
+      const request = (actor = custodian, changes = {}) => authorizeOriginalDocumentExport(actor.headers,
+        exportInput(actor, changes), policy, storage, new AbortController().signal);
+      const handlerName = 'server/tax-filing-cases/preparation-handler';
+      const transport = await loadSources([handlerName], new Map([
+        ...['server/tax-filing-cases/document-original-export', 'server/tax-filing-cases/preparation-pickup',
+          'server/tax-filing-cases/preparation-facts', 'server/tax-filing-cases/request', 'server/tax-filing-cases/document-model',
+          'server/tax-filing-cases/intake-guided', 'features/client-account/intake-contracts']
+          .map(name => [sourcePath(name), load(name)]),
+        [sourcePath('server/tax-filing-cases/intake-mock-runtime'), { getIntakeMockRuntime: () => assert.fail('Supply the fixture runtime') }],
+      ]));
+      const { createPreparationRequestHandler } = transport(handlerName);
+      const origin = runtime.caseRequestOrigin;
+      const route = (originalDocumentExportCaseId, getIntakeRuntime = async () => ({
+        configuration: { caseIds: [caseId] }, documentSafety: true, storage,
+      })) => createPreparationRequestHandler({ origin, originalDocumentExportCaseId, getIntakeRuntime, operationScope: 'facts-only' });
+      const http = (handler, actor, operation, input, requestOrigin = origin) => {
+        const headers = new Headers(actor.headers);
+        headers.set('origin', requestOrigin);
+        headers.set('host', new URL(origin).host);
+        headers.set('content-type', 'application/json');
+        return handler(new globalThis.Request(origin + '/api/staff-workspace/preparation',
+          { headers, method: 'POST', body: JSON.stringify({ operation, input }) }));
+      };
+      const history = async () => (await owner.query(`SELECT id,grant_id,version_id,user_id,purpose,reason,source_sha256
+        FROM tax_filing_case_document_original_export_authorization WHERE tax_filing_case_id=$1`, [caseId])).rows;
+      const permit = async (connection = owner) => {
+        const id = randomUUID();
+        await connection.query(`INSERT INTO tax_filing_case_document_original_export_grant
+          (id,tax_filing_case_id,version_id,user_id,membership_revision,purpose,granted_by_user_id,expires_at)
+          VALUES($1,$2,$3,$4,1,$5,$6,clock_timestamp()+interval '1 hour')`,
+        [id, caseId, file.versionId, custodian.userId, purpose, administrator.userId]);
+        return id;
+      };
+      const decide = (expectedRevision, holdBlocksExport) => ownerDatabase.transaction(transaction =>
+        recordOriginalExportCustody(transaction, { taxFilingCaseId: caseId, versionId: file.versionId,
+          actorUserId: administrator.userId, reason: 'Fictional exact-upload custody decision', expectedRevision,
+          retained: true, holdBlocksExport }));
+      await denied(() => request(prepared.worker));
+      await denied(() => options(prepared.worker));
+      await denied(() => request());
+      const closedRoute = await http(route(undefined), custodian, 'exportOriginal', exportInput(custodian));
+      assert.equal(closedRoute.status, 403);
+      const crossOrigin = await http(route(caseId), custodian, 'exportOriginal', exportInput(custodian), 'http://untrusted.invalid');
+      assert.equal(crossOrigin.status, 403);
+      const staffRoute = await http(route(caseId), prepared.worker, 'exportOriginal', exportInput(prepared.worker));
+      assert.equal(staffRoute.status, 403);
+      assert.equal(staffRoute.headers.get('content-disposition'), null);
+      assert.deepEqual((await options()).files, []);
+      const grantId = await permit();
+      await denied(() => request(custodian, { versionId: randomUUID() }));
+      await denied(() => request(custodian, { purpose: 'other-purpose' }));
+      await denied(() => request());
+      assert.deepEqual((await options()).files, []);
+      assert.equal((await decide(0, true)).revision, 1);
+      await denied(() => request());
+      await denied(() => decide(0, false), 409, 'DOCUMENT_EXPORT_CUSTODY_CHANGED');
+      assert.equal((await decide(1, false)).revision, 2);
+      assert.deepEqual((await options()).files, [{ versionId: file.versionId, purposes: [purpose] }]);
+      assert.equal(reads, 0);
+      assert.deepEqual(await history(), []);
+
+      await owner.query(`UPDATE sign_in_policy SET signed_in_at=clock_timestamp()-interval '16 minutes',
+        absolute_expires_at=clock_timestamp()+interval '7 hours' WHERE user_id=$1`, [custodian.userId]);
+      await owner.query("UPDATE session SET factor_verified_at=clock_timestamp()-interval '14 minutes' WHERE id=$1",
+        [custodian.sessionId]);
+      const exported = await http(route(caseId), custodian, 'exportOriginal', exportInput(custodian));
+      assert.equal(exported.status, 200);
+      assert.equal(exported.headers.get('content-type'), file.contentType);
+      assert.equal(exported.headers.get('content-disposition'), 'attachment; filename="original-document.pdf"');
+      assert.equal(exported.headers.get('cache-control'), 'private, no-store');
+      const exportedBytes = Buffer.from(await exported.arrayBuffer());
+      assert.deepEqual(exportedBytes, fictional.bytes);
+      assert.ok(lastRead.every(byte => byte === 0), 'The attachment must be copied before the reading buffer is cleared.');
+      assert.deepEqual(await history(), [{ id: exported.headers.get('x-jambo-finance-export-id'), grant_id: grantId, version_id: file.versionId,
+        user_id: custodian.userId, purpose, reason, source_sha256: file.receipt.sha256 }]);
+      exportedBytes.fill(0);
+
+      onRead = () => { lastRead[0] ^= 1; };
+      await denied(() => request());
+      assert.ok(lastRead.every(byte => byte === 0));
+      onRead = () => decide(2, true);
+      await denied(() => request());
+      assert.ok(lastRead.every(byte => byte === 0));
+      assert.equal((await decide(3, false)).revision, 4);
+      onRead = async () => {
+        const revoke = () => ownerDatabase.transaction(transaction =>
+          revokeOriginalExportGrant(transaction, { taxFilingCaseId: caseId, versionId: file.versionId, grantId,
+            actorUserId: administrator.userId, reason: 'Fictional grant withdrawn during storage read' }));
+        const receipt = await revoke();
+        assert.equal(receipt.grantId, grantId);
+        assert.deepEqual(await revoke(), receipt);
+        const gate = await caseGate(prepared);
+        try {
+          await permit(gate.connection);
+          await gate.release();
+        } finally { await gate.release(false); }
+      };
+      await denied(() => request());
+      assert.ok(lastRead.every(byte => byte === 0));
+      await owner.query("UPDATE session SET factor_verified_at=clock_timestamp()-interval '897 seconds' WHERE id=$1",
+        [custodian.sessionId]);
+      onRead = () => owner.query(`SELECT pg_sleep(GREATEST(0, extract(epoch FROM
+        (factor_verified_at + interval '15 minutes' - clock_timestamp()))) + 0.01) FROM session WHERE id=$1`,
+      [custodian.sessionId]);
+      await denied(() => request(), 403, 'STEP_UP_REQUIRED');
+      assert.ok(lastRead.every(byte => byte === 0));
+      onRead = undefined;
+      await denied(() => request(), 403, 'STEP_UP_REQUIRED');
+      assert.equal(reads, 5);
+      assert.equal((await history()).length, 1);
+    });
+    await t.test('conflicting client and simulated extraction readings require a documented correction before approval', async () => {
+      const prepared = await prepare();
+      prepared.policy = { mockCaseIds: [prepared.caseId], syntheticSamples: [{ taxFilingCaseId: prepared.caseId,
+        submissionId: prepared.submission.id, documentVersionId: prepared.file.versionId,
+        clientBox1: { state: 'amount', value: '32000.00' }, extraction: observed({ state: 'amount', value: '33000.00' }) }] };
+      await write(prepared, command(prepared, await read(prepared), 'check', {
+        readings: observed({ state: 'amount', value: '31000.00' }) }));
+      let current = await read(prepared);
+      assert.deepEqual(current.review.observations.unresolvedConflicts, ['box1']);
+      await denied(() => write(prepared, command(prepared, current, 'approve')), 409, 'PREPARATION_FACTS_UNRESOLVED');
+      const reason = 'Fictional reviewer checked the clearer printed amount against the exact submitted W-2.';
+      await write(prepared, command(prepared, current, 'correct', { readings: observed({ state: 'amount', value: '30000.00' }), reason }));
+      current = await read(prepared);
+      await write(prepared, command(prepared, current, 'approve'));
+      current = await read(prepared);
+      assert.equal(current.review.approved, true); assert.equal(current.review.correctionReason, reason);
+      assert.equal(current.review.observations.checked.box1.value, '31000.00');
+      assert.equal(current.review.observations.corrected.box1.value, '30000.00');
+      assert.equal(current.review.observations.clientSupplied.box1.value, '32000.00');
+      assert.equal(current.review.observations.simulatedExtraction.box1.value, '33000.00');
+      assert.deepEqual((await history(prepared)).map(row => row.action), ['check', 'correct', 'approve']);
+    });
+    await t.test('printed zero, blank, unreadable and unknown stay distinct; unsupported boxes cannot be approved', async () => {
+      const prepared = await prepare({ sourceLegend: 'Box 1=printed-zero; Box 2=printed-zero; Box 10=blank' });
+      let current = await read(prepared);
+      await write(prepared, command(prepared, current, 'check', {
+        readings: observed({ state: 'printed-zero' }, { state: 'printed-zero' }) }));
+      current = await read(prepared);
+      assert.deepEqual(current.review.observations.checked.box1, { state: 'printed-zero' });
+      await write(prepared, command(prepared, current, 'approve'));
+      for (const field of ['box1', 'box2']) {
+        for (const state of ['blank', 'unreadable', 'unknown']) {
+          current = await read(prepared);
+          await write(prepared, command(prepared, current, 'check', { readings: { ...observed(), [field]: { state } } }));
+          current = await read(prepared);
+          assert.deepEqual(current.review.observations.checked[field], { state });
+          await denied(() => write(prepared, command(prepared, current, 'approve')), 409, 'PREPARATION_FACTS_UNRESOLVED');
+        }
+      }
+      current = await read(prepared);
+      await write(prepared, command(prepared, current, 'check', {
+        readings: observed(undefined, undefined, { state: 'amount', value: '10.00' }) }));
+      current = await read(prepared);
+      await denied(() => write(prepared, command(prepared, current, 'approve')), 409, 'PREPARATION_FACTS_UNRESOLVED');
+      const before = await history(prepared);
+      for (const invalid of [{ state: 'amount', value: '0' }, { state: 'amount', value: '-1' },
+        { state: 'amount', value: '01.00' }, { state: 'amount', value: '1.001' }, { state: ['blank'] }]) {
+        await denied(() => write(prepared, command(prepared, current, 'check', { readings: observed(invalid) })), 400);
+      }
+      await denied(() => write(prepared, command(prepared, current, 'approve', { readings: observed() })), 400);
+      await denied(() => write(prepared, command(prepared, current, 'correct', { reason: '   ' })), 400);
+      assert.deepEqual(await history(prepared), before);
+    });
+    await t.test('configured Case, exact viewer, package read and separate action grants are all required', async () => {
+      const prepared = await prepare(), initial = await read(prepared);
+      await denied(() => readPreparationFacts(prepared.worker.headers, common(prepared)));
+      await denied(() => read(prepared, {}, { mockCaseIds: [randomUUID()] }));
+      await denied(() => read(prepared, { expectedViewerUserId: administrator.userId }), 409);
+      await denied(() => readPreparationFacts(new Headers(), common(prepared), prepared.policy), 401);
+      for (const extra of [{ person: 'spouse' }, { formNumber: 0 }, { formNumber: 101 }, { authorized: true }, { safety: 'safe' }]) {
+        await denied(() => read(prepared, extra), 400);
+      }
+      await denied(() => read(prepared, { formNumber: 2 }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      await denied(() => read(prepared, { documentVersionId: randomUUID() }), 409, 'PREPARATION_SOURCE_AMBIGUOUS');
+      // A different form source has no matching action grant: conceal it
+      // before source discovery instead of exposing a source-conflict result.
+      await denied(() => read(prepared, { sourceId: randomUUID() }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_record=false WHERE id=$1', [prepared.grantId]);
+      await denied(() => write(prepared, command(prepared, initial)));
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_record=true WHERE id=$1', [prepared.grantId]);
+      await write(prepared, command(prepared, initial));
+      let current = await read(prepared);
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_correct=false,can_approve=false WHERE id=$1',
+        [prepared.grantId]);
+      await denied(() => write(prepared, command(prepared, current, 'correct', { reason: 'Fictional correction' })));
+      await denied(() => write(prepared, command(prepared, current, 'approve')));
+      await owner.query('UPDATE tax_filing_preparation_fact_review_grant SET can_correct=true,can_approve=true WHERE id=$1',
+        [prepared.grantId]);
+      await owner.query(`UPDATE tax_filing_case_intake_review_grant SET revoked_at=clock_timestamp(),
+        revoked_by_user_id=$2,revocation_reason='Fictional package permission removal' WHERE id=$1`,
+      [prepared.packageGrantId, administrator.userId]);
+      const before = await history(prepared);
+      await denied(() => read(prepared));
+      await denied(() => write(prepared, command(prepared, current, 'approve')));
+      assert.deepEqual(await history(prepared), before);
+    });
+    async function admissionState(prepared) {
+      return {
+        filing: (await owner.query('SELECT workflow_state,revision,updated_at FROM tax_filing_case WHERE id=$1', [prepared.caseId])).rows[0],
+        policy: (await owner.query('SELECT * FROM tax_filing_preparation_case WHERE case_id=$1', [prepared.caseId])).rows,
+        pickups: (await owner.query('SELECT * FROM tax_filing_preparation_pickup WHERE case_id=$1 ORDER BY id', [prepared.caseId])).rows,
+        actions: (await owner.query('SELECT * FROM tax_filing_preparation_action WHERE actor_user_id=$1 ORDER BY request_id',
+          [prepared.worker.userId])).rows,
+        workers: (await owner.query('SELECT * FROM tax_filing_preparation_worker WHERE user_id=$1', [prepared.worker.userId])).rows,
+        qualifications: (await owner.query('SELECT * FROM tax_filing_preparation_access_review WHERE user_id=$1', [prepared.worker.userId])).rows,
+      };
+    }
+    await t.test('Admin admission status is read-only and explicit admission assigns one ready source for self-review', async () => {
+      const prepared = await prepare({ assignNow: false, role: 'admin', enrollment: false });
+      await grantReviewPermissions(prepared);
+      const before = await admissionState(prepared);
+      assert.equal(before.filing.workflow_state, 'DRAFT');
+      assert.deepEqual([before.policy, before.pickups, before.actions, before.workers, before.qualifications], [[], [], [], [], []]);
+      const ready = await readAdmission(prepared);
+      assert.equal(ready.mode, 'synthetic-rehearsal');
+      assert.equal(ready.status, 'ready-to-admit'); assert.equal(ready.canAdmit, true); assert.equal(ready.assignmentId, null);
+      assert.deepEqual(ready.viewer, { userId: prepared.worker.userId, sessionId: prepared.worker.sessionId });
+      assert.equal(ready.taxFilingCaseId, prepared.caseId); assert.equal(ready.submissionId, prepared.submission.id);
+      assert.match(ready.expectedReviewToken, /^[0-9a-f]{64}$/); assert.match(ready.sourceToken, /^[0-9a-f]{64}$/);
+      assert.deepEqual(await admissionState(prepared), before, 'Reading readiness never changes workflow, policy or assignment');
+      const intent = admissionIntent(prepared, ready);
+      const admitted = await admitFacts(prepared, intent);
+      assert.equal(admitted.mode, 'synthetic-rehearsal'); assert.equal(admitted.taxFilingCaseId, prepared.caseId);
+      assert.equal(admitted.submissionId, prepared.submission.id); assert.equal(admitted.requestId, intent.requestId);
+      assert.equal(admitted.workflowState, 'PREP_IN_PROGRESS');
+      assert.deepEqual(admitted.viewer, ready.viewer); assert.equal(Number.isNaN(Date.parse(admitted.admittedAt)), false);
+      const after = await admissionState(prepared);
+      assert.equal(after.filing.workflow_state, 'PREP_IN_PROGRESS'); assert.equal(after.filing.revision, before.filing.revision + 1);
+      assert.equal(after.policy.length, 1); assert.equal(after.pickups.length, 1); assert.equal(after.actions.length, 1);
+      assert.equal(after.policy[0].review_mode, 'admin-self-review'); assert.equal(after.policy[0].backup_approver_id, null);
+      assert.equal(after.policy[0].primary_approver_id, prepared.worker.userId);
+      assert.equal(after.policy[0].operations_user_id, prepared.worker.userId);
+      assert.equal(after.policy[0].consent_current, true); assert.equal(after.policy[0].readiness_current, true);
+      assert.equal(after.pickups[0].id, admitted.assignmentId); assert.equal(after.pickups[0].worker_id, prepared.worker.userId);
+      assert.equal(after.pickups[0].worker_revision, 1); assert.equal(after.pickups[0].state, 'assigned');
+      assert.equal(after.actions[0].actor_user_id, prepared.worker.userId);
+      assert.equal(after.actions[0].actor_session_id, prepared.worker.sessionId);
+      assert.equal(after.actions[0].request_id, intent.requestId); assert.equal(after.actions[0].operation, 'admitFacts');
+      assert.equal(after.actions[0].pickup_id, admitted.assignmentId); assert.match(after.actions[0].payload_hash, /^[0-9a-f]{64}$/);
+      assert.deepEqual([after.workers, after.qualifications], [[], []]);
+      const status = await readAdmission(prepared);
+      assert.equal(status.status, 'admitted'); assert.equal(status.canAdmit, false); assert.equal(status.assignmentId, admitted.assignmentId);
+      assert.deepEqual(await admissionState(prepared), after);
+      prepared.assignmentId = admitted.assignmentId;
+      const initial = await read(prepared);
+      await write(prepared, command(prepared, initial));
+      const checked = await read(prepared);
+      await write(prepared, command(prepared, checked, 'approve'));
+      assert.equal((await read(prepared)).review.approved, true);
+      const reviews = await history(prepared);
+      assert.deepEqual(await admitFacts(prepared, intent), admitted);
+      assert.deepEqual(await admissionState(prepared), after); assert.deepEqual(await history(prepared), reviews);
+      await denied(() => admitFacts(prepared, { ...intent, expectedSourceToken: '0'.repeat(64) }), 409);
+      assert.deepEqual(await admissionState(prepared), after); assert.deepEqual(await history(prepared), reviews);
+    });
+    await t.test('Admin admission requires distinct form and preview permission and rolls back a failed action receipt', async () => {
+      for (const missing of ['form', 'preview']) {
+        const prepared = await prepare({ assignNow: false, role: 'admin', enrollment: false });
+        await grantReviewPermissions(prepared);
+        const ready = await readAdmission(prepared);
+        const table = missing === 'form' ? 'tax_filing_preparation_fact_review_grant' : 'tax_filing_case_document_preview_grant';
+        const id = missing === 'form' ? prepared.grantId : prepared.previewGrantId;
+        await owner.query(`UPDATE ${table} SET revoked_at=clock_timestamp(),revoked_by_user_id=$2,
+          revocation_reason='Fictional admission permission removed' WHERE id=$1`, [id, administrator.userId]);
+        const before = await admissionState(prepared);
+        await denied(() => admitFacts(prepared, admissionIntent(prepared, ready)));
+        assert.deepEqual(await admissionState(prepared), before, `${missing} permission denial cannot assign or admit the Case`);
+        assert.deepEqual(await history(prepared), []);
+      }
+      const prepared = await prepare({ assignNow: false, role: 'admin', enrollment: false });
+      await grantReviewPermissions(prepared);
+      const ready = await readAdmission(prepared);
+      const intent = admissionIntent(prepared, ready), before = await admissionState(prepared);
+      await owner.query(`ALTER TABLE tax_filing_preparation_action ADD CONSTRAINT fixture_reject_fact_admission
+        CHECK(operation <> 'admitFacts' OR input_id <> '${prepared.caseId}'::uuid)`);
+      try { await denied(() => admitFacts(prepared, intent), 503); }
+      finally { await owner.query('ALTER TABLE tax_filing_preparation_action DROP CONSTRAINT fixture_reject_fact_admission'); }
+      assert.deepEqual(await admissionState(prepared), before, 'A failed atomic action receipt rolls back workflow, policy and pickup');
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('an admitted Admin checks, corrects and self-approves without a preparer enrollment or qualification', async () => {
+      const prepared = await prepare({ role: 'admin', enrollment: false,
+        sourceLegend: 'Box 1=30000.00; Box 2=1650.00; Box 10=printed-zero' });
+      async function enrollmentCounts() {
+        return (await owner.query(`SELECT
+          (SELECT count(*)::int FROM tax_filing_preparation_worker WHERE user_id=$1) AS workers,
+          (SELECT count(*)::int FROM tax_filing_preparation_access_review WHERE user_id=$1) AS qualifications`,
+        [prepared.worker.userId])).rows[0];
+      }
+      assert.deepEqual(await enrollmentCounts(), { workers: 0, qualifications: 0 });
+      const initial = await read(prepared);
+      assert.deepEqual(initial.capabilities, { canCheck: true, canCorrect: true, canApprove: true });
+      const preview = await readPreparationDocumentPreviewMetadata(prepared.worker.headers,
+        { ...common(prepared), previewId: initial.safety.preview.id, page: 1 }, prepared.policy);
+      assert.deepEqual(preview.derivative, prepared.processing.page);
+      const checkIntent = command(prepared, initial, 'check', {
+        readings: observed({ state: 'amount', value: '31000.00' }) });
+      const checked = await write(prepared, checkIntent), afterCheck = await read(prepared);
+      const reason = 'The assigned Admin rechecked the exact fictional source and corrected Box 1.';
+      const correctIntent = command(prepared, afterCheck, 'correct', { reason,
+        readings: observed(undefined, undefined, { state: 'printed-zero' }) });
+      const corrected = await write(prepared, correctIntent), afterCorrection = await read(prepared);
+      assert.equal(afterCorrection.capabilities.canApproveObservedBox10, true);
+      const approveIntent = command(prepared, afterCorrection, 'approve');
+      const approved = await write(prepared, approveIntent), current = await read(prepared);
+      assert.equal(current.review.approved, true);
+      assert.equal(current.review.correctionReason, reason);
+      assert.equal(current.review.observations.checked.box1.value, '31000.00');
+      assert.equal(current.review.observations.corrected.box1.value, '30000.00');
+      assert.deepEqual(current.review.observations.corrected.box10, { state: 'printed-zero' });
+      const rows = await history(prepared);
+      assert.deepEqual(rows.map(row => row.action), ['check', 'correct', 'approve']);
+      assert.deepEqual(rows.map(row => row.id), [checked.reviewId, corrected.reviewId, approved.reviewId]);
+      for (const row of rows) {
+        assert.equal(row.actor_user_id, prepared.worker.userId);
+        assert.equal(row.actor_session_id, prepared.worker.sessionId);
+        assert.equal(row.membership_revision, 1);
+        assert.equal(row.assignment_id, prepared.assignmentId);
+        assert.equal(row.grant_id, prepared.grantId);
+        assert.equal(row.eligibility_kind, 'admitted-admin');
+        assert.equal(row.qualification_id, null);
+      }
+      assert.deepEqual(await write(prepared, checkIntent), checked);
+      assert.deepEqual(await write(prepared, correctIntent), corrected);
+      assert.deepEqual(await write(prepared, approveIntent), approved);
+      assert.deepEqual(await history(prepared), rows, 'Exact retries retain their original acknowledged observations');
+      assert.deepEqual(await enrollmentCounts(), { workers: 0, qualifications: 0 });
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [prepared.caseId])).rows[0].workflow_state,
+        'PREP_IN_PROGRESS', 'Admin fact approval is not a workflow, signing or filing transition');
+    });
+    await t.test('Admin labels without retained founder evidence and unqualified Staff cannot review facts', async () => {
+      const labelOnlyAdmin = await prepare({ role: 'admin', enrollment: false, founderEvidence: false });
+      await denied(() => read(labelOnlyAdmin));
+      const junior = await prepare({ level: 'junior' });
+      await denied(() => read(junior));
+      const pending = await prepare();
+      await owner.query(`UPDATE tax_filing_preparation_access_review SET approved_at=NULL,approved_by_user_id=NULL,
+        approved_by_session_id=NULL,approval_request_id=NULL,expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1`,
+      [pending.qualificationId]);
+      await denied(() => read(pending));
+      const future = await prepare();
+      await owner.query(`UPDATE tax_filing_preparation_access_review SET approved_at=clock_timestamp()+interval '1 hour',
+        expires_at=clock_timestamp()+interval '2 hours' WHERE id=$1`, [future.qualificationId]);
+      await denied(() => read(future));
+      const revoked = await prepare();
+      await owner.query('UPDATE tax_filing_preparation_worker SET revoked_at=clock_timestamp() WHERE user_id=$1', [revoked.worker.userId]);
+      await denied(() => read(revoked));
+      for (const prepared of [labelOnlyAdmin, junior, pending, future, revoked]) assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('a senior approved before the deadline remains qualified after that approval deadline passes', async () => {
+      const prepared = await prepare();
+      await owner.query(`UPDATE tax_filing_preparation_access_review SET approved_at=clock_timestamp()-interval '2 hours',
+        expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, [prepared.qualificationId]);
+      const initial = await read(prepared);
+      await write(prepared, command(prepared, initial));
+      assert.equal((await read(prepared)).review.action, 'check');
+    });
+    await t.test('a new receipt and submission can share the answer revision while competing versions stay ambiguous', async () => {
+      const prepared = await prepare({ assignNow: false });
+      const first = prepared.submission, before = await runtime.readOwnIntake(prepared.client.headers, { taxFilingCaseId: prepared.caseId });
+      const replacement = await addUpload(prepared, 'clearer same-form copy');
+      const second = await submit(prepared);
+      const after = await runtime.readOwnIntake(prepared.client.headers, { taxFilingCaseId: prepared.caseId });
+      assert.equal(after.intake.revision, before.intake.revision);
+      const duplicates = second.review.files;
+      const ledgerReview = resolveReviewModel({ intake: after.intake, files: duplicates, checks: {
+        identityApproved: true, consentAccepted: true, failedUpload: false,
+        currentVersionIds: duplicates.map(file => file.versionId),
+        fileChecks: Object.fromEntries(duplicates.map(file => [file.versionId, 'safe'])),
+      } });
+      assert.equal(ledgerReview.requirements.find(row => row.kind === 'w2').status, 'missing',
+        'Two independently current copies at one page number cannot be silently selected by receipt order');
+      assert.equal(second.review.revision, first.review.revision);
+      assert.notEqual(second.id, first.id); assert.notEqual(second.review.reviewToken, first.review.reviewToken);
+      assert.equal(second.review.files.length, 2, 'Append-only receipt history does not pick a replacement');
+      await assign(prepared);
+      await denied(() => read(prepared), 409, 'PREPARATION_SOURCE_CHANGED');
+      prepared.submission = second; prepared.file = replacement.receipt;
+      await denied(() => read(prepared), 409, 'PREPARATION_SOURCE_AMBIGUOUS');
+      assert.deepEqual(await history(prepared), []);
+      await denied(() => runtime.recordOwnIntakeUpload(prepared.client.headers, {
+        taxFilingCaseId: prepared.caseId, uploadRequestId: randomUUID(), requestId: randomUUID() }));
+    });
+    await t.test('post-assignment answer, receipt, person, form and selection mutations invalidate an earlier source', async () => {
+      const prepared = await prepare(), initial = await read(prepared);
+      await write(prepared, command(prepared, initial));
+      const before = await history(prepared);
+      const original = (await owner.query(`SELECT i.dependent_count,g.document_receipts FROM tax_filing_case_intake i
+        JOIN tax_filing_case_guided_intake g USING(tax_filing_case_id) WHERE i.tax_filing_case_id=$1`, [prepared.caseId])).rows[0];
+      async function staleMutation(mutate, restore, expectedStatus = 409) {
+        const connection = await owner.connect();
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [prepared.caseId]);
+          await mutate(connection); await connection.query('COMMIT');
+          await denied(() => read(prepared), expectedStatus);
+          assert.deepEqual(await history(prepared), before);
+        } finally {
+          await connection.query('ROLLBACK');
+          await connection.query('BEGIN');
+          try {
+            await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [prepared.caseId]);
+            await restore(connection); await connection.query('COMMIT');
+          } finally { await connection.query('ROLLBACK'); connection.release(); }
+        }
+      }
+      await staleMutation(c => c.query('UPDATE tax_filing_case_intake SET dependent_count=1 WHERE tax_filing_case_id=$1', [prepared.caseId]),
+        c => c.query('UPDATE tax_filing_case_intake SET dependent_count=$2 WHERE tax_filing_case_id=$1', [prepared.caseId, original.dependent_count]));
+      for (const change of [file => ({ ...file, owner: 'spouse' }), file => ({ ...file, formNumber: 2 }),
+        file => ({ ...file, versionId: randomUUID(), receipt: { ...file.receipt, versionId: randomUUID() } })]) {
+        const files = globalThis.structuredClone(original.document_receipts);
+        files[0] = change(files[0]);
+        await staleMutation(c => c.query('UPDATE tax_filing_case_guided_intake SET document_receipts=$2 WHERE tax_filing_case_id=$1',
+          [prepared.caseId, JSON.stringify(files)]), c => c.query('UPDATE tax_filing_case_guided_intake SET document_receipts=$2 WHERE tax_filing_case_id=$1',
+          [prepared.caseId, JSON.stringify(original.document_receipts)]), files[0].versionId !== files[0].receipt.versionId ? 503 : 409);
+      }
+      const selection = (await owner.query(`SELECT id,snapshot FROM tax_filing_case_intake_rule_selection
+        WHERE tax_filing_case_id=$1 ORDER BY sequence DESC LIMIT 1`, [prepared.caseId])).rows[0];
+      const changedSnapshot = globalThis.structuredClone(selection.snapshot);
+      changedSnapshot.ruleSetVersion.reviewReference = 'mock:different-review-policy';
+      await staleMutation(c => c.query('UPDATE tax_filing_case_intake_rule_selection SET snapshot=$2 WHERE id=$1',
+        [selection.id, JSON.stringify(changedSnapshot)]), c => c.query('UPDATE tax_filing_case_intake_rule_selection SET snapshot=$2 WHERE id=$1',
+        [selection.id, JSON.stringify(selection.snapshot)]), 503);
+      assert.equal((await read(prepared)).review.current, true);
+      // These direct owner-fixture changes prove refusal only, not a client reopen/resubmit workflow.
+    });
+    await t.test('exact response-loss retry freezes one receipt and changed or competing commands cannot duplicate it', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      await write(prepared, intent); // Treat the actual committed response as lost.
+      const [saved] = await history(prepared);
+      const recovered = await write(prepared, intent);
+      assert.deepEqual(recovered, saved.result);
+      assert.equal((await history(prepared)).length, 1);
+      await denied(() => write(prepared, { ...intent, readings: observed({ state: 'amount', value: '30001.00' }) }),
+        409, 'REQUEST_KEY_REUSED');
+      const current = await read(prepared), a = command(prepared, current), b = command(prepared, current);
+      const outcomes = await Promise.allSettled([write(prepared, a), write(prepared, b)]);
+      assert.equal(outcomes.filter(result => result.status === 'fulfilled').length, 1);
+      const loser = outcomes.find(result => result.status === 'rejected');
+      assert.equal(loser.reason.statusCode, 409);
+      assert.equal((await history(prepared)).length, 2);
+    });
+    function blocked(operation, pid) {
+      return waitForBlock(owner, operation, pid, 10);
+    }
+    function caseGate(prepared, userFirst = false) {
+      return holdCaseLock(owner, prepared.caseId, userFirst ? { updateUser: prepared.worker.userId } : {});
+    }
+    async function waitForDeadline(prepared, kind) {
+      const session = kind === 'native-session';
+      const id = session ? prepared.worker.sessionId : prepared.grantId;
+      const query = session
+        ? 'SELECT clock_timestamp()>=expires_at AS elapsed FROM session WHERE id=$1'
+        : 'SELECT clock_timestamp()>=expires_at AS elapsed FROM tax_filing_preparation_fact_review_grant WHERE id=$1';
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const [row] = (await owner.query(query, [id])).rows;
+        assert.ok(row);
+        if (row.elapsed) return;
+        await delay(10);
+      }
+      assert.fail('The fixture ' + kind + ' deadline did not elapse');
+    }
+
+    async function refuseQueuedReview(prepared, intent, whileBlocked, userFirst = false) {
+      const gate = await caseGate(prepared, userFirst);
+      let writing;
+      try {
+        writing = runtime.observe(() => write(prepared, intent));
+        await blocked(writing, gate.pid);
+        await whileBlocked(gate.connection);
+        await gate.release();
+        await outcome(writing, false, 403);
+      } finally {
+        await gate.release(false);
+        if (writing) await writing.done;
+      }
+      assert.deepEqual(await history(prepared), []);
+    }
+    await t.test('Case-locked form-grant revocation wins a real queued write and replacement authority cannot replay its old command', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      await refuseQueuedReview(prepared, intent, connection => connection.query(
+        `UPDATE tax_filing_preparation_fact_review_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Fictional Case-locked revocation' WHERE id=$1`, [prepared.grantId, administrator.userId]));
+      const renewed = await caseGate(prepared);
+      try { await grant(prepared, renewed.connection); await renewed.release(); }
+      finally { await renewed.release(false); }
+      await write(prepared, intent);
+      const rows = await history(prepared), oldGrantId = prepared.grantId;
+      const replacement = await caseGate(prepared);
+      try {
+        await replacement.connection.query(`UPDATE tax_filing_preparation_fact_review_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Fictional replacement' WHERE id=$1`, [oldGrantId, administrator.userId]);
+        await grant(prepared, replacement.connection, 'Fictional replacement grant');
+        await replacement.release();
+      } finally { await replacement.release(false); }
+      await denied(() => write(prepared, intent), 409, 'REQUEST_KEY_REUSED');
+      assert.deepEqual(await history(prepared), rows);
+      const current = await read(prepared);
+      await write(prepared, command(prepared, current));
+      assert.equal((await history(prepared)).length, 2);
+    });
+    for (const mode of ['membership', 'qualification', 'assignment', 'admin-membership']) {
+      await t.test(`${mode} removal during its required native lock wait rolls back the queued review`, async () => {
+        const prepared = await prepare(mode === 'admin-membership' ? { role: 'admin', enrollment: false } : {});
+        const initial = await read(prepared), intent = command(prepared, initial);
+        // Membership/qualification writers fence the user BEFORE Case. Assignment needs the Case lock only.
+        await refuseQueuedReview(prepared, intent, async connection => {
+          if (mode === 'membership' || mode === 'admin-membership') await connection.query(`UPDATE staff_workspace_membership
+            SET state='revoked',revision=revision+1 WHERE user_id=$1`, [prepared.worker.userId]);
+          if (mode === 'qualification') await connection.query(`UPDATE tax_filing_preparation_worker
+            SET revoked_at=clock_timestamp() WHERE user_id=$1`, [prepared.worker.userId]);
+          if (mode === 'assignment') await connection.query(`UPDATE tax_filing_preparation_pickup
+            SET ended_at=clock_timestamp() WHERE id=$1`, [prepared.assignmentId]);
+        }, mode !== 'assignment');
+      });
+    }
+    await t.test('the actual qualification-approval API waits on the target user fence and upgrades one pending junior', async () => {
+      const prepared = await prepare({ level: 'junior' });
+      await owner.query(`UPDATE tax_filing_preparation_access_review SET approved_at=NULL,approved_by_user_id=NULL,
+        approved_by_session_id=NULL,approval_request_id=NULL WHERE id=$1`, [prepared.qualificationId]);
+      await denied(() => read(prepared));
+      const writerRole = 'fixture_preparation_qualification_writer';
+      await owner.query(`CREATE ROLE ${writerRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      for (const statement of buildNeonRuntimeGrantStatements(writerRole)) await owner.query(statement);
+      // Native authority needs row-lock privileges on these existing tracking columns,
+      // not permission to grant Workspace roles or General Support eligibility.
+      await owner.query(`GRANT SELECT,UPDATE(updated_at) ON staff_workspace_membership,general_support_staff_access TO ${writerRole}`);
+      await owner.query(`GRANT SELECT ON tax_filing_preparation_worker,tax_filing_preparation_access_review,
+        tax_filing_preparation_case,tax_filing_preparation_pickup,tax_filing_preparation_contributor,
+        tax_filing_preparation_action,tax_filing_preparation_fact_review_grant,tax_filing_preparation_fact_review TO ${writerRole}`);
+      await owner.query(`GRANT UPDATE(level) ON tax_filing_preparation_worker TO ${writerRole}`);
+      await owner.query(`GRANT UPDATE(approved_at,approved_by_user_id,approved_by_session_id,approval_request_id)
+        ON tax_filing_preparation_access_review TO ${writerRole}`);
+      const { Pool: NativePool } = reviewedFactsRequire('pg');
+      const writerPool = new NativePool({ ...owner.options, user: writerRole, max: 3,
+        application_name: 'preparation_qualification_writer_fixture' });
+      let writerRuntime, guarded, approving, waitingRelease;
+      try {
+        writerRuntime = await createRuntime(writerPool, { fixtureOwnerPool: owner });
+        const writerLoad = await loadSources(names, preparationDependencies(writerRuntime,
+          [['server/tax-filing-cases/case-lists', writerRuntime]]));
+        const approve = writerLoad('server/tax-filing-cases/preparation-pickup').approvePreparationMemberAccess;
+        const readerAccess = load('server/staff-workspace/access');
+        const readerPreparation = load('server/tax-filing-cases/preparation-pickup');
+        for (const statement of [
+          'UPDATE tax_filing_preparation_worker SET revoked_at=clock_timestamp() WHERE false',
+          'UPDATE tax_filing_preparation_worker SET scope_key=scope_key WHERE false',
+          'UPDATE tax_filing_preparation_access_review SET expires_at=expires_at WHERE false',
+          'INSERT INTO tax_filing_preparation_fact_review_grant DEFAULT VALUES',
+          'UPDATE tax_filing_preparation_fact_review SET result=result WHERE false',
+        ]) await assert.rejects(writerPool.query(statement), error => error.code === '42501');
+        let enteredResolve;
+        const entered = new Promise(resolve => { enteredResolve = resolve; });
+        const held = new Promise(resolve => { waitingRelease = resolve; });
+        guarded = runtime.observe(() => readerAccess.withWorkspaceActor(prepared.worker.headers,
+          { expectedViewer: { userId: prepared.worker.userId, sessionId: prepared.worker.sessionId } }, async context => {
+            const { rows } = await context.transaction.execute(sql`SELECT pg_backend_pid() AS pid`);
+            enteredResolve(rows[0].pid);
+            await held;
+            return readerPreparation.readPreparationFactEnrollment(context);
+          }));
+        const reviewerPid = await Promise.race([entered, guarded.done.then(result => ({ earlyResult: result }))]);
+        assert.equal(typeof reviewerPid, 'number', 'The native Workspace actor must hold its user fence');
+        const input = { targetUserId: prepared.worker.userId, expectedViewerUserId: administrator.userId,
+          expectedViewerSessionId: administrator.sessionId, reviewId: prepared.qualificationId, requestId: randomUUID() };
+        approving = writerRuntime.observe(() => approve(administrator.headers, input));
+        await blocked(approving, reviewerPid);
+        assert.equal(approving.queries.some(query => /^update "tax_filing_preparation_worker"/i.test(query.sql)), false);
+        assert.ok(approving.queries.some(query => /from "user"/i.test(query.sql) && /for no key update/i.test(query.sql)));
+        waitingRelease();
+        await outcome(guarded, false, 403);
+        const approved = await outcome(approving, true);
+        assert.equal(approved.preparation.level, 'senior');
+        assert.ok(approved.review.approvedAt);
+        assert.deepEqual(await approve(administrator.headers, input), approved, 'Exact approval retry retains its original actor/session request');
+        const stored = (await owner.query(`SELECT approved_by_user_id,approved_by_session_id,approval_request_id
+          FROM tax_filing_preparation_access_review WHERE id=$1`, [prepared.qualificationId])).rows[0];
+        assert.deepEqual(stored, { approved_by_user_id: administrator.userId,
+          approved_by_session_id: administrator.sessionId, approval_request_id: input.requestId });
+      } finally {
+        waitingRelease?.();
+        if (guarded) await guarded.done;
+        if (approving) await approving.done;
+        writerRuntime?.close();
+        await writerPool.end();
+      }
+      const current = await read(prepared);
+      await write(prepared, command(prepared, current));
+      assert.equal((await history(prepared)).length, 1);
+      await assert.rejects(pool.query('UPDATE tax_filing_preparation_worker SET level=level WHERE false'), error => error.code === '42501');
+    });
+    await t.test('a qualification writer waits behind the review user fence, then revokes later access', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      const entered = Promise.withResolvers(), released = Promise.withResolvers();
+      let paused = false;
+      const writing = runtime.observe(() => write(prepared, intent), async (query, run) => {
+        const result = await run();
+        if (!paused && /from "tax_filing_case"/i.test(query.sql) && /for update/i.test(query.sql)) {
+          paused = true; entered.resolve(query.processId);
+          await released.promise;
+        }
+        return result;
+      });
+      const connection = await owner.connect();
+      let waiting;
+      try {
+        const winner = await Promise.race([entered.promise, writing.done.then(result => ({ earlyResult: result }))]);
+        assert.equal(typeof winner, 'number', 'The real review must reach its Case lock before completing');
+        await connection.query('BEGIN');
+        waiting = connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [prepared.worker.userId]);
+        const blockedPid = await blocked({ pids: [connection.processID] }, winner);
+        assert.equal(blockedPid, connection.processID, 'Qualification writers must wait on the already-held user fence');
+        released.resolve();
+        await outcome(writing, true);
+        await waiting;
+        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [prepared.caseId]);
+        await connection.query('UPDATE tax_filing_preparation_worker SET revoked_at=clock_timestamp() WHERE user_id=$1',
+          [prepared.worker.userId]);
+        await connection.query('COMMIT');
+      } finally {
+        released.resolve();
+        await writing.done;
+        try { if (waiting) await waiting; await connection.query('ROLLBACK'); }
+        finally { connection.release(); }
+      }
+      assert.equal((await history(prepared)).length, 1);
+      await denied(() => read(prepared));
+      await denied(() => write(prepared, intent));
+      assert.equal((await history(prepared)).length, 1);
+    });
+    await t.test('native session deletion queued first rejects a waiting review without a receipt', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      const connection = await owner.connect();
+      let revoking, writing;
+      try {
+        await connection.query('BEGIN');
+        await connection.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [prepared.worker.sessionId]);
+        revoking = runtime.observe(() => runtime.native('revoke-session', prepared.worker));
+        const revokerPid = await blocked(revoking, connection.processID);
+        writing = runtime.observe(() => write(prepared, intent));
+        await blocked(writing, revokerPid);
+        await connection.query('COMMIT');
+      } finally {
+        try { await connection.query('ROLLBACK'); } finally { connection.release(); }
+      }
+      assert.equal((await outcome(revoking, true)).status, 200);
+      await outcome(writing, false, 401);
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('future and expired form grants deny access, unlike an already approved qualification deadline', async () => {
+      const prepared = await prepare();
+      await owner.query(`UPDATE tax_filing_preparation_fact_review_grant SET granted_at=clock_timestamp()+interval '1 hour',
+        expires_at=clock_timestamp()+interval '2 hours' WHERE id=$1`, [prepared.grantId]);
+      await denied(() => read(prepared));
+      await owner.query(`UPDATE tax_filing_preparation_fact_review_grant SET granted_at=clock_timestamp()-interval '2 hours',
+        expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, [prepared.grantId]);
+      await denied(() => read(prepared));
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('form-grant expiry during a genuine Case lock wait refuses a queued write', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      await owner.query(`UPDATE tax_filing_preparation_fact_review_grant SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1`,
+        [prepared.grantId]);
+      await refuseQueuedReview(prepared, intent, () => waitForDeadline(prepared, 'form-grant'));
+    });
+    await t.test('an Admin preview rechecks native expiry after waiting for the Case lock', async () => {
+      const prepared = await prepare({ role: 'admin', enrollment: false });
+      const initial = await read(prepared);
+      const input = { ...common(prepared), previewId: initial.safety.preview.id, page: 1 };
+      const ready = await readPreparationDocumentPreviewMetadata(prepared.worker.headers, input, prepared.policy);
+      assert.deepEqual(ready.derivative, prepared.processing.page);
+      const gate = await caseGate(prepared);
+      let reading, sourceRead = false;
+      try {
+        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [prepared.worker.sessionId]);
+        reading = runtime.observe(() => readPreparationDocumentPreviewMetadata(prepared.worker.headers, input, prepared.policy),
+          (query, run) => {
+            if (query.sql.includes('preview_intake_grants')) sourceRead = true;
+            return run();
+          });
+        await blocked(reading, gate.pid);
+        await waitForDeadline(prepared, 'native-session');
+        await gate.release();
+        await outcome(reading, false, 401);
+      } finally { await gate.release(false); if (reading) await reading.done; }
+      assert.equal(sourceRead, false);
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('a late form-grant deadline after the actual append rolls the whole review outcome back', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      await owner.query(`UPDATE tax_filing_preparation_fact_review_grant SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1`,
+        [prepared.grantId]);
+      let inserted = false;
+      const writing = runtime.observe(() => write(prepared, intent), async (query, run) => {
+        const result = await run();
+        if (/^insert into "tax_filing_preparation_fact_review"/i.test(query.sql)) {
+          inserted = true;
+          await waitForDeadline(prepared, 'form-grant');
+        }
+        return result;
+      });
+      await outcome(writing, false, 403);
+      assert.equal(inserted, true, 'Observe a real successful INSERT before the late refusal');
+      assert.deepEqual(await history(prepared), []);
+    });
+    await t.test('a failed domain-outcome insert leaves no partial review or separate audit receipt', async () => {
+      const prepared = await prepare(), initial = await read(prepared), intent = command(prepared, initial);
+      assert.match(intent.requestId, /^[0-9a-f-]{36}$/);
+      await owner.query(`ALTER TABLE tax_filing_preparation_fact_review ADD CONSTRAINT reviewed_facts_fixture_failure
+        CHECK(request_id <> '${intent.requestId}'::uuid)`);
+      try {
+        await denied(() => write(prepared, intent), 503);
+        assert.deepEqual(await history(prepared), []);
+      } finally { await owner.query('ALTER TABLE tax_filing_preparation_fact_review DROP CONSTRAINT reviewed_facts_fixture_failure'); }
+      const accepted = await write(prepared, intent);
+      assert.equal(accepted.revision, 1); assert.equal((await history(prepared)).length, 1);
+    });
+    await t.test('retry rejects a stored receipt that disagrees with the immutable scalar outcome', async () => {
+      const prepared = await prepare(), intent = command(prepared, await read(prepared));
+      await write(prepared, intent);
+      const [saved] = await history(prepared);
+      try {
+        await owner.query('UPDATE tax_filing_preparation_fact_review SET result=$2 WHERE id=$1',
+          [saved.id, JSON.stringify({ ...saved.result, revision: 999 })]);
+        await denied(() => write(prepared, intent), 503);
+        assert.equal((await history(prepared)).length, 1);
+      } finally { await owner.query('UPDATE tax_filing_preparation_fact_review SET result=$2 WHERE id=$1', [saved.id, JSON.stringify(saved.result)]); }
+      assert.deepEqual(await write(prepared, intent), saved.result);
+    });
+    await t.test('completion callbacks reject unenrolled and self-removal combinations before identity or work', async () => {
+      const actualAccess = load('server/staff-workspace/access');
+      for (const flag of ['allowUnenrolled', 'allowSelfRemovalCompletion']) {
+        let called = false;
+        await denied(() => actualAccess.withWorkspaceActor(new Headers(), { [flag]: true,
+          completionCheck: async () => { called = true; return sql`true`; } }, async () => { called = true; }), 503);
+        assert.equal(called, false);
+      }
+    });
+    await t.test('native expiry during the actual completion callback refuses the otherwise admitted Workspace result', async () => {
+      const prepared = await prepare(), actualAccess = load('server/staff-workspace/access');
+      const preparationAccess = load('server/tax-filing-cases/preparation-pickup');
+      const transactions = load('server/tax-filing-cases/transactions');
+      await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [prepared.worker.sessionId]);
+      let callbackEntered = false;
+      const reading = runtime.observe(() => actualAccess.withWorkspaceActor(prepared.worker.headers,
+        { expectedViewer: { userId: prepared.worker.userId, sessionId: prepared.worker.sessionId },
+          async completionCheck(context) {
+            // This host-only test supplies real scope SQL after a controlled callback wait.
+            await context.assertLive();
+            callbackEntered = true;
+            await waitForDeadline(prepared, 'native-session');
+            return sql`EXISTS (SELECT 1 FROM tax_filing_preparation_fact_review_grant
+              WHERE id=${prepared.grantId} AND reviewer_user_id=${context.binding.userId}
+                AND revoked_at IS NULL AND granted_at<=clock_timestamp() AND expires_at>clock_timestamp())`;
+          } }, async context => {
+          const enrollment = await preparationAccess.readPreparationFactEnrollment(context);
+          await transactions.lockTaxFilingCase(context.transaction, prepared.caseId, false);
+          await preparationAccess.assertPreparationFactAssignment(context, prepared.caseId, enrollment);
+          return { syntheticViewerUserId: context.binding.userId };
+        }));
+      await outcome(reading, false, 401);
+      assert.equal(callbackEntered, true);
+      assert.deepEqual(await history(prepared), []);
+    });
+    async function verifyFinalExpiry(prepared, { mode, deadlineKind, admin = false }, message) {
+      const initial = await read(prepared), intent = command(prepared, initial);
+      if (mode === 'replay') await write(prepared, intent);
+      const before = await history(prepared);
+      if (deadlineKind === 'form-grant') await owner.query(`UPDATE tax_filing_preparation_fact_review_grant
+        SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1`, [prepared.grantId]);
+      else await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [prepared.worker.sessionId]);
+      let finalStatements = 0, finalExecuted = false, inserted = false;
+      const perform = mode === 'preview'
+        ? () => readPreparationDocumentPreviewMetadata(prepared.worker.headers,
+          { ...common(prepared), previewId: initial.safety.preview.id, page: 1 }, prepared.policy)
+        : () => mode === 'read' ? read(prepared) : write(prepared, intent);
+      const operation = runtime.observe(perform, async (query, run) => {
+        // The Staff grouped read also checks grants. Only its final guard returns allowed.
+        const final = query.sql.includes('tax_filing_preparation_fact_review_grant')
+          && query.sql.includes('tax_filing_case_intake_review_grant')
+          && (admin ? /clock_timestamp/i.test(query.sql)
+              : /\bsession_clock\.checked_at\b/i.test(query.sql) && /\bas allowed\b/i.test(query.sql));
+        if (final) {
+          finalStatements++;
+          await waitForDeadline(prepared, deadlineKind);
+        }
+        const result = await run();
+        if (/^insert into "tax_filing_preparation_fact_review"/i.test(query.sql)) inserted = true;
+        if (final) finalExecuted = true;
+        return result;
+      });
+      await outcome(operation, false, deadlineKind === 'native-session' ? 401 : 403);
+      assert.equal(finalStatements, 1); assert.equal(finalExecuted, true);
+      assert.equal(inserted, mode === 'write');
+      assert.deepEqual(await history(prepared), before, message);
+    }
+    for (const deadlineKind of ['form-grant', 'native-session']) {
+      for (const mode of ['read', 'preview', 'write', 'replay']) {
+        await t.test(`${deadlineKind} expiry after completion preparation denies final ${mode} and preserves history`, async () => {
+          await verifyFinalExpiry(await prepare(), { mode, deadlineKind },
+            'No read result, replay disclosure or late write may bypass the final clock');
+        });
+      }
+    }
+    await t.test('an admitted Admin final form-grant deadline rolls back a review after its actual insert', async () => {
+      const prepared = await prepare({ role: 'admin', enrollment: false });
+      await verifyFinalExpiry(prepared, { mode: 'write', deadlineKind: 'form-grant', admin: true },
+        'The Admin branch must not commit after its exact grant expires');
+    });
+    await t.test('the actual processor publishes through a restricted worker and the current native reviewer reads the exact PNG', {
+      skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+      timeout: 120_000,
+    }, async processorTest => {
+      const fs = await import('node:fs/promises');
+      const profilePath = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+      assert.ok(path.isAbsolute(profilePath));
+      const profileInfo = await fs.lstat(profilePath);
+      assert.equal(profileInfo.isFile(), true); assert.equal(profileInfo.isSymbolicLink(), false);
+      assert.equal(profileInfo.uid, process.getuid()); assert.equal(profileInfo.mode & 0o022, 0);
+      assert.ok(profileInfo.size <= 65_536);
+      const profileBytes = await fs.readFile(profilePath);
+      processorTest.diagnostic('Actual processor-to-native-review profile SHA256 ' + createHash('sha256').update(profileBytes).digest('hex'));
+      const profile = JSON.parse(profileBytes.toString('utf8'));
+      const directory = join(fixture.directory, 'actual-w2-processor-' + randomUUID());
+      await fs.mkdir(directory, { mode: 0o700 });
+      processorTest.after(() => fs.rm(directory, { recursive: true, force: true }));
+      profile.scratchRoot = join(directory, 'scratch');
+      const { createDocumentRecordStorage } = await import('../../src/server/tax-filing-cases/intake-file-records.mjs');
+      const store = await createDocumentRecordStorage(directory);
+      const processorLoad = await loadSources(['server/tax-filing-cases/document-processor', 'server/tax-filing-cases/document-processor-node'], new Map());
+      let publications = 0;
+      const processor = processorLoad('server/tax-filing-cases/document-processor').createDocumentProcessor(profile, {
+        async publishDerivative(attemptId, page, bytes, _signal, useCustody = false) {
+          publications++;
+          return store.publishDerivative(attemptId, page, bytes, useCustody);
+        },
+      }, { diagnostic: value => processorTest.diagnostic('Native pipeline tool ' + JSON.stringify(value)) });
+      const stream = 'BT /F1 14 Tf 50 730 Td (FICTIONAL 2026 W-2 REVIEW SAMPLE) Tj\n'
+        + '0 -30 Td (Box 1 wages: 30000.00) Tj 0 -30 Td (Box 2 withholding: 1650.00) Tj\n'
+        + '0 -30 Td (Box 10: visibly blank) Tj ET\n';
+      const original = fixturePdfFromStream(stream), originalHash = createHash('sha256').update(original).digest('hex');
+      const prepared = await prepare({ safety: 'pending', actualSourceBytes: original });
+      assert.equal((await read(prepared)).safety.status, 'pending');
+      // The real application producer is tested on the restricted Web connection.
+      // Queue lifecycle remains an owner-only native-library setup operation.
+      const existingQueueCatalog = (await owner.query("SELECT to_regclass('application_jobs.job') AS relation")).rows[0].relation;
+      if (!existingQueueCatalog) {
+        const queueEngine = await loadCaseNotificationEngine();
+        const queueSchema = queueEngine.mail.get('@jambo-finance/mail/migrations');
+        await owner.query(queueSchema.renderQueueConstruction());
+      }
+      await owner.query('SELECT application_jobs.create_queue($1,$2::jsonb)', ['case-document-processing', JSON.stringify({
+        policy: 'singleton', partition: false, notify: false, expireInSeconds: 180, heartbeatSeconds: 60,
+        retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15,
+      })]);
+      await owner.query(`GRANT USAGE ON SCHEMA application_jobs TO ${role}`);
+      await owner.query(`GRANT SELECT ON application_jobs.job TO ${role}`);
+      await owner.query(`GRANT INSERT(id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,
+        expire_seconds,heartbeat_seconds,deletion_seconds,keep_until,start_after) ON application_jobs.job TO ${role}`);
+      await owner.query(`GRANT INSERT ON tax_filing_case_document_version,tax_filing_case_document_current TO ${role}`);
+      await owner.query(`GRANT UPDATE(version_id,revision,updated_at) ON tax_filing_case_document_current TO ${role}`);
+      const registration = { taxFilingCaseId: prepared.caseId, uploaderUserId: prepared.client.userId,
+        uploadRequestId: randomUUID(), documentReceipt: globalThis.structuredClone(prepared.file) };
+      registration.documentReceipt.versionId = randomUUID();
+      registration.documentReceipt.receipt.versionId = registration.documentReceipt.versionId;
+      registration.documentReceipt.receipt.documentId = randomUUID();
+      const composedSafety = safetyService.createIntakeDocumentSafetyService();
+      const register = async transaction => {
+        await load('server/tax-filing-cases/transactions').lockTaxFilingCase(transaction, prepared.caseId, true);
+        await composedSafety.registerDocumentVersion(transaction, registration);
+      };
+      await assert.rejects(runtime.database.transaction(async transaction => {
+        await register(transaction); throw new Error('Injected rollback after native job INSERT');
+      }), /Injected rollback after native job INSERT/);
+      const versionId = registration.documentReceipt.versionId;
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_document_version WHERE id=$1', [versionId])).rows[0].n, 0);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_document_current WHERE version_id=$1', [versionId])).rows[0].n, 0);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM application_jobs.job WHERE id=$1', [versionId])).rows[0].n, 0);
+      await runtime.database.transaction(register);
+      const committedJob = (await owner.query(`SELECT id,name,data,policy,retry_limit,retry_delay,retry_backoff,
+        retry_delay_max,expire_seconds,heartbeat_seconds,singleton_key FROM application_jobs.job WHERE id=$1`, [versionId])).rows;
+      assert.equal(committedJob.length, 1);
+      assert.deepEqual(committedJob[0], { id: versionId, name: 'case-document-processing',
+        data: { caseId: prepared.caseId, versionId, attemptId: versionId }, policy: 'singleton', retry_limit: 2,
+        retry_delay: 5, retry_backoff: true, retry_delay_max: 15, expire_seconds: 180, heartbeat_seconds: 60, singleton_key: null });
+      await runtime.database.transaction(register);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM application_jobs.job WHERE id=$1', [versionId])).rows[0].n, 1);
+      await assert.rejects(runtime.database.transaction(transaction => safetyService.enqueueDocumentProcessing(transaction,
+        { caseId: randomUUID(), versionId, attemptId: versionId })), error => error.statusCode === 409);
+      assert.deepEqual((await owner.query(`SELECT id,name,data,policy,retry_limit,retry_delay,retry_backoff,
+        retry_delay_max,expire_seconds,heartbeat_seconds,singleton_key FROM application_jobs.job WHERE id=$1`, [versionId])).rows, committedJob);
+      const workerRole = 'fixture_document_processing_runtime';
+      await owner.query(`CREATE ROLE ${workerRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      await owner.query(`GRANT SELECT ON tax_filing_case,tax_filing_case_document_version,tax_filing_case_document_current,
+        tax_filing_case_document_processing_attempt,tax_filing_case_document_processing_result TO ${workerRole}`);
+      await owner.query(`GRANT INSERT ON tax_filing_case_document_processing_attempt,tax_filing_case_document_processing_result TO ${workerRole}`);
+      await owner.query(`GRANT UPDATE(updated_at) ON tax_filing_case TO ${workerRole}`);
+      const { Pool: WorkerPool } = reviewedFactsRequire('pg');
+      const workerPool = new WorkerPool({ ...owner.options, user: workerRole, max: 2,
+        application_name: 'actual_document_processing_fixture' });
+      try {
+        const identity = (await workerPool.query(`SELECT current_user AS role,session_user AS login,
+          (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) AS superuser,inet_server_addr() AS address`)).rows[0];
+        assert.deepEqual(identity, { role: workerRole, login: workerRole, superuser: false, address: null });
+        for (const statement of [
+          'UPDATE tax_filing_case SET workflow_state=workflow_state WHERE false',
+          'UPDATE tax_filing_case_document_version SET receipt=receipt WHERE false',
+          'UPDATE tax_filing_case_document_current SET version_id=version_id WHERE false',
+          'UPDATE tax_filing_case_document_processing_result SET outcome=outcome WHERE false',
+          'DELETE FROM tax_filing_case_document_processing_result WHERE false',
+          'INSERT INTO tax_filing_case_document_preview_grant DEFAULT VALUES',
+          'INSERT INTO tax_filing_preparation_fact_review_grant DEFAULT VALUES',
+        ]) await assert.rejects(workerPool.query(statement), error => error.code === '42501');
+        const ports = safetyService.createDocumentProcessingPorts({ database: drizzle({ client: workerPool }),
+          processor, processorId: 'actual-private-clamav-poppler-libvips',
+          async enqueue() { assert.fail('Direct process proof does not claim queue composition'); },
+          storage: { async read(id, context) {
+            const upload = uploads.get(id); assert.ok(upload);
+            assert.equal(upload.taxFilingCaseId, context.taxFilingCaseId); assert.equal(upload.userId, context.userId);
+            assert.equal(createHash('sha256').update(upload.bytes).digest('hex'), upload.receipt.receipt.sha256);
+            return { documentReceipt: globalThis.structuredClone(upload.receipt), bytes: Buffer.from(upload.bytes) };
+          } },
+        });
+        const task = { caseId: prepared.caseId, versionId: prepared.file.versionId, attemptId: prepared.file.versionId };
+        const claim = { jobId: prepared.file.versionId, retryCount: 0 };
+        await ports.process(task, claim, 120_000, new AbortController().signal);
+        const evidence = (await owner.query(`SELECT r.provenance,r.derivative_manifest FROM tax_filing_case_document_processing_result r
+          WHERE r.version_id=$1`, [prepared.file.versionId])).rows;
+        assert.equal(evidence.length, 1); assert.equal(evidence[0].provenance.scanner.engine, 'clamav');
+        assert.equal(evidence[0].provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
+        const ready = await read(prepared);
+        assert.equal(ready.safety.status, 'safe'); assert.equal(ready.safety.preview.pageCount, 1);
+        await write(prepared, command(prepared, ready));
+        const input = { ...common(prepared), previewId: ready.safety.preview.id, page: 1 };
+        const beforePage = await readPreparationDocumentPreviewMetadata(prepared.worker.headers, input, prepared.policy);
+        const page = await store.readDerivative(beforePage.derivative.id); // No native DB transaction is held here.
+        assert.deepEqual(page.receipt, beforePage.derivative);
+        assert.deepEqual(page.bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+        assert.equal(page.bytes.length, page.receipt.sizeBytes);
+        assert.equal(createHash('sha256').update(page.bytes).digest('hex'), page.receipt.sha256);
+        const afterPage = await readPreparationDocumentPreviewMetadata(prepared.worker.headers, input, prepared.policy);
+        assert.deepEqual(afterPage, beforePage, 'Release uses the exact same current source, preview grant and authority after actual page I/O');
+        assert.equal(createHash('sha256').update(original).digest('hex'), originalHash);
+        assert.equal(prepared.file.receipt.sha256, originalHash);
+        await ports.process(task, claim, 120_000, new AbortController().signal);
+        assert.equal(publications, 1, 'A committed result retry does not run another processor or overwrite its page');
+        assert.equal((await owner.query(`SELECT count(*)::int AS n FROM tax_filing_case_document_processing_attempt
+          WHERE version_id=$1`, [prepared.file.versionId])).rows[0].n, 1);
+        assert.equal((await history(prepared)).length, 1);
+        assert.deepEqual(await fs.readdir(profile.scratchRoot), []);
+      } finally { await workerPool.end(); }
+    });
+    t.diagnostic(`Owned socket-only reviewed-facts fixture ${fixture.directory}. Native sessions, restricted reads and exact preview grants. Seeded safety metadata only. No processing or delivery.`);
+  });
+});
+
 describe('Guided intake persistence', () => {
+  test('joint draft evidence is read-only and belongs to both current adults', async t => {
+    const { initialTexasReviewSendProof2026: example, texasJointIntakeRuleReview2026: packet } = await import('../tax-practice.test.mjs');
+    const origin = 'https://intake.example.invalid', taxFilingCaseId = randomUUID(), approvalId = randomUUID();
+    const users = { primary: randomUUID(), spouse: randomUUID() };
+    const intake = { taxFilingCaseId, revision: 2, taxYear: 2026, answers: example.answers, documentReceipts: [] };
+    const { PgDialect } = createRequire(import.meta.url)('drizzle-orm/pg-core');
+    const dialect = new PgDialect();
+    let stored, admitted = true, viewer = users.primary;
+    const transaction = {
+      select: () => ({ from(table) {
+        return { innerJoin() { return this; }, async where(predicate) {
+          if (table === approval) return [{ id: approvalId, revision: 1, profile, profileSha256: digest(profile) }];
+          if (table === rules) return [rule];
+          if (table === access) return [{ revision: 1 }];
+          assert.equal(table, authority);
+          const { sql, params } = dialect.sqlToQuery(predicate);
+          for (const required of ['revoked_at', 'expires_at', 'email_verified', 'profile_sha256']) assert.ok(sql.includes(required));
+          return stored && params.includes(scope.scopeSha256) ? [stored] : [];
+        } };
+      } }),
+      async execute(query) {
+        const { sql } = dialect.sqlToQuery(query);
+        assert.match(sql, /^SELECT /);
+        assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE)\b/i);
+        return { rows: [{ allowed: admitted }] };
+      },
+    };
+    const service = name => 'server/tax-filing-cases/' + name;
+    const names = ['lib/route-identifiers',
+      ...['intake-contracts', 'intake-flow-model', 'intake-review-model', 'residence-states'].map(name => 'features/client-account/' + name),
+      ...['ordinary-intake-review-runtime', 'ordinary-intake-review', 'ordinary-intake-authority', 'intake-guided', 'intake-versions', 'document-model'].map(service),
+      ...['authentication', 'staff-access', 'staff-workspace', 'tax-filing-cases', 'tax-filing-case-intake',
+        'tax-filing-case-intake-versions', 'tax-filing-case-guided-intake', 'tax-filing-case-document-safety',
+        'tax-filing-case-intake-submissions', 'tax-filing-case-preparation', 'tax-filing-case-ordinary-intake-authority'].map(name => 'database/' + name)];
+    const replacements = new Map([
+      [sourcePath('configuration/customer-release'), { readCustomerReleaseStatus: () => 'ready' }],
+      [sourcePath('configuration/authentication-access'), { getAuthenticationOrigin: () => origin }],
+      [sourcePath(service('preparation-pickup')), {}],
+      [sourcePath(service('intake-document-runtime')), { getOrdinaryIntakeDocumentRuntime: () => ({
+        forOwnDraft: () => ({ viewerUserId: users.primary, runtime: { guided: {} } }),
+      }) }],
+      [sourcePath(service('intake')), { async withOwnIntakeRead(headers, id, policy, read, finish) {
+        assert.equal(id, taxFilingCaseId);
+        const result = await read({ transaction, userId: viewer, intake });
+        if (result.ready) {
+          const check = dialect.sqlToQuery(finish());
+          assert.ok(check.params.includes(scope.scopeSha256) && check.params.includes(stored.id));
+          assert.match(check.sql, /revoked_at/);
+        }
+        return result;
+      } }],
+    ]);
+    const load = await loadSources(names, replacements, origin);
+    const { digest, accessDenied } = load(service('document-model'));
+    replacements.set(sourcePath(service('transactions')), { accessDenied });
+    const { ordinaryIntakeReleaseApproval: approval, ordinaryIntakeCaseAuthority: authority } = load('database/tax-filing-case-ordinary-intake-authority');
+    const { taxFilingCaseClientAccess: access } = load('database/tax-filing-cases');
+    const { taxFilingCaseIntakeRuleVersion: rules } = load('database/tax-filing-case-intake-versions');
+    const { buildOrdinaryIntakeEvidenceScope, ordinaryIntakeRuleDigest } = load(service('ordinary-intake-review'));
+    const rule = { ...packet.candidateAttributes, id: randomUUID(), key: 'fictional-joint-read', reviewStatus: 'approved',
+      reviewReference: 'fictional-read-only', definition: load(service('intake-versions')).createLocalIntakeRuleDefinition(3) };
+    const terms = kind => ({ policyVersion: kind + '-1', contentSha256: digest(kind), requiredAssenters: ['primary', 'spouse'] });
+    const profile = { approvalId, approvalRevision: 1, ruleSetVersionId: rule.id, ruleSha256: ordinaryIntakeRuleDigest(rule),
+      identityUsePolicyVersion: 'intake-use-1', engagement: terms('engagement'), consent: terms('consent') };
+    const scope = buildOrdinaryIntakeEvidenceScope(intake, users.primary, 1, rule.id, profile.ruleSha256);
+    const reference = () => ({ id: randomUUID(), revision: 1 });
+    const accepted = kind => ({ ...reference(), kind, policyVersion: profile[kind].policyVersion, contentSha256: profile[kind].contentSha256,
+      receipts: profile[kind].requiredAssenters.map(role => ({ ...reference(), role, userId: users[role] })) });
+    const verified = role => ({ role, taxpayerUserId: users[role], taxpayerSubjectId: randomUUID(), inputRevision: 1,
+      evidenceVersionId: randomUUID(), decisionId: randomUUID(), useAuthorization: reference(), usePolicyVersion: profile.identityUsePolicyVersion,
+      representedPerson: role === 'primary' ? null : { id: scope.spousePersonId, bindingSha256: scope.spouseBindingSha256 } });
+    const evidence = { primary: verified('primary'), spouse: verified('spouse'), engagement: accepted('engagement'), consent: accepted('consent') };
+    const env = 'JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID';
+    assert.equal(process.env[env], undefined);
+    process.env[env] = approvalId;
+    t.after(() => { delete process.env[env]; });
+    const runtime = await load(service('ordinary-intake-review-runtime')).getOrdinaryIntakeReviewRuntime(origin);
+    const read = () => runtime.readOwnJointReadiness(new Headers(), taxFilingCaseId, new AbortController().signal);
+    const expect = async ready => assert.deepEqual(await read(), { viewerUserId: users.primary, taxFilingCaseId, revision: intake.revision, ready });
+    await expect(false);
+    stored = { id: randomUUID(), evidence };
+    await expect(true);
+    for (const change of [
+      data => data.engagement.receipts.pop(),
+      data => { data.consent.contentSha256 = digest('different'); },
+      data => { data.consent.receipts[1].userId = users.primary; },
+      data => { data.spouse.useAuthorization = data.primary.useAuthorization; },
+      data => { data.primary.decisionId = data.spouse.decisionId; },
+      data => { data.spouse.representedPerson.id = randomUUID(); },
+      data => { delete data.spouse; },
+    ]) {
+      stored.evidence = globalThis.structuredClone(evidence);
+      change(stored.evidence);
+      await expect(false);
+    }
+    stored.evidence = evidence;
+    admitted = false; await expect(false); // Withdrawal between selecting the record and checking its proof.
+    admitted = true; intake.revision++; await expect(false);
+    intake.revision--; await expect(true);
+    viewer = users.spouse; await denied(read);
+    assert.deepEqual(intake.answers, example.answers);
+    assert.deepEqual(intake.documentReceipts, []);
+  });
+
+  async function seedIntakePerson(runtime, owner) {
+    const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
+    await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+      recovery_codes_acknowledged_version=$3 WHERE id=$1`, [actor.userId, authenticator, recovery]);
+    await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), actor.userId]);
+    await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+      factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+    return actor;
+  }
   test('a joint draft admits only its invited spouse and keeps the exact Send receipt', { timeout: 120_000 }, async t => {
     const { createIntakeRuntime, createSubmissionIntakeFixture } = await import('./tax-filing-case-intake-fixture.mjs');
     const fixture = await createSubmissionIntakeFixture();
     const owner = fixture.pool, pool = fixture.runtimePool;
     let runtime;
-    t.after(async () => { runtime?.close(); await fixture.close(); });
+    t.after(() => closeCaseFixture(fixture, { runtime }));
     const migration = await readFile(new URL('../../migrations/0034_tax_filing_case_intake_spouse_invitations.sql', import.meta.url), 'utf8');
     await owner.query(migration);
     const role = pool.options.user;
@@ -1822,7 +7079,7 @@ describe('Guided intake persistence', () => {
     const routeModule = 'server/tax-filing-cases/intake-handler';
     const load = await loadSources([routeModule, 'features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
       'features/client-account/intake-contracts', 'features/client-account/residence-states',
-      ...['intake-spouse-invitations', 'intake-admission', 'intake-guided', 'intake-versions', 'transactions', 'request']
+      ...['intake-spouse-invitations', 'intake-admission', 'intake-guided', 'intake-versions', 'transactions', 'document-model', 'request']
         .map(name => `server/tax-filing-cases/${name}`),
       ...['authentication', 'staff-access', 'tax-filing-cases', 'tax-filing-case-intake', 'tax-filing-case-guided-intake',
         'tax-filing-case-intake-versions', 'tax-filing-case-intake-spouse-invitations'].map(name => `database/${name}`),
@@ -1845,13 +7102,7 @@ describe('Guided intake persistence', () => {
     }
 
     async function person() {
-      const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
-        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [actor.userId, authenticator, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-        VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), actor.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      const actor = await seedIntakePerson(runtime, owner);
       const [identity] = (await owner.query('SELECT email FROM "user" WHERE id=$1', [actor.userId])).rows;
       return { ...actor, email: identity.email };
     }
@@ -1990,11 +7241,7 @@ describe('Guided intake persistence', () => {
     const fixture = await createGuidedIntakeFixture();
     const owner = fixture.pool, pool = fixture.runtimePool;
     let runtime;
-    t.after(async () => {
-      runtime?.close();
-      await fixture.close();
-      await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
-    });
+    t.after(() => closeCaseFixture(fixture, { runtime }));
     const environment = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true',
       JAMBO_LOCAL_GUIDED_INTAKE_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
       DATABASE_URL: `postgresql://${pool.options.user}@localhost:${owner.options.port}/postgres?host=${encodeURIComponent(fixture.directory)}`,
@@ -2012,16 +7259,7 @@ describe('Guided intake persistence', () => {
       resolveReview: async ({ intake, userId, files }) => globalThis.structuredClone(
         reviewFacts.get(documentKey(intake.taxFilingCaseId, userId)) ?? readyFacts(files)) } });
 
-    async function person() {
-      const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
-        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [actor.userId, authenticator, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-        VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), actor.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
-      return actor;
-    }
+    const person = () => seedIntakePerson(runtime, owner);
     const base = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1 };
     function guided() {
       const employerId = randomUUID(), businessId = randomUUID();
@@ -2092,7 +7330,7 @@ describe('Guided intake persistence', () => {
         'database/tax-filing-case-intake', 'database/tax-filing-case-guided-intake',
         'features/client-account/intake-contracts', 'features/client-account/intake-review-model',
         'features/client-account/intake-flow-model', 'features/client-account/residence-states',
-        'server/tax-filing-cases/intake-guided'], new Map());
+        'server/tax-filing-cases/intake-guided', 'server/tax-filing-cases/document-model'], new Map());
       const { createLocalGuidedIntakeAdapter } = load('server/tax-filing-cases/intake-guided');
       for (const patch of [{ NODE_ENV: 'production' }, { JAMBO_LOCAL_AUTH_ENABLED: 'false' },
         { JAMBO_LOCAL_GUIDED_INTAKE_ENABLED: 'false' }, { CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' },
@@ -2158,6 +7396,121 @@ describe('Guided intake persistence', () => {
       const stored = await persisted(id);
       assert.deepEqual(stored.guided.guided_answers, hidden.guided);
       assert.deepEqual(stored.guided.document_receipts, [receipt]);
+    });
+
+    await t.test('named Household confirmation retains exact reported topics and renews only a changed scope', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const before = guided();
+      const first = before.dependents[0], second = { ...first, id: randomUUID(), name: 'Second Fictional Dependent' };
+      const reported = { ...base, dependentCount: 2, guided: { ...before, dependents: [first, second] } };
+      documents.set(documentKey(id, actor.userId), [documentReceipt()]);
+      const pendingRenewal = { taxYear: 2026, questionVersion: 1, people: [] };
+      const original = (await api(actor, 'save', saveInput(id, initial.revision, {
+        ...reported, guided: { ...reported.guided, householdConfirmation: pendingRenewal },
+      }))).intake;
+      assert.equal(original.answers.guided.householdConfirmation, undefined);
+      const policy = { householdConfirmationCaseIds: [id] };
+      const save = (command, viewer = actor) => runtime.saveOwnIntake(viewer.headers, command, policy);
+      const reviewHousehold = () => runtime.reviewOwnGuidedIntake(actor.headers, { taxFilingCaseId: id }, policy);
+      const sendHousehold = input => runtime.sendOwnGuidedIntake(actor.headers, input, policy);
+      const originalSend = sendInput(await review(actor, id));
+      const originalReceipt = await api(actor, 'send-review', originalSend);
+      const blocked = await reviewHousehold();
+      assert.equal(blocked.gates.find(gate => gate.id === 'documents').status, 'blocked');
+      assert.ok(blocked.questions.some(question => question.code === 'missing-answers'));
+      assert.notEqual(blocked.reviewToken, originalSend.reviewToken);
+      await assert.rejects(sendHousehold(sendInput(blocked)), error => error.body?.code === 'INTAKE_CHANGED');
+      assert.deepEqual(await sendHousehold(originalSend), originalReceipt);
+      const command = { ...saveInput(id, original.revision, reported), householdConfirmation: {
+        scopePersonIds: [first.id, second.id], answers: [
+          { personId: first.id, otherClaimant: 'yes', custodyOrRelease: 'unsure', jointReturn: 'no' },
+          { personId: second.id, otherClaimant: 'no', custodyOrRelease: 'no', jointReturn: 'no' },
+        ],
+      } };
+      const unconfirmed = await persisted(id);
+      await api(actor, 'save', command, 403);
+      await assert.rejects(save(command, await person()), error => error.body?.code === 'FORBIDDEN');
+      await assert.rejects(save({ ...command, householdConfirmation: {
+        scopePersonIds: [first.id], answers: [command.householdConfirmation.answers[0]],
+      } }), error => error.body?.code === 'INTAKE_CHANGED');
+      await assert.rejects(save({ ...command, answers: { ...reported, guided: { ...reported.guided,
+        dependents: [{ ...first, name: 'Changed Fictional Person' }, second],
+      } } }), error => error.body?.code === 'INTAKE_CHANGED');
+      assert.deepEqual(await persisted(id), unconfirmed);
+
+      const confirmed = await save(command), frozen = confirmed.intake.answers;
+      const confirmation = frozen.guided.householdConfirmation, [firstStamp, secondStamp] = confirmation.people;
+      assert.equal(confirmation.taxYear, 2026);
+      assert.equal(confirmation.questionVersion, 1);
+      const stamp = { scopeRevision: confirmed.intake.revision, actorUserId: actor.userId,
+        confirmedAtUtc: firstStamp.otherClaimant.confirmedAtUtc };
+      assert.equal(new Date(stamp.confirmedAtUtc).toISOString(), stamp.confirmedAtUtc);
+      assert.deepEqual(firstStamp, { personId: first.id, otherClaimant: { answer: 'yes', ...stamp },
+        custodyOrRelease: { answer: 'unsure', ...stamp }, jointReturn: { answer: 'no', ...stamp } });
+      assert.deepEqual(secondStamp, { personId: second.id, otherClaimant: { answer: 'no', ...stamp },
+        custodyOrRelease: { answer: 'no', ...stamp }, jointReturn: { answer: 'no', ...stamp } });
+      assert.deepEqual(frozen.guided.dependents, [{ ...first, otherClaimant: 'yes', custodyOrRelease: 'unsure' },
+        { ...second, otherClaimant: 'no', custodyOrRelease: 'no' }]);
+      assert.deepEqual((await read(actor, id)).intake.answers, frozen);
+      const ready = await reviewHousehold();
+      assert.equal(ready.gates.find(gate => gate.id === 'documents').status, 'ready');
+      const newSend = sendInput(ready), newReceipt = await sendHousehold(newSend);
+      assert.notEqual(newReceipt.confirmation.id, originalReceipt.confirmation.id);
+      assert.deepEqual(await sendHousehold(newSend), newReceipt);
+      const loadReview = await loadSources(['features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
+        'features/client-account/intake-contracts', 'features/client-account/residence-states'], new Map());
+      const facts = loadReview('features/client-account/intake-review-model').resolveGuidedIntakeReview({ intake: confirmed.intake,
+        files: [], checks: { identityApproved: true, consentAccepted: true, fileChecks: {}, failedUpload: false } });
+      assert.deepEqual(facts.questions.filter(question => question.code === 'uncertain-answer' && question.sourceId === first.id), [
+        { id: `uncertain:dependent:${first.id}:custodyOrRelease`, code: 'uncertain-answer', sourceId: first.id },
+      ]);
+      await assert.rejects(save({ ...command, householdConfirmation: { ...command.householdConfirmation,
+        answers: [command.householdConfirmation.answers[1]],
+      } }), error => error.body?.code === 'REQUEST_KEY_REUSED');
+
+      const edited = (await save(saveInput(id, confirmed.intake.revision, { ...frozen, guided: {
+        ...frozen.guided, householdConfirmation: { actorUserId: 'forged' },
+        dependents: [{ ...frozen.guided.dependents[0], monthsAtHome: 8 }, frozen.guided.dependents[1]],
+      } }))).intake;
+      assert.deepEqual(edited.answers.guided.householdConfirmation.people,
+        [{ personId: first.id, jointReturn: firstStamp.jointReturn }, secondStamp]);
+      assert.equal(edited.answers.guided.dependents[0].otherClaimant, undefined);
+      assert.equal(edited.answers.guided.dependents[0].custodyOrRelease, undefined);
+      assert.equal(edited.answers.guided.dependents[0].monthsAtHome, 8);
+      const renewed = (await save({ ...saveInput(id, edited.revision, edited.answers), householdConfirmation: {
+        scopePersonIds: [first.id, second.id], answers: [{ personId: first.id, otherClaimant: 'unsure', custodyOrRelease: 'yes' }],
+      } })).intake;
+      const [renewedFirst, unchangedSecond] = renewed.answers.guided.householdConfirmation.people;
+      assert.equal(renewedFirst.custodyOrRelease.answer, 'yes');
+      assert.equal(renewedFirst.custodyOrRelease.scopeRevision, renewed.revision);
+      assert.deepEqual(renewedFirst.jointReturn, firstStamp.jointReturn);
+      assert.deepEqual(unchangedSecond, secondStamp);
+      const hidden = (await save(saveInput(id, renewed.revision, { ...renewed.answers, dependentCount: null,
+        guided: { ...renewed.answers.guided, hasDependents: 'unsure' },
+      }))).intake;
+      assert.deepEqual(hidden.answers.guided.householdConfirmation, pendingRenewal);
+      assert.deepEqual(hidden.answers.guided.dependents.map(row => row.id), [first.id, second.id]);
+      const restored = (await save(saveInput(id, hidden.revision, { ...hidden.answers, dependentCount: 2,
+        guided: { ...hidden.answers.guided, hasDependents: 'yes' },
+      }))).intake;
+      assert.deepEqual(restored.answers.guided.householdConfirmation, pendingRenewal);
+      assert.equal(restored.answers.guided.dependents[1].custodyOrRelease, undefined);
+      const single = (await save(saveInput(id, restored.revision, { ...restored.answers, dependentCount: 1 }))).intake;
+      const singleConfirmed = (await save({ ...saveInput(id, single.revision, single.answers), householdConfirmation: {
+        scopePersonIds: [first.id], answers: [{ personId: first.id, otherClaimant: 'no', custodyOrRelease: 'no', jointReturn: 'no' }],
+      } })).intake;
+      const renamed = (await save(saveInput(id, singleConfirmed.revision, { ...singleConfirmed.answers, guided: {
+        ...singleConfirmed.answers.guided, dependents: [{ ...singleConfirmed.answers.guided.dependents[0], name: 'Renamed Fictional Dependent' }],
+      } }))).intake;
+      assert.deepEqual(renamed.answers.guided.householdConfirmation, pendingRenewal);
+      assert.deepEqual((await read(actor, id)).intake.answers, renamed.answers);
+      const renewalReview = await reviewHousehold();
+      assert.ok(renewalReview.questions.some(question => question.code === 'missing-answers'));
+      await assert.rejects(sendHousehold(sendInput(renewalReview)), error => error.body?.code === 'INTAKE_CHANGED');
+      assert.deepEqual(await sendHousehold(newSend), newReceipt);
+      const latest = await persisted(id);
+      assert.deepEqual(await save(command), confirmed);
+      assert.deepEqual(await persisted(id), latest);
     });
 
     await t.test('explicit local adoption preserves an ordinary draft and never rebuilds missing retained state', async () => {
@@ -2518,35 +7871,17 @@ describe('Guided intake persistence', () => {
 
 describe('Inbox', () => {
   test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, async (t) => {
-    const { fixture, pool, runtime } = await createCaseServiceFixture(t);
-    const founder = await runtime.seed();
+    const { fixture, pool, runtime, newStaff, membershipWriter, suspend, caseLock, whileBlocked, afterCaseRead,
+      expectSuspensionFirst, expectDeletionFirst, expireSoon, expectExpiryDuringWait } =
+      await createCaseServiceFixture(t);
+    const founder = await newStaff({ founder: true });
     const client = await runtime.seed();
     const otherClient = await runtime.seed();
-    const staff = await runtime.seed();
+    const staff = await newStaff();
     const unverified = await runtime.seed({ emailVerified: false });
-    for (const person of [founder, staff]) {
-      await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-      VALUES($1,'active',true,$2)`, [person.userId, person === founder]);
-    }
-    async function bootstrap(person) {
-      await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-      revision,staff_status,can_handle_support,can_manage_support)
-      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
-    }
-    await bootstrap(founder);
     t.diagnostic('Private inbox fixture: ' + fixture.directory + '; synthetic users, no public routes or external email');
 
-    async function newRequest(person = client) {
-      return runtime.createTaxFilingCase(person.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      });
-    }
-    async function newStaff({ manager = false } = {}) {
-      const person = await runtime.seed();
-      await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-      VALUES($1,'active',true,$2)`, [person.userId, manager]);
-      return person;
-    }
+    const newRequest = (person = client) => runtime.createTaxFilingCase(person.headers, individualCaseInput());
     async function assign(filing, person, fields = {}) {
       return runtime.assignSupport(founder.headers, {
         taxFilingCaseId: filing.taxFilingCase.id, staffUserId: person.userId,
@@ -2557,86 +7892,8 @@ describe('Inbox', () => {
     async function workspace(person, filing) {
       return runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.taxFilingCase.id });
     }
-    async function denied(work, status = 403, code) {
-      await assert.rejects(work, (error) => {
-        assert.equal(error.statusCode, status, error.message);
-        if (code) assert.equal(error.body.code, code);
-        return true;
-      });
-    }
     function ids(page) { return page.taxFilingCases.map((filing) => filing.id); }
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if (pid === blockerPid) continue;
-          const row = (await pool.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0];
-          if (row.blocked) return pid;
-        }
-        await delay(5); // Observe PostgreSQL locks; do not choose the winner by sleeping.
-      }
-      assert.fail('Expected an observed tax-filing-case inbox lock wait');
-    }
-    async function outcome(operation, ok, status, code) {
-      const result = await operation.done;
-      assert.equal(result.ok, ok, result.error?.message);
-      if (status) assert.equal(result.error?.statusCode, status);
-      if (code) assert.equal(result.error?.body.code, code);
-      return result.value;
-    }
-    async function lockedRequest(person, filing) {
-      const connection = await pool.connect();
-      let released = false;
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.taxFilingCase.id]);
-        return { connection, pid: connection.processID, async release() {
-          if (released) return;
-          released = true;
-          try { await connection.query('COMMIT'); } finally { connection.release(); }
-        } };
-      } catch (error) {
-        try { await connection.query('ROLLBACK'); } finally { connection.release(); }
-        throw error;
-      }
-    }
-    async function changeMembership(person, filing, active = false) {
-      const gate = await lockedRequest(person, filing);
-      try {
-        const row = active
-          ? (await gate.connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-            revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
-            WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`, [filing.taxFilingCase.id, person.userId])).rows[0]
-          : (await gate.connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-            revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic inbox revoke'
-            WHERE tax_filing_case_id=$1 AND user_id=$2 RETURNING revision`,
-            [filing.taxFilingCase.id, person.userId, founder.userId])).rows[0];
-        assert.ok(row);
-        await gate.release();
-        return row.revision;
-      } finally { await gate.release(); }
-    }
-    async function suspend(person) {
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-        await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [person.userId]);
-        await connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [person.userId]);
-        await connection.query('COMMIT');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
-    }
-    async function awaitExpiry(person) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        const row = (await pool.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1', [person.sessionId])).rows[0];
-        assert.ok(row);
-        if (row.expired) return;
-        await delay(5);
-      }
-      assert.fail('Expected database-observed expiry');
-    }
+    const changeMembership = membershipWriter(founder, 'Synthetic inbox revoke');
     async function counts() {
       return (await pool.query(`SELECT
       (SELECT count(*)::int FROM staff_access) AS staff,
@@ -2645,28 +7902,6 @@ describe('Inbox', () => {
       (SELECT count(*)::int FROM tax_filing_case_support_grant) AS grants,
       (SELECT count(*)::int FROM tax_filing_case_message) AS messages,
       (SELECT count(*)::int FROM audit_event) AS audits`)).rows[0];
-    }
-    function pauseAfterRequestLock(work) {
-      let signalLocked;
-      let releaseLock;
-      const locked = new Promise((resolve) => { signalLocked = resolve; });
-      const release = new Promise((resolve) => { releaseLock = resolve; });
-      let observed = false;
-      const operation = runtime.observe(work, async (details, run) => {
-        const result = await run();
-        if (!observed && /"tax_filing_case"/i.test(details.sql) && /\bfor share\b/i.test(details.sql)) {
-          observed = true;
-          signalLocked(details.processId);
-          await release;
-        }
-        return result;
-      });
-      const observedLock = Promise.race([
-        locked,
-        operation.done.then((result) => assert.fail('Listing finished before its expected request lock: ' + (result.error?.message ?? 'unexpected completion'))),
-        delay(4000, undefined, { ref: false }).then(() => assert.fail('Expected to observe the tax-filing-case SHARE lock')),
-      ]);
-      return { operation, locked: observedLock, release: releaseLock, observed: () => observed };
     }
 
     await t.test('default client scope lists only current active memberships', async () => {
@@ -2785,7 +8020,7 @@ describe('Inbox', () => {
     await t.test('founder labels require retained founder evidence, not management capability', async () => {
       const genericManager = await newStaff({ manager: true });
       const trueFounder = await newStaff({ manager: true });
-      await bootstrap(trueFounder);
+      await recordFounder(pool, trueFounder);
       const genericCase = await newRequest();
       const founderCase = await newRequest();
       await assign(genericCase, genericManager);
@@ -2955,82 +8190,56 @@ describe('Inbox', () => {
     await t.test('revocation winning a list lock denies the discovered page without returning stale rows', async () => {
       const person = await runtime.seed();
       const filing = await newRequest(person);
-      const gate = await lockedRequest(person, filing);
-      try {
-        const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers));
-        await blocked(listing, gate.pid);
-        await gate.connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-        revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic held revoke'
-        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, person.userId, founder.userId]);
-        await gate.release();
-        await outcome(listing, false, 409, 'TAX_FILING_CASE_ACCESS_CHANGED');
-      } finally { await gate.release(); }
+      const listing = await whileBlocked(caseLock(filing.taxFilingCase.id, person),
+        () => runtime.listTaxFilingCases(person.headers), async connection => {
+          await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic held revoke'
+          WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, person.userId, founder.userId]);
+        });
+      await outcome(listing, false, 409, 'TAX_FILING_CASE_ACCESS_CHANGED');
       assert.deepEqual(ids(await runtime.listTaxFilingCases(person.headers)), []);
     });
     await t.test('grant revocation during a list wait rejects the stale staff page', async () => {
       const person = await newStaff();
       const filing = await newRequest();
       const grant = await assign(filing, person);
-      const gate = await lockedRequest(person, filing);
-      try {
-        const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }));
-        await blocked(listing, gate.pid);
-        await gate.connection.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
-        revoked_by_user_id=$2,revocation_reason='Synthetic held grant revoke' WHERE id=$1`,
-        [grant.grantId, founder.userId]);
-        await gate.release();
-        await outcome(listing, false, 409, 'TAX_FILING_CASE_ACCESS_CHANGED');
-      } finally { await gate.release(); }
+      const listing = await whileBlocked(caseLock(filing.taxFilingCase.id, person),
+        () => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }), async connection => {
+          await connection.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Synthetic held grant revoke' WHERE id=$1`,
+          [grant.grantId, founder.userId]);
+        });
+      await outcome(listing, false, 409, 'TAX_FILING_CASE_ACCESS_CHANGED');
       assert.deepEqual(ids(await runtime.listTaxFilingCases(person.headers, { scope: 'staff' })), []);
     });
     await t.test('a list holding its request lock completes before a queued membership revocation', async () => {
       const person = await runtime.seed();
       const filing = await newRequest(person);
-      const paused = pauseAfterRequestLock(() => runtime.listTaxFilingCases(person.headers));
-      try {
-        const pid = await paused.locked;
-        const revocation = runtime.observe(() => changeMembership(person, filing));
-        await blocked(revocation, pid);
-        paused.release();
-        assert.deepEqual(ids(await outcome(paused.operation, true)), [filing.taxFilingCase.id]);
-        await outcome(revocation, true);
-      } finally { paused.release(); }
-      assert.equal(paused.observed(), true);
+      const { value } = await afterCaseRead(
+        () => runtime.listTaxFilingCases(person.headers),
+        () => changeMembership(person, filing));
+      assert.deepEqual(ids(value), [filing.taxFilingCase.id]);
       assert.deepEqual(ids(await runtime.listTaxFilingCases(person.headers)), []);
     });
     await t.test('suspension winning the eligibility lock denies a queued staff list', async () => {
       const person = await newStaff();
       const filing = await newRequest();
       await assign(filing, person);
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-        await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [person.userId]);
-        const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }));
-        await blocked(listing, connection.processID);
-        await connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [person.userId]);
-        await connection.query('COMMIT');
-        await outcome(listing, false, 403, 'TAX_FILING_CASE_ACCESS_DENIED');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+      await expectSuspensionFirst(person, () => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }),
+        'TAX_FILING_CASE_ACCESS_DENIED');
     });
     await t.test('staff listing holds eligibility until a queued suspension completes', async () => {
       const person = await newStaff();
       const filing = await newRequest();
       await assign(filing, person);
-      const paused = pauseAfterRequestLock(() => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }));
-      try {
-        const pid = await paused.locked;
-        const suspension = runtime.observe(() => suspend(person));
-        await blocked(suspension, pid);
-        paused.release();
-        assert.deepEqual(ids(await outcome(paused.operation, true)), [filing.taxFilingCase.id]);
-        await outcome(suspension, true);
-      } finally { paused.release(); }
+      const { value } = await afterCaseRead(
+        () => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }),
+        () => suspend(person));
+      assert.deepEqual(ids(value), [filing.taxFilingCase.id]);
       await denied(() => runtime.listTaxFilingCases(person.headers, { scope: 'staff' }), 403);
     });
     await t.test('native session revocation denies list and refreshed workspace access', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+      for (const method of sessionRevocations) {
         const person = await runtime.seed();
         const filing = await newRequest(person);
         assert.equal((await runtime.native(method, person)).status, 200);
@@ -3039,58 +8248,34 @@ describe('Inbox', () => {
       }
     });
     await t.test('native deletion waits for an authorized list and denies the next read', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+      for (const method of sessionRevocations) {
         const person = await runtime.seed();
         const filing = await newRequest(person);
-        const paused = pauseAfterRequestLock(() => runtime.listTaxFilingCases(person.headers));
-        try {
-          const readerPid = await paused.locked;
-          const revocation = runtime.observe(() => runtime.native(method, person));
-          await blocked(revocation, readerPid);
-          paused.release();
-          assert.deepEqual(ids(await outcome(paused.operation, true)), [filing.taxFilingCase.id]);
-          assert.equal((await outcome(revocation, true)).status, 200);
-        } finally { paused.release(); }
+        const { value, changed } = await afterCaseRead(
+          () => runtime.listTaxFilingCases(person.headers),
+          () => runtime.native(method, person));
+        assert.deepEqual(ids(value), [filing.taxFilingCase.id]);
+        assert.equal(changed.status, 200);
         await denied(() => runtime.listTaxFilingCases(person.headers), 401);
       }
     });
     await t.test('queued native deletion wins before a listing can acquire its session', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+      for (const method of sessionRevocations) {
         const person = await runtime.seed();
         await newRequest(person);
-        const connection = await pool.connect();
-        let revocation;
-        let listing;
-        try {
-          await connection.query('BEGIN');
-          await connection.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [person.sessionId]);
-          revocation = runtime.observe(() => runtime.native(method, person));
-          const revokerPid = await blocked(revocation, connection.processID);
-          listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers));
-          await blocked(listing, revokerPid);
-          await connection.query('COMMIT');
-        } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
-        assert.equal((await outcome(revocation, true)).status, 200);
-        await outcome(listing, false, 401);
+        await expectDeletionFirst(person, method, () => runtime.listTaxFilingCases(person.headers));
       }
     });
     await t.test('session expiry while waiting for a request lock returns no page', async () => {
       const person = await runtime.seed();
       const filing = await newRequest(person);
-      await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
-      const gate = await lockedRequest(person, filing);
-      try {
-        const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers));
-        await blocked(listing, gate.pid);
-        await awaitExpiry(person);
-        await gate.release();
-        await outcome(listing, false, 401);
-      } finally { await gate.release(); }
+      await expectExpiryDuringWait(person, () => caseLock(filing.taxFilingCase.id, person),
+        () => runtime.listTaxFilingCases(person.headers));
     });
     await t.test('the final session recheck rejects expiry after the refreshed page query', async () => {
       const person = await runtime.seed();
       await newRequest(person);
-      await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
+      await expireSoon(person);
       let locked = false;
       let paused = false;
       const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers), async (details, run) => {
@@ -3098,7 +8283,7 @@ describe('Inbox', () => {
         if (/"tax_filing_case"/i.test(details.sql) && /\bfor share\b/i.test(details.sql)) locked = true;
         else if (locked && !paused && /"tax_filing_case"/i.test(details.sql) && /^\s*select\b/i.test(details.sql)) {
           paused = true;
-          await awaitExpiry(person);
+          await waitForSessionExpiry(pool, person);
         }
         return result;
       });
@@ -3108,32 +8293,20 @@ describe('Inbox', () => {
     await t.test('workspace refresh after a membership-lock wait rejects revoked access', async () => {
       const person = await runtime.seed();
       const filing = await newRequest(person);
-      const gate = await lockedRequest(person, filing);
-      try {
-        const reading = runtime.observe(() => workspace(person, filing));
-        await blocked(reading, gate.pid);
-        await gate.connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
-        revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic workspace revoke'
-        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, person.userId, founder.userId]);
-        await gate.release();
-        await outcome(reading, false, 403, 'TAX_FILING_CASE_ACCESS_DENIED');
-      } finally { await gate.release(); }
+      const reading = await whileBlocked(caseLock(filing.taxFilingCase.id, person),
+        () => workspace(person, filing), async connection => {
+          await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+          revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic workspace revoke'
+          WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.taxFilingCase.id, person.userId, founder.userId]);
+        });
+      await outcome(reading, false, 403, 'TAX_FILING_CASE_ACCESS_DENIED');
     });
     await t.test('workspace refresh after a staff-lock wait rejects suspended grant-only access', async () => {
       const person = await newStaff();
       const filing = await newRequest();
       await assign(filing, person);
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-        await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [person.userId]);
-        const reading = runtime.observe(() => workspace(person, filing));
-        await blocked(reading, connection.processID);
-        await connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [person.userId]);
-        await connection.query('COMMIT');
-        await outcome(reading, false, 403, 'TAX_FILING_CASE_ACCESS_DENIED');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+      await expectSuspensionFirst(person, () => workspace(person, filing),
+        'TAX_FILING_CASE_ACCESS_DENIED');
     });
   });
 });
@@ -3145,7 +8318,9 @@ describe('Support team', () => {
   ];
 
   test('internal support names, founder staff picker and revocation boundaries', { timeout: 120000 }, async (t) => {
-    const { fixture, pool, runtime } = await createCaseServiceFixture(t);
+    const { fixture, pool, runtime, suspend, caseLock, inOrder, afterCaseRead,
+      expectSuspensionFirst, expectDeletionFirst, expireSoon, expectExpiryDuringWait } =
+      await createCaseServiceFixture(t);
     t.diagnostic('Private team fixture: ' + fixture.directory + '; synthetic data, no routes or external email');
 
     async function bootstrap(person, overrides = {}) {
@@ -3177,11 +8352,7 @@ describe('Support team', () => {
     const client = await person({ staff: false, name: 'Salma Said' });
     const stranger = await person({ staff: false });
     const unassigned = await person({ name: 'Fatima Hassan' });
-    async function newCase() {
-      return (await runtime.createTaxFilingCase(client.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      })).taxFilingCase;
-    }
+    const newCase = () => createIndividualCase(runtime, client);
     async function revision(filing) {
       return (await pool.query('SELECT revision FROM tax_filing_case WHERE id=$1', [filing.id])).rows[0].revision;
     }
@@ -3204,91 +8375,6 @@ describe('Support team', () => {
     }
     function picker(actor, filing, input = {}) {
       return runtime.listAssignableSupportStaff(actor.headers, { taxFilingCaseId: filing.id, ...input });
-    }
-    async function denied(work, status = 403, code) {
-      await assert.rejects(work, (error) => {
-        assert.equal(error.statusCode, status, error.message);
-        if (code) assert.equal(error.body.code, code);
-        return true;
-      });
-    }
-    async function outcome(operation, ok, status) {
-      const result = await operation.done;
-      assert.equal(result.ok, ok, result.error?.message);
-      if (status) assert.equal(result.error?.statusCode, status);
-      return result.value;
-    }
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if (pid === blockerPid) continue;
-          const row = (await pool.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0];
-          if (row.blocked) return pid;
-        }
-        await delay(5); // Observe real lock waits; elapsed time never chooses a winner.
-      }
-      assert.fail('Expected a PostgreSQL support-team lock wait');
-    }
-    async function caseGate(filing) {
-      const connection = await pool.connect();
-      let released = false;
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        return { connection, pid: connection.processID, async release() {
-          if (released) return;
-          released = true;
-          try { await connection.query('COMMIT'); } finally { connection.release(); }
-        } };
-      } catch (error) {
-        try { await connection.query('ROLLBACK'); } finally { connection.release(); }
-        throw error;
-      }
-    }
-    function pauseAfterCaseLock(work) {
-      let markLocked;
-      let release;
-      let observed = false;
-      const locked = new Promise((resolve) => { markLocked = resolve; });
-      const paused = new Promise((resolve) => { release = resolve; });
-      const operation = runtime.observe(work, async (details, run) => {
-        const result = await run();
-        if (!observed && /"tax_filing_case"/i.test(details.sql) && /\bfor share\b/i.test(details.sql)) {
-          observed = true;
-          markLocked(details.processId);
-          await paused;
-        }
-        return result;
-      });
-      return { operation, release, observed: () => observed,
-        locked: Promise.race([
-          locked,
-          operation.done.then((result) => assert.fail('Team read finished before expected case lock: ' +
-            (result.error?.message ?? 'unexpected completion'))),
-          delay(4000, undefined, { ref: false }).then(() => assert.fail('Expected the case SHARE lock')),
-        ]) };
-    }
-    async function suspend(actor) {
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [actor.userId]);
-        await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [actor.userId]);
-        await connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [actor.userId]);
-        await connection.query('COMMIT');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
-    }
-    async function awaitExpiry(actor) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        const row = (await pool.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1',
-          [actor.sessionId])).rows[0];
-        assert.ok(row);
-        if (row.expired) return;
-        await delay(5);
-      }
-      assert.fail('Expected database-observed expiry');
     }
     async function domainSnapshot() {
       const result = {};
@@ -3472,9 +8558,7 @@ describe('Support team', () => {
 
     await t.test('suspended staff retain own-client workspace but gain no internal roster or picker', async () => {
       const actor = await person({ founder: true });
-      const filing = (await runtime.createTaxFilingCase(actor.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      })).taxFilingCase;
+      const filing = await createIndividualCase(runtime, actor);
       await assign(filing, actor);
       await suspend(actor);
       await denied(() => roster(actor, filing));
@@ -3610,32 +8694,21 @@ describe('Support team', () => {
       const filing = await newCase();
       const actor = await person();
       const grant = await assign(filing, actor);
-      const gate = await caseGate(filing);
-      try {
-        const revocation = runtime.observe(() => revoke(filing, grant));
-        const revokerPid = await blocked(revocation, gate.pid);
-        const reading = runtime.observe(() => roster(actor, filing));
-        await blocked(reading, revokerPid);
-        await gate.release();
-        await outcome(revocation, true);
-        await outcome(reading, false, 403);
-      } finally { await gate.release(); }
+      const [revocation, reading] = await inOrder(caseLock(filing.id),
+        () => revoke(filing, grant),
+        () => roster(actor, filing));
+      await outcome(revocation, true);
+      await outcome(reading, false, 403);
     });
 
     await t.test('an internal read holding the case lock completes before queued grant revocation', async () => {
       const filing = await newCase();
       const actor = await person();
       const grant = await assign(filing, actor);
-      const paused = pauseAfterCaseLock(() => roster(actor, filing));
-      try {
-        const pid = await paused.locked;
-        const revocation = runtime.observe(() => revoke(filing, grant));
-        await blocked(revocation, pid);
-        paused.release();
-        assert.equal((await outcome(paused.operation, true)).members[0].userId, actor.userId);
-        await outcome(revocation, true);
-      } finally { paused.release(); }
-      assert.equal(paused.observed(), true);
+      const { value } = await afterCaseRead(
+        () => roster(actor, filing),
+        () => revoke(filing, grant));
+      assert.equal(value.members[0].userId, actor.userId);
       await denied(() => roster(actor, filing));
     });
 
@@ -3643,36 +8716,21 @@ describe('Support team', () => {
       const filing = await newCase();
       const actor = await person();
       await assign(filing, actor);
-      const connection = await pool.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [actor.userId]);
-        await connection.query('SELECT user_id FROM staff_access WHERE user_id=$1 FOR UPDATE', [actor.userId]);
-        const reading = runtime.observe(() => roster(actor, filing));
-        await blocked(reading, connection.processID);
-        await connection.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [actor.userId]);
-        await connection.query('COMMIT');
-        await outcome(reading, false, 403);
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+      await expectSuspensionFirst(actor, () => roster(actor, filing));
     });
 
     await t.test('the reader holds current eligibility until a queued suspension can commit', async () => {
       const filing = await newCase();
       const actor = await person();
       await assign(filing, actor);
-      const paused = pauseAfterCaseLock(() => roster(actor, filing));
-      try {
-        const pid = await paused.locked;
-        const suspension = runtime.observe(() => suspend(actor));
-        await blocked(suspension, pid);
-        paused.release();
-        assert.equal((await outcome(paused.operation, true)).members[0].userId, actor.userId);
-        await outcome(suspension, true);
-      } finally { paused.release(); }
+      const { value } = await afterCaseRead(
+        () => roster(actor, filing),
+        () => suspend(actor));
+      assert.equal(value.members[0].userId, actor.userId);
       await denied(() => roster(actor, filing));
     });
 
-    for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+    for (const method of sessionRevocations) {
       await t.test('native ' + method + ' removes both roster and founder-picker access', async () => {
         const actor = await person({ founder: true });
         const filing = await newCase();
@@ -3686,34 +8744,17 @@ describe('Support team', () => {
       const actor = await person();
       const filing = await newCase();
       await assign(filing, actor);
-      const connection = await pool.connect();
-      let revocation;
-      let reading;
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [actor.sessionId]);
-        revocation = runtime.observe(() => runtime.native('revoke-session', actor));
-        const revokerPid = await blocked(revocation, connection.processID);
-        reading = runtime.observe(() => roster(actor, filing));
-        await blocked(reading, revokerPid);
-        await connection.query('COMMIT');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
-      assert.equal((await outcome(revocation, true)).status, 200);
-      await outcome(reading, false, 401);
+      await expectDeletionFirst(actor, 'revoke-session', () => roster(actor, filing));
     });
 
     await t.test('a founder picker holding its session completes before queued native deletion', async () => {
       const actor = await person({ founder: true });
       const filing = await newCase();
-      const paused = pauseAfterCaseLock(() => picker(actor, filing));
-      try {
-        const pid = await paused.locked;
-        const revocation = runtime.observe(() => runtime.native('revoke-session', actor));
-        await blocked(revocation, pid);
-        paused.release();
-        assert.ok((await outcome(paused.operation, true)).staff.length);
-        assert.equal((await outcome(revocation, true)).status, 200);
-      } finally { paused.release(); }
+      const { value, changed } = await afterCaseRead(
+        () => picker(actor, filing),
+        () => runtime.native('revoke-session', actor));
+      assert.ok(value.staff.length);
+      assert.equal(changed.status, 200);
       await denied(() => picker(actor, filing), 401);
     });
 
@@ -3721,15 +8762,8 @@ describe('Support team', () => {
       for (const read of [roster, picker]) {
         const actor = await person({ founder: true });
         const filing = await newCase();
-        await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [actor.sessionId]);
-        const gate = await caseGate(filing);
-        try {
-          const reading = runtime.observe(() => read(actor, filing));
-          await blocked(reading, gate.pid);
-          await awaitExpiry(actor);
-          await gate.release();
-          await outcome(reading, false, 401);
-        } finally { await gate.release(); }
+        await expectExpiryDuringWait(actor, () => caseLock(filing.id),
+          () => read(actor, filing));
       }
     });
 
@@ -3737,13 +8771,13 @@ describe('Support team', () => {
       for (const read of [roster, picker]) {
         const actor = await person({ founder: true });
         const filing = await newCase();
-        await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [actor.sessionId]);
+        await expireSoon(actor);
         let paused = false;
         const reading = runtime.observe(() => read(actor, filing), async (details, run) => {
           const result = await run();
           if (!paused && /\binner join\b/i.test(details.sql) && /"staff_access"/i.test(details.sql) && /"name"/i.test(details.sql)) {
             paused = true;
-            await awaitExpiry(actor);
+            await waitForSessionExpiry(pool, actor);
           }
           return result;
         });
@@ -3786,6 +8820,11 @@ describe('Support team', () => {
 const require = createRequire(new URL('../../package.json', import.meta.url));
 const { Pool } = require('pg');
 
+function privateResponse(response) {
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('access-control-allow-origin'), null);
+}
+
 // Seed assurance for the mounted-route tests. Auth owns the actual MFA ceremony.
 async function seedRouteAssurance(owner, person) {
   const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
@@ -3799,40 +8838,73 @@ async function seedRouteAssurance(owner, person) {
   [person.sessionId, authenticatorVersion]);
 }
 
+// Route fixtures have a separate login. Only the Client route needs preferences.
+async function createConversationFixture(t, role, applicationName, { client = false } = {}) {
+  const fixture = await createFixture({ workspace: true });
+  const owner = fixture.pool;
+  let pool, runtime;
+  t.after(() => closeCaseFixture(fixture, { runtime, pool }));
+  if (client) {
+    for (const statement of await clientConversationPreferenceStatements()) await owner.query(statement);
+  }
+  await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+  for (const statement of buildNeonRuntimeGrantStatements(role)) await owner.query(statement);
+  await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${role}`);
+  if (client) {
+    await owner.query(`GRANT SELECT,INSERT ON public.tax_filing_case_notification_preference TO ${role}`);
+    await owner.query(`GRANT UPDATE (membership_revision,locale,updated_at) ON public.tax_filing_case_notification_preference TO ${role}`);
+  }
+  pool = new Pool({ ...owner.options, user: role, max: 3, application_name: applicationName });
+  const start = client ? createClientCaseConversationRuntime : createRuntime;
+  runtime = await start(pool, { fixtureOwnerPool: owner });
+  async function person({ name = client ? 'Synthetic Client' : 'Synthetic Support Person', staff = false,
+    founder = false, manager = founder, assured = true } = {}) {
+    const value = await runtime.seed();
+    await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [value.userId, name]);
+    if (staff || manager) await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+    VALUES($1,'active',true,$2)`, [value.userId, manager]);
+    if (founder) await recordFounder(owner, value);
+    if (assured) await seedRouteAssurance(owner, value);
+    return value;
+  }
+  return { fixture, owner, pool, runtime, person, origin: runtime.caseRequestOrigin };
+}
+
 describe('Conversation facade', () => {
   const { AbortController, AbortSignal, Headers } = globalThis;
   const role = 'fixture_workspace_runtime';
   const signal = () => new AbortController().signal;
 
   test('server workspace port delegates real case services under a restricted native session', { timeout: 120000 }, async (t) => {
-    const fixture = await createFixture({ workspace: true });
-    const owner = fixture.pool;
-    let pool;
-    let runtime;
-    t.after(async () => {
-      runtime?.close();
-      try { if (pool) await pool.end(); }
-      finally {
-        await fixture.close();
-        await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
-      }
-    });
+    const { fixture, owner, pool, runtime } = await createConversationFixture(t, role, 'workspace_port_fixture');
     t.diagnostic(`Private workspace fixture: ${fixture.directory}; no application database, routes, or mail`);
+    const { inOrder, whileBlocked, afterUserRead } = lockChecks(owner, runtime);
 
-    await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`);
-    for (const statement of buildNeonRuntimeGrantStatements(role)) await owner.query(statement);
-    await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${role}`);
-    pool = new Pool({ ...owner.options, user: role, max: 3, application_name: 'workspace_port_fixture' });
-    runtime = await createRuntime(pool, { fixtureOwnerPool: owner });
+    function holdUser(target, change) {
+      return holdLock(owner, async connection => {
+        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
+        await change?.(connection, target);
+      });
+    }
 
+    // The owner pool runs outside the instrumented service. Track its exact writer connection.
+    function beforeUserChange(read, change) {
+      return withLock(holdLock(owner), writer => afterUserRead(read, () => change(writer), writer.processID));
+    }
+
+    async function assignedSupport({ assured = false } = {}) {
+      const target = await person({ staff: true });
+      const port = assured ? await setupAssurance(target) : target.port;
+      const filing = await newCase();
+      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      return { target, port, filing, grant };
+    }
     async function person({ id = randomUUID(), name = 'Synthetic Staff Member', staff = false, founder = false } = {}) {
       const value = await runtime.seed({ id });
       await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [value.userId, name]);
       if (staff || founder) await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
       VALUES($1,'active',true,$2)`, [value.userId, founder]);
-      if (founder) await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-      revision,staff_status,can_handle_support,can_manage_support)
-      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
+      if (founder) await recordFounder(owner, value);
       // Native fixture controls deliberately retain object identity in a WeakMap.
       return Object.assign(value, { port: runtime.createCaseConversationOperations(value.headers) });
     }
@@ -3841,11 +8913,7 @@ describe('Conversation facade', () => {
     const worker = await person({ id: 'workspace-worker', name: 'Synthetic Support', staff: true });
     const stranger = await person({ id: 'workspace-stranger' });
 
-    async function newCase() {
-      return (await runtime.createTaxFilingCase(client.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      })).taxFilingCase;
-    }
+    const newCase = () => createIndividualCase(runtime, client);
     async function assignment(filing, target = worker, kind = 'primary') {
       return { taxFilingCaseId: filing.id, staffUserId: target.userId, kind,
         expectedTaxFilingCaseRevision: (await owner.query('SELECT revision FROM tax_filing_case WHERE id=$1', [filing.id])).rows[0].revision,
@@ -3854,18 +8922,7 @@ describe('Conversation facade', () => {
     function reply(filing, grant, body = 'Synthetic persisted reply') {
       return { taxFilingCaseId: filing.id, grantId: grant.grantId, body, clientRequestId: randomUUID() };
     }
-    async function denied(work, status) {
-      await assert.rejects(work, (error) => {
-        assert.equal(error.statusCode, status, error.message);
-        return true;
-      });
-    }
-    async function counts(filing) {
-      return (await owner.query(`SELECT revision,last_message_number,
-      (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
-      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits
-      FROM tax_filing_case WHERE id=$1`, [filing.id])).rows[0];
-    }
+    const counts = filing => conversationCounts(owner, filing.id);
 
     await t.test('the runtime cannot edit capabilities, retained history, or schema', async () => {
       const flags = (await pool.query('SELECT rolsuper,rolcreatedb,rolcreaterole FROM pg_roles WHERE rolname=current_user')).rows[0];
@@ -4018,53 +9075,29 @@ describe('Conversation facade', () => {
     await t.test('grant revocation winning a case-lock wait rejects the entire read envelope', async () => {
       const filing = await newCase();
       const grant = await founder.port.assign(await assignment(filing), signal());
-      const gate = await owner.connect();
-      let released = false;
-      async function release() {
-        if (released) return;
-        released = true;
-        try { await gate.query('COMMIT'); } finally { gate.release(); }
-      }
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [worker.userId]);
-        await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        const reading = runtime.observe(() => worker.port.read({ taxFilingCaseId: filing.id }, signal()));
-        let blocked = false;
-        const deadline = Date.now() + 4000;
-        while (!blocked && Date.now() < deadline) {
-          for (const pid of reading.pids) {
-            blocked ||= (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [gate.processID, pid])).rows[0].blocked;
-          }
-          if (!blocked) await delay(5);
-        }
-        assert.equal(blocked, true, 'Observe the actual facade read waiting on the case row');
-        await gate.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
-        revoked_by_user_id=$2,revocation_reason='Synthetic held revoke' WHERE id=$1`, [grant.grantId, founder.userId]);
-        await gate.query('UPDATE tax_filing_case SET revision=revision+1 WHERE id=$1', [filing.id]);
-        await release();
-        const result = await reading.done;
-        assert.equal(result.ok, false);
-        assert.equal(result.error.statusCode, 403);
-        assert.equal(result.value, undefined);
-        await denied(() => worker.port.reply(reply(filing, grant), signal()), 403);
-      } finally { await release(); }
+      const reading = await whileBlocked(holdCaseLock(owner, filing.id, { shareUser: worker.userId }),
+        () => worker.port.read({ taxFilingCaseId: filing.id }, signal()), async gate => {
+          await gate.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Synthetic held revoke' WHERE id=$1`, [grant.grantId, founder.userId]);
+          await gate.query('UPDATE tax_filing_case SET revision=revision+1 WHERE id=$1', [filing.id]);
+        });
+      const result = await reading.done;
+      assert.equal(result.ok, false);
+      assert.equal(result.error.statusCode, 403);
+      assert.equal(result.value, undefined);
+      await denied(() => worker.port.reply(reply(filing, grant), signal()), 403);
     });
 
     await t.test('current suspension defeats a facade created while staff was eligible', async () => {
-      const target = await person({ staff: true });
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, filing, grant } = await assignedSupport();
       await owner.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [target.userId]);
       await denied(() => target.port.read({ taxFilingCaseId: filing.id }, signal()), 403);
       await denied(() => target.port.reply(reply(filing, grant), signal()), 403);
     });
 
     await t.test('all four native session revocation handlers invalidate already-created ports', async () => {
-      for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
-        const target = await person({ staff: true });
-        const filing = await newCase();
-        const grant = await founder.port.assign(await assignment(filing, target), signal());
+      for (const method of sessionRevocations) {
+        const { target, filing, grant } = await assignedSupport();
         assert.equal((await target.port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
         assert.equal((await runtime.native(method, target)).status, 200);
         await denied(() => target.port.read({ taxFilingCaseId: filing.id }, signal()), 401);
@@ -4100,21 +9133,9 @@ describe('Conversation facade', () => {
       await markFactor(target, method);
       return runtime.createCaseConversationOperations(target.headers, setupPolicy);
     }
-    async function waitBlocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if ((await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0].blocked) return pid;
-        }
-        await delay(5);
-      }
-      assert.fail('PostgreSQL must report the intended independent lock wait');
-    }
 
     await t.test('the explicit setup policy denies password-only, recovery-code, future proof and malformed enrollment states', async () => {
-      const target = await person({ staff: true });
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, filing, grant } = await assignedSupport();
       const port = runtime.createCaseConversationOperations(target.headers, setupPolicy);
       const before = await counts(filing);
       await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
@@ -4171,10 +9192,7 @@ describe('Conversation facade', () => {
     });
 
     await t.test('a missing or malformed current authenticator generation denies otherwise complete setup', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const original = (await owner.query('SELECT authenticator_version FROM "user" WHERE id=$1', [target.userId])).rows[0].authenticator_version;
       const before = await counts(filing);
       for (const version of [null, '', '   ', 'not-a-uuid']) {
@@ -4193,7 +9211,7 @@ describe('Conversation facade', () => {
 
     await t.test('client creation and replies apply explicit assurance before writing or retry lookup', async () => {
       const target = await person();
-      const input = { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID() };
+      const input = individualCaseInput();
       await denied(() => runtime.createTaxFilingCase(target.headers, input, setupPolicy), 403);
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case WHERE created_by_user_id=$1',
         [target.userId])).rows[0].n, 0);
@@ -4210,85 +9228,37 @@ describe('Conversation facade', () => {
       assert.deepEqual(await counts(created.taxFilingCase), before);
     });
 
+    function regenerateRecovery(connection, target) {
+      return connection.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
+        [target.userId, randomUUID()]);
+    }
+
+    async function checkSavedReply(filing, before, port, grant) {
+      assert.deepEqual(await counts(filing), { ...before, last_message_number: '1', messages: before.messages + 1, audits: before.audits + 1 });
+      await denied(() => port.reply(reply(filing, grant), signal()), 403);
+    }
     await t.test('recovery regeneration winning the user-lock wait defeats an already-started reply with no writes', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const before = await counts(filing);
-      const gate = await owner.connect();
-      let released = false;
-      async function release() {
-        if (released) return; released = true;
-        try { await gate.query('COMMIT'); } finally { gate.release(); }
-      }
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
-        await gate.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
-          [target.userId, randomUUID()]);
-        const sending = runtime.observe(() => port.reply(reply(filing, grant), signal()));
-        await waitBlocked(sending, gate.processID);
-        await release();
-        const result = await sending.done;
-        assert.equal(result.ok, false); assert.equal(result.error.statusCode, 403);
-        assert.equal(result.error.body.code, 'ACCOUNT_SETUP_REQUIRED');
-        assert.deepEqual(await counts(filing), before);
-        assert.equal((await owner.query('SELECT revoked_at FROM tax_filing_case_support_grant WHERE id=$1',
-          [grant.grantId])).rows[0].revoked_at, null);
-      } finally { await release(); }
+      const sending = await whileBlocked(holdUser(target, regenerateRecovery),
+        () => port.reply(reply(filing, grant), signal()));
+      await outcome(sending, false, 403, 'ACCOUNT_SETUP_REQUIRED');
+      assert.deepEqual(await counts(filing), before);
+      assert.equal((await owner.query('SELECT revoked_at FROM tax_filing_case_support_grant WHERE id=$1',
+        [grant.grantId])).rows[0].revoked_at, null);
     });
 
     await t.test('a reply winning user SHARE commits once before the queued recovery regeneration', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const before = await counts(filing);
-      let releaseReply;
-      const replyGate = new Promise((resolve) => { releaseReply = resolve; });
-      let userLocked;
-      const locked = new Promise((resolve) => { userLocked = resolve; });
-      let held = false;
-      const sending = runtime.observe(() => port.reply(reply(filing, grant), signal()), async (query, run) => {
-        const result = await run();
-        if (!held && /^select\b[\s\S]*\bfrom "user"[\s\S]*\bfor share\b/i.test(query.sql)) {
-          held = true; userLocked(query.processId); await replyGate;
-        }
-        return result;
-      });
-      const changer = await owner.connect();
-      let change;
-      try {
-        const replyPid = await Promise.race([locked, delay(4000).then(() => assert.fail('The reply did not acquire its user lock'))]);
-        await changer.query('BEGIN');
-        change = changer.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
-          [target.userId, randomUUID()]);
-        const deadline = Date.now() + 4000; let blocked = false;
-        while (!blocked && Date.now() < deadline) {
-          blocked = (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [replyPid, changer.processID])).rows[0].blocked;
-          if (!blocked) await delay(5);
-        }
-        assert.equal(blocked, true, 'The native batch writer must wait for the reply user SHARE lock');
-        releaseReply();
-        const result = await sending.done;
-        assert.equal(result.ok, true, result.error?.message);
-        await change; await changer.query('COMMIT');
-        assert.deepEqual(await counts(filing), { ...before, last_message_number: '1', messages: before.messages + 1, audits: before.audits + 1 });
-        await denied(() => port.reply(reply(filing, grant), signal()), 403);
-      } finally {
-        releaseReply(); await sending.done;
-        if (change) await change;
-        try { await changer.query('ROLLBACK'); } finally { changer.release(); }
-      }
+      await beforeUserChange(() => port.reply(reply(filing, grant), signal()),
+        connection => regenerateRecovery(connection, target));
+      await checkSavedReply(filing, before, port, grant);
     });
 
     await t.test('setup assurance never substitutes for current staff grants or native session revocation', async () => {
-      for (const revoke of ['grant', 'suspension', 'sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
-        const target = await person({ staff: true });
-        const port = await setupAssurance(target);
-        const filing = await newCase();
-        const grant = await founder.port.assign(await assignment(filing, target), signal());
+      for (const revoke of ['grant', 'suspension', ...sessionRevocations]) {
+        const { target, port, filing, grant } = await assignedSupport({ assured: true });
         assert.equal((await port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
         if (revoke === 'grant') await runtime.revokeSupport(founder.headers, { taxFilingCaseId: filing.id,
           grantId: grant.grantId, expectedTaxFilingCaseRevision: 2, reason: 'Synthetic policy revoke', requestId: randomUUID() });
@@ -4309,8 +9279,10 @@ describe('Conversation facade', () => {
       assert.ok(row, 'The actual native sign-in must have a durable policy record');
       return row;
     }
-    // Deliberate owner-only clock fixtures, not an implementation of activity or
-    // authentication. Every deadline below is ultimately checked by PostgreSQL.
+    // Auth tests pin the durations. These races check which limit the server applies.
+    const { clientIdleSeconds, staffIdleSeconds } = await import('../../src/server/authentication/session-policy.ts');
+    const pastStaffLimit = staffIdleSeconds + 60;
+    assert.ok(pastStaffLimit < clientIdleSeconds);
     async function ageIdle(target, seconds) {
       const { signInId } = await policyRecord(target);
       await owner.query(`WITH measured AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
@@ -4320,116 +9292,50 @@ describe('Conversation facade', () => {
       FROM measured WHERE sign_in_id=$1`, [signInId, seconds]);
       return policyRecord(target);
     }
-    const ownCase = async (target) => (await runtime.createTaxFilingCase(target.headers, {
-      taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-    }, setupPolicy)).taxFilingCase;
+    const ownCase = target => createIndividualCase(runtime, target, setupPolicy);
 
     await t.test('Lock now queued first defeats a reply through the same real user-lock ordering', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const policy = await policyRecord(target);
       const before = await counts(filing);
-      const gate = await owner.connect();
-      let locked, sending;
-      let released = false;
-      const release = async () => {
-        if (released) return; released = true;
-        try { await gate.query('COMMIT'); } finally { gate.release(); }
-      };
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
-        locked = runtime.observe(() => runtime.lockCurrentSignIn(target.headers, { signInId: policy.signInId }));
-        const lockingPid = await waitBlocked(locked, gate.processID);
-        sending = runtime.observe(() => port.reply(reply(filing, grant), signal()));
-        await waitBlocked(sending, lockingPid); // Include the earlier queued incompatible writer.
-        await release();
-        const lockResult = await locked.done;
-        const replyResult = await sending.done;
-        assert.equal(lockResult.ok, true, lockResult.error?.message);
-        assert.equal(lockResult.value.state, 'locked');
-        assert.equal(replyResult.ok, false); assert.equal(replyResult.error.body.code, 'SESSION_LOCKED');
-        assert.deepEqual(await counts(filing), before);
-        await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
-        await denied(() => runtime.recordSessionActivity(target.headers, policy), 403);
-      } finally {
-        await release();
-        if (locked) await locked.done;
-        if (sending) await sending.done;
-      }
+      const [locked, sending] = await inOrder(holdUser(target),
+        () => runtime.lockCurrentSignIn(target.headers, { signInId: policy.signInId }),
+        () => port.reply(reply(filing, grant), signal()));
+      assert.equal((await outcome(locked, true)).state, 'locked');
+      await outcome(sending, false, undefined, 'SESSION_LOCKED');
+      assert.deepEqual(await counts(filing), before);
+      await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+      await denied(() => runtime.recordSessionActivity(target.headers, policy), 403);
     });
 
     await t.test('a reply holding user SHARE commits before Lock now acknowledges the shared lock', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const policy = await policyRecord(target);
       const before = await counts(filing);
-      let releaseReply, userLocked;
-      const replyGate = new Promise((resolve) => { releaseReply = resolve; });
-      const acquired = new Promise((resolve) => { userLocked = resolve; });
-      let held = false, committed = false;
-      const sending = runtime.observe(() => port.reply(reply(filing, grant), signal()), async (query, run) => {
-        const value = await run();
-        if (!held && /^select\b[\s\S]*\bfrom "user"[\s\S]*\bfor share\b/i.test(query.sql)) {
-          held = true; userLocked(query.processId); await replyGate;
-        }
-        if (/^commit\b/i.test(query.sql)) committed = true;
-        return value;
-      });
-      let locking;
-      try {
-        const replyPid = await Promise.race([acquired, delay(4000).then(() => assert.fail('Reply user lock was not observed'))]);
-        locking = runtime.observe(() => runtime.lockCurrentSignIn(target.headers, { signInId: policy.signInId }));
-        await waitBlocked(locking, replyPid);
-        releaseReply();
-        const sent = await sending.done;
-        assert.equal(sent.ok, true, sent.error?.message);
-        const locked = await locking.done;
-        assert.equal(committed, true); assert.equal(locked.ok, true, locked.error?.message);
-        assert.equal(locked.value.state, 'locked');
-        assert.deepEqual(await counts(filing), { ...before, last_message_number: '1', messages: before.messages + 1, audits: before.audits + 1 });
-        await denied(() => port.reply(reply(filing, grant), signal()), 403);
-      } finally {
-        releaseReply(); await sending.done;
-        if (locking) await locking.done;
-      }
+      const { changed, committed } = await afterUserRead(
+        () => port.reply(reply(filing, grant), signal()),
+        () => runtime.lockCurrentSignIn(target.headers, { signInId: policy.signInId }));
+      assert.equal(committed, true);
+      assert.equal(changed.state, 'locked');
+      await checkSavedReply(filing, before, port, grant);
     });
 
     await t.test('staff idle expiry during a case-lock wait rejects the reply without allocating a message', async () => {
-      const target = await person({ staff: true });
-      const port = await setupAssurance(target);
-      const filing = await newCase();
-      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      const { target, port, filing, grant } = await assignedSupport({ assured: true });
       const before = await counts(filing);
-      const { signInId } = await ageIdle(target, 299);
-      const gate = await owner.connect();
-      let released = false, sending;
-      const release = async () => {
-        if (released) return; released = true;
-        try { await gate.query('COMMIT'); } finally { gate.release(); }
-      };
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [target.userId]);
-        await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        sending = runtime.observe(() => port.reply(reply(filing, grant), signal()));
-        await waitBlocked(sending, gate.processID);
-        const deadline = Date.now() + 4000; let expired = false;
-        while (!expired && Date.now() < deadline) {
-          expired = (await owner.query(`SELECT last_activity_at+interval '5 minutes' <= clock_timestamp() AS expired
-          FROM sign_in_policy WHERE sign_in_id=$1`, [signInId])).rows[0].expired;
-          if (!expired) await delay(10);
-        }
-        assert.equal(expired, true, 'Observe PostgreSQL wall time crossing the real staff idle deadline');
-        await release();
-        const result = await sending.done;
-        assert.equal(result.ok, false); assert.equal(result.error.body.code, 'SESSION_IDLE_EXPIRED');
-        assert.deepEqual(await counts(filing), before);
-      } finally { await release(); if (sending) await sending.done; }
+      const { signInId } = await ageIdle(target, staffIdleSeconds - 1);
+      const sending = await whileBlocked(holdCaseLock(owner, filing.id, { shareUser: target.userId }),
+        () => port.reply(reply(filing, grant), signal()), async () => {
+          const deadline = Date.now() + 4000; let expired = false;
+          while (!expired && Date.now() < deadline) {
+            expired = (await owner.query(`SELECT last_activity_at + $2 * interval '1 second' <= clock_timestamp() AS expired
+            FROM sign_in_policy WHERE sign_in_id=$1`, [signInId, staffIdleSeconds])).rows[0].expired;
+            if (!expired) await delay(10);
+          }
+          assert.equal(expired, true, 'Observe PostgreSQL wall time crossing the real staff idle deadline');
+        });
+      await outcome(sending, false, undefined, 'SESSION_IDLE_EXPIRED');
+      assert.deepEqual(await counts(filing), before);
     });
 
     await t.test('the list third-argument policy enforces Lock now and retains independent client membership checks', async () => {
@@ -4438,16 +9344,10 @@ describe('Conversation facade', () => {
       const filing = await ownCase(target);
       assert.deepEqual((await runtime.listTaxFilingCases(target.headers, {}, setupPolicy)).taxFilingCases.map((row) => row.id), [filing.id]);
       const before = await counts(filing);
-      const gate = await owner.connect();
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
-        await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        await gate.query(`UPDATE tax_filing_case_client_access SET revoked_at=clock_timestamp(),revision=revision+1,
+      await withLock(holdCaseLock(owner, filing.id, { updateUser: target.userId }), gate =>
+        gate.query(`UPDATE tax_filing_case_client_access SET revoked_at=clock_timestamp(),revision=revision+1,
         revoked_by_user_id=$3,revocation_reason='Synthetic policy membership withdrawal'
-        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.id, target.userId, founder.userId]);
-        await gate.query('COMMIT');
-      } finally { try { await gate.query('ROLLBACK'); } finally { gate.release(); } }
+        WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.id, target.userId, founder.userId]));
       assert.equal((await runtime.readSessionPolicyStatus(target.headers, 'client')).state, 'active');
       assert.deepEqual((await runtime.listTaxFilingCases(target.headers, {}, setupPolicy)).taxFilingCases, []);
       await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
@@ -4468,7 +9368,7 @@ describe('Conversation facade', () => {
       const employeePort = await setupAssurance(employee);
       const customerFiling = await ownCase(customer);
       const employeeFiling = await ownCase(employee);
-      await ageIdle(customer, 360); await ageIdle(employee, 360);
+      await ageIdle(customer, pastStaffLimit); await ageIdle(employee, pastStaffLimit);
       assert.equal((await customerPort.read({ taxFilingCaseId: customerFiling.id }, signal())).workspace.access.kind, 'client');
       await denied(() => employeePort.read({ taxFilingCaseId: employeeFiling.id }, signal()), 403);
       const forged = new Headers(employee.headers);
@@ -4481,144 +9381,86 @@ describe('Conversation facade', () => {
       await denied(() => employeePort.read({ taxFilingCaseId: employeeFiling.id }, signal()), 403);
       await ageIdle(employee, 0);
       assert.equal((await employeePort.read({ taxFilingCaseId: employeeFiling.id }, signal())).workspace.access.kind, 'client');
-      await ageIdle(customer, 14.25 * 60);
+      await ageIdle(customer, clientIdleSeconds - 45);
       assert.equal((await customerPort.read({ taxFilingCaseId: customerFiling.id }, signal())).workspace.access.kind, 'client');
-      await ageIdle(customer, 16 * 60);
+      await ageIdle(customer, clientIdleSeconds + 60);
       await denied(() => customerPort.read({ taxFilingCaseId: customerFiling.id }, signal()), 403);
     });
 
-    await t.test('an absent-staff promotion winning user NO KEY UPDATE applies the stricter idle profile to the queued read', async () => {
+    function promoteStaff(connection, target) {
+      return connection.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+      VALUES($1,'active',true,false)`, [target.userId]);
+    }
+
+    async function customerPastStaffLimit() {
       const target = await person();
       const port = await setupAssurance(target);
       const filing = await ownCase(target);
-      await ageIdle(target, 360);
-      const before = await counts(filing);
-      const gate = await owner.connect();
-      let released = false, reading;
-      const release = async () => {
-        if (released) return; released = true;
-        try { await gate.query('COMMIT'); } finally { gate.release(); }
-      };
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
-        await gate.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-        VALUES($1,'active',true,false)`, [target.userId]);
-        reading = runtime.observe(() => port.read({ taxFilingCaseId: filing.id }, signal()));
-        await waitBlocked(reading, gate.processID);
-        await release();
-        const result = await reading.done;
-        assert.equal(result.ok, false); assert.equal(result.error.body.code, 'SESSION_IDLE_EXPIRED');
-        assert.equal(result.value, undefined); assert.deepEqual(await counts(filing), before);
-      } finally { await release(); if (reading) await reading.done; }
+      await ageIdle(target, pastStaffLimit);
+      return { target, port, filing, before: await counts(filing) };
+    }
+    await t.test('an absent-staff promotion winning user NO KEY UPDATE applies the stricter idle profile to the queued read', async () => {
+      const { target, port, filing, before } = await customerPastStaffLimit();
+      const reading = await whileBlocked(holdUser(target, promoteStaff),
+        () => port.read({ taxFilingCaseId: filing.id }, signal()));
+      const result = await reading.done;
+      assert.equal(result.ok, false); assert.equal(result.error.body.code, 'SESSION_IDLE_EXPIRED');
+      assert.equal(result.value, undefined); assert.deepEqual(await counts(filing), before);
     });
 
     await t.test('a client read holding user SHARE commits before absent-staff promotion can proceed', async () => {
-      const target = await person();
-      const port = await setupAssurance(target);
-      const filing = await ownCase(target);
-      await ageIdle(target, 360);
-      const before = await counts(filing);
-      let releaseRead, userLocked;
-      const readGate = new Promise((resolve) => { releaseRead = resolve; });
-      const acquired = new Promise((resolve) => { userLocked = resolve; });
-      let held = false, committed = false;
-      const reading = runtime.observe(() => port.read({ taxFilingCaseId: filing.id }, signal()), async (query, run) => {
-        const value = await run();
-        if (!held && /^select\b[\s\S]*\bfrom "user"[\s\S]*\bfor share\b/i.test(query.sql)) {
-          held = true; userLocked(query.processId); await readGate;
-        }
-        if (/^commit\b/i.test(query.sql)) committed = true;
-        return value;
-      });
-      const promoter = await owner.connect();
-      let promoted;
-      try {
-        const readingPid = await Promise.race([acquired, delay(4000).then(() => assert.fail('Read user lock was not observed'))]);
-        promoted = (async () => {
-          await promoter.query('BEGIN');
-          await promoter.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
-          // The observed conflicting PostgreSQL lock establishes commit order;
-          // independent socket callbacks need not publish their JS flags in order.
-          await promoter.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-          VALUES($1,'active',true,false)`, [target.userId]);
-          await promoter.query('COMMIT');
-        })().then(() => ({ ok: true }), (error) => ({ ok: false, error }));
-        await waitBlocked({ pids: new Set([promoter.processID]) }, readingPid);
-        releaseRead();
-        const result = await reading.done;
-        assert.equal(result.ok, true, result.error?.message);
-        assert.equal(result.value.workspace.access.kind, 'client');
-        const changed = await promoted; assert.equal(changed.ok, true, changed.error?.message);
-        assert.equal(committed, true);
-        const profileRead = reading.queries.findIndex((query) => /^select\b/i.test(query.sql)
-          && /\bjoin "staff_access"/i.test(query.sql) && /\bjoin "staff_workspace_membership"/i.test(query.sql));
-        const staffLock = reading.queries.findIndex((query) => /^select\b/i.test(query.sql)
-          && /\bfrom "staff_access"/i.test(query.sql) && /\bfor share\b/i.test(query.sql));
-        assert.ok(profileRead >= 0 && staffLock > profileRead,
-          'Profile selection must precede the Case service staff-row lock');
-        assert.doesNotMatch(reading.queries[profileRead].sql, /\bfor (?:key share|share|update|no key update)\b/i,
-          'Profile selection must read authority without taking row locks');
-        await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
-        assert.deepEqual(await counts(filing), before);
-      } finally {
-        releaseRead(); await reading.done;
-        if (promoted) await promoted;
-        try { await promoter.query('ROLLBACK'); } finally { promoter.release(); }
-      }
+      const { target, port, filing, before } = await customerPastStaffLimit();
+      const { value, committed, queries } = await beforeUserChange(
+        () => port.read({ taxFilingCaseId: filing.id }, signal()), async writer => {
+          await writer.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
+          await promoteStaff(writer, target);
+        });
+      assert.equal(value.workspace.access.kind, 'client');
+      assert.equal(committed, true);
+      const profileRead = queries.findIndex((query) => /^select\b/i.test(query.sql)
+        && /\bjoin "staff_access"/i.test(query.sql) && /\bjoin "staff_workspace_membership"/i.test(query.sql));
+      const staffLock = queries.findIndex((query) => /^select\b/i.test(query.sql)
+        && /\bfrom "staff_access"/i.test(query.sql) && /\bfor share\b/i.test(query.sql));
+      assert.ok(profileRead >= 0 && staffLock > profileRead,
+        'Profile selection must precede the Case service staff-row lock');
+      assert.doesNotMatch(queries[profileRead].sql, /\bfor (?:key share|share|update|no key update)\b/i,
+        'Profile selection must read authority without taking row locks');
+      await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+      assert.deepEqual(await counts(filing), before);
     });
   });
 });
 
+function nativeCaseRequest(origin, ip, actor, pathname, payload, extra) {
+  const headers = new globalThis.Headers(actor?.headers);
+  const { host } = new URL(origin);
+  for (const [key, value] of Object.entries({ host, origin, 'content-type': 'application/json',
+    'sec-fetch-site': 'same-origin', 'x-forwarded-host': host, 'x-forwarded-proto': 'https',
+    'x-forwarded-port': '443', 'x-forwarded-for': ip, 'x-real-ip': ip, ...extra })) headers.set(key, value);
+  return new globalThis.Request(origin + pathname, { method: 'POST', headers, body: JSON.stringify(payload) });
+}
+
+async function assertRouteError(response, status, code) {
+  assert.equal(response.status, status);
+  privateResponse(response);
+  assert.deepEqual(await response.json(), { code });
+}
+
 describe('Staff route', () => {
-  const { Headers, Request } = globalThis;
   const runtimeRole = 'fixture_case_api_runtime';
   const publicKeys = ['NODE_ENV', 'BETTER_AUTH_URL', 'HOSTNAME', 'PORT'];
 
   test('actual case API entries integrate native cookies, resource policy and restricted PostgreSQL services', { timeout: 120000 }, async t => {
     const originalPublicEnvironment = Object.fromEntries(publicKeys.map(key => [key, process.env[key]]));
-    // Current session timing reads registered Workspace membership even when the
-    // caller has only a case grant. Rehearse the current schema, not a pre-0009 one.
-    const fixture = await createFixture({ workspace: true });
-    const owner = fixture.pool;
-    let pool, runtime;
-    t.after(async () => {
-      runtime?.close();
-      try { if (pool) await pool.end(); }
-      finally {
-        await fixture.close();
-        await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
-        assert.deepEqual(Object.fromEntries(publicKeys.map(key => [key, process.env[key]])), originalPublicEnvironment);
-      }
-    });
+    const { fixture, owner, pool, runtime, person, origin } = await createConversationFixture(t, runtimeRole, 'case_api_integration_fixture');
+    t.after(() => assert.deepEqual(Object.fromEntries(publicKeys.map(key => [key, process.env[key]])), originalPublicEnvironment));
     t.diagnostic(`Owned socket-only fixture ${fixture.directory}; actual route/config/services, no application DB, network or mail`);
-    await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-    for (const statement of buildNeonRuntimeGrantStatements(runtimeRole)) await owner.query(statement);
-    // Match the current session-policy consumer's narrow read; case access does
-    // not need the Staff Workspace mutation/operator profile.
-    await owner.query(`GRANT SELECT ON staff_workspace_membership TO ${runtimeRole}`);
-    pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_api_integration_fixture' });
     const { rows: [membershipPrivileges] } = await pool.query(`SELECT
     has_table_privilege(current_user,'staff_workspace_membership','SELECT') AS can_select,
     has_any_column_privilege(current_user,'staff_workspace_membership','INSERT') AS can_insert,
     has_any_column_privilege(current_user,'staff_workspace_membership','UPDATE') AS can_update,
     has_table_privilege(current_user,'staff_workspace_membership','DELETE') AS can_delete`);
     assert.deepEqual(membershipPrivileges, { can_select: true, can_insert: false, can_update: false, can_delete: false });
-    runtime = await createRuntime(pool, { fixtureOwnerPool: owner });
-    const origin = runtime.caseRequestOrigin;
-
-    async function person({ name = 'Synthetic Support Person', staff = false, founder = false,
-      manager = founder, assured = true } = {}) {
-      const value = await runtime.seed();
-      await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [value.userId, name]);
-      if (staff || manager) await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-      VALUES($1,'active',true,$2)`, [value.userId, manager]);
-      if (founder) await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-      revision,staff_status,can_handle_support,can_manage_support)
-      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
-      if (assured) await seedRouteAssurance(owner, value);
-      return value;
-    }
     const founder = await person({ founder: true, name: 'Synthetic Founder Name' });
     const client = await person({ name: 'Synthetic Client Name' });
     const worker = await person({ staff: true, name: 'Synthetic Assigned Support' });
@@ -4626,18 +9468,8 @@ describe('Staff route', () => {
     const nonFounderManager = await person({ manager: true, name: 'Synthetic Manager Without Founder Evidence' });
 
     function request(actor, resource, payload, extras = {}) {
-      const headers = new Headers(actor?.headers);
-      for (const [key, value] of Object.entries({ host: new URL(origin).host, origin,
-        'content-type': 'application/json', 'sec-fetch-site': 'same-origin',
-        'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
-        'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8', ...extras.headers })) headers.set(key, value);
-      return new Request(origin + (extras.pathname ?? `/api/tax-filing-cases/${resource}`), {
-        method: 'POST', headers, body: JSON.stringify(payload),
-      });
-    }
-    function privateResponse(response) {
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
+      return nativeCaseRequest(origin, '203.0.113.8', actor,
+        extras.pathname ?? '/api/tax-filing-cases/' + resource, payload, extras.headers);
     }
     async function api(actor, resource, payload, expected = 200) {
       const response = await runtime.caseRoutes[resource].POST(request(actor, resource, payload));
@@ -4650,10 +9482,7 @@ describe('Staff route', () => {
     async function conversation(actor, operation, input, expected = 200) {
       return api(actor, 'workspace', { operation, input }, expected);
     }
-    async function newCase() {
-      return (await runtime.createTaxFilingCase(client.headers, { taxYear: 2026,
-        serviceCode: 'individual_return', creationRequestId: randomUUID() })).taxFilingCase;
-    }
+    const newCase = () => createIndividualCase(runtime, client);
     async function assign(filing, target = worker, fields = {}, actor = founder) {
       const current = (await owner.query('SELECT revision FROM tax_filing_case WHERE id=$1', [filing.id])).rows[0].revision;
       const command = { taxFilingCaseId: filing.id, staffUserId: target.userId, kind: 'primary',
@@ -4664,11 +9493,54 @@ describe('Staff route', () => {
       return { taxFilingCaseId: filing.id, grantId, clientRequestId: randomUUID(),
         body: 'Synthetic routed staff reply', ...fields };
     }
-    async function caseCounts(id) {
-      return (await owner.query(`SELECT revision,last_message_number,
-      (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
-      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits
-      FROM tax_filing_case WHERE id=$1`, [id])).rows[0];
+    const caseCounts = id => conversationCounts(owner, id);
+
+    async function revokeDuringRead(filing, grant, startRead, reason, { bumpRevision, timeoutMs }) {
+      const gate = await holdCaseLock(owner, filing.id);
+      let pending;
+      try {
+        pending = startRead();
+        await waitForBlock(owner, pending, gate.pid, 5, timeoutMs);
+        await gate.connection.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason=$3 WHERE id=$1`, [grant.grantId, founder.userId, reason]);
+        if (bumpRevision) await gate.connection.query('UPDATE tax_filing_case SET revision=revision+1 WHERE id=$1', [filing.id]);
+        await gate.release();
+      } finally {
+        await gate.release(false);
+        await pending?.done;
+      }
+      return outcome(pending, true);
+    }
+
+    async function assertStaffAccessDenied(target, filing, grant, status) {
+      const before = await caseCounts(filing.id);
+      await conversation(target, 'read', { taxFilingCaseId: filing.id }, status);
+      await conversation(target, 'reply', reply(filing, grant.grantId), status);
+      await api(target, 'inbox', { scope: 'staff' }, status);
+      assert.deepEqual(await caseCounts(filing.id), before);
+    }
+
+    // Cross a real database deadline immediately before or after the selected query.
+    const isCaseLock = sql => /from "tax_filing_case".*for share/i.test(sql);
+    const isClockRead = sql => /^with session_clock as materialized/i.test(sql);
+    async function assertReadExpiry(target, read, checkpoint, matches, { before = false } = {}) {
+      const session = [target.sessionId];
+      await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", session);
+      let reached = false;
+      const delayed = runtime.observe(read, async ({ sql }, run) => {
+        if (reached || !matches(sql.trim())) return run();
+        reached = true;
+        const wait = () => owner.query(
+          'SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1', session);
+        if (before) await wait();
+        const result = await run();
+        if (!before) await wait();
+        return result;
+      });
+      const response = await outcome(delayed, true);
+      assert.equal(reached, true, checkpoint);
+      await assertRouteError(response, 401, 'UNAUTHORIZED');
+      return delayed.queries;
     }
 
     await t.test('real route entries reject bad admission before any SQL or body read', async () => {
@@ -4743,7 +9615,6 @@ describe('Staff route', () => {
       assert.equal(empty.queries.filter(query => /^begin\b/i.test(query.sql.trim())).length, 1);
       assert.ok(empty.queries.every(query => !/^(insert|update|delete)\b/i.test(query.sql.trim())));
       const statements = empty.queries.map(query => query.sql.trim());
-      const isClockRead = sql => /^with session_clock as materialized/i.test(sql);
       const isGrantPage = sql => /from \(select .*from "tax_filing_case_support_grant".*left join \(select .*from "tax_filing_case_message"/i.test(sql);
       assert.equal(statements.filter(sql => /^select set_config\('lock_timeout'.*set_config\('statement_timeout'/i.test(sql)).length, 1);
       assert.equal(statements.filter(isGrantPage).length, 1);
@@ -4769,37 +9640,9 @@ describe('Staff route', () => {
       await owner.query('DELETE FROM staff_workspace_membership WHERE user_id=$1', [target.userId]);
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
       await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')`, [target.userId]);
-      const revoking = await owner.connect();
-      let pendingRead;
-      try {
-        await revoking.query('BEGIN');
-        await revoking.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        pendingRead = observe('readNewMessages', input);
-        let blockedByRevocation = false;
-        const deadline = Date.now() + 4000;
-        while (!blockedByRevocation && Date.now() < deadline) {
-          for (const pid of pendingRead.pids) {
-            blockedByRevocation ||= (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked',
-              [revoking.processID, pid])).rows[0].blocked;
-          }
-          if (!blockedByRevocation) await delay(5);
-        }
-        assert.equal(blockedByRevocation, true);
-        await revoking.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
-          revoked_by_user_id=$2,revocation_reason='Synthetic probe revocation' WHERE id=$1`, [grant.grantId, founder.userId]);
-        await revoking.query('UPDATE tax_filing_case SET revision=revision+1 WHERE id=$1', [filing.id]);
-        await revoking.query('COMMIT');
-      } catch (error) {
-        await revoking.query('ROLLBACK');
-        throw error;
-      } finally {
-        revoking.release();
-      }
-      const revokedWhileWaiting = await pendingRead.done;
-      assert.equal(revokedWhileWaiting.ok, true, revokedWhileWaiting.error?.message);
-      assert.equal(revokedWhileWaiting.value.status, 403);
-      privateResponse(revokedWhileWaiting.value);
-      assert.deepEqual(await revokedWhileWaiting.value.json(), { code: 'FORBIDDEN' });
+      const revoked = await revokeDuringRead(filing, grant, () => observe('readNewMessages', input),
+        'Synthetic probe revocation', { bumpRevision: true, timeoutMs: 4000 });
+      await assertRouteError(revoked, 403, 'FORBIDDEN');
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
       const { receipt: replacement } = await assign(filing, target);
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
@@ -4815,35 +9658,15 @@ describe('Staff route', () => {
       const lastPage = await conversation(target, 'readNewMessages', { ...replacementInput, after: firstPage.nextAfter });
       assert.deepEqual(lastPage.messages.map(row => row.number), ['26']);
       assert.equal(lastPage.nextAfter, null);
-      for (const checkpoint of ['membership read', 'case lock', 'message page']) {
-        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
-          [target.sessionId]);
-        let crossedDeadline = false;
-        const delayed = runtime.observe(() => runtime.caseRoutes.workspace.POST(request(target, 'workspace', {
-          operation: 'readNewMessages', input: replacementInput,
-        })), async ({ sql }, run) => {
-          const result = await run();
-          const atCheckpoint = checkpoint === 'membership read'
-            ? /^select\b[\s\S]*from "staff_workspace_membership"[\s\S]*for share/i.test(sql.trim())
-            : checkpoint === 'case lock' ? /from "tax_filing_case".*for share/i.test(sql) : isGrantPage(sql);
-          if (atCheckpoint) {
-            await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
-              [target.sessionId]);
-            crossedDeadline = true;
-          }
-          return result;
-        });
-        const expired = await delayed.done;
-        assert.equal(expired.ok, true, expired.error?.message);
-        assert.equal(crossedDeadline, true, checkpoint);
-        assert.equal(expired.value.status, 401);
-        if (checkpoint === 'membership read') {
-          assert.ok(delayed.queries.every(({ sql }) => !/^select\b.*from "tax_filing_case".*for share/i.test(sql.trim())),
-            'Membership wait expiry must deny before the later Case lock');
-        }
-        privateResponse(expired.value);
-        assert.deepEqual(await expired.value.json(), { code: 'UNAUTHORIZED' });
-      }
+      const read = () => runtime.caseRoutes.workspace.POST(request(target, 'workspace', {
+        operation: 'readNewMessages', input: replacementInput,
+      }));
+      const membership = await assertReadExpiry(target, read, 'membership read',
+        sql => /^select\b[\s\S]*from "staff_workspace_membership"[\s\S]*for share/i.test(sql));
+      assert.ok(membership.every(({ sql }) => !/^select\b.*from "tax_filing_case".*for share/i.test(sql.trim())),
+        'Membership wait expiry must deny before the later Case lock');
+      await assertReadExpiry(target, read, 'case lock', isCaseLock);
+      await assertReadExpiry(target, read, 'message page', isGrantPage);
       await owner.query('DELETE FROM session WHERE id=$1', [target.sessionId]);
       assert.deepEqual(await conversation(target, 'readNewMessages', replacementInput, 401), { code: 'UNAUTHORIZED' });
     });
@@ -4858,46 +9681,19 @@ describe('Staff route', () => {
           await assign(filing, target);
           const read = () => runtime.caseRoutes[resource].POST(request(target, resource, payload));
           const observed = runtime.observe(read);
-          const success = await observed.done;
-          assert.equal(success.ok, true, success.error?.message);
-          assert.equal(success.value.status, 200);
-          assert.equal((await success.value.json()).viewerUserId, target.userId);
+          const success = await outcome(observed, true);
+          assert.equal(success.status, 200);
+          assert.equal((await success.json()).viewerUserId, target.userId);
           const statements = observed.queries.map(query => query.sql.trim());
           assert.equal(statements.filter(sql => /^begin\b/i.test(sql)).length, 1);
           assert.equal(statements.filter(sql => /^select\b.*\bfrom "session".*\bwhere "session"\."token"/i.test(sql)).length, 1);
-          const clockRead = /^with session_clock as materialized/i;
           assert.equal(statements.filter(sql => /^with resource_native_session as materialized/i.test(sql)).length, 1);
-          assert.equal(statements.filter(sql => clockRead.test(sql)).length, 2);
-
-          // Set the deadline before starting the transaction. Delay the exact
-          // Case statement under observation so elapsed time crosses it.
-          await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
-            [target.sessionId]);
-          let held = false, clockReads = 0;
-          const delayed = runtime.observe(read, async ({ sql }, run) => {
-            if (clockRead.test(sql.trim())) clockReads++;
-            const checkpointReached = checkpoint === 'case lock'
-              ? /from "tax_filing_case".*for share/i.test(sql)
-              : clockReads === 2 && clockRead.test(sql.trim());
-            if (!held && checkpointReached && checkpoint === 'result read') {
-              held = true;
-              await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
-                [target.sessionId]);
-            }
-            const result = await run();
-            if (!held && checkpointReached) {
-              held = true;
-              await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
-                [target.sessionId]);
-            }
-            return result;
-          });
-          const expired = await delayed.done;
-          assert.equal(expired.ok, true, expired.error?.message);
-          assert.equal(held, true, `${resource} reached the ${checkpoint} (HTTP ${expired.value.status})`);
-          assert.equal(expired.value.status, 401);
-          privateResponse(expired.value);
-          assert.deepEqual(await expired.value.json(), { code: 'UNAUTHORIZED' });
+          assert.equal(statements.filter(isClockRead).length, 2);
+          let clockReads = 0;
+          const secondClock = sql => isClockRead(sql) && ++clockReads === 2;
+          const resultRead = checkpoint === 'result read';
+          await assertReadExpiry(target, read, resource + ' ' + checkpoint,
+            resultRead ? secondClock : isCaseLock, { before: resultRead });
         }
       }
     });
@@ -4907,36 +9703,11 @@ describe('Staff route', () => {
       const target = await person({ staff: true });
       const { receipt: grant } = await assign(filing, target);
       assert.equal((await api(target, 'inbox', { scope: 'staff' })).taxFilingCases[0].id, filing.id);
-      const revoking = await owner.connect();
-      let pending;
-      try {
-        await revoking.query('BEGIN');
-        await revoking.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        pending = runtime.observe(() => runtime.caseRoutes.inbox.POST(request(target, 'inbox', { scope: 'staff' })));
-        const deadline = Date.now() + 2_000;
-        let blocked = false;
-        while (!blocked && Date.now() < deadline) {
-          for (const pid of pending.pids) {
-            const result = await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [revoking.processID, pid]);
-            blocked ||= result.rows[0].blocked;
-          }
-          if (!blocked) await delay(5);
-        }
-        assert.equal(blocked, true);
-        await revoking.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
-          revoked_by_user_id=$2, revocation_reason='Synthetic inbox permission race' WHERE id=$1`,
-        [grant.grantId, founder.userId]);
-        await revoking.query('COMMIT');
-        const read = await pending.done;
-        assert.equal(read.ok, true, read.error?.message);
-        assert.equal(read.value.status, 409);
-        privateResponse(read.value);
-        assert.deepEqual(await read.value.json(), { code: 'CONFLICT' });
-        assert.deepEqual((await api(target, 'inbox', { scope: 'staff' })).taxFilingCases, []);
-      } finally {
-        try { await revoking.query('ROLLBACK'); } finally { revoking.release(); }
-        await pending?.done;
-      }
+      const response = await revokeDuringRead(filing, grant,
+        () => runtime.observe(() => runtime.caseRoutes.inbox.POST(request(target, 'inbox', { scope: 'staff' }))),
+        'Synthetic inbox permission race', { bumpRevision: false, timeoutMs: 2000 });
+      await assertRouteError(response, 409, 'CONFLICT');
+      assert.deepEqual((await api(target, 'inbox', { scope: 'staff' })).taxFilingCases, []);
     });
 
     await t.test('actual routed staff replies deduplicate and founder revoke blocks old read/retry without losing history', async () => {
@@ -5018,11 +9789,7 @@ describe('Staff route', () => {
     await t.test('a password-only or incomplete account is denied by the mounted transaction policy', async () => {
       const target = await person({ staff: true, assured: false });
       const filing = await newCase(); const { receipt: grant } = await assign(filing, target);
-      const before = await caseCounts(filing.id);
-      await conversation(target, 'read', { taxFilingCaseId: filing.id }, 403);
-      await conversation(target, 'reply', reply(filing, grant.grantId), 403);
-      await api(target, 'inbox', { scope: 'staff' }, 403);
-      assert.deepEqual(await caseCounts(filing.id), before);
+      await assertStaffAccessDenied(target, filing, grant, 403);
     });
 
     await t.test('actual session lock, suspension and native session revocation defeat mounted reads/replies/lists', async () => {
@@ -5036,81 +9803,35 @@ describe('Staff route', () => {
         } else if (change === 'suspend') {
           await owner.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [target.userId]);
         } else assert.equal((await runtime.native('revoke-session', target)).status, 200);
-        const status = change === 'native-revoke' ? 401 : 403;
-        const before = await caseCounts(filing.id);
-        await conversation(target, 'read', { taxFilingCaseId: filing.id }, status);
-        await conversation(target, 'reply', reply(filing, grant.grantId), status);
-        await api(target, 'inbox', { scope: 'staff' }, status);
-        assert.deepEqual(await caseCounts(filing.id), before);
+        await assertStaffAccessDenied(target, filing, grant, change === 'native-revoke' ? 401 : 403);
       }
     });
   });
 });
 
 describe('Account route', () => {
-  const { Headers, Request } = globalThis;
+  const { Request } = globalThis;
   const role = 'fixture_client_conversation_runtime';
 
   test('client conversation actual route enforces native viewer, membership, assurance, retries and lock waits', { timeout: 120000 }, async t => {
-    const fixture = await createFixture({ workspace: true });
-    const owner = fixture.pool;
-    let pool, runtime;
-    t.after(async () => {
-      runtime?.close();
-      try { if (pool) await pool.end(); }
-      finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
-    });
-    for (const statement of await clientConversationPreferenceStatements()) await owner.query(statement);
-    await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-    for (const statement of buildNeonRuntimeGrantStatements(role)) await owner.query(statement);
-    await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${role}`);
-    await owner.query(`GRANT SELECT,INSERT ON public.tax_filing_case_notification_preference TO ${role}`);
-    await owner.query(`GRANT UPDATE (membership_revision,locale,updated_at) ON public.tax_filing_case_notification_preference TO ${role}`);
-    pool = new Pool({ ...owner.options, user: role, max: 3, application_name: 'client_case_conversation_fixture' });
-    runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner });
-    const origin = runtime.caseRequestOrigin;
-    t.diagnostic('Disposable socket-only PostgreSQL, actual native cookies/route/services, restricted runtime. Factor evidence seeded; no external mail/provider/app database.');
-
-    async function person({ name = 'Synthetic Client', manager = false, assured = true } = {}) {
-      const value = await runtime.seed();
-      await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [value.userId, name]);
-      if (manager) {
-        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-        VALUES($1,'active',true,true)`, [value.userId]);
-        await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,
-        staff_status,can_handle_support,can_manage_support)
-        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
-      }
-      if (assured) await seedRouteAssurance(owner, value);
-      return value;
-    }
+    const { owner, pool, runtime, person, origin } = await createConversationFixture(t, role, 'client_case_conversation_fixture', { client: true });
+    t.diagnostic('Local PostgreSQL, native sessions and a restricted role. Factor evidence is fictional.');
     const client = await person({ name: 'Synthetic First Client' });
     const spouse = await person({ name: 'Synthetic Second Client' });
-    const founder = await person({ name: 'Synthetic Founder Full Name', manager: true });
+    const founder = await person({ name: 'Synthetic Founder Full Name', founder: true });
     const stranger = await person({ name: 'Synthetic Unrelated Client' });
     const expected = person => ({ expectedViewerUserId: person.userId, expectedViewerSessionId: person.sessionId });
-    async function newCase(person = client) {
-      return (await runtime.createTaxFilingCase(person.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      })).taxFilingCase;
-    }
+    const newCase = (person = client) => createIndividualCase(runtime, person);
     const readInput = (person, filing, extra = {}) => ({ taxFilingCaseId: filing.id, ...expected(person), ...extra });
     const replyInput = (person, filing, extra = {}) => ({ ...readInput(person, filing), membershipRevision: 1,
       clientRequestId: randomUUID(), body: 'Synthetic client case reply', ...extra });
     function request(person, operation, input, extra = {}) {
-      const headers = new Headers(person?.headers);
-      for (const [name, value] of Object.entries({ host: new URL(origin).host, origin, 'content-type': 'application/json',
-        'sec-fetch-site': 'same-origin', 'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https',
-        'x-forwarded-port': '443', 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '203.0.113.9', ...extra })) headers.set(name, value);
-      return new Request(`${origin}/api/tax-filing-cases/conversation`, {
-        method: 'POST', headers, body: JSON.stringify({ operation, input }),
-      });
+      return nativeCaseRequest(origin, '203.0.113.9', person, '/api/tax-filing-cases/conversation', { operation, input }, extra);
     }
     async function api(person, operation, input, status = 200, extra) {
       const response = await runtime.clientConversationRoute.POST(request(person, operation, input, extra));
       assert.equal(response.status, status);
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
+      privateResponse(response);
       const body = await response.text();
       assert.ok(!body.includes(person?.token ?? 'absent-private-token'));
       if (!body) {
@@ -5129,32 +9850,30 @@ describe('Account route', () => {
       await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
       VALUES($1,$2,$3)`, [filing.id, person.userId, founder.userId]);
     }
-    async function gate(person, filing) {
-      const connection = await owner.connect();
-      await connection.query('BEGIN');
-      await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-      await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-      let ended = false;
-      return { connection, pid: connection.processID, async release() {
-        if (ended) return; ended = true;
-        try { await connection.query('COMMIT'); } finally { connection.release(); }
-      } };
-    }
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          const row = (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0];
-          if (row.blocked) return pid;
-        }
-        await delay(5);
-      }
-      assert.fail('Expected observed client request lock wait');
-    }
+    const gate = (person, filing) => holdCaseLock(owner, filing.id, { shareUser: person.userId });
+    const blocked = (operation, pid) => waitForBlock(owner, operation, pid);
     async function revoke(connection, person, filing) {
       await connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,revoked_at=clock_timestamp(),
       revoked_by_user_id=$3,revocation_reason='Synthetic client revocation' WHERE tax_filing_case_id=$1 AND user_id=$2`,
       [filing.id, person.userId, founder.userId]);
+    }
+
+    async function assertClientAccessDenied(actor, filing, { viewer = actor, command = replyInput(viewer, filing), status = 403 } = {}) {
+      await api(actor, 'read', readInput(viewer, filing), status);
+      await api(actor, 'reply', command, status);
+    }
+
+    async function assertBlockedReply(target, filing, status, whileLocked) {
+      const locked = await gate(target, filing);
+      const before = await state(filing);
+      try {
+        const pending = runtime.observe(() => runtime.clientConversationRoute.POST(request(target, 'reply', replyInput(target, filing))));
+        await blocked(pending, locked.pid);
+        await whileLocked(locked.connection);
+        await locked.release();
+        assert.equal((await outcome(pending, true)).status, status);
+      } finally { await locked.release(); }
+      assert.deepEqual(await state(filing), before);
     }
 
     await t.test('restricted role cannot rewrite membership, edit message history or alter schema', async () => {
@@ -5185,17 +9904,13 @@ describe('Account route', () => {
     });
     await t.test('founder/assigned Staff cannot use the client surface without actual client membership', async () => {
       const filing = await newCase();
-      await api(founder, 'read', readInput(founder, filing), 403);
-      await api(founder, 'reply', replyInput(founder, filing), 403);
-      await api(stranger, 'read', readInput(stranger, filing), 403);
-      await api(stranger, 'reply', replyInput(stranger, filing), 403);
+      for (const actor of [founder, stranger]) await assertClientAccessDenied(actor, filing);
       assert.equal((await state(filing)).messages, 0);
     });
     await t.test('two same-case clients with revision1 cannot cross-write after a cookie/viewer switch', async () => {
       const filing = await newCase(); await admit(spouse, filing);
       const command = replyInput(client, filing);
-      await api(spouse, 'read', readInput(client, filing), 403);
-      await api(spouse, 'reply', command, 403);
+      await assertClientAccessDenied(spouse, filing, { viewer: client, command });
       const before = await state(filing); assert.equal(before.messages, 0);
       const saved = await api(spouse, 'reply', { ...command, ...expected(spouse) });
       assert.equal(saved.message.authorUserId, spouse.userId);
@@ -5204,9 +9919,7 @@ describe('Account route', () => {
     });
     await t.test('same-user replacement native session cannot fulfill an old screen precondition', async () => {
       const filing = await newCase();
-      // Use the native fixture sign-in, then explicitly seed synthetic factor
-      // evidence for that different session. This is not an MFA ceremony test;
-      // the temporary fixture-only toggle avoids native 2FA's challenge response.
+      // Seed fictional factor evidence for a second native sign-in. Restore the account flag even on failure.
       const before = (await owner.query('SELECT two_factor_enabled FROM "user" WHERE id=$1', [client.userId])).rows[0];
       let otherSignIn;
       try {
@@ -5217,8 +9930,7 @@ describe('Account route', () => {
       factor_authenticator_version=(SELECT authenticator_version FROM "user" WHERE id=$1),
       factor_recovery_codes_version=NULL,factor_passkey_id=NULL WHERE id=$2 AND user_id=$1`, [client.userId, otherSignIn.sessionId]);
       assert.notEqual(otherSignIn.sessionId, client.sessionId);
-      await api(otherSignIn, 'read', readInput(client, filing), 403);
-      await api(otherSignIn, 'reply', replyInput(client, filing), 403);
+      await assertClientAccessDenied(otherSignIn, filing, { viewer: client });
       assert.equal((await state(filing)).messages, 0);
       const current = await api(otherSignIn, 'read', readInput(otherSignIn, filing));
       assert.equal(current.viewerSessionId, otherSignIn.sessionId);
@@ -5236,8 +9948,7 @@ describe('Account route', () => {
       await api(client, 'reply', command);
       const locked = await gate(client, filing);
       try { await revoke(locked.connection, client, filing); } finally { await locked.release(); }
-      await api(client, 'read', readInput(client, filing), 403);
-      await api(client, 'reply', command, 403);
+      await assertClientAccessDenied(client, filing, { command });
       const regrant = await gate(client, filing);
       try { await regrant.connection.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
       revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.id, client.userId]); }
@@ -5247,16 +9958,8 @@ describe('Account route', () => {
       assert.equal((await state(filing)).messages, 1);
     });
     await t.test('membership revoked while a mounted reply waits on the case lock denies all writes', async () => {
-      const filing = await newCase(); const locked = await gate(client, filing);
-      const before = await state(filing);
-      try {
-        const pending = runtime.observe(() => runtime.clientConversationRoute.POST(request(client, 'reply', replyInput(client, filing))));
-        await blocked(pending, locked.pid);
-        await revoke(locked.connection, client, filing); await locked.release();
-        const result = await pending.done;
-        assert.equal(result.ok, true); assert.equal(result.value.status, 403);
-      } finally { await locked.release(); }
-      assert.deepEqual(await state(filing), before);
+      const filing = await newCase();
+      await assertBlockedReply(client, filing, 403, connection => revoke(connection, client, filing));
     });
     await t.test('native session revocation and shared Account lock deny reads/replies without deleting history', async () => {
       for (const mode of ['lock', 'native']) {
@@ -5268,32 +9971,14 @@ describe('Account route', () => {
           assert.equal((await runtime.lockCurrentSignIn(target.headers, { signInId: status.signInId }, runtime.selectApplicationSessionPolicy)).state, 'locked');
         }
         const expectedStatus = mode === 'native' ? 401 : 403;
-        await api(target, 'read', readInput(target, filing), expectedStatus);
-        await api(target, 'reply', command, expectedStatus);
+        await assertClientAccessDenied(target, filing, { command, status: expectedStatus });
         assert.equal((await state(filing)).messages, 1);
       }
     });
     await t.test('native expiry after the mounted reply waits on its case lock is rechecked before writing', async () => {
       const target = await person(); const filing = await newCase(target);
       await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [target.sessionId]);
-      const locked = await gate(target, filing);
-      const before = await state(filing);
-      try {
-        const pending = runtime.observe(() => runtime.clientConversationRoute.POST(request(target, 'reply', replyInput(target, filing))));
-        await blocked(pending, locked.pid);
-        const deadline = Date.now() + 4000;
-        let expired = false;
-        while (Date.now() < deadline) {
-          expired = (await owner.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1', [target.sessionId])).rows[0]?.expired;
-          if (expired) break;
-          await delay(5);
-        }
-        assert.equal(expired, true, 'The database clock must observe expiry before releasing the case lock');
-        await locked.release();
-        const result = await pending.done;
-        assert.equal(result.ok, true); assert.equal(result.value.status, 401);
-      } finally { await locked.release(); }
-      assert.deepEqual(await state(filing), before);
+      await assertBlockedReply(target, filing, 401, () => waitForSessionExpiry(owner, target));
     });
     await t.test('pagination, unknown fields and missing viewer preconditions are bounded before writes', async () => {
       const filing = await newCase();
@@ -5344,36 +10029,129 @@ describe('HTTP transport', async () => {
   const ts = require('typescript');
   const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
   const { APIError, isAPIError } = await import(pathToFileURL(require.resolve('better-auth/api')));
-  async function compileSource(name) {
-    const source = await readFile(new URL(`../../src/server/tax-filing-cases/${name}.ts`, import.meta.url), 'utf8');
-    return ts.transpileModule(source, { compilerOptions }).outputText;
+  // Compile each file once. Every fixture still gets its own services, timers and environment.
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const filenames = [
+    'src/configuration/authentication-access.ts',
+    'src/server/tax-filing-cases/route-handler.ts',
+    'src/server/tax-filing-cases/conversation-handler.ts',
+    'src/server/tax-filing-cases/conversation-operations.ts',
+    'src/server/tax-filing-cases/list-handler.ts',
+    'src/server/tax-filing-cases/request.ts',
+    'src/app/api/tax-filing-cases/workspace/route.ts',
+    'src/app/api/tax-filing-cases/inbox/route.ts',
+  ];
+  const modules = Object.fromEntries(await Promise.all(filenames.map(async name => {
+    const source = await readFile(path.join(app, name), 'utf8');
+    const { outputText } = ts.transpileModule(source, { compilerOptions });
+    return [name, new Function('module', 'exports', 'require', 'process', 'setTimeout', 'clearTimeout', outputText)];
+  })));
+
+  function evaluate(name, imports, { env = {}, schedule = setTimeout } = {}) {
+    const initialize = modules[name];
+    const instance = { exports: {} };
+    const load = typeof imports === 'function' ? imports : dependency => {
+      assert.ok(Object.hasOwn(imports, dependency), `Unexpected dependency ${dependency} in ${name}`);
+      return imports[dependency];
+    };
+    initialize(instance, instance.exports, load, Object.freeze({ env }), schedule, clearTimeout);
+    return instance.exports;
   }
-  const requestCompiled = await compileSource('request');
+
+  function requestReader(timers, expireBody) {
+    return evaluate('src/server/tax-filing-cases/request.ts', { 'server-only': {} }, {
+      schedule(work, delay) {
+        timers.push(delay);
+        return setTimeout(work, expireBody ? 1 : delay);
+      },
+    });
+  }
+
+  function operationServices(call) {
+    return {
+      'server-only': {},
+      './conversations': { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply') },
+      './support-team': { readTaxFilingCaseSupportTeam: call('team'), listAssignableSupportStaff: call('staff') },
+      './support-assignments': { assignSupport: call('assign'), revokeSupport: call('revoke') },
+    };
+  }
+
+  function assertPrivate(response) {
+    privateResponse(response);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('vary'), 'Cookie, Origin');
+  }
+
+  const { AbortController, Headers, ReadableStream, Request, Uint8Array } = globalThis;
+  const operations = ['read', 'team', 'staff', 'reply', 'assign', 'revoke'];
+
+  function requestFor(origin, path, defaults, initialBody) {
+    return ({ method = 'POST', url = origin + path, body = initialBody, headers: extra, omit = [], signal } = {}) => {
+      const headers = new Headers({ origin, host: new URL(url).host, 'content-type': 'application/json', ...defaults, ...extra });
+      for (const name of omit) headers.delete(name);
+      const options = { method, headers, signal };
+      if (!['GET', 'HEAD'].includes(method)) {
+        const stream = body instanceof ReadableStream;
+        options.body = stream || typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body);
+        if (stream) options.duplex = 'half';
+      }
+      return new Request(url, options);
+    };
+  }
+
+  function traceRequests(traces) {
+    return { async traceAuthRequest(operation, work, timing) {
+      const trace = { operation, timing, workCalls: 0, response: null };
+      traces.push(trace);
+      trace.workCalls++;
+      trace.response = await work();
+      return trace.response;
+    } };
+  }
+
+  function assertConversationTrace(traces, response, entered) {
+    assert.equal(traces.length, 1);
+    const [trace] = traces;
+    assert.equal(trace.operation, 'staff_conversation');
+    assert.ok(Number.isFinite(trace.timing.enteredAt));
+    if (entered !== undefined) {
+      assert.deepEqual(Object.keys(trace.timing), ['enteredAt']);
+      assert.ok(trace.timing.enteredAt >= entered && trace.timing.enteredAt <= globalThis.performance.now());
+    }
+    assert.equal(trace.workCalls, 1);
+    assert.equal(trace.response, response);
+  }
+
+  async function assertRejected(fixture, input, status, { unread = false, code } = {}) {
+    const response = await fixture.handle(input);
+    assert.equal(response.status, status);
+    if (code) assert.deepEqual(await response.json(), { code });
+    if (unread) assert.equal(input.bodyUsed, false);
+    assert.deepEqual(fixture.calls, []);
+    if (fixture.traces) assert.deepEqual(fixture.traces, []);
+    assertPrivate(response);
+  }
+
+  async function assertStalledRequest(fixture, request, omit = []) {
+    let canceled = false;
+    const body = new ReadableStream({ cancel() { canceled = true; } });
+    const f = fixture({ expireBody: true });
+    await assertRejected(f, request({ body, omit }), 400);
+    assert.deepEqual(f.timers, [5000], 'Only the wait is accelerated. The deadline stays at five seconds.');
+    assert.equal(canceled, true);
+  }
 
   describe('Conversation', async () => {
-    const compiled = await compileSource('conversation-handler');
-    const { AbortController, Headers, ReadableStream, Request, Response, TextDecoder, TextEncoder,
-      Uint8Array, clearTimeout, setTimeout } = globalThis;
-    const requestModule = { exports: {} };
-    new Function('module', 'exports', 'require', requestCompiled)(requestModule, requestModule.exports, (name) => {
-      assert.equal(name, 'server-only'); return {};
-    });
     const origin = 'http://127.0.0.1:59000';
     const defaultInput = { taxFilingCaseId: 'synthetic-case' };
 
-    function fixture({ result = { saved: true }, policy, operation, lockStaffReadAccess, environment = 'production' } = {}) {
-      const calls = [], traces = [];
+    function fixture({ result = { saved: true }, policy, operation, expireBody = false, lockStaffReadAccess, environment = 'production' } = {}) {
+      const calls = [], traces = [], timers = [];
       const dependencies = {
         'server-only': {},
         'better-auth/api': { isAPIError },
-        './request': requestModule.exports,
-        '../authentication/database-trace': { async traceAuthRequest(operation, work, timing) {
-          const trace = { operation, timing, workCalls: 0, response: null };
-          traces.push(trace);
-          trace.workCalls += 1;
-          trace.response = await work();
-          return trace.response;
-        } },
+        './request': requestReader(timers, expireBody),
+        '../authentication/database-trace': traceRequests(traces),
         './conversation-operations': { createCaseConversationOperations(headers, requestPolicy) {
           calls.push({ type: 'port', cookie: headers.get('cookie'), policy: requestPolicy });
           return Object.fromEntries(['read', 'readNewMessages', 'team', 'staff', 'reply', 'assign', 'revoke'].map((name) => [name, async (input, signal) => {
@@ -5383,47 +10161,23 @@ describe('HTTP transport', async () => {
           }]));
         } },
       };
-      const compiledModule = { exports: {} };
-      const load = (name) => {
-        assert.ok(Object.hasOwn(dependencies, name), `Unexpected runtime dependency ${name}`);
-        return dependencies[name];
-      };
-      new Function('module', 'exports', 'require', 'Response', 'Headers', 'TextDecoder', 'Uint8Array',
-        'setTimeout', 'clearTimeout', 'process', 'performance', compiled)(compiledModule, compiledModule.exports, load,
-        Response, Headers, TextDecoder, Uint8Array, setTimeout, clearTimeout,
-        Object.freeze({ env: Object.freeze({ NODE_ENV: environment }) }), globalThis.performance);
-      const create = compiledModule.exports.createCaseConversationRequestHandler;
+      const env = Object.freeze({ NODE_ENV: environment });
+      const { createCaseConversationRequestHandler: create } = evaluate(
+        'src/server/tax-filing-cases/conversation-handler.ts', dependencies, { env });
       const handle = create({ origin, async assertResourceAccess(headers) {
         calls.push({ type: 'policy', cookie: headers.get('cookie') });
         if (policy) await policy(headers);
       }, lockStaffReadAccess });
-      return { calls, traces, handle, create };
+      return { calls, traces, handle, create, timers };
     }
 
-    function request({ method = 'POST', body = { operation: 'read', input: defaultInput },
-      headers: extras = {}, omit = [], url = origin + '/local/workspace', signal } = {}) {
-      const headers = new Headers({ origin, host: new URL(url).host, 'content-type': 'application/json',
-        cookie: 'synthetic-signed-cookie=private', ...extras });
-      for (const name of omit) headers.delete(name);
-      return new Request(url, { method, headers, signal,
-        ...(['GET', 'HEAD'].includes(method) ? {} : { body: typeof body === 'object'
-          && !(body instanceof Uint8Array) ? JSON.stringify(body) : body }),
-      });
-    }
-
-    function assertPrivate(response) {
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
-      assert.equal(response.headers.get('vary'), 'Cookie, Origin');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
-    }
+    const request = requestFor(origin, '/local/workspace', { cookie: 'synthetic-signed-cookie=private' },
+      { operation: 'read', input: defaultInput });
+    const rejectInput = (options, status) => assertRejected(fixture({ environment: 'development' }), request(options), status);
 
     test('the quiet operation requires the mounted Staff read guard and never enters the write policy', async () => {
       const body = { operation: 'readNewMessages', input: { ...defaultInput, after: '0' } };
-      const withoutGuard = fixture({ environment: 'development' });
-      assert.equal((await withoutGuard.handle(request({ body }))).status, 403);
-      assert.deepEqual(withoutGuard.calls, []);
-      assert.deepEqual(withoutGuard.traces, []);
+      await rejectInput({ body }, 403);
       const lockStaffReadAccess = async () => async () => {};
       const guarded = fixture({ lockStaffReadAccess, environment: 'development' });
       const response = await guarded.handle(request({ body }));
@@ -5442,10 +10196,7 @@ describe('HTTP transport', async () => {
       assert.deepEqual(full.calls[1].input, defaultInput);
       assert.equal(full.calls[1].signal, req.signal);
       assert.equal(req.bodyUsed, true);
-      assert.equal(full.traces.length, 1);
-      assert.equal(full.traces[0].operation, 'staff_conversation');
-      assert.equal(full.traces[0].workCalls, 1);
-      assert.equal(full.traces[0].response, result);
+      assertConversationTrace(full.traces, result);
     });
 
     test('workspace dispatcher requires an explicit exact origin and resource policy', () => {
@@ -5457,7 +10208,7 @@ describe('HTTP transport', async () => {
     });
 
     test('all six methods use guarded headers and policy before constructing or calling services', async () => {
-      for (const environment of ['production', 'development']) for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
+      for (const environment of ['production', 'development']) for (const operation of operations) {
         const f = fixture({ result: { operation }, environment });
         const entered = globalThis.performance.now();
         const req = request({ body: { operation, input: defaultInput } });
@@ -5472,16 +10223,8 @@ describe('HTTP transport', async () => {
         assert.equal(f.calls[2].signal, req.signal);
         assert.equal(req.bodyUsed, true);
         const traced = environment === 'development' && operation === 'read';
-        assert.equal(f.traces.length, traced ? 1 : 0);
-        if (traced) {
-          const trace = f.traces[0];
-          assert.equal(trace.operation, 'staff_conversation');
-          assert.deepEqual(Object.keys(trace.timing), ['enteredAt']);
-          assert.ok(Number.isFinite(trace.timing.enteredAt));
-          assert.ok(trace.timing.enteredAt >= entered && trace.timing.enteredAt <= globalThis.performance.now());
-          assert.equal(trace.workCalls, 1);
-          assert.equal(trace.response, result);
-        }
+        if (traced) assertConversationTrace(f.traces, result, entered);
+        else assert.equal(f.traces.length, 0);
         assertPrivate(result);
       }
     });
@@ -5511,12 +10254,7 @@ describe('HTTP transport', async () => {
         { headers: { 'sec-fetch-site': 'none' } },
         { url: 'http://attacker.example/local/workspace' },
       ];
-      for (const attempt of attempts) {
-        const f = fixture({ environment: 'development' }); const result = await f.handle(request(attempt));
-        assert.equal(result.status, 403);
-        assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []);
-        assertPrivate(result);
-      }
+      for (const attempt of attempts) await rejectInput(attempt, 403);
     });
 
     test('GET and browser-form content types cannot dispatch operations', async () => {
@@ -5526,10 +10264,7 @@ describe('HTTP transport', async () => {
         [{ headers: { 'content-type': 'text/plain' } }, 415],
         [{ headers: { 'content-encoding': 'gzip' } }, 415],
       ];
-      for (const [attempt, status] of attempts) {
-        const f = fixture({ environment: 'development' }); const result = await f.handle(request(attempt));
-        assert.equal(result.status, status); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
-      }
+      for (const [attempt, status] of attempts) await rejectInput(attempt, status);
     });
 
     test('unknown operations, unexpected authority envelopes and malformed UTF8/JSON never call policy or services', async () => {
@@ -5537,26 +10272,20 @@ describe('HTTP transport', async () => {
         { operation: 'read', input: [] }, { operation: 'read', input: null },
         { operation: 'read', input: defaultInput, actorUserId: 'forged-founder' },
         '{invalid private text', new Uint8Array([0xc3, 0x28])];
-      for (const body of bodies) {
-        const f = fixture({ environment: 'development' }); const result = await f.handle(request({ body }));
-        assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
-      }
+      for (const body of bodies) await rejectInput({ body }, 400);
     });
 
     test('declared and actual excessive bodies are bounded before service dispatch', async () => {
       for (const length of ['-1', 'invalid', '999999999999999999999999999']) {
-        const f = fixture({ environment: 'development' }); const result = await f.handle(request({ headers: { 'content-length': length } }));
-        assert.equal(result.status, 413); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []);
+        await rejectInput({ headers: { 'content-length': length } }, 413);
       }
       // No Content-Length: the streamed byte count must independently enforce limits.
-      const f = fixture({ environment: 'development' });
-      const result = await f.handle(request({ body: { operation: 'reply', input: { body: 'é'.repeat(250_000) } } }));
-      assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
+      await rejectInput({ body: { operation: 'reply', input: { body: 'é'.repeat(250_000) } } }, 400);
     });
 
     test('the envelope cap admits valid maximum-size replies after worst-case JSON escaping', async () => {
       const body = '\u0001'.repeat(32_768);
-      assert.equal(new TextEncoder().encode(body).byteLength, 32_768);
+      assert.equal(Buffer.byteLength(body, 'utf8'), 32_768);
       const f = fixture();
       const result = await f.handle(request({ body: { operation: 'reply', input: {
         taxFilingCaseId: 'synthetic-case', grantId: 'grant', clientRequestId: 'same-key', body,
@@ -5600,77 +10329,34 @@ describe('HTTP transport', async () => {
 
     test('a canceled request cannot dispatch a body or operation', async () => {
       const controller = new AbortController(); controller.abort();
-      const f = fixture();
-      const result = await f.handle(request({ signal: controller.signal }));
-      assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assertPrivate(result);
+      await assertRejected(fixture(), request({ signal: controller.signal }), 400);
     });
 
     test('a stalled streamed body is canceled after the bounded read deadline without service calls', async () => {
-      let canceled = false;
-      const f = fixture();
-      const body = new ReadableStream({ cancel() { canceled = true; } });
-      const req = new Request(origin + '/local/workspace', { method: 'POST', body, duplex: 'half',
-        headers: { origin, host: '127.0.0.1:59000', 'content-type': 'application/json' },
-      });
-      const result = await f.handle(req);
-      assert.equal(result.status, 400); assert.equal(canceled, true);
-      assert.deepEqual(f.calls, []); assertPrivate(result);
+      await assertStalledRequest(fixture, request, ['cookie']);
     });
   });
 
   describe('List', async () => {
-    const { AbortController, Headers, ReadableStream, Request, Uint8Array } = globalThis;
     const origin = 'http://localhost:59000';
-    const sources = { 'list-handler': await compileSource('list-handler'), request: requestCompiled };
-    function evaluate(source, require, timers = { setTimeout, clearTimeout }) {
-      const loadedModule = { exports: {} };
-      new Function('module', 'exports', 'require', 'setTimeout', 'clearTimeout', source)(
-        loadedModule, loadedModule.exports, require, timers.setTimeout, timers.clearTimeout);
-      return loadedModule.exports;
-    }
     function fixture({ service, expireBody = false } = {}) {
       const calls = [];
       const timers = [];
       const lockStaffReadAccess = async () => async () => {};
-      const body = evaluate(sources.request, name => {
-        assert.equal(name, 'server-only'); return {};
-      }, { setTimeout(work, delay) {
-        timers.push(delay);
-        return setTimeout(work, expireBody ? 1 : delay);
-      }, clearTimeout });
-      const facade = evaluate(sources['list-handler'], name => {
-        if (name === 'server-only') return {};
-        if (name === 'better-auth/api') return { isAPIError };
-        if (name === './request') return body;
-        if (name === './case-lists') return { async listStaffTaxFilingCases(headers, input, lockAccess) {
+      const { createCaseListRequestHandler: create } = evaluate('src/server/tax-filing-cases/list-handler.ts', {
+        'server-only': {}, 'better-auth/api': { isAPIError }, './request': requestReader(timers, expireBody),
+        './case-lists': { async listStaffTaxFilingCases(headers, input, lockAccess) {
           calls.push({ edge: 'service', cookie: headers.get('cookie'), input, lockAccess });
           if (service) return service(input, lockAccess);
           return { viewerUserId: 'server-viewer', taxFilingCases: [{ id: 'synthetic-case', taxYear: 2026, revision: 2,
             workflowState: 'DRAFT', createdAt: '2026-11-08T01:00:00.000001Z' }], nextCursor: null };
-        } };
-        assert.fail(`Unexpected list handler dependency ${name}`);
+        } },
       });
       const options = { origin, lockStaffReadAccess };
-      return { calls, timers, lockStaffReadAccess, options, create: facade.createCaseListRequestHandler,
-        handle: facade.createCaseListRequestHandler(options) };
+      return { calls, timers, lockStaffReadAccess, options, create, handle: create(options) };
     }
-    function request({ method = 'POST', body = { scope: 'staff' }, headers: extra = {}, omit = [],
-      url = origin + '/api/tax-filing-cases/inbox', signal } = {}) {
-      const headers = new Headers({ host: new URL(url).host, origin, 'content-type': 'application/json',
-        'sec-fetch-site': 'same-origin', cookie: 'native-session=opaque', ...extra });
-      for (const name of omit) headers.delete(name);
-      const input = typeof body === 'string' || body instanceof Uint8Array || body instanceof ReadableStream
-        ? body : JSON.stringify(body);
-      return new Request(url, { method, headers, signal,
-        ...(['GET', 'HEAD'].includes(method) ? {} : { body: input, ...(body instanceof ReadableStream ? { duplex: 'half' } : {}) }),
-      });
-    }
-    function privateResponse(response) {
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
-      assert.equal(response.headers.get('vary'), 'Cookie, Origin');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
-    }
+    const request = requestFor(origin, '/api/tax-filing-cases/inbox',
+      { 'sec-fetch-site': 'same-origin', cookie: 'native-session=opaque' }, { scope: 'staff' });
 
     test('list factory requires exact origin and a locked Staff read guard', () => {
       const { create, options } = fixture();
@@ -5698,7 +10384,7 @@ describe('HTTP transport', async () => {
         assert.deepEqual(f.calls.at(-1).input, { scope, cursor, limit: 25 });
         assert.equal(f.calls.at(-1).lockAccess, f.lockStaffReadAccess);
         assert.doesNotMatch(JSON.stringify(value), /opaque|private-session/);
-        privateResponse(response);
+        assertPrivate(response);
       }
     });
 
@@ -5716,11 +10402,7 @@ describe('HTTP transport', async () => {
         { scope: 'staff', role: 'founder' }, { scope: 'staff', input: {} },
         { scope: 'staff', operation: 'list' }, { scope: 'staff', now: 'forged-clock' },
       ]) {
-        const f = fixture(); const response = await f.handle(request({ body }));
-        assert.equal(response.status, 400);
-        assert.deepEqual(await response.json(), { code: 'INVALID_REQUEST' });
-        assert.deepEqual(f.calls, []);
-        privateResponse(response);
+        await assertRejected(fixture(), request({ body }), 400, { code: 'INVALID_REQUEST' });
       }
     });
 
@@ -5731,12 +10413,7 @@ describe('HTTP transport', async () => {
         { headers: { 'sec-fetch-site': 'cross-site' } }, { headers: { 'sec-fetch-site': 'none' } },
         { url: 'https://foreign.invalid/api/tax-filing-cases/inbox' },
       ]) {
-        const f = fixture(); const input = request(options);
-        const response = await f.handle(input);
-        assert.equal(response.status, 403);
-        assert.equal(input.bodyUsed, false);
-        assert.deepEqual(f.calls, []);
-        privateResponse(response);
+        await assertRejected(fixture(), request(options), 403, { unread: true });
       }
     });
 
@@ -5750,51 +10427,30 @@ describe('HTTP transport', async () => {
         [{ headers: { 'content-length': '-1' } }, 413],
         [{ headers: { 'content-length': 'not-a-number' } }, 413],
       ]) {
-        const f = fixture(); const input = request(options);
-        const response = await f.handle(input);
-        assert.equal(response.status, status);
-        assert.equal(input.bodyUsed, false);
-        assert.deepEqual(f.calls, []);
-        privateResponse(response);
+        await assertRejected(fixture(), request(options), status, { unread: true });
       }
     });
 
     test('JSON, object envelopes, raw UTF-8 and actual body bytes are bounded without Content-Length', async () => {
       for (const body of ['not-json', 'null', '[]', '42', '', new Uint8Array([0xc3, 0x28]),
         JSON.stringify({ scope: 'staff', padding: 'x'.repeat(4096) })]) {
-        const f = fixture(); const response = await f.handle(request({ body }));
-        assert.equal(response.status, 400);
-        assert.deepEqual(f.calls, []);
-        privateResponse(response);
+        await assertRejected(fixture(), request({ body }), 400);
       }
       let canceled = false;
       const body = new ReadableStream({ start(controller) {
         controller.enqueue(new Uint8Array(3000)); controller.enqueue(new Uint8Array(3000));
       }, cancel() { canceled = true; } });
-      const f = fixture(); const response = await f.handle(request({ body }));
-      assert.equal(response.status, 400);
+      await assertRejected(fixture(), request({ body }), 400);
       assert.equal(canceled, true);
-      assert.deepEqual(f.calls, []);
     });
 
     test('slow streaming upload has a five-second deadline and cancels before identity work', async () => {
-      let canceled = false;
-      const body = new ReadableStream({ cancel() { canceled = true; } });
-      const f = fixture({ expireBody: true });
-      const response = await f.handle(request({ body }));
-      assert.equal(response.status, 400);
-      assert.deepEqual(f.timers, [5000], 'Only wall-clock waiting is accelerated; the saved deadline remains five seconds');
-      assert.equal(canceled, true);
-      assert.deepEqual(f.calls, []);
-      privateResponse(response);
+      await assertStalledRequest(fixture, request);
     });
 
     test('a pre-aborted request never runs identity, staff eligibility or list services', async () => {
       const abort = new AbortController(); abort.abort();
-      const f = fixture(); const response = await f.handle(request({ signal: abort.signal }));
-      assert.equal(response.status, 400);
-      assert.deepEqual(f.calls, []);
-      privateResponse(response);
+      await assertRejected(fixture(), request({ signal: abort.signal }), 400);
     });
 
     test('list-service authorization and request failures expose only fixed safe errors', async () => {
@@ -5811,14 +10467,12 @@ describe('HTTP transport', async () => {
         assert.equal(response.status, status);
         assert.deepEqual(await response.json(), { code });
         assert.equal(f.calls.length, 1);
-        privateResponse(response);
+        assertPrivate(response);
       }
     });
   });
 
   describe('Route entries', async () => {
-    const app = fileURLToPath(new URL('../../', import.meta.url));
-    const { AbortController, Headers, Request } = globalThis;
     const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
     const caseId = 'b2222222-2222-4222-8222-222222222222';
     const profiles = {
@@ -5839,26 +10493,6 @@ describe('HTTP transport', async () => {
         'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8',
       } },
     };
-    const filenames = [
-      'src/configuration/authentication-access.ts',
-      'src/server/tax-filing-cases/route-handler.ts',
-      'src/server/tax-filing-cases/conversation-handler.ts',
-      'src/server/tax-filing-cases/conversation-operations.ts',
-      'src/server/tax-filing-cases/list-handler.ts',
-      'src/server/tax-filing-cases/request.ts',
-      'src/app/api/tax-filing-cases/workspace/route.ts',
-      'src/app/api/tax-filing-cases/inbox/route.ts',
-    ];
-    const sources = Object.fromEntries(await Promise.all(filenames.map(async name => [name,
-      ts.transpileModule(await readFile(path.join(app, name), 'utf8'), { compilerOptions }).outputText,
-    ])));
-    function evaluate(name, environment, require) {
-      const loaded = { exports: {} };
-      new Function('module', 'exports', 'process', 'require', sources[name])(
-        loaded, loaded.exports, { env: environment }, require);
-      return loaded.exports;
-    }
-
     // Actual configuration, entries, dispatcher, HTTP handlers, body reader and
     // conversation facade execute. Only native identity, eligibility and DB services
     // are replaced. No real Auth instance, email, environment file or database opens.
@@ -5900,44 +10534,25 @@ describe('HTTP transport', async () => {
         assert.deepEqual(state.policies.slice(checksBefore), [{ tx: transaction, actor: binding }]);
         return service ? service(name, input) : { saved: name };
       };
-      const reader = evaluate('src/server/tax-filing-cases/request.ts', configuration, name => {
-        assert.equal(name, 'server-only'); return {};
+      const load = (path, imports) => evaluate(path, imports, { env: configuration });
+      const reader = load('src/server/tax-filing-cases/request.ts', { 'server-only': {} });
+      const operations = load('src/server/tax-filing-cases/conversation-operations.ts', operationServices(call));
+      const common = { 'server-only': {}, 'better-auth/api': { isAPIError }, './request': reader };
+      const conversation = load('src/server/tax-filing-cases/conversation-handler.ts', {
+        ...common, './conversation-operations': operations, '../authentication/database-trace': traceRequests(state.traces),
       });
-      const operations = evaluate('src/server/tax-filing-cases/conversation-operations.ts', configuration, name => {
-        if (name === 'server-only') return {};
-        if (name === './conversations') return { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply') };
-        if (name === './support-team') return { readTaxFilingCaseSupportTeam: call('team'), listAssignableSupportStaff: call('staff') };
-        if (name === './support-assignments') return { assignSupport: call('assign'), revokeSupport: call('revoke') };
-        assert.fail(`Unexpected facade dependency ${name}`);
-      });
-      const common = name => {
-        if (name === 'server-only') return {};
-        if (name === 'better-auth/api') return { isAPIError };
-        if (name === './request') return reader;
-        if (name === './conversation-operations') return operations;
-        if (name === '../authentication/database-trace') return { async traceAuthRequest(operation, work, timing) {
-          const trace = { operation, timing, workCalls: 0, response: null };
-          state.traces.push(trace);
-          trace.workCalls += 1;
-          trace.response = await work();
-          return trace.response;
-        } };
-        if (name === './case-lists') return { async listStaffTaxFilingCases(headers, input, lockAccess) {
+      const listing = load('src/server/tax-filing-cases/list-handler.ts', {
+        ...common, './case-lists': { async listStaffTaxFilingCases(headers, input, lockAccess) {
           state.calls.push({ name: 'list', cookie: headers.get('cookie'), input });
           assert.equal(lockAccess, lockStaffReadAccess);
           const assertCurrent = await lockAccess(transaction, binding);
           await assertCurrent();
           const result = service ? await service('list', input) : { saved: 'list' };
           return { ...result, viewerUserId: binding.userId };
-        } };
-        assert.fail(`Unexpected handler dependency ${name}`);
-      };
-      const conversation = evaluate('src/server/tax-filing-cases/conversation-handler.ts', configuration, common);
-      const listing = evaluate('src/server/tax-filing-cases/list-handler.ts', configuration, common);
-      const boundary = evaluate('src/configuration/authentication-access.ts', configuration, name => {
-        assert.equal(name, 'node:net'); return { isIP };
+        } },
       });
-      const dispatcher = evaluate('src/server/tax-filing-cases/route-handler.ts', configuration, name => {
+      const boundary = load('src/configuration/authentication-access.ts', { 'node:net': { isIP } });
+      const dispatcher = load('src/server/tax-filing-cases/route-handler.ts', name => {
         if (name === 'server-only') return {};
         if (name === '@/configuration/authentication-access') return boundary;
         state.imports.push(name);
@@ -5959,33 +10574,31 @@ describe('HTTP transport', async () => {
         } };
       });
       const entries = Object.fromEntries(['workspace', 'inbox'].map(name => [name,
-        evaluate(`src/app/api/tax-filing-cases/${name}/route.ts`, configuration, dependency => {
-          assert.equal(dependency, '@/server/tax-filing-cases/route-handler'); return dispatcher;
-        }),
+        load(`src/app/api/tax-filing-cases/${name}/route.ts`, { '@/server/tax-filing-cases/route-handler': dispatcher }),
       ]));
       return { entries, state, transaction, binding };
     }
     function request(profile = 'local', resource = 'workspace', options = {}) {
-      const p = profiles[profile];
-      const method = options.method ?? 'POST';
-      const headers = new Headers({ host: new URL(p.origin).host, origin: p.origin,
-        'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
-        cookie: 'synthetic-native-session=opaque', ...p.forwarding, ...options.headers });
-      for (const name of options.omit ?? []) headers.delete(name);
-      const body = options.body ?? (resource === 'inbox' ? { scope: 'staff' }
-        : { operation: 'read', input: { taxFilingCaseId: caseId } });
-      return new Request(p.transport + (options.pathname ?? `/api/tax-filing-cases/${resource}`), {
-        method, headers, signal: options.signal,
-        ...(['GET', 'HEAD'].includes(method) ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+      const { origin, transport, forwarding } = profiles[profile];
+      const pathname = options.pathname ?? '/api/tax-filing-cases/' + resource;
+      const body = resource === 'inbox' ? { scope: 'staff' } : { operation: 'read', input: { taxFilingCaseId: caseId } };
+      const build = requestFor(origin, pathname, {
+        host: new URL(origin).host, 'sec-fetch-site': 'same-origin', cookie: 'synthetic-native-session=opaque', ...forwarding,
       });
+      return build({ ...options, body: options.body ?? body, url: transport + pathname });
     }
-    function privateResponse(response) {
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
+
+    async function assertClosed(profile, resource, options, environment) {
+      const f = fixture(profile, { environment });
+      const input = request(profile, resource, options);
+      assert.equal((await f.entries[resource].POST(input)).status, 404);
+      assert.equal(input.bodyUsed, false);
+      assert.deepEqual(f.state.imports, []);
     }
+
     for (const profile of Object.keys(profiles)) {
       test(`${profile}: mounted conversation entry delegates all six operations with the transaction guard`, async () => {
-        for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
+        for (const operation of operations) {
           const f = fixture(profile);
           const input = { taxFilingCaseId: caseId, requestId: 'synthetic-request' };
           const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation, input } }));
@@ -5999,14 +10612,8 @@ describe('HTTP transport', async () => {
             ? ['read'] : ['assertCurrentSupportStaff', operation]);
           assert.equal(calls.at(-1).name, operation);
           const traced = profiles[profile].environment.NODE_ENV === 'development' && operation === 'read';
-          assert.equal(f.state.traces.length, traced ? 1 : 0);
-          if (traced) {
-            const trace = f.state.traces[0];
-            assert.equal(trace.operation, 'staff_conversation');
-            assert.ok(Number.isFinite(trace.timing.enteredAt));
-            assert.equal(trace.workCalls, 1);
-            assert.equal(trace.response, response);
-          }
+          if (traced) assertConversationTrace(f.state.traces, response);
+          else assert.equal(f.state.traces.length, 0);
           assert.deepEqual(calls.at(-1).input, input);
           assert.ok(calls.every(row => row.cookie === 'synthetic-native-session=opaque'));
           assert.equal(f.state.delivered[0].url, `${profiles[profile].origin}/api/tax-filing-cases/workspace`);
@@ -6053,17 +10660,9 @@ describe('HTTP transport', async () => {
       test(`${profile}: Host, Origin and Fetch Metadata failures close before imports or body reads`, async () => {
         for (const headers of [{ host: 'foreign.invalid' }, { origin: 'null' }, { origin: 'https://foreign.invalid' },
           { 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' }, { 'sec-fetch-site': 'none' }]) {
-          const f = fixture(profile);
-          const input = request(profile, 'workspace', { headers });
-          assert.equal((await f.entries.workspace.POST(input)).status, 404);
-          assert.equal(input.bodyUsed, false);
-          assert.deepEqual(f.state.imports, []);
+          await assertClosed(profile, 'workspace', { headers });
         }
-        const f = fixture(profile);
-        const input = request(profile, 'inbox', { omit: ['origin'] });
-        assert.equal((await f.entries.inbox.POST(input)).status, 404);
-        assert.equal(input.bodyUsed, false);
-        assert.deepEqual(f.state.imports, []);
+        await assertClosed(profile, 'inbox', { omit: ['origin'] });
       });
     }
 
@@ -6076,10 +10675,7 @@ describe('HTTP transport', async () => {
           { 'x-forwarded-for': '203.0.113.8,203.0.113.9' }, { 'x-real-ip': '203.0.113.9' },
           { 'cf-connecting-ip': '203.0.113.8' }, { 'true-client-ip': '203.0.113.8' }]],
       ]) for (const headers of values) {
-        const f = fixture(profile); const input = request(profile, 'workspace', { headers });
-        assert.equal((await f.entries.workspace.POST(input)).status, 404);
-        assert.equal(input.bodyUsed, false);
-        assert.deepEqual(f.state.imports, []);
+        await assertClosed(profile, 'workspace', { headers });
       }
     });
 
@@ -6089,10 +10685,7 @@ describe('HTTP transport', async () => {
         ['ngrok', { JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: undefined }], ['deployed', { PORT: 'invalid' }],
         ['deployed', { BETTER_AUTH_URL: 'http://jambofinance.com' }],
       ]) {
-        const f = fixture(profile, { environment }); const input = request(profile);
-        assert.equal((await f.entries.workspace.POST(input)).status, 404);
-        assert.equal(input.bodyUsed, false);
-        assert.deepEqual(f.state.imports, []);
+        await assertClosed(profile, 'workspace', {}, environment);
       }
     });
 
@@ -6122,9 +10715,7 @@ describe('HTTP transport', async () => {
       ]) for (const edge of ['authorize', 'service']) {
         const f = fixture('deployed', { [edge]: async () => { throw error; } });
         const response = await f.entries[resource].POST(request('deployed', resource));
-        assert.equal(response.status, status);
-        assert.deepEqual(await response.json(), { code });
-        privateResponse(response);
+        await assertRouteError(response, status, code);
       }
     });
 
@@ -6132,9 +10723,7 @@ describe('HTTP transport', async () => {
       for (const option of ['importError', 'factoryError']) {
         const f = fixture('deployed', { [option]: new Error('private secret in initialization') });
         const response = await f.entries.workspace.POST(request('deployed'));
-        assert.equal(response.status, 503);
-        assert.deepEqual(await response.json(), { code: 'UNAVAILABLE' });
-        privateResponse(response);
+        await assertRouteError(response, 503, 'UNAVAILABLE');
         assert.deepEqual(f.state.calls, []);
       }
     });
@@ -6157,24 +10746,12 @@ describe('HTTP transport', async () => {
   });
 
   describe('Operations', async () => {
-    const compiled = await compileSource('conversation-operations');
-    const { AbortController, AbortSignal, Headers } = globalThis;
-    const operations = ['read', 'team', 'staff', 'reply', 'assign', 'revoke'];
+    const { AbortSignal } = globalThis;
     function fixture(work, policy = {}) {
-      const compiledModule = { exports: {} };
-      const service = async (headers, input, requestPolicy) => work(headers, input, requestPolicy);
-      const dependencies = {
-        'server-only': {},
-        './conversations': { readTaxFilingCaseConversation: service, replyAsStaff: service },
-        './support-team': { readTaxFilingCaseSupportTeam: service, listAssignableSupportStaff: service },
-        './support-assignments': { assignSupport: service, revokeSupport: service },
-      };
-      new Function('module', 'exports', 'require', compiled)(compiledModule, compiledModule.exports, name => {
-        assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
-        return dependencies[name];
-      });
+      const services = operationServices(() => async (headers, input, requestPolicy) => work(headers, input, requestPolicy));
+      const { createCaseConversationOperations } = evaluate('src/server/tax-filing-cases/conversation-operations.ts', services);
       const headers = new Headers({ cookie: 'synthetic-founder' });
-      return { headers, port: compiledModule.exports.createCaseConversationOperations(headers, policy) };
+      return { headers, port: createCaseConversationOperations(headers, policy) };
     }
     const signal = () => new AbortController().signal;
 
@@ -6240,16 +10817,11 @@ describe('HTTP transport', async () => {
   describe('Client conversation', async () => {
     const { loadClientConversationHandler } = await import('./client-case-conversation-runtime.mjs');
     const { APIError } = require('better-auth/api');
-    const { Headers, Request } = globalThis;
     const origin = 'https://client-case.example.test';
     const path = '/api/tax-filing-cases/conversation';
+    const build = requestFor(origin, path, { 'sec-fetch-site': 'same-origin' });
     function request(payload = { operation: 'read', input: {} }, options = {}) {
-      return new Request(origin + (options.path ?? path), {
-        method: options.method ?? 'POST',
-        headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin',
-          'content-type': 'application/json', ...options.headers },
-        ...((options.method ?? 'POST') !== 'GET' ? { body: options.body ?? JSON.stringify(payload) } : {}),
-      });
+      return build({ ...options, url: origin + (options.path ?? path), body: options.body ?? JSON.stringify(payload) });
     }
     async function fixture() {
       const calls = [];
@@ -6265,10 +10837,9 @@ describe('HTTP transport', async () => {
       });
       return { create, calls, handle: create({ origin }) };
     }
-    function privateResponse(response) {
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    function assertClientHeaders(response) {
+      privateResponse(response);
       assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
-      assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
 
     test('client conversation transport dispatches only read/reply with copied private headers', async () => {
@@ -6276,7 +10847,7 @@ describe('HTTP transport', async () => {
       for (const operation of ['read', 'reply']) {
         const input = { taxFilingCaseId: 'case', expectedViewerUserId: 'native-user', expectedViewerSessionId: 'native-session' };
         const response = await handle(request({ operation, input }, { headers: { cookie: 'synthetic-private-cookie' } }));
-        assert.equal(response.status, 200); privateResponse(response);
+        assert.equal(response.status, 200); assertClientHeaders(response);
         const result = await response.json();
         assert.equal(result.viewerUserId, 'native-user'); assert.equal(result.viewerSessionId, 'native-session');
         assert.ok(!JSON.stringify(result).includes('synthetic-private-cookie'));
@@ -6288,6 +10859,7 @@ describe('HTTP transport', async () => {
 
     test('client conversation transport refuses authority modes, malformed envelopes and origin bypasses before service dispatch', async () => {
       const { handle, calls } = await fixture();
+      const read = { operation: 'read', input: {} };
       for (const [payload, options, status] of [
         [{ operation: 'assign', input: {} }, {}, 400],
         [{ operation: 'team', input: {} }, {}, 400],
@@ -6295,26 +10867,29 @@ describe('HTTP transport', async () => {
         [{ operation: 'read', input: [] }, {}, 400],
         [{ operation: 'read' }, {}, 400],
         [null, {}, 400],
-        [{ operation: 'read', input: {} }, { headers: { origin: 'https://other.example.test' } }, 403],
-        [{ operation: 'read', input: {} }, { headers: { host: 'other.example.test' } }, 403],
-        [{ operation: 'read', input: {} }, { headers: { 'sec-fetch-site': 'same-site' } }, 403],
-        [{ operation: 'read', input: {} }, { path: `${path}?mode=staff` }, 400],
-        [{ operation: 'read', input: {} }, { path: '/api/tax-filing-cases/workspace' }, 404],
-        [{ operation: 'read', input: {} }, { method: 'PUT' }, 405],
-        [{ operation: 'read', input: {} }, { headers: { 'content-type': 'text/plain' } }, 415],
-        [{ operation: 'read', input: {} }, { headers: { 'content-encoding': 'gzip' } }, 415],
-        [{ operation: 'read', input: {} }, { headers: { 'content-length': '204801' } }, 413],
-        [{ operation: 'read', input: {} }, { headers: { 'content-length': '-1' } }, 413],
-        [{ operation: 'read', input: {} }, { body: '{' }, 400],
-        [{ operation: 'read', input: {} }, { body: ' '.repeat(204801) }, 400],
+        [read, { headers: { origin: 'https://other.example.test' } }, 403],
+        [read, { headers: { host: 'other.example.test' } }, 403],
+        [read, { headers: { 'sec-fetch-site': 'same-site' } }, 403],
+        [read, { path: `${path}?mode=staff` }, 400],
+        [read, { path: '/api/tax-filing-cases/workspace' }, 404],
+        [read, { method: 'PUT' }, 405],
+        [read, { headers: { 'content-type': 'text/plain' } }, 415],
+        [read, { headers: { 'content-encoding': 'gzip' } }, 415],
+        [read, { headers: { 'content-length': '204801' } }, 413],
+        [read, { headers: { 'content-length': '-1' } }, 413],
+        [read, { body: '{' }, 400],
+        [read, { body: ' '.repeat(204801) }, 400],
       ]) {
         const response = await handle(request(payload, options));
-        assert.equal(response.status, status); privateResponse(response);
+        assert.equal(response.status, status); assertClientHeaders(response);
       }
       assert.equal(calls.length, 0);
     });
 
     test('client conversation transport sanitizes session, permission, retry and internal failures', async () => {
+      let failure;
+      const reject = async () => { throw failure; };
+      const create = await loadClientConversationHandler({ readClientCaseConversation: reject, replyToClientCaseConversation: reject });
       for (const [error, status, code] of [
         [new APIError('UNAUTHORIZED', { code: 'PRIVATE_SESSION_FACT' }), 401, 'UNAUTHORIZED'],
         [new APIError('FORBIDDEN', { code: 'PRIVATE_CASE_FACT' }), 403, 'FORBIDDEN'],
@@ -6324,14 +10899,13 @@ describe('HTTP transport', async () => {
         [new APIError('TOO_MANY_REQUESTS', { code: 'PRIVATE_RATE_FACT' }), 429, 'INVALID_REQUEST'],
         [new Error('private SQL / token / body'), 503, 'UNAVAILABLE'],
       ]) {
-        const create = await loadClientConversationHandler({ readClientCaseConversation: async () => { throw error; },
-          replyToClientCaseConversation: async () => { throw error; } });
+        failure = error;
         const response = await create({ origin })(request());
-        assert.equal(response.status, status); privateResponse(response);
+        assert.equal(response.status, status); assertClientHeaders(response);
         assert.deepEqual(await response.json(), { code });
         if (code === 'TAX_FILING_CASE_ACCESS_DENIED') {
           const reply = await create({ origin })(request({ operation: 'reply', input: {} }));
-          assert.equal(reply.status, 403); privateResponse(reply);
+          assert.equal(reply.status, 403); assertClientHeaders(reply);
           assert.deepEqual(await reply.json(), { code: 'FORBIDDEN' });
         }
       }
@@ -6346,60 +10920,58 @@ describe('HTTP transport', async () => {
   });
 });
 
+async function createNoticeFixture(t, { staffNotices = false } = {}) {
+  // Check the local build before allocating a database.
+  const engine = await loadCaseNotificationEngine();
+  const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
+  const runtimeRole = staffNotices ? 'fixture_case_staff_notice_web' : 'fixture_case_notification_web';
+  const applicationName = staffNotices ? 'case_staff_notice_fixture' : 'case_notification_web_fixture';
+  let pool, runtime, mail;
+  t.after(() => closeCaseFixture(fixture, { mail, runtime, pool }));
+  await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+  for (const statement of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true, intake: true })) await owner.query(statement);
+  mail = await prepareCaseNotificationMail({ owner, runtimeRole }, { engine, staffNotices });
+  pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: applicationName });
+  runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, ...mail.runtimeOptions });
+  const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
+  const person = (name, kind) => seedConversationActor(owner, runtime, name, kind);
+  return { engine, fixture, owner, pool, runtime, mail, policy, person };
+}
+
+// Neither producer starts the queue. Use the restricted worker connection for one delivery.
+async function withNoticeJob(engine, mail, queueName, deliveryId, work) {
+  const queueErrors = [];
+  const boss = new engine.PgBoss({ schema: engine.mail.get('@jambo-finance/mail/migrations').mailQueueSchema,
+    db: { executeSql: (sql, values) => mail.workerPool.query(sql, values) },
+    migrate: false, createSchema: false, schedule: false, supervise: false,
+    registerInstance: false, useListenNotify: false, persistWarnings: false });
+  boss.on('error', () => { queueErrors.push('queue-error'); });
+  try {
+    await boss.start({ attempts: 1 });
+    assert.equal(await boss.schemaVersion(), 46);
+    const jobs = await boss.fetch(queueName, { batchSize: 1, includeMetadata: true });
+    assert.equal(jobs.length, 1, 'Only the delivery should be ready');
+    const [job] = jobs;
+    assert.equal(job.id, deliveryId);
+    assert.deepEqual(job.data, { deliveryId });
+    await work(boss, job, { id: job.id, retryCount: job.retryCount });
+  } finally { await boss.stop({ graceful: true, timeout: 5000 }); }
+  assert.deepEqual(queueErrors, []);
+}
+
 describe('Case notifications', () => {
-  const require = createRequire(new URL('../../package.json', import.meta.url));
-  const { Pool } = require('pg');
   const { Headers, Response } = globalThis;
-  const runtimeRole = 'fixture_case_notification_web';
 
   test('actual case message/audit/queue and restricted fake-SES worker compose securely', { timeout: 150000 }, async t => {
-    // Resolve the already-built engine before starting an owned database. Missing
-    // integration/build prerequisites fail without allocating a fixture cluster.
-    const engine = await loadCaseNotificationEngine();
-    const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
-    let pool, runtime, mail;
-    t.after(async () => {
-      try { await mail?.close(); }
-      finally {
-        runtime?.close();
-        try { if (pool) await pool.end(); }
-        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
-      }
-    });
-    await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-    for (const statement of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true, intake: true })) await owner.query(statement);
-    mail = await prepareCaseNotificationMail({ owner, runtimeRole }, { engine });
-    pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_notification_web_fixture' });
-    runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, ...mail.runtimeOptions });
-    const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
-    t.diagnostic('Actual native case/queue/worker code, owned socket PostgreSQL, synthetic factor facts and fake SES only; provider acceptance is not delivery.');
-
-    async function person(name, support = false) {
-      const actor = await runtime.seed();
-      const authenticator = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
-      recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-      VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-      factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
-      if (support) {
-        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)`, [actor.userId]);
-        await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'admin','active')`, [actor.userId]);
-        await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,staff_status,can_handle_support,can_manage_support)
-        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
-      }
-      return actor;
-    }
+    const { engine, fixture, owner, pool, runtime, mail, policy, person } = await createNoticeFixture(t);
+    t.diagnostic('Local Case queue with a restricted worker and fictional delivery. Acceptance does not prove delivery.');
     const client = await person('Synthetic First Client Full Name');
     const spouse = await person('Synthetic Second Client Full Name');
-    const staff = await person('Synthetic Support Full Name', true);
+    const staff = await person('Synthetic Support Full Name', 'founder');
     const extraClient = await person('Synthetic Additional Test Client');
     function binding(actor) { return { expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId }; }
     async function newCase(members = [client, spouse], { assign = true } = {}) {
-      const filing = (await runtime.createTaxFilingCase(members[0].headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      }, policy)).taxFilingCase;
+      const filing = await createIndividualCase(runtime, members[0], policy);
       for (const actor of members.slice(1)) await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
       VALUES($1,$2,$3)`, [filing.id, actor.userId, staff.userId]);
       if (!assign) return filing;
@@ -6422,14 +10994,24 @@ describe('Case notifications', () => {
     membership_revision,encrypted_payload,case_payload_hash,expires_at,payload_purge_reason
     FROM mail_delivery WHERE tax_filing_case_id=$1 ORDER BY requester_user_id`, [filing.id]).then(value => value.rows);
     async function blockedState(actor, filing, mutate) {
-      const connection = await owner.connect();
-      try {
-        await connection.query('BEGIN');
-        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [actor.userId]);
-        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-        await mutate(connection); await connection.query('COMMIT');
-      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+      const gate = await holdCaseLock(owner, filing.id, { updateUser: actor.userId });
+      try { await mutate(gate.connection); }
+      catch (error) { await gate.release(false); throw error; }
+      await gate.release();
     }
+    async function rejectQueueInsert(work) {
+      await owner.query(`CREATE FUNCTION fail_case_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'Synthetic queue insertion failure'; END$$`);
+      await owner.query('CREATE TRIGGER fail_case_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_queue_fixture()');
+      try { await assert.rejects(work, { statusCode: 500 }); }
+      finally {
+        await owner.query('DROP TRIGGER fail_case_queue_fixture ON application_jobs.job');
+        await owner.query('DROP FUNCTION fail_case_queue_fixture()');
+      }
+    }
+    // Advance both timestamps so the expired copy still satisfies its database constraint.
+    const expireDelivery = id => owner.query(`WITH fixture_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+      UPDATE mail_delivery SET created_at=fixture_clock.checked_at-interval '7 days',
+      expires_at=fixture_clock.checked_at-interval '1 day' FROM fixture_clock WHERE id=$1`, [id]);
 
     await t.test('actual worker role has narrow case correlation reads and denies canonical bodies, names, intake, grants, sessions, factors and schema/write access', async () => {
       for (const statement of ['SELECT body FROM tax_filing_case_message LIMIT 1', 'SELECT name FROM "user" LIMIT 1',
@@ -6448,28 +11030,10 @@ describe('Case notifications', () => {
       const message = await runtime.replyAsStaff(staff.headers, staffCommand(filing, 'Synthetic native queue-dispatch reply'), policy);
       const [delivery] = await deliveries(filing), beforeCalls = mail.captured.length;
       const queueName = engine.mail.get('@jambo-finance/mail/contracts').deliveryQueueName;
-      const queueSchema = engine.mail.get('@jambo-finance/mail/migrations').mailQueueSchema;
-      const queueErrors = [];
-      // Only this worker test starts the installed library lifecycle. The actual
-      // web producer above enqueued on its own transaction without starting it.
-      // Reuse the verified restricted worker pool; no new connection target,
-      // schema creation, migration, scheduler, supervisor or remote provider.
-      const boss = new engine.PgBoss({ schema: queueSchema,
-        db: { executeSql: (text, values) => mail.workerPool.query(text, values) },
-        migrate: false, createSchema: false, schedule: false, supervise: false,
-        registerInstance: false, useListenNotify: false, persistWarnings: false });
-      boss.on('error', () => { queueErrors.push('queue-error'); });
-      try {
-        await boss.start({ attempts: 1 });
-        assert.equal(await boss.schemaVersion(), 46);
-        const jobs = await boss.fetch(queueName, { batchSize: 1, includeMetadata: true });
-        assert.equal(jobs.length, 1, 'The first case send job is ready; expiry cleanup remains delayed');
-        const [job] = jobs;
-        assert.equal(job.id, delivery.id); assert.deepEqual(job.data, { deliveryId: delivery.id });
+      await withNoticeJob(engine, mail, queueName, delivery.id, async (boss, job, attempt) => {
         assert.equal(job.state, 'active'); assert.equal(message.emailDelivery, 'queued');
         const outcome = await mail.processor(job.data.deliveryId);
         assert.equal(outcome.state, 'accepted');
-        const attempt = { id: job.id, retryCount: job.retryCount };
         await boss.complete(queueName, attempt, outcome);
         const completed = (await owner.query('SELECT state FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, job.id])).rows[0];
         assert.equal(completed.state, 'completed');
@@ -6481,8 +11045,7 @@ describe('Case notifications', () => {
         assert.equal((await mail.processor(job.data.deliveryId)).state, 'already-terminal');
         assert.equal(mail.captured.length, beforeCalls + 1, 'A repeated exact queue acknowledgement cannot send another email');
         assert.deepEqual(await boss.fetch(queueName, { batchSize: 1 }), [], 'Future payload-cleanup job must not be fetched early');
-      } finally { await boss.stop({ graceful: true, timeout: 5000 }); }
-      assert.deepEqual(queueErrors, []);
+      });
     });
     await t.test('restricted reviewed replay supports General and Case sends while retaining Case cleanup and refusing expired/purged payloads without ciphertext rights', async () => {
       const operatorRole = 'fixture_case_notification_operator';
@@ -6594,9 +11157,7 @@ describe('Case notifications', () => {
         await refusedUnchanged(purged);
 
         const expired = await failedCase();
-        await owner.query(`WITH fixture_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
-        UPDATE mail_delivery SET created_at=fixture_clock.checked_at-interval '7 days',
-        expires_at=fixture_clock.checked_at-interval '1 day' FROM fixture_clock WHERE id=$1`, [expired.id]);
+        await expireDelivery(expired.id);
         await refusedUnchanged(await row(expired.id));
         // The real recovery cleanup purges this failed payload without changing
         // its failed state. Its old review revision and its current one both fail.
@@ -6694,15 +11255,7 @@ describe('Case notifications', () => {
 
       const filing = await newCase([extraClient], { assign: false }), before = await state(filing);
       const command = clientCommand(filing, 'Synthetic private retried Case request');
-      await owner.query(`CREATE FUNCTION fail_case_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'Synthetic queue insertion failure'; END$$`);
-      await owner.query('CREATE TRIGGER fail_case_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_queue_fixture()');
-      try {
-        await assert.rejects(() => runtime.replyAsClient(extraClient.headers, command, policy, queueNoticeWriter),
-          error => error.statusCode === 500);
-      } finally {
-        await owner.query('DROP TRIGGER fail_case_queue_fixture ON application_jobs.job');
-        await owner.query('DROP FUNCTION fail_case_queue_fixture()');
-      }
+      await rejectQueueInsert(() => runtime.replyAsClient(extraClient.headers, command, policy, queueNoticeWriter));
       assert.deepEqual(await state(filing), before);
       const saved = await runtime.replyAsClient(extraClient.headers, command, policy, queueNoticeWriter);
       assert.equal(saved.number, '1');
@@ -6728,10 +11281,7 @@ describe('Case notifications', () => {
     });
     await t.test('job insertion failure rolls back allocated message number, message, audit and delivery intent together', async () => {
       const filing = await newCase(); const before = await state(filing);
-      await owner.query(`CREATE FUNCTION fail_case_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'Synthetic queue insertion failure'; END$$`);
-      await owner.query('CREATE TRIGGER fail_case_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_queue_fixture()');
-      try { await assert.rejects(() => runtime.replyAsStaff(staff.headers, staffCommand(filing), policy), error => error.statusCode === 500); }
-      finally { await owner.query('DROP TRIGGER fail_case_queue_fixture ON application_jobs.job'); await owner.query('DROP FUNCTION fail_case_queue_fixture()'); }
+      await rejectQueueInsert(() => runtime.replyAsStaff(staff.headers, staffCommand(filing), policy));
       assert.deepEqual(await state(filing), before);
     });
     await t.test('verified recipients and their own exact-generation locale are selected; a client author is excluded', async () => {
@@ -6760,45 +11310,42 @@ describe('Case notifications', () => {
         SELECT $1,n,$2,gen_random_uuid(),'Synthetic bounded history ' || n FROM generate_series(2,26) AS n`,
       [filing.id, client.userId]);
       await owner.query('UPDATE tax_filing_case SET last_message_number=26 WHERE id=$1', [filing.id]);
-      const initial = runtime.observe(() => runtime.readWorkspaceEntry(staff.headers, { case: { taxFilingCaseId: filing.id } }));
-      const projected = await initial.done;
-      assert.equal(projected.ok, true, projected.error?.message);
-      const workspace = projected.value.case.data.workspace;
+      async function readMessagePage(work, firstPage = true) {
+        const read = runtime.observe(work);
+        const result = await outcome(read, true);
+        const pages = read.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
+        assert.equal(pages.length, 1);
+        if (firstPage) assert.match(pages[0].sql, /visible_case_messages/);
+        return result;
+      }
+      const input = { taxFilingCaseId: filing.id };
+      const initial = await readMessagePage(() => runtime.readWorkspaceEntry(staff.headers, { case: input }));
+      const workspace = initial.case.data.workspace;
       assert.equal(workspace.messages.length, 25);
       assert.equal(workspace.nextAfter, '25');
       assert.equal(workspace.messages[0].id, saved.id);
       assert.equal(workspace.messages[0].body, saved.body);
       assert.equal(workspace.messages[0].emailDelivery, 'queued', 'The second recipient still has a pending copy');
       assert.ok(workspace.messages.slice(1).every(message => !Object.hasOwn(message, 'emailDelivery')));
-      const pageReads = initial.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
-      assert.equal(pageReads.length, 1);
-      assert.match(pageReads[0].sql, /visible_case_messages/);
-      for (const row of rows) assert.ok(!JSON.stringify(workspace).includes(row.recipient_email) && !JSON.stringify(workspace).includes(row.id));
-      assert.equal((await runtime.readClientCaseConversation(client.headers, { taxFilingCaseId: filing.id, ...binding(client) }))
-        .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'accepted');
-      assert.equal((await runtime.readClientCaseConversation(spouse.headers, { taxFilingCaseId: filing.id, ...binding(spouse) }))
-        .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'queued');
-      const fallbackRead = runtime.observe(() => runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.id }, policy));
-      const fallbackResult = await fallbackRead.done;
-      assert.equal(fallbackResult.ok, true, fallbackResult.error?.message);
-      assert.deepEqual(fallbackResult.value, workspace);
-      const fallbackPageReads = fallbackRead.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
-      assert.equal(fallbackPageReads.length, 1);
-      assert.match(fallbackPageReads[0].sql, /visible_case_messages/);
-      for (const [person, expected] of [[client, 'accepted'], [spouse, 'queued']]) {
+      const serializedWorkspace = JSON.stringify(workspace);
+      for (const row of rows) assert.ok(!serializedWorkspace.includes(row.recipient_email) && !serializedWorkspace.includes(row.id));
+      const expectedStates = [[client, 'accepted'], [spouse, 'queued']];
+      for (const [actor, expected] of expectedStates) {
+        const view = await runtime.readClientCaseConversation(actor.headers, { ...input, ...binding(actor) });
+        assert.equal(view.workspace.messages.find(row => row.id === saved.id).emailDelivery, expected);
+      }
+      assert.deepEqual(await readMessagePage(() => runtime.readTaxFilingCaseConversation(staff.headers, input, policy)), workspace);
+      for (const [person, expected] of expectedStates) {
         const clientFallback = await runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.id }, policy);
         assert.equal(clientFallback.access.kind, 'client');
         assert.equal(clientFallback.messages.find(row => row.id === saved.id).emailDelivery, expected);
         assert.equal(Object.hasOwn(clientFallback, 'supportTeam'), false);
       }
-      const continuation = runtime.observe(() => runtime.readTaxFilingCaseConversation(staff.headers,
-        { taxFilingCaseId: filing.id, after: '25' }, policy));
-      const continued = await continuation.done;
-      assert.equal(continued.ok, true, continued.error?.message);
-      assert.equal(continued.value.messages.length, 1);
-      assert.equal(continued.value.messages[0].number, '26');
-      assert.equal(continued.value.nextAfter, null);
-      assert.equal(continuation.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql)).length, 1);
+      const continued = await readMessagePage(() => runtime.readTaxFilingCaseConversation(staff.headers,
+        { ...input, after: '25' }, policy), false);
+      assert.equal(continued.messages.length, 1);
+      assert.equal(continued.messages[0].number, '26');
+      assert.equal(continued.nextAfter, null);
       assert.equal((await mail.processor(secondCopy.id)).state, 'accepted');
       assert.equal(mail.captured.length, calls + 2);
       for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'already-terminal');
@@ -6829,11 +11376,7 @@ describe('Case notifications', () => {
     await t.test('database expiry rejects derived case payload even when the process clock lags', async () => {
       const filing = await newCase([client]); await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
       const [row] = await deliveries(filing);
-      // Move this owned fixture's derived payload timestamps together to preserve
-      // the real schema constraints while the test process intentionally lags.
-      await owner.query(`WITH fixture_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
-      UPDATE mail_delivery SET created_at=fixture_clock.checked_at-interval '7 days',
-      expires_at=fixture_clock.checked_at-interval '1 day' FROM fixture_clock WHERE id=$1`, [row.id]);
+      await expireDelivery(row.id);
       const processor = engine.createDeliveryProcessor({ repository: mail.repository, deliveryKey: mail.deliveryKey,
         origin: runtime.caseRequestOrigin, now: () => new Date('2020-01-01T00:00:00Z'),
         send: async () => { assert.fail('Expired case payload must not reach fake SES'); } });
@@ -6871,7 +11414,7 @@ describe('Case notifications', () => {
       } finally { mail.setTransport(async message => { mail.captured.push(message); return `synthetic-ses-${mail.captured.length}`; }); }
     });
     await t.test('native expiry at the queued intent boundary rolls back message/audit/delivery/jobs, and a revoked session cannot retry', async () => {
-      const actor = await person('Synthetic expiry author', true), filing = await newCase([client]);
+      const actor = await person('Synthetic expiry author', 'founder'), filing = await newCase([client]);
       const grant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: actor.userId,
         kind: 'escalation', expectedTaxFilingCaseRevision: 2, reason: 'Synthetic expiry scope', requestId: randomUUID() }, policy);
       const command = { ...staffCommand(filing), grantId: grant.grantId };
@@ -6897,7 +11440,7 @@ describe('Case notifications', () => {
       const result = await pending.done;
       assert.equal(queued, true); assert.equal(result.ok, false); assert.equal(result.error.statusCode, 401);
       assert.deepEqual(await state(filing), before);
-      const revoked = await person('Synthetic revoked author', true);
+      const revoked = await person('Synthetic revoked author', 'founder');
       const revokedGrant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: revoked.userId,
         kind: 'escalation', expectedTaxFilingCaseRevision: 3, reason: 'Synthetic revoked scope', requestId: randomUUID() }, policy);
       assert.equal((await runtime.native('revoke-session', revoked)).status, 200);
@@ -7051,14 +11594,12 @@ describe('Case notifications', () => {
       await lazy.close(); await lazy.close(); readers.delete(lazy);
       assert.equal(factoryCalls, 0);
       await imapTest.test('TLS validates both the trust chain and the Lark hostname', async () => {
-        await use({}, async value => {
-          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
-          assert.equal(commands.length, 0, 'Untrusted TLS must fail before authentication');
-        }, { trust: false });
-        await use({}, async value => {
-          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
-          assert.equal(commands.length, 0, 'A hostname mismatch must fail before authentication');
-        }, { servername: 'wrong-mailbox.example.test' });
+        for (const options of [{ trust: false }, { servername: 'wrong-mailbox.example.test' }]) {
+          await use({}, async value => {
+            await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+            assert.equal(commands.length, 0, 'TLS failure must precede authentication');
+          }, options);
+        }
         await waitFor(() => tlsFailures >= 2);
       });
       await imapTest.test('EXAMINE and BODY.PEEK preserve exact raw bytes despite an incorrect advertised size', async () => {
@@ -7097,14 +11638,13 @@ describe('Case notifications', () => {
         });
       });
       await imapTest.test('failed or partial searches and a read-write mailbox never become empty success', async () => {
-        for (const search of ['refuse', 'malformed', 'incomplete']) await use({ search }, async value => {
-          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
-          assert.equal(behavior.fetchCalls, 0);
-        });
-        await use({ readOnly: false }, async value => {
-          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
-          assert.deepEqual(searches, []); assert.equal(behavior.fetchCalls, 0);
-        });
+        for (const overrides of [{ search: 'refuse' }, { search: 'malformed' }, { search: 'incomplete' }, { readOnly: false }]) {
+          await use(overrides, async value => {
+            await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+            assert.equal(behavior.fetchCalls, 0);
+            if (overrides.readOnly === false) assert.deepEqual(searches, []);
+          });
+        }
       });
       await imapTest.test('UIDVALIDITY is rechecked after search and before and after the literal', async () => {
         await use({ search: 'change-epoch' }, async value => {
@@ -7528,9 +12068,10 @@ describe('Case notifications', () => {
         const capture = reply(delivery.recipient_email, parent, { quoted });
         assert.equal((await stat(rawDirectory)).mode & 0o777, 0o700);
         const unauthorized = /Case mailbox source is not currently authorized/;
+        const importCount = async () => (await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_email_import')).rows[0].n;
         const assertUntouched = async () => {
           assert.deepEqual(await state(filing), before);
-          assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, 0);
+          assert.equal(await importCount(), 0);
           assert.equal(checkpoint.lastUid, 0);
         };
         const invalidCalls = { custodyCalls, inspectionCalls, admissions: admissions.length };
@@ -7578,44 +12119,40 @@ describe('Case notifications', () => {
           await assertUntouched();
         }
 
-        // A lock wait must observe replacement lease facts, not the predicate
-        // evaluated when the old reader first attempted to acquire its lock.
-        const leaseGate = await owner.connect();
-        let replacing;
-        try {
-          await leaseGate.query('BEGIN');
-          await leaseGate.query('SELECT mailbox FROM tax_filing_case_email_mailbox WHERE mailbox=$1 FOR UPDATE', [mailbox]);
-          const calls = custodyCalls;
-          replacing = ingest(capture).then(value => ({ value }), error => ({ error }));
-          await waitForImporterBlock(leaseGate.processID);
-          await leaseGate.query('UPDATE tax_filing_case_email_mailbox SET fencing_generation=2 WHERE mailbox=$1', [mailbox]);
-          await leaseGate.query('COMMIT');
-          assert.match((await replacing).error?.message ?? '', unauthorized);
-          assert.equal(custodyCalls, calls);
-          await assertUntouched();
-        } finally {
-          await leaseGate.query('ROLLBACK'); leaseGate.release();
-          if (replacing) await replacing;
-          await restoreLease();
+        // Wait for PostgreSQL to confirm blocking before changing authority or cancelling.
+        async function blockedImport(lock, start, whileBlocked) {
+          const gate = await owner.connect();
+          let pending;
+          try {
+            await gate.query('BEGIN');
+            await lock(gate);
+            pending = start().then(value => ({ value }), error => ({ error }));
+            await waitForImporterBlock(gate.processID);
+            await whileBlocked(gate);
+            await gate.query('COMMIT');
+            return await pending;
+          } finally {
+            try { await gate.query('ROLLBACK'); } finally { gate.release(); }
+            if (pending) await pending;
+          }
         }
-
-        const caseGate = await owner.connect();
-        let expiring;
-        try {
-          await caseGate.query('BEGIN');
-          await caseGate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+        const lockCase = gate => gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+        const lockMailbox = gate => gate.query('SELECT mailbox FROM tax_filing_case_email_mailbox WHERE mailbox=$1 FOR UPDATE', [mailbox]);
+        async function rejectLostLease(lock, loseLease) {
+          try {
+            const { error } = await blockedImport(lock, () => ingest(capture), loseLease);
+            assert.match(error?.message ?? '', unauthorized);
+            await assertUntouched();
+          } finally { await restoreLease(); }
+        }
+        const beforeReplacement = custodyCalls;
+        await rejectLostLease(lockMailbox, gate => gate.query(
+          'UPDATE tax_filing_case_email_mailbox SET fencing_generation=2 WHERE mailbox=$1', [mailbox]));
+        assert.equal(custodyCalls, beforeReplacement);
+        await rejectLostLease(async gate => {
+          await lockCase(gate);
           await owner.query("UPDATE tax_filing_case_email_mailbox SET lease_expires_at=clock_timestamp()+interval '2 seconds'");
-          expiring = ingest(capture).then(value => ({ value }), error => ({ error }));
-          await waitForImporterBlock(caseGate.processID);
-          await waitForLeaseExpiry();
-          await caseGate.query('COMMIT');
-          assert.match((await expiring).error?.message ?? '', unauthorized);
-          await assertUntouched();
-        } finally {
-          await caseGate.query('ROLLBACK'); caseGate.release();
-          if (expiring) await expiring;
-          await restoreLease();
-        }
+        }, waitForLeaseExpiry);
 
         const quietCalls = { custodyCalls, inspectionCalls, admissions: admissions.length };
         const empty = await poll(source([]));
@@ -7627,9 +12164,7 @@ describe('Case notifications', () => {
             ...ports, preserveRaw: async input => ({ ...await ports.preserveRaw(input), ...mismatch }),
           }), /Invalid private raw mail receipt/);
         }
-        assert.equal(checkpoint.lastUid, 0);
-        assert.deepEqual(await state(filing), before);
-        assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, 0);
+        await assertUntouched();
         checkpointAvailable = false;
         try { await assert.rejects(() => poll(source([capture])), /checkpoint changed/); }
         finally { checkpointAvailable = true; }
@@ -7676,7 +12211,7 @@ describe('Case notifications', () => {
           return phase === 'before-commit' ? false : admitted;
         } };
         const beforeFinalDenial = await state(filing);
-        const ledgerBeforeFinalDenial = (await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount;
+        const ledgerBeforeFinalDenial = await importCount();
         for (const pending of [capture,
           { ...capture, uid: nextUid++ },
           reply(delivery.recipient_email, parent, { attachments: true }),
@@ -7687,70 +12222,55 @@ describe('Case notifications', () => {
           assert.deepEqual(admissions.slice(phases).map(item => item.phase),
             ['before-preservation', 'before-write', 'before-commit']);
           assert.deepEqual(await state(filing), beforeFinalDenial);
-          assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, ledgerBeforeFinalDenial,
+          assert.equal(await importCount(), ledgerBeforeFinalDenial,
             'Replay, duplicate, review and ordinary import all recheck admission before completion');
         }
 
         await importTest.test('Case import cancellation prevents late evidence writes and rolls back blocked or final-phase writes', async () => {
           const initialCaseState = await state(filing);
-          const initialLedgerCount = (await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount;
+          const initialLedgerCount = await importCount();
           const initialCheckpoint = checkpoint;
           const cursorSnapshot = async () => (await owner.query(`SELECT last_uid,fencing_generation
             FROM tax_filing_case_email_mailbox WHERE mailbox=$1`, [mailbox])).rows[0];
           const initialDurableCursor = await cursorSnapshot();
           async function unchanged() {
             assert.deepEqual(await state(filing), initialCaseState);
-            assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, initialLedgerCount);
+            assert.equal(await importCount(), initialLedgerCount);
             assert.deepEqual(checkpoint, initialCheckpoint);
             assert.deepEqual(await cursorSnapshot(), initialDurableCursor,
               'Canceled imports cannot acknowledge or advance a source checkpoint');
           }
           for (const step of ['inspect', 'findNoticeBindings']) {
             const abort = new AbortController();
-            let entered, release, lateCompleted;
-            const evidenceEntered = new Promise(resolve => { entered = resolve; });
-            const evidenceGate = new Promise(resolve => { release = resolve; });
-            const evidenceCompleted = new Promise(resolve => { lateCompleted = resolve; });
+            const entered = Promise.withResolvers(), gate = Promise.withResolvers(), completed = Promise.withResolvers();
             const phases = admissions.length;
             const pending = importWithPorts(reply(delivery.recipient_email, parent,
               { body: `Synthetic canceled ${step} evidence.` }), { ...ports, signal: abort.signal,
               async [step](...args) {
-                entered();
-                try { await evidenceGate; return await ports[step](...args); }
-                finally { lateCompleted(); }
+                entered.resolve();
+                try { await gate.promise; return await ports[step](...args); }
+                finally { completed.resolve(); }
               },
             }).then(value => ({ value }), error => ({ error }));
             try {
-              await evidenceEntered;
+              await entered.promise;
               abort.abort();
               assert.ok((await pending).error, 'Cancellation interrupts an evidence wait even when its port ignores the signal');
               await unchanged();
-              release(); await evidenceCompleted;
+              gate.resolve(); await completed.promise;
               await unchanged();
               assert.deepEqual(admissions.slice(phases).map(item => item.phase), ['before-preservation'],
                 'A late evidence result cannot start the native write transaction');
-            } finally { release(); await evidenceCompleted; await pending; }
+            } finally { gate.resolve(); await completed.promise; await pending; }
           }
           for (const resource of ['user', 'case']) {
             const abort = new AbortController();
-            const gate = await owner.connect();
-            let pending;
-            try {
-              await gate.query('BEGIN');
-              if (resource === 'user') await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE', [client.userId]);
-              else await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
-              pending = importWithPorts(reply(delivery.recipient_email, parent,
-                { body: `Synthetic canceled ${resource} lock wait.` }), { ...ports, signal: abort.signal })
-                .then(value => ({ value }), error => ({ error }));
-              await waitForImporterBlock(gate.processID);
-              abort.abort();
-              await gate.query('COMMIT');
-              assert.ok((await pending).error, 'A write canceled during a native authorization lock wait must roll back');
-              await unchanged();
-            } finally {
-              await gate.query('ROLLBACK'); gate.release();
-              if (pending) await pending;
-            }
+            const lock = resource === 'case' ? lockCase
+              : gate => gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE', [client.userId]);
+            const { error } = await blockedImport(lock, () => importWithPorts(reply(delivery.recipient_email, parent,
+              { body: `Synthetic canceled ${resource} lock wait.` }), { ...ports, signal: abort.signal }), () => abort.abort());
+            assert.ok(error, 'The cancelled write must roll back after its lock wait');
+            await unchanged();
           }
           const finalAbort = new AbortController();
           let finalAdmission = false;
@@ -7848,12 +12368,11 @@ describe('Case notifications', () => {
         assert.deepEqual(await poll(wrongEpoch), { state: 'epoch-changed', observedUidValidity: 43 });
         assert.deepEqual(wrongEpoch.fetched, [ambiguous.uid]);
         assert.deepEqual(checkpoint, previousCheckpoint);
-        const badOrder = source([ambiguous, attached], { list: [attached.uid, ambiguous.uid] });
-        await assert.rejects(() => poll(badOrder), /UID batch/);
-        assert.deepEqual(badOrder.fetched, []);
-        const aboveFence = source([ambiguous, attached], { list: [attached.uid + 1] });
-        await assert.rejects(() => poll(aboveFence), /UID batch/);
-        assert.deepEqual(aboveFence.fetched, []);
+        for (const list of [[attached.uid, ambiguous.uid], [attached.uid + 1]]) {
+          const invalid = source([ambiguous, attached], { list });
+          await assert.rejects(() => poll(invalid), /UID batch/);
+          assert.deepEqual(invalid.fetched, []);
+        }
         const movingFence = source([ambiguous, attached], { list: [attached.uid + 1] });
         const nextMovingUids = movingFence.nextUids;
         movingFence.nextUids = async (...args) => {
@@ -7971,20 +12490,18 @@ describe('Case notifications', () => {
         assert.equal(Number(parkedRow.uid_validity), 42); assert.equal(Number(parkedRow.last_uid), reclaimed.cursor.lastUid);
         assert.equal(Number(parkedRow.observed_uid_validity), 43); assert.equal(parkedRow.lease_owner, null);
 
-        const disabledPorts = Object.defineProperties({ enabled: false }, Object.fromEntries(
-          ['scope', 'repository', 'mailbox', 'capture'].map(key => [key, { get() { assert.fail('Disabled coordinator accessed a port'); } }])));
-        const disabledCoordinator = createCaseMailboxCoordinator(disabledPorts);
-        assert.equal((await disabledCoordinator.start()).state, 'disabled');
-        assert.equal((await disabledCoordinator.pollOnce()).state, 'disabled');
-        await disabledCoordinator.stop();
-        const disabledPipelinePorts = Object.defineProperties({ enabled: false }, Object.fromEntries(
-          ['scope', 'owner', 'leaseSeconds', 'database', 'openStateConnection', 'openRecordConnection',
-            'lark', 'larkClientFactory', 'receiverEvidence', 'references', 'custody', 'storageClients']
-            .map(key => [key, { get() { assert.fail('Disabled import pipeline accessed a connection, credential or adapter'); } }])));
-        const disabledPipeline = createCaseMailboxImportPipeline(disabledPipelinePorts);
-        assert.equal((await disabledPipeline.start()).state, 'disabled');
-        assert.equal((await disabledPipeline.pollOnce()).state, 'disabled');
-        await disabledPipeline.stop();
+        async function assertDisabled(create, privateKeys) {
+          const blockedPorts = Object.fromEntries(privateKeys.map(key =>
+            [key, { get() { assert.fail('Disabled mailbox accessed ' + key); } }]));
+          const disabled = create(Object.defineProperties({ enabled: false }, blockedPorts));
+          assert.equal((await disabled.start()).state, 'disabled');
+          assert.equal((await disabled.pollOnce()).state, 'disabled');
+          await disabled.stop();
+        }
+        await assertDisabled(createCaseMailboxCoordinator, ['scope', 'repository', 'mailbox', 'capture']);
+        await assertDisabled(createCaseMailboxImportPipeline, ['scope', 'owner', 'leaseSeconds', 'database',
+          'openStateConnection', 'openRecordConnection', 'lark', 'larkClientFactory', 'receiverEvidence',
+          'references', 'custody', 'storageClients']);
         assert.throws(() => createCaseMailboxCoordinator({ enabled: true }), /Invalid Case mailbox coordinator options/);
 
         async function coordinatorFixture(label) {
@@ -8071,24 +12588,23 @@ describe('Case notifications', () => {
         await quietCoordinator(normal, 20);
         await normal.coordinator.stop(); assert.equal(normal.controls.closes, 1);
 
-        const lost = await coordinatorFixture('lost-ack');
-        await lost.coordinator.start(); lost.controls.available = true; lost.controls.lostAck = true;
-        assert.equal((await lost.coordinator.pollOnce()).state, 'retry');
-        assert.equal((await lost.repository.load()).cursor.lastUid, 1);
-        assert.equal((await state(lost.filing)).messages, lost.initial.messages + 1);
-        assert.equal((await lost.coordinator.pollOnce()).state, 'idle');
-        assert.equal((await state(lost.filing)).messages, lost.initial.messages + 1);
-        await lost.coordinator.stop(); assert.equal(lost.controls.closes, 1);
-
-        const interrupted = await coordinatorFixture('incomplete');
-        await interrupted.coordinator.start(); interrupted.controls.available = true; interrupted.controls.incomplete = true;
-        assert.equal((await interrupted.coordinator.pollOnce()).state, 'retry');
-        assert.equal((await interrupted.repository.load()).cursor.lastUid, 0);
-        assert.equal((await state(interrupted.filing)).messages, interrupted.initial.messages);
-        interrupted.controls.incomplete = false;
-        assert.equal((await interrupted.coordinator.pollOnce()).state, 'complete');
-        assert.equal((await state(interrupted.filing)).messages, interrupted.initial.messages + 1);
-        await interrupted.coordinator.stop();
+        // A lost acknowledgment committed message 1. A broken read committed nothing.
+        for (const [label, flag, committed, next] of [
+          ['lost-ack', 'lostAck', 1, 'idle'], ['incomplete', 'incomplete', 0, 'complete'],
+        ]) {
+          const { coordinator, controls, repository, filing, initial } = await coordinatorFixture(label);
+          await coordinator.start();
+          controls.available = true;
+          controls[flag] = true;
+          assert.equal((await coordinator.pollOnce()).state, 'retry');
+          assert.equal((await repository.load()).cursor.lastUid, committed);
+          assert.equal((await state(filing)).messages, initial.messages + committed);
+          if (flag === 'incomplete') controls.incomplete = false;
+          assert.equal((await coordinator.pollOnce()).state, next);
+          assert.equal((await state(filing)).messages, initial.messages + 1);
+          await coordinator.stop();
+          if (flag === 'lostAck') assert.equal(controls.closes, 1);
+        }
 
         for (const reason of ['epoch-changed', 'oversize']) {
           const blocked = await coordinatorFixture(reason);
@@ -8702,52 +13218,53 @@ describe('Case notifications — adapter proofs', () => {
     assert.equal(result.authenticatedDirectSender, 'codex+user@example.test');
   });
 
-  test('receiver and reference evidence cancellation settles before an ignored callback can return a late positive result', async t => {
+  async function pendingEvidence(kind) {
     const { createCaseMailboxRecords } = await loadAdapters();
+    const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+    let opened = 0;
+    const callback = async (input, signal) => {
+      entered.resolve(signal);
+      await gate.promise; // Deliberately ignore cancellation.
+      return kind === 'receiver' ? receiverProof(input) : [reference()];
+    };
+    const api = kind === 'receiver' ? await inspector(callback) : createCaseMailboxRecords({ scope,
+      references: { lookup: callback }, openConnection: async () => { opened++; assert.fail('Unexpected database read'); } });
+    return {
+      start: (...signals) => kind === 'receiver' ? api.inspect(mime(), mailSource(), ...signals)
+        : api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }, ...signals),
+      failure: { message: kind === 'receiver' ? 'Case sender evidence is unavailable.' : 'Case reference evidence is unavailable.' },
+      entered: entered.promise, release: gate.resolve, opened: () => opened,
+    };
+  }
+  test('receiver and reference evidence cancellation settles before an ignored callback can return a late positive result', async t => {
     for (const kind of ['receiver', 'reference']) await t.test(kind, { timeout: 2000 }, async () => {
       const abort = new AbortController();
-      let enter, release, observedSignal, opened = 0, completed = 0;
-      const entered = new Promise(resolve => { enter = resolve; });
-      const waiting = new Promise(resolve => { release = resolve; });
-      const callback = async (input, signal) => {
-        observedSignal = signal; enter();
-        await waiting; // Deliberately ignore cancellation to exercise the boundary race.
-        return kind === 'receiver' ? receiverProof(input) : [reference()];
-      };
-      const api = kind === 'receiver' ? await inspector(callback) : createCaseMailboxRecords({ scope,
-        references: { lookup: callback }, openConnection: async () => { opened++; assert.fail('Canceled evidence opened the database'); } });
-      const pending = kind === 'receiver' ? api.inspect(mime(), mailSource(), abort.signal)
-        : api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }, abort.signal);
+      const evidence = await pendingEvidence(kind);
+      const pending = evidence.start(abort.signal);
+      let completed = 0;
       void pending.then(() => { completed++; }, () => {});
-      await entered; abort.abort();
-      await assert.rejects(pending, { message: kind === 'receiver'
-        ? 'Case sender evidence is unavailable.' : 'Case reference evidence is unavailable.' });
-      assert.equal(observedSignal.aborted, true); assert.equal(opened, 0);
-      release(); await Promise.resolve(); await Promise.resolve();
-      assert.equal(completed, 0, 'A late positive result cannot resume the canceled boundary');
+      const signal = await evidence.entered;
+      abort.abort();
+      await assert.rejects(pending, evidence.failure);
+      assert.equal(signal.aborted, true);
+      assert.equal(evidence.opened(), 0);
+      evidence.release(); await Promise.resolve(); await Promise.resolve();
+      assert.equal(completed, 0, 'Late evidence cannot resume a cancelled operation');
     });
   });
 
   test('receiver and reference evidence have a bounded deadline even when no caller cancellation arrives', async t => {
-    const { createCaseMailboxRecords } = await loadAdapters();
     for (const kind of ['receiver', 'reference']) await t.test(kind, async t => {
-      let enter, observedSignal, opened = 0;
-      const entered = new Promise(resolve => { enter = resolve; });
-      const callback = (_input, signal) => {
-        observedSignal = signal; enter();
-        return new Promise(() => {});
-      };
-      const api = kind === 'receiver' ? await inspector(callback) : createCaseMailboxRecords({ scope,
-        references: { lookup: callback }, openConnection: async () => { opened++; assert.fail('Expired evidence opened the database'); } });
+      const evidence = await pendingEvidence(kind);
       t.mock.timers.enable({ apis: ['setTimeout'] });
       t.after(() => t.mock.timers.reset());
-      const pending = kind === 'receiver' ? api.inspect(mime(), mailSource())
-        : api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
-      await entered;
-      const rejected = assert.rejects(pending, { message: kind === 'receiver'
-        ? 'Case sender evidence is unavailable.' : 'Case reference evidence is unavailable.' });
-      t.mock.timers.tick(10_001); await rejected;
-      assert.equal(observedSignal.aborted, true); assert.equal(opened, 0);
+      const pending = evidence.start();
+      const signal = await evidence.entered;
+      const rejected = assert.rejects(pending, evidence.failure);
+      t.mock.timers.tick(10_001);
+      await rejected;
+      assert.equal(signal.aborted, true);
+      assert.equal(evidence.opened(), 0);
     });
   });
 
@@ -8817,13 +13334,16 @@ describe('Case notifications — adapter proofs', () => {
     assert.equal(await createCaseMailboxImportPipeline({ enabled: false }).start().then(result => result.state), 'disabled');
   });
 
-  test('Case records admit pinned provider API RFC evidence without MIME substitution and retain mixed ambiguity', async () => {
+  function providerFixture() {
     const providerReference = { sourceProfileId: 'case-api-fixture', mailAgentKey: 'full-fixture-agent', fromAddress: 'accounts@example.test' };
     const metadata = () => ({ kind: 'zeptomail-api-rfc', mailbox: scope.mailbox, messageId: '<delivered-one@example.test>',
       deliveryId, recipientEmail: 'codex+user@example.test', expiresAt: new Date('2099-01-01T00:00:00Z'),
-      providerMessageId: 'zeptomail:synthetic-request', sourceProfileId: providerReference.sourceProfileId,
-      providerEmailReference: 'delivered-one@example.test', mailAgentKey: providerReference.mailAgentKey,
-      fromAddress: providerReference.fromAddress, processedAt: new Date('2026-11-20T12:00:00Z'), deliveredAt: new Date('2026-11-20T12:00:01Z') });
+      ...providerReference, providerMessageId: 'zeptomail:synthetic-request', providerEmailReference: 'delivered-one@example.test',
+      processedAt: new Date('2026-11-20T12:00:00Z'), deliveredAt: new Date('2026-11-20T12:00:01Z') });
+    return { providerReference, metadata };
+  }
+  test('Case records admit pinned provider API RFC evidence without MIME substitution and retain mixed ambiguity', async () => {
+    const { providerReference, metadata } = providerFixture();
     const good = metadata();
     const store = await recordStore({ references: [good], rows: [{ id: deliveryId }], providerReference });
     assert.deepEqual(await parentLookup(store.api), [{ deliveryId, expiresAt: good.expiresAt, providerMessageId: good.providerMessageId }]);
@@ -8848,12 +13368,8 @@ describe('Case notifications — adapter proofs', () => {
 
   test('Case locked reference lookup uses the supplied native transaction, separates absence from rejection and seals query authority', async () => {
     const { createCaseMailboxRecords } = await loadAdapters();
-    const providerReference = { sourceProfileId: 'case-api-fixture', mailAgentKey: 'full-fixture-agent', fromAddress: 'accounts@example.test' };
-    let references = [{ kind: 'zeptomail-api-rfc', mailbox: scope.mailbox, messageId: '<delivered-one@example.test>',
-      deliveryId, recipientEmail: 'codex+user@example.test', expiresAt: new Date('2099-01-01T00:00:00Z'),
-      providerMessageId: 'zeptomail:synthetic-request', sourceProfileId: providerReference.sourceProfileId,
-      providerEmailReference: 'delivered-one@example.test', mailAgentKey: providerReference.mailAgentKey,
-      fromAddress: providerReference.fromAddress, processedAt: new Date('2026-11-20T12:00:00Z'), deliveredAt: new Date('2026-11-20T12:00:01Z') }];
+    const { providerReference, metadata } = providerFixture();
+    let references = [metadata()];
     const statements = []; let retainedQuery;
     const transaction = { execute() { assert.fail('Native reference SQL must not be reparsed through another executor'); },
       async query(statement, parameters) {
@@ -8866,17 +13382,18 @@ describe('Case notifications — adapter proofs', () => {
         assert.ok(Object.isFrozen(input)); retainedQuery = query; return references;
       } } });
     providerReference.sourceProfileId = 'changed-after-construction';
-    const found = await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
+    const lookup = current => api.findNoticeBindingsInTransaction(current, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
+    const found = await lookup(transaction);
     assert.equal(found.state, 'found'); assert.equal(found.bindings[0].providerMessageId, 'zeptomail:synthetic-request');
     assert.equal(statements.length, 1); assert.ok(statements[0].statement.includes('expires_at=$3'));
     assert.deepEqual(statements[0].parameters, [deliveryId, 'codex+user@example.test', new Date('2099-01-01T00:00:00Z'), 'zeptomail:synthetic-request']);
     await assert.rejects(() => retainedQuery('SELECT private_late_query', []));
     assert.equal(statements.length, 1, 'A producer cannot retain the transaction query past lookup completion');
     references = [];
-    assert.equal((await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' })).state, 'missing');
+    assert.equal((await lookup(transaction)).state, 'missing');
     references = [{ ...reference(), kind: 'unsupported' }];
-    assert.equal((await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' })).state, 'rejected');
-    await assert.rejects(() => api.findNoticeBindingsInTransaction({ execute() {} }, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }));
+    assert.equal((await lookup(transaction)).state, 'rejected');
+    await assert.rejects(() => lookup({ execute() {} }));
 
     const queryStarted = Promise.withResolvers(), releaseNative = Promise.withResolvers();
     const cancel = new AbortController();
@@ -8968,67 +13485,26 @@ describe('Case notifications — Staff alerts', () => {
   });
 
   test('actual assignment and client-reply staff alerts retain atomic, generation-bound fake delivery', { timeout: 180000 }, async t => {
-    const require = createRequire(new URL('../../package.json', import.meta.url));
-    const { Pool } = require('pg');
-    const engine = await loadCaseNotificationEngine();
-    const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
-    const runtimeRole = 'fixture_case_staff_notice_web';
-    let pool, runtime, mail;
     const environment = { CASE_STAFF_NOTICES_ENABLED: 'true', STAFF_NOTICE_DELIVERY_ENABLED: 'true',
       CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', MAIL_WAKE_SOCKET_PATH: undefined, MAIL_WAKE_RELAY_SECRET: undefined };
     const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
-    for (const [key, value] of Object.entries(environment)) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    function setEnvironment(values) {
+      for (const [key, value] of Object.entries(values)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
-    t.after(async () => {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
-      }
-      try { await mail?.close(); }
-      finally {
-        runtime?.close();
-        try { await pool?.end(); }
-        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
-      }
-    });
-    await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-    for (const statement of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true, intake: true })) await owner.query(statement);
-    mail = await prepareCaseNotificationMail({ owner, runtimeRole }, { engine, staffNotices: true });
-    pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_staff_notice_fixture' });
-    runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, ...mail.runtimeOptions });
-    const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
+    t.after(() => setEnvironment(previous));
+    setEnvironment(environment);
+    const { engine, fixture, owner, pool, runtime, mail, policy, person } = await createNoticeFixture(t, { staffNotices: true });
     const queueName = engine.mail.get('@jambo-finance/mail/contracts').staffNoticeQueueName;
-    t.diagnostic('Actual Case writes, restricted staff-notice worker and ID-only durable jobs on owned socket PostgreSQL; fake sender only, no provider or Neon.');
-
-    async function person(name, role) {
-      const actor = await runtime.seed();
-      const authenticator = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
-        recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-        VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
-      if (role) {
-        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-          VALUES($1,'active',true,$2)`, [actor.userId, role === 'admin']);
-        await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`, [actor.userId, role]);
-        if (role === 'admin') await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-          revision,staff_status,can_handle_support,can_manage_support)
-          VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
-      }
-      return actor;
-    }
-    const founder = await person('Synthetic founder notice recipient', 'admin');
+    t.diagnostic('Local Staff alerts with a restricted worker, ID-only jobs and a fake sender.');
+    const founder = await person('Synthetic founder notice recipient', 'founder');
     const staff = await person('Synthetic primary notice recipient', 'staff');
     const senior = await person('Synthetic escalation notice recipient', 'staff');
     const unrelated = await person('Synthetic unassigned preparer', 'staff');
     const client = await person('Synthetic separate client');
-    async function create() {
-      return (await runtime.createTaxFilingCase(client.headers, {
-        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
-      }, policy)).taxFilingCase;
-    }
+    const create = () => createIndividualCase(runtime, client, policy);
     async function assignment(filing, target = staff, kind = 'primary') {
       const revision = (await owner.query('SELECT revision FROM tax_filing_case WHERE id=$1', [filing.id])).rows[0].revision;
       return { taxFilingCaseId: filing.id, staffUserId: target.userId, kind,
@@ -9062,21 +13538,13 @@ describe('Case notifications — Staff alerts', () => {
         assertSessionAccess: context.assertLive,
       }, eligibility, context.membership, input);
     });
-    async function blocked(operation, blockerPid) {
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        for (const pid of operation.pids) {
-          if ((await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0].blocked) return pid;
-        }
-        await delay(5);
-      }
-      assert.fail('PostgreSQL must report the exact Case notice grant wait');
-    }
+    const blocked = (operation, pid) => waitForBlock(owner, operation, pid);
+    const queueUnavailable = error => error.statusCode === 500 || error.statusCode === 503;
     async function rejectQueue(work) {
       await owner.query(`CREATE FUNCTION fail_case_staff_notice_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW.name='${queueName}' THEN RAISE EXCEPTION 'Synthetic staff notice queue failure'; END IF; RETURN NEW; END$$`);
       await owner.query('CREATE TRIGGER fail_case_staff_notice_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_staff_notice_queue_fixture()');
-      try { await assert.rejects(work, error => error.statusCode === 500 || error.statusCode === 503); }
+      try { await assert.rejects(work, queueUnavailable); }
       finally {
         await owner.query('DROP TRIGGER fail_case_staff_notice_queue_fixture ON application_jobs.job');
         await owner.query('DROP FUNCTION fail_case_staff_notice_queue_fixture()');
@@ -9101,21 +13569,11 @@ describe('Case notifications — Staff alerts', () => {
       const committed = await state(filing);
       await runtime.assignSupport(founder.headers, command, policy); assert.deepEqual(await state(filing), committed);
       const calls = mail.staffCaptured.length;
-      const boss = new engine.PgBoss({ schema: engine.mail.get('@jambo-finance/mail/migrations').mailQueueSchema,
-        db: { executeSql: (sql, values) => mail.workerPool.query(sql, values) },
-        migrate: false, createSchema: false, schedule: false, supervise: false,
-        registerInstance: false, useListenNotify: false, persistWarnings: false });
-      const queueErrors = []; boss.on('error', () => { queueErrors.push('queue-error'); });
-      try {
-        await boss.start({ attempts: 1 });
-        const [job] = await boss.fetch(queueName, { batchSize: 1, includeMetadata: true });
-        assert.equal(job.id, rows[0].delivery_id); assert.deepEqual(job.data, { deliveryId: rows[0].delivery_id });
+      await withNoticeJob(engine, mail, queueName, rows[0].delivery_id, async (boss, job, attempt) => {
         await processNotice(job.data.deliveryId);
-        const attempt = { id: job.id, retryCount: job.retryCount };
         await boss.complete(queueName, attempt); await boss.complete(queueName, attempt);
         assert.equal((await owner.query('SELECT state FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, job.id])).rows[0].state, 'completed');
-      } finally { await boss.stop({ graceful: true, timeout: 5000 }); }
-      assert.deepEqual(queueErrors, []);
+      });
       await processNotice(rows[0].delivery_id);
       assert.equal(mail.staffCaptured.length, calls + 1);
       const email = mail.staffCaptured.at(-1);
@@ -9163,35 +13621,32 @@ describe('Case notifications — Staff alerts', () => {
       assert.deepEqual((await notices(filing)).filter(row => row.message_id === saved.id).map(row => row.recipient_user_id), [senior.userId]);
     });
 
-    await t.test('queue failure atomically rolls back assignment or client reply and their notice, audit and delivery', async () => {
+    async function retryAssignmentAndReply(fail) {
       const filing = await create(), command = await assignment(filing);
-      const before = await state(filing);
-      await rejectQueue(() => runtime.assignSupport(founder.headers, command, policy));
-      assert.deepEqual(await state(filing), before);
-      await runtime.assignSupport(founder.headers, command, policy);
-      const reply = clientCommand(filing), assigned = await state(filing);
-      await rejectQueue(() => runtime.replyAsClient(client.headers, reply, policy));
-      assert.deepEqual(await state(filing), assigned);
-      const saved = await runtime.replyAsClient(client.headers, reply, policy);
-      assert.equal((await notices(filing)).filter(row => row.kind === 'client-reply' && row.message_id === saved.id).length, 1);
+      async function retry(write) {
+        const before = await state(filing);
+        await fail(write);
+        assert.deepEqual(await state(filing), before);
+        return write();
+      }
+      await retry(() => runtime.assignSupport(founder.headers, command, policy));
+      const reply = clientCommand(filing);
+      const saved = await retry(() => runtime.replyAsClient(client.headers, reply, policy));
+      return (await notices(filing)).filter(row => row.message_id === saved.id);
+    }
+    await t.test('queue failure atomically rolls back assignment or client reply and their notice, audit and delivery', async () => {
+      const matches = await retryAssignmentAndReply(rejectQueue);
+      assert.equal(matches.filter(row => row.kind === 'client-reply').length, 1);
     });
 
     await t.test('failed private worker wake rolls the assignment and reply source back before an exact retry', async () => {
-      const filing = await create(), command = await assignment(filing), before = await state(filing);
       async function unavailableWake(work) {
         process.env.MAIL_WAKE_SOCKET_PATH = join(fixture.directory, 'absent-staff-worker.sock');
         process.env.MAIL_WAKE_RELAY_SECRET = Buffer.alloc(32, 0x38).toString('base64');
-        try { await assert.rejects(work, error => error.statusCode === 500 || error.statusCode === 503); }
+        try { await assert.rejects(work, queueUnavailable); }
         finally { delete process.env.MAIL_WAKE_SOCKET_PATH; delete process.env.MAIL_WAKE_RELAY_SECRET; }
       }
-      await unavailableWake(() => runtime.assignSupport(founder.headers, command, policy));
-      assert.deepEqual(await state(filing), before);
-      await runtime.assignSupport(founder.headers, command, policy);
-      const reply = clientCommand(filing), assigned = await state(filing);
-      await unavailableWake(() => runtime.replyAsClient(client.headers, reply, policy));
-      assert.deepEqual(await state(filing), assigned);
-      const saved = await runtime.replyAsClient(client.headers, reply, policy);
-      assert.equal((await notices(filing)).filter(row => row.message_id === saved.id).length, 1);
+      assert.equal((await retryAssignmentAndReply(unavailableWake)).length, 1);
     });
 
     await t.test('feature gates separate private notice creation from email jobs and workers cannot read protected Case content', async () => {
@@ -9230,9 +13685,14 @@ describe('Case notifications — Staff alerts', () => {
       } finally { process.env.STAFF_NOTICE_DELIVERY_ENABLED = 'true'; }
     });
 
+    async function assignedNotice() {
+      const filing = await create();
+      const assignment = await assign(filing);
+      const [notice] = await notices(filing);
+      return { filing, notice, assignment };
+    }
     await t.test('grant replacement and revocation prevent old notices from sending, including a fresh grant to the same person', async () => {
-      const filing = await create(), first = await assign(filing);
-      const [initial] = await notices(filing);
+      const { filing, notice: initial, assignment: first } = await assignedNotice();
       await assign(filing, senior);
       await assign(filing, staff);
       const rows = await notices(filing); assert.equal(rows.length, 3);
@@ -9241,8 +13701,7 @@ describe('Case notifications — Staff alerts', () => {
       await processNotice(initial.delivery_id);
       assert.equal(mail.staffCaptured.length, calls); assert.equal((await notices(filing))[0].state, 'skipped');
       await processNotice(rows.at(-1).delivery_id); assert.equal(mail.staffCaptured.length, calls + 1);
-      const other = await create(), assigned = await assign(other);
-      const [revoked] = await notices(other);
+      const { filing: other, notice: revoked, assignment: assigned } = await assignedNotice();
       await runtime.revokeSupport(founder.headers, { taxFilingCaseId: other.id, grantId: assigned.receipt.grantId,
         expectedTaxFilingCaseRevision: assigned.receipt.taxFilingCaseRevision,
         reason: 'Synthetic revoke before dispatch', requestId: randomUUID() }, policy);
@@ -9251,8 +13710,8 @@ describe('Case notifications — Staff alerts', () => {
     });
 
     await t.test('notice reads are viewer-bound and old grants cannot regain their rows or cursors', async () => {
-      const filing = await create(); await assign(filing);
-      const [old] = await notices(filing), page = await readNotices(staff, { limit: 25 });
+      const { filing, notice: old } = await assignedNotice();
+      const page = await readNotices(staff, { limit: 25 });
       assert.equal(page.viewerUserId, staff.userId); assert.equal(page.viewerSessionId, staff.sessionId);
       const row = page.notices.find(value => value.id === old.id); assert.ok(row);
       assert.deepEqual(Object.keys(row).sort(), ['createdAt', 'id', 'kind', 'taxFilingCaseId']);
@@ -9265,8 +13724,7 @@ describe('Case notifications — Staff alerts', () => {
     });
 
     await t.test('the exact notice grant serializes reads and revocation in both winning orders without Case locks', async () => {
-      const first = await create(); const firstAssignment = await assign(first);
-      const [firstNotice] = await notices(first);
+      const { notice: firstNotice, assignment: firstAssignment } = await assignedNotice();
       const writer = await owner.connect(); let reading;
       try {
         await writer.query('BEGIN');
@@ -9275,25 +13733,22 @@ describe('Case notifications — Staff alerts', () => {
         reading = runtime.observe(() => readNotices(staff, { limit: 25 }));
         await blocked(reading, writer.processID);
         await writer.query('COMMIT');
-        const result = await reading.done; assert.equal(result.ok, true, result.error?.message);
-        assert.ok(!result.value.notices.some(row => row.id === firstNotice.id));
+        const result = await outcome(reading, true);
+        assert.ok(!result.notices.some(row => row.id === firstNotice.id));
       } finally { await writer.query('ROLLBACK'); await reading?.done; writer.release(); }
 
-      const second = await create(); const secondAssignment = await assign(second);
-      const [secondNotice] = await notices(second);
-      let markHeld, releaseRead;
-      const held = new Promise(resolve => { markHeld = resolve; });
-      const release = new Promise(resolve => { releaseRead = resolve; });
+      const { notice: secondNotice, assignment: secondAssignment } = await assignedNotice();
+      const held = Promise.withResolvers(), release = Promise.withResolvers();
       const liveRead = runtime.observe(() => readNotices(staff, { limit: 25 }), async (query, run) => {
         const result = await run();
         if (/FROM "tax_filing_case_staff_notice"/i.test(query.sql) && /for share/i.test(query.sql)) {
-          markHeld(); await release;
+          held.resolve(); await release.promise;
         }
         return result;
       });
       const laterWriter = await owner.connect(); let updating;
       try {
-        await held;
+        await held.promise;
         await laterWriter.query('BEGIN');
         updating = laterWriter.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
           revoked_by_user_id=$2,revocation_reason='Synthetic later notice revocation' WHERE id=$1`, [secondAssignment.receipt.grantId, founder.userId]);
@@ -9304,13 +13759,13 @@ describe('Case notifications — Staff alerts', () => {
           if (!waits) await delay(5);
         }
         assert.equal(waits, true, 'The exact-grant read must hold revocation until its final live-session check and commit');
-        releaseRead();
-        const read = await liveRead.done; assert.equal(read.ok, true, read.error?.message);
-        assert.ok(read.value.notices.some(row => row.id === secondNotice.id));
+        release.resolve();
+        const read = await outcome(liveRead, true);
+        assert.ok(read.notices.some(row => row.id === secondNotice.id));
         await updating; await laterWriter.query('COMMIT');
         assert.ok(!(await readNotices(staff, { limit: 25 })).notices.some(row => row.id === secondNotice.id));
         assert.ok(!liveRead.queries.some(query => /FROM "tax_filing_case".*for (?:share|update)/is.test(query.sql)));
-      } finally { releaseRead(); await liveRead.done; if (updating) await updating; await laterWriter.query('ROLLBACK'); laterWriter.release(); }
+      } finally { release.resolve(); await liveRead.done; if (updating) await updating; await laterWriter.query('ROLLBACK'); laterWriter.release(); }
     });
 
     await t.test('dispatch rejects changed staff, workspace and verified address generations', async () => {
@@ -9325,8 +13780,7 @@ describe('Case notifications — Staff alerts', () => {
           restore: () => owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [staff.userId]) },
       ];
       for (const change of changes) {
-        const filing = await create(); await assign(filing);
-        const [row] = await notices(filing), calls = mail.staffCaptured.length;
+        const { filing, notice: row } = await assignedNotice(), calls = mail.staffCaptured.length;
         await change.apply();
         try { await processNotice(row.delivery_id); assert.equal(mail.staffCaptured.length, calls, change.name);
           assert.equal((await notices(filing))[0].state, 'skipped', change.name); }
@@ -9335,8 +13789,7 @@ describe('Case notifications — Staff alerts', () => {
     });
 
     await t.test('the worker rechecks exact eligibility after rendering and holds ambiguous provider acceptance without resending', async () => {
-      const filing = await create(); await assign(filing);
-      const [row] = await notices(filing), calls = mail.staffCaptured.length;
+      const { filing, notice: row } = await assignedNotice(), calls = mail.staffCaptured.length;
       const repository = mail.staffRepository;
       const originalTarget = repository.target.bind(repository); let reads = 0;
       repository.target = async attempt => {
@@ -9348,8 +13801,8 @@ describe('Case notifications — Staff alerts', () => {
         await processNotice(row.delivery_id); assert.equal(reads, 2); assert.equal(mail.staffCaptured.length, calls);
         assert.equal((await notices(filing))[0].state, 'skipped');
       } finally { repository.target = originalTarget; await owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [staff.userId]); }
-      const uncertain = await create(); await assign(uncertain);
-      const [held] = await notices(uncertain); let attempts = 0;
+      const { filing: uncertain, notice: held } = await assignedNotice();
+      let attempts = 0;
       mail.setStaffTransport(async () => { attempts++; throw new Error('Synthetic accepted outcome lost'); });
       try {
         await processNotice(held.delivery_id); await processNotice(held.delivery_id);
@@ -9360,7 +13813,7 @@ describe('Case notifications — Staff alerts', () => {
     });
 
     await t.test('a revoked actor session cannot create or retry an assignment or client-reply notice', async () => {
-      const actor = await person('Synthetic revoked founder', 'admin');
+      const actor = await person('Synthetic revoked founder', 'founder');
       const filing = await create(), command = await assignment(filing), reply = clientCommand(filing);
       await runtime.assignSupport(actor.headers, command, policy);
       await runtime.replyAsClient(client.headers, reply, policy);
@@ -9376,6 +13829,195 @@ describe('Case notifications — Staff alerts', () => {
       assert.ok(mail.staffSafeLogs.every(entry => !JSON.stringify(entry).includes('PRIVATE synthetic')));
     });
   });
+});
+
+test('Ordinary document request notice reader binds the saved request and the current attempt', async () => {
+  const origin = 'https://portal.example.invalid';
+  const ordinaryPolicy = Object.freeze({ origin, ordinary: Symbol('fictional ordinary Case policy') });
+  const input = { kind: 'document-request', deliveryId: '22222222-2222-4222-8222-222222222222',
+    attemptToken: '33333333-3333-4333-8333-333333333333' };
+  const saved = { sourceId: '44444444-4444-4444-8444-444444444444',
+    taxFilingCaseId: '55555555-5555-4555-8555-555555555555', recipientUserId: 'fictional-client',
+    recipientEmail: 'client@example.invalid', membershipRevision: 3, locale: 'sw', origin };
+  const href = `${origin}/sw/dashboard/tax-filing-cases/${saved.taxFilingCaseId}/requested-files/${saved.sourceId}`;
+  const reader = 'server/tax-filing-cases/protected-notice-read', listener = 'server/mail-worker/protected-notice-listener';
+  const requireApp = createRequire(new URL('../../package.json', import.meta.url));
+  const { PgDialect } = requireApp('drizzle-orm/pg-core');
+  const dialect = new PgDialect();
+  const queries = [], caseReads = [];
+  let rows = [], currentRecipient = true, selectedPolicy, selectionCalls = 0;
+  const transaction = {
+    async execute() {},
+    select: () => ({ from: () => ({ where: predicate => ({ async limit() {
+      queries.push(dialect.sqlToQuery(predicate));
+      assert.ok(rows.length, 'Unexpected delivery database read');
+      const row = rows.shift();
+      return row ? [row] : [];
+    } }) }) }),
+  };
+  const load = await loadSources([reader, listener, 'features/tax-filing-cases/client-routes', 'lib/route-identifiers'], new Map([
+    [sourcePath('configuration/authentication-access'), { getAuthenticationOrigin: () => origin }],
+    [sourcePath('server/database'), { getDatabase: () => ({ transaction: async (read, options) => {
+      assert.deepEqual(options, { isolationLevel: 'read committed' });
+      return read(transaction);
+    } }) }],
+    [sourcePath('server/tax-filing-cases/reviewed-return-handler'), { getReviewedReturnRuntime: async () => ({ policy: { deployment: {} } }) }],
+    [sourcePath('server/tax-filing-cases/reviewed-return'), { readReviewReadyPublicationInTransaction: () => assert.fail('Unexpected review-ready read') }],
+    [sourcePath('server/tax-filing-cases/private-file-requests'), {
+      getOrdinaryPrivateFileRequestPolicy: target => {
+        assert.equal(target, origin);
+        selectionCalls++;
+        return selectedPolicy;
+      },
+      readDocumentRequestLinkInTransaction: async (tx, publication, policy) => {
+        assert.equal(tx, transaction);
+        assert.equal(policy, ordinaryPolicy);
+        caseReads.push(publication);
+        return currentRecipient ? href : null;
+      },
+    }],
+  ]), origin, { bareReplacements: new Map([['node:net', { createServer: () => assert.fail('Socket opened') }]]) });
+  const { getConfiguredProtectedNoticeRead } = load(listener);
+  const signal = new AbortController().signal;
+  const disabled = await getConfiguredProtectedNoticeRead(false, false);
+  assert.throws(() => disabled(input, signal), /policy unavailable/);
+  assert.equal(selectionCalls, 0);
+  await assert.rejects(getConfiguredProtectedNoticeRead(true, false), /document request policy unavailable/);
+  selectedPolicy = ordinaryPolicy;
+  const read = await getConfiguredProtectedNoticeRead(true, false);
+
+  rows = [null];
+  assert.equal(await read(input, signal), null);
+  assert.equal(caseReads.length, 0);
+  const attemptParams = [input.deliveryId, input.kind, origin, input.attemptToken, 'sending'];
+  assert.deepEqual(queries[0].params, attemptParams);
+  assert.match(queries[0].sql, /"lease_expires_at" > clock_timestamp\(\)/);
+
+  rows = [saved, saved];
+  assert.equal(await read(input, signal), href);
+  const { sourceId, ...recipient } = saved;
+  assert.deepEqual(caseReads, [{ ...recipient, fileRequestId: sourceId }]);
+  assert.deepEqual(queries[2], queries[1], 'The final read requires the same live attempt');
+
+  rows = [saved, null];
+  assert.equal(await read(input, signal), null, 'Refuse an attempt that expired during the Case check');
+  rows = [saved, { ...saved, membershipRevision: 4 }];
+  assert.equal(await read(input, signal), null, 'Refuse a changed delivery binding');
+
+  currentRecipient = false;
+  rows = [saved];
+  assert.equal(await read(input, signal), null, 'Refuse a recipient denied by the Case service');
+  assert.equal(rows.length, 0);
+});
+
+test('Ordinary document request notice reader and assigned Staff share one saved request and attachment', {
+  skip: process.env.JAMBO_CASE_ORDINARY_FILE_REQUEST !== '1', timeout: 180_000,
+}, async t => {
+  const { startSavedOrdinaryStaffIntakeBackend, fictionalFixturePdf } = await import('./tax-filing-case-intake-fixture.mjs');
+  const archive = new URL('../../../../docs/output/.tmp/account-browser/run-4ivty0/review.json', import.meta.url);
+  const publicOrigin = 'http://localhost:43891';
+  const processorProfilePath = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+  const processorProfileSha256 = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE_SHA256;
+  assert.ok(!processorProfilePath || /^[0-9a-f]{64}$/.test(processorProfileSha256 ?? ''));
+  const saved = await startSavedOrdinaryStaffIntakeBackend({ publicOrigin, report: JSON.parse(await readFile(archive, 'utf8')),
+    preassignedEligibility: true, ordinaryFileRequest: true, processorProfilePath, processorProfileSha256 });
+  t.after(async () => {
+    await saved.close();
+    await assert.rejects(access(saved.fixtureDirectory), { code: 'ENOENT' });
+  });
+  const { taxFilingCaseId, submissionId } = saved;
+  const staff = (operation, fields = {}, actor = saved) => saved.request({
+    pathname: '/api/staff-workspace/preparation', method: 'POST', headers: { cookie: actor.browserCookie },
+    body: { operation, input: { taxFilingCaseId, submissionId, expectedViewerUserId: actor.viewer.userId,
+      expectedViewerSessionId: actor.viewer.sessionId, ...fields } },
+  });
+  const readList = async () => {
+    const result = await staff('listAttachments');
+    assert.equal(result.status, 200, JSON.stringify(result.value));
+    return result.value.data;
+  };
+  const before = await readList();
+  assert.equal(before.canRequestFiles, true);
+  assert.deepEqual(before.attachments.map(file => [file.versionId, file.tag, file.safety.status]), [[saved.versionId, 'w2', 'safe']]);
+  const requestId = randomUUID();
+  const instruction = 'Attach the fictional equipment receipt.';
+  const command = { requestId, instruction, slots: [{ tag: 'supporting-document', allowedContentTypes: ['application/pdf'] }] };
+  assert.equal((await staff('requestFiles', command, saved.unassigned)).status, 403);
+  const created = await staff('requestFiles', command);
+  assert.equal(created.status, 200, JSON.stringify(created.value));
+  assert.deepEqual(created.value.data.request, { requestId, status: 'awaiting-files', requestedFileCount: 1, receivedFileCount: 0, instruction });
+  assert.deepEqual(await staff('requestFiles', command), created);
+  assert.equal((await staff('requestFiles', { ...command, instruction: 'Different instruction.' })).status, 409);
+  const attempt = await saved.claimNotice(requestId);
+  assert.equal(await saved.readNotice({ ...attempt, attemptToken: randomUUID() }), null);
+  assert.equal(await saved.readNotice(attempt),
+    `${publicOrigin}/en/dashboard/tax-filing-cases/${taxFilingCaseId}/requested-files/${requestId}`);
+  assert.equal((await saved.clientRequest(requestId, { cookie: null })).status, 401);
+  assert.equal((await saved.clientRequest(requestId, { cookie: saved.unassigned.browserCookie })).status, 403);
+  assert.equal((await saved.clientRequest(requestId, { caseId: randomUUID() })).status, 403);
+  const opened = await saved.clientRequest(requestId);
+  assert.equal(opened.status, 200, JSON.stringify(opened.value));
+  assert.equal(opened.value.viewerUserId, saved.recipient.userId);
+  assert.equal(opened.value.requestId, requestId);
+  assert.equal(opened.value.instruction, instruction);
+  const [slot] = opened.value.slots;
+  assert.equal(slot.receipt, null);
+  const bytes = fictionalFixturePdf(['Fictional equipment receipt', 'For the requested attachment only.']);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const input = { operation: 'upload-requested-file', slotId: slot.slotId, contentType: 'application/pdf',
+    sizeBytes: bytes.length, sha256, fileData: bytes.toString('base64') };
+  assert.equal((await saved.clientRequest(requestId, { method: 'POST', input: { ...input, slotId: randomUUID() } })).status, 403);
+  const uploaded = await saved.clientRequest(requestId, { method: 'POST', input });
+  assert.equal(uploaded.status, 200, JSON.stringify(uploaded.value));
+  const { receipt } = uploaded.value;
+  assert.equal(receipt.sha256, sha256);
+  assert.notEqual(receipt.versionId, saved.versionId);
+  assert.deepEqual(await saved.clientRequest(requestId, { method: 'POST',
+    input: { operation: 'retry-requested-file', slotId: slot.slotId } }), uploaded);
+  assert.deepEqual(await saved.attachmentRows(slot.slotId), [{ id: receipt.versionId,
+    data: { caseId: taxFilingCaseId, versionId: receipt.versionId, attemptId: receipt.versionId } }]);
+  const reopened = await saved.clientRequest(requestId);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.value.slots[0].receipt, receipt);
+  assert.equal(reopened.value.slots[0].safety.status, 'pending');
+  const listed = await readList();
+  assert.deepEqual(listed.attachments[0], before.attachments[0]);
+  assert.deepEqual(listed.attachments[1], { versionId: receipt.versionId, tag: 'supporting-document',
+    safety: reopened.value.slots[0].safety, canPreview: false });
+  assert.deepEqual([listed.request.requestId, listed.request.status, listed.request.receivedFileCount], [requestId, 'files-received', 1]);
+  assert.equal(await saved.readNotice(attempt), null);
+  const preview = { versionId: receipt.versionId, previewId: randomUUID(), page: 1 };
+  assert.equal((await saved.clientRequest(requestId, { method: 'POST',
+    input: { operation: 'preview-requested-file', slotId: slot.slotId, ...preview } })).status, 403);
+  assert.equal((await staff('previewAttachment', preview)).status, 403);
+  if (processorProfilePath) {
+    await saved.checkAttachment(slot.slotId, receipt.versionId);
+    const checked = (await saved.clientRequest(requestId)).value.slots[0].safety;
+    assert.equal(checked.status, 'safe');
+    assert.equal(checked.versionId, receipt.versionId);
+    const selection = { ...preview, previewId: checked.preview.id };
+    assert.equal((await staff('previewAttachment', selection)).status, 403);
+    await saved.grantAttachmentPreview(receipt.versionId);
+    const staffCopy = await staff('previewAttachment', selection);
+    const clientCopy = await saved.clientRequest(requestId, { method: 'POST',
+      input: { operation: 'preview-requested-file', slotId: slot.slotId, ...selection } });
+    for (const checkedCopy of [staffCopy, clientCopy]) {
+      assert.equal(checkedCopy.status, 200, JSON.stringify(checkedCopy.value));
+      assert.equal(checkedCopy.headers['content-type'], 'image/png');
+      assert.equal(checkedCopy.headers['cache-control'], 'private, no-store');
+    }
+    assert.deepEqual(clientCopy.png, staffCopy.png);
+    assert.equal((await saved.clientRequest(requestId, { cookie: saved.unassigned.browserCookie, method: 'POST',
+      input: { operation: 'preview-requested-file', slotId: slot.slotId, ...selection } })).status, 403);
+    t.diagnostic(`The restricted scanner checked the new PDF. Client and assigned Staff received the same ${clientCopy.png.sizeBytes}-byte PNG after the separate version grant.`);
+  } else t.diagnostic('No current scanner profile supplied. Checked preview remains unverified.');
+  await saved.verify();
+  await saved.withdrawAuthority();
+  assert.equal((await saved.clientRequest(requestId)).status, 403);
+  assert.equal((await staff('listAttachments')).status, 403);
+  await saved.verify();
+  t.diagnostic('The protected Mail reader followed one current restricted lease. One new attachment receipt and one check job survived retry. ' +
+    'The saved revision-9 W-2, original submission and Staff Review stayed intact. Both previews refused the pending file.');
 });
 
 describe('Case notification content', () => {
@@ -9951,3 +14593,1590 @@ async function conversationPreview(args) {
     fixtureFile: fileURLToPath(new URL('../browser/case-conversation-fixture.tsx', import.meta.url)), port,
   });
 }
+
+
+describe('Document safety and preview', () => {
+  test('ordinary worker refreshes one exact expired release result with new definitions', async t => {
+    const fixture = await createFixture();
+    const owner = fixture.pool;
+    let processorPool;
+    t.after(() => closeCaseFixture(fixture, { pool: processorPool }));
+    const appRequire = createRequire(new URL('../../package.json', import.meta.url));
+    const { sql } = appRequire('drizzle-orm');
+    const { drizzle } = appRequire('drizzle-orm/node-postgres');
+    const { generateDrizzleJson, generateMigration } = appRequire('drizzle-kit/api');
+    const { Pool: ProcessorPool } = appRequire('pg');
+    const { fictionalFixturePdf } = await import('./tax-filing-case-intake-fixture.mjs');
+    const processing = 'server/tax-filing-cases/document-processing';
+    const modelPath = 'server/tax-filing-cases/document-model';
+    const schemaName = 'database/tax-filing-case-document-safety';
+    const visible = await loadSources([processing, modelPath, schemaName,
+      'database/authentication', 'database/staff-access', 'database/tax-filing-cases', 'features/client-account/intake-contracts'], new Map());
+    const model = visible(modelPath);
+    const { recheckExpiredDocument } = visible(processing);
+    const setupOnly = new Map(['document-model', 'intake-guided', 'transactions'].map(name => [
+      fileURLToPath(new URL(`../../src/server/tax-filing-cases/${name}.ts`, import.meta.url)), model,
+    ]));
+    // Load registration against the same schema and worker sources without the Staff or Auth runtime.
+    for (const name of [processing, schemaName, 'features/client-account/intake-contracts']) {
+      setupOnly.set(fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url)), visible(name));
+    }
+    const loadSafety = await loadSources(['server/tax-filing-cases/document-safety'], setupOnly);
+    const { registerDocumentVersion, readDocumentSafety } = loadSafety('server/tax-filing-cases/document-safety');
+    const statements = await generateMigration(generateDrizzleJson({}), generateDrizzleJson(visible(schemaName)));
+    const establishesKeys = statement => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(statement);
+    for (const statement of [...statements.filter(establishesKeys), ...statements.filter(statement => !establishesKeys(statement))]) {
+      await owner.query(statement);
+    }
+    const ownerDatabase = drizzle({ client: owner });
+    const refused = work => assert.rejects(work, error => error.statusCode === 403);
+    async function registerMetadata(receipt, replacesVersionId, custody) {
+      const uploadRequestId = randomUUID();
+      await ownerDatabase.transaction(async transaction => {
+        await transaction.execute(sql`SELECT id FROM tax_filing_case WHERE id=${caseId} FOR UPDATE`);
+        await registerDocumentVersion(transaction, { taxFilingCaseId: caseId, uploaderUserId: client.userId,
+          uploadRequestId, documentReceipt: receipt, replacesVersionId, custody });
+      });
+      return { uploadRequestId };
+    }
+    function fictionalProcessingEvidence(source, receipt, attemptId, now) {
+      const rendered = Buffer.from('Fictional checked page metadata');
+      const page = { id: model.digest([attemptId, 1]), page: 1, sha256: createHash('sha256').update(rendered).digest('hex'),
+        sizeBytes: rendered.length, contentType: 'image/png' };
+      const saved = source.source_metadata.custody;
+      page.custody = { provider: saved.provider, storeId: saved.storeId, key: 'intake/quarantine/derivative/' + page.id,
+        versionId: 'fictional-checked-' + attemptId, sha256: page.sha256, sizeBytes: page.sizeBytes, contentType: page.contentType };
+      return { page, provenance: { schema: 1, inputSha256: source.sha256, inputSizeBytes: receipt.receipt.sizeBytes,
+        sourceContentType: receipt.contentType, content: { verdict: 'valid', encrypted: false },
+        scanner: { engine: 'clamav', version: 'fictional-recheck-proof', executableSha256: '1'.repeat(64),
+          signatureSha256: '2'.repeat(64), signatureReceiptSha256: '3'.repeat(64), signatureVerifiedAt: now.toISOString(),
+          signaturePublishedAt: new Date(now.getTime() - 1000).toISOString(), verdict: 'clean' },
+        renderer: { name: 'fictional', version: '1', executableSha256: '4'.repeat(64) },
+        pages: [{ id: page.id, sha256: page.sha256, verdict: 'clean', parsed: true }] } };
+    }
+    const seedSafetyMetadata = receipt => seedDocumentCheck(owner, receipt, {
+      processorId: 'fictional-worker', evidence: fictionalProcessingEvidence,
+    });
+    const client = { userId: 'fictional-release-recheck-client' }, caseId = randomUUID(), versionId = randomUUID();
+    await owner.query(`INSERT INTO "user"(id,name,email,email_verified) VALUES ($1,'Fictional Client','release-recheck@example.invalid',true)`,
+      [client.userId]);
+    await owner.query(`INSERT INTO tax_filing_case(id,tax_year,service_code,workflow_state,created_by_user_id,creation_request_id)
+      VALUES ($1,2026,'individual_return','DRAFT',$2,$3)`, [caseId, client.userId, randomUUID()]);
+    const bytes = fictionalFixturePdf(['Fictional release recheck']);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const file = { versionId, kind: 'w2', owner: 'primary', uploadedBy: 'primary', contentType: 'application/pdf',
+      source: { type: 'employer', id: randomUUID(), record: 'w2' }, formNumber: 1, part: 'whole', caption: 'Fictional W-2',
+      receipt: { documentId: randomUUID(), versionId, sha256, sizeBytes: bytes.length, state: 'received' } };
+    const custody = { provider: 's3-intake', storeId: 's3-intake-' + 'a'.repeat(64),
+      key: 'intake/quarantine/original/' + versionId, versionId: 'fictional-original-' + versionId,
+      sha256, sizeBytes: bytes.length, contentType: file.contentType };
+    const registered = await registerMetadata(file, undefined, custody);
+    const { attemptId: previousAttemptId } = await seedSafetyMetadata(file);
+    const readVersion = async () => (await owner.query('SELECT * FROM tax_filing_case_document_version WHERE id=$1', [versionId])).rows[0];
+    const readAttempts = async () => (await owner.query(`SELECT * FROM tax_filing_case_document_processing_attempt
+      WHERE version_id=$1 ORDER BY attempt_number`, [versionId])).rows;
+    const readResults = async () => (await owner.query(`SELECT * FROM tax_filing_case_document_processing_result
+      WHERE version_id=$1 ORDER BY checked_at`, [versionId])).rows;
+    const source = await readVersion();
+    assert.deepEqual(source.receipt, file.receipt);
+    const role = 'fixture_ordinary_recheck_processor';
+    await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+    for (const grant of buildNeonDocumentGrantStatements(role, 'processor')) {
+      if (!grant.includes('"application_jobs"')) await owner.query(grant);
+    }
+    processorPool = new ProcessorPool({ ...owner.options, user: role, max: 1 });
+    const signal = new AbortController().signal;
+    const plan = { caseId, versionId, previousAttemptId, sourceSha256: sha256, sourceBindingSha256: source.source_binding_sha256 };
+    const now = (await owner.query('SELECT clock_timestamp() AS now')).rows[0].now;
+    const signatures = { sha256: '5'.repeat(64), receiptSha256: '6'.repeat(64),
+      publishedAt: new Date(now.getTime() - 60_000).toISOString(), verifiedAt: now.toISOString() };
+    let reads = 0;
+    const worker = { database: drizzle({ client: processorPool }), processorId: 'fictional-ordinary-release-recheck',
+      storage: { async read(id, context) {
+        reads++;
+        assert.equal(id, registered.uploadRequestId);
+        assert.deepEqual(context, { taxFilingCaseId: caseId, userId: client.userId });
+        return { documentReceipt: file, bytes: Buffer.from(bytes), custody };
+      } },
+      processor: { async process(original, attemptId, givenSignal, budget) {
+        assert.deepEqual(original, { bytes, sha256, sizeBytes: bytes.length, contentType: file.contentType, custody });
+        assert.equal(givenSignal, signal);
+        assert.ok(budget > 0 && budget <= 120_000);
+        const { page, provenance } = fictionalProcessingEvidence(source, file, attemptId, now);
+        Object.assign(provenance.scanner, { signatureSha256: signatures.sha256, signatureReceiptSha256: signatures.receiptSha256,
+          signaturePublishedAt: signatures.publishedAt, signatureVerifiedAt: signatures.verifiedAt });
+        return { outcome: 'safe', reason: 'clean', provenance, derivativeManifest: [page],
+          validUntil: new Date(now.getTime() + 3_600_000) };
+      } } };
+    const refresh = (proof = signatures, exact = plan) => recheckExpiredDocument(worker, exact, signal, proof);
+    await refused(() => refresh());
+    async function expireFixtureResult(row, receipt, attemptId) {
+      const priorStart = new Date(now.getTime() - 90_000_000), priorCheck = new Date(priorStart.getTime() + 1000);
+      const priorEvidence = fictionalProcessingEvidence(row, receipt, attemptId, priorCheck);
+      await owner.query('UPDATE tax_filing_case_document_processing_attempt SET started_at=$2,deadline_at=$3 WHERE id=$1',
+        [attemptId, priorStart, new Date(priorStart.getTime() + 120_000)]);
+      await owner.query(`UPDATE tax_filing_case_document_processing_result SET checked_at=$2,valid_until=$3,provenance=$4 WHERE attempt_id=$1`,
+        [attemptId, priorCheck, new Date(priorStart.getTime() + 86_400_000), JSON.stringify(priorEvidence.provenance)]);
+      return priorEvidence;
+    }
+    const priorEvidence = await expireFixtureResult(source, file, previousAttemptId);
+    const [priorAttempt] = await readAttempts(), [priorResult] = await readResults();
+    await refused(() => refresh({ ...signatures, publishedAt: priorEvidence.provenance.scanner.signaturePublishedAt }));
+    await refused(() => refresh({ ...signatures, sha256: priorEvidence.provenance.scanner.signatureSha256 }));
+    await refused(() => refresh(signatures, { ...plan, sourceBindingSha256: 'f'.repeat(64) }));
+    assert.equal(reads, 0);
+    assert.deepEqual(await readAttempts(), [priorAttempt]);
+    const recovered = await refresh();
+    assert.deepEqual(await refresh(), { ...recovered, replayed: true });
+    assert.equal(recovered.outcome, 'safe');
+    const attempts = await readAttempts(), results = await readResults();
+    assert.deepEqual(attempts.map(row => [row.id, row.attempt_number]), [[previousAttemptId, 1], [recovered.attemptId, 2]]);
+    assert.deepEqual(attempts[0], priorAttempt);
+    assert.deepEqual(results[0], priorResult);
+    assert.deepEqual([results[1].version_id, results[1].source_sha256, results[1].provenance.scanner.signatureSha256],
+      [versionId, sha256, signatures.sha256]);
+    const [checked] = await ownerDatabase.transaction(transaction => readDocumentSafety(transaction, caseId, [file]));
+    assert.deepEqual([checked.current, checked.status, checked.preview.id], [true, 'safe', recovered.attemptId]);
+    assert.deepEqual(await readVersion(), source);
+    async function replaceFixtureVersion(previousVersionId) {
+      const versionId = randomUUID();
+      const receipt = { ...file, versionId, receipt: { ...file.receipt, versionId } };
+      const locator = { ...custody, key: 'intake/quarantine/original/' + versionId, versionId: 'fictional-object-' + versionId };
+      const registration = await registerMetadata(receipt, previousVersionId, locator);
+      const [source] = (await owner.query('SELECT * FROM tax_filing_case_document_version WHERE id=$1', [versionId])).rows;
+      return { receipt, locator, registration, source };
+    }
+    const replacement = await replaceFixtureVersion(versionId);
+    await refused(() => refresh());
+    assert.equal(reads, 1);
+    assert.deepEqual(await readResults(), results);
+    assert.deepEqual(await readVersion(), source);
+
+    const replacementId = replacement.receipt.versionId;
+    const { attemptId: replacementAttemptId } = await seedSafetyMetadata(replacement.receipt);
+    await expireFixtureResult(replacement.source, replacement.receipt, replacementAttemptId);
+    let superseded;
+    const racingWorker = { ...worker,
+      storage: { async read(id) {
+        assert.equal(id, replacement.registration.uploadRequestId);
+        return { documentReceipt: replacement.receipt, bytes: Buffer.from(bytes), custody: replacement.locator };
+      } },
+      processor: { async process(_input, attemptId) {
+        superseded = await replaceFixtureVersion(replacementId);
+        const { page, provenance } = fictionalProcessingEvidence(replacement.source, replacement.receipt, attemptId, now);
+        Object.assign(provenance.scanner, { signatureSha256: signatures.sha256, signatureReceiptSha256: signatures.receiptSha256,
+          signaturePublishedAt: signatures.publishedAt, signatureVerifiedAt: signatures.verifiedAt });
+        return { outcome: 'safe', reason: 'clean', provenance, derivativeManifest: [page],
+          validUntil: new Date(now.getTime() + 3_600_000) };
+      } } };
+    await refused(() => recheckExpiredDocument(racingWorker, { ...plan, versionId: replacementId,
+      previousAttemptId: replacementAttemptId, sourceBindingSha256: replacement.source.source_binding_sha256 }, signal, signatures));
+    assert.ok(superseded, 'The competing version must become current during byte processing.');
+    assert.deepEqual((await owner.query(`SELECT attempt_id FROM tax_filing_case_document_processing_result WHERE version_id=$1`,
+      [replacementId])).rows, [{ attempt_id: replacementAttemptId }]);
+    assert.deepEqual((await owner.query(`SELECT version_id FROM tax_filing_case_document_current WHERE document_id=$1`,
+      [file.receipt.documentId])).rows, [{ version_id: superseded.receipt.versionId }]);
+  });
+
+  test('a second Intake practice case requires one exact local Client binding', async () => {
+    const runtime = 'server/tax-filing-cases/intake-mock-runtime';
+    const authentication = 'configuration/authentication-access';
+    const notices = 'server/tax-filing-cases/replacement-notices';
+    const source = name => fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url));
+    const replacements = new Map([
+      'database/authentication', 'database/tax-filing-case-notifications', 'database/tax-filing-cases',
+      'features/client-account/intake-contracts', 'features/client-account/intake-review-model',
+      'server/tax-filing-cases/intake-guided', 'server/tax-filing-cases/intake-mock-storage',
+      'server/tax-filing-cases/intake-spouse-permissions',
+    ].map(name => [source(name), {}]));
+    const origin = 'http://localhost:4382';
+    const local = await loadSources([runtime, authentication, notices], replacements, origin, { nativeBrowserOrigin: origin });
+    const deployed = await loadSources([runtime, authentication], replacements, 'https://development.example');
+    const { getIntakeMockConfiguration: configuration } = local(runtime);
+    const primary = '1738b955-a36d-41ac-afe3-ac8457b371af';
+    const secondary = 'ff3a33c8-d679-4e4c-864e-79ec67e07cfe';
+    const environment = { NODE_ENV: 'development', JAMBO_INTAKE_MOCK_ENABLED: 'true',
+      JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true', JAMBO_INTAKE_MOCK_STORAGE_DIRECTORY: '/tmp/fictional-intake',
+      JAMBO_INTAKE_MOCK_CASE_IDS: `${primary},${secondary}`, JAMBO_INTAKE_MOCK_RULE_VERSION_ID: randomUUID(),
+      JAMBO_INTAKE_MOCK_MAPPING_VERSION_ID: randomUUID() };
+    const caseKey = 'JAMBO_INTAKE_SECOND_PRACTICE_CASE_ID';
+    const emailKey = 'JAMBO_INTAKE_SECOND_PRACTICE_CLIENT_EMAIL';
+    const clientEmail = 'codex+user2@placeq.com';
+    const paired = { ...environment, [caseKey]: secondary, [emailKey]: clientEmail };
+
+    const baseline = configuration(environment);
+    assert.deepEqual(baseline.caseIds, [primary, secondary]);
+    assert.equal(Object.hasOwn(baseline, 'secondPractice'), false);
+    assert.deepEqual(configuration(paired), { ...baseline, secondPractice: { caseId: secondary, clientEmail } });
+    for (const changed of [
+      { [caseKey]: undefined }, { [emailKey]: undefined }, { [caseKey]: primary }, { [caseKey]: randomUUID() },
+      { [caseKey]: secondary.toUpperCase() }, { [emailKey]: 'codex+user1@placeq.com' }, { [emailKey]: 'other@example.invalid' },
+      { [emailKey]: 'codex+founder1@placeq.com' }, { NODE_ENV: 'production' },
+    ]) assert.equal(configuration({ ...paired, ...changed }), undefined);
+    assert.equal(deployed(runtime).getIntakeMockConfiguration(paired), undefined);
+    assert.deepEqual(deployed(runtime).getIntakeMockConfiguration(environment), baseline);
+
+    const { localReplacementNoticeCapture } = local(notices);
+    const captureKey = 'JAMBO_LOCAL_REPLACEMENT_NOTICE_CAPTURE_CASE_ID';
+    const enabled = { ...paired, JAMBO_INTAKE_REPLACEMENT_REQUESTS_ENABLED: 'true', [captureKey]: secondary,
+      GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false' };
+    const config = configuration(enabled);
+    assert.equal(localReplacementNoticeCapture(config, origin, origin, enabled)?.caseId, secondary);
+    assert.equal(localReplacementNoticeCapture(config, origin, undefined, enabled), undefined);
+    assert.equal(localReplacementNoticeCapture(configuration(paired), origin, origin, enabled), undefined);
+    for (const changed of [{ [captureKey]: primary }, { [captureKey]: undefined }, { NODE_ENV: 'production' },
+      { GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, { CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' },
+      { MAIL_WAKE_RELAY_SECRET: 'fictional-relay' }]) {
+      assert.equal(localReplacementNoticeCapture(config, origin, origin, { ...enabled, ...changed }), undefined);
+    }
+  });
+
+  test('the actual native document bridge denies unknown previews and preserves the draft across restart', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 60_000,
+  }, async t => {
+    const { startNativeGuidedIntakeBackend } = await import('./tax-filing-case-intake-fixture.mjs');
+    const backend = await startNativeGuidedIntakeBackend({ questionsOnly: true, realDocuments: true,
+      processorProfilePath: process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE });
+    t.after(async () => {
+      await backend.close();
+      assert.equal(backend.generations.every(generation => Boolean(generation.exitedAt)), true,
+        'Every owned native backend child must exit before fixture handback.');
+    });
+    const caseId = backend.caseId, beforeRows = await backend.retainedIntakeRows();
+    assert.ok(caseId);
+    const before = await backend.documents('GET');
+    assert.equal(before.status, 200);
+    assert.match(before.headers['content-type'], /^application\/json(?:;|$)/);
+    assert.equal(before.headers['cache-control'], 'private, no-store');
+    assert.deepEqual(before.value, { actor: 'primary', onBehalfAllowed: false, items: [], safety: [],
+      failedUpload: null, receiptAcknowledgements: [] });
+    assert.equal(before.png, undefined);
+    const denied = await backend.documents('POST', { operation: 'preview', versionId: randomUUID(),
+      previewId: randomUUID(), page: 1 });
+    assert.equal(denied.status, 403);
+    assert.deepEqual(denied.value, { code: 'FORBIDDEN' });
+    assert.equal(denied.png, undefined);
+    assert.deepEqual(await backend.retainedIntakeRows(), beforeRows);
+    assert.deepEqual(await backend.restart(), { processRestarted: true, caseId });
+    assert.equal(backend.caseId, caseId);
+    const after = await backend.documents('GET');
+    assert.equal(after.status, 200);
+    assert.deepEqual(after.value, before.value);
+    assert.equal(after.png, undefined);
+    assert.deepEqual(await backend.retainedIntakeRows(), beforeRows);
+    assert.equal(backend.generations.length, 2);
+  });
+
+  async function openDocumentDraft(t, profile, options) {
+    const { startNativeGuidedIntakeBackend, fictionalFixturePdf, fixturePdfFromStream } =
+      await import('./tax-filing-case-intake-fixture.mjs');
+    const backend = await startNativeGuidedIntakeBackend({ questionsOnly: true, realDocuments: true,
+      processorProfilePath: process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE, ...options });
+    t.after(() => backend.close());
+    const taxFilingCaseId = backend.caseId;
+    async function request(operation, input, expected = 200) {
+      const result = await backend.request(operation, input);
+      assert.equal(result.status, expected, operation);
+      return result.value.data;
+    }
+    async function staff(operation, input, expected = 200) {
+      const result = await backend.staffPreparation(operation, input);
+      assert.equal(result.status, expected, operation);
+      return result;
+    }
+    const opened = await request('create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+    const saved = await request('save', { taxFilingCaseId, expectedRevision: opened.intake.revision,
+      requestId: randomUUID(), answers: profile });
+    const adopted = await request('upgrade-configured-versions', { taxFilingCaseId, expectedRevision: saved.intake.revision,
+      expectedSelectionId: null, requestId: randomUUID() });
+    return { backend, taxFilingCaseId, request, staff, adopted, fictionalFixturePdf, fixturePdfFromStream };
+  }
+
+  async function openTexasDocumentDraft(t, employerName, options = {}) {
+    const profile = { filingStatus: 'single', residenceState: 'TX', dependentCount: 0 };
+    const draft = await openDocumentDraft(t, profile, options);
+    const { taxFilingCaseId, request, adopted } = draft;
+    const sourceId = randomUUID();
+    const answers = { ...profile, guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'yes',
+      employers: [{ id: sourceId, name: employerName }], business: 'no', has1099Forms: 'no' } };
+    const addEmployer = { taxFilingCaseId, requestId: randomUUID(), expectedRevision: adopted.intake.revision, answers };
+    const employerAdded = await request('save', addEmployer);
+    const source = { type: 'employer', id: sourceId, record: 'w2' };
+    return { ...draft, sourceId, source, answers, addEmployer, employerAdded };
+  }
+
+  function singlePixelPng() {
+    return Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==', 'base64');
+  }
+
+  function pngFields(bytes) {
+    return { contentType: 'image/png', sizeBytes: bytes.length, sha256: sha(bytes), fileData: bytes.toString('base64') };
+  }
+  test('native Review and send binds exactly the selected complete W-2 and retains excluded draft receipts', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 180_000,
+  }, async t => {
+    const { backend, taxFilingCaseId, sourceId, source, request, answers, addEmployer, employerAdded } =
+      await openTexasDocumentDraft(t, null);
+    assert.deepEqual(await request('save', addEmployer), employerAdded);
+    assert.deepEqual((await request('read', { taxFilingCaseId })).intake.answers.guided.employers,
+      [{ id: sourceId, name: null }], 'The short W-2 path retains the name-on-form shortcut and exact saved source.');
+    const image = pngFields(singlePixelPng());
+    async function upload(target) {
+      const result = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), owner: 'primary',
+        ...image, ...target });
+      assert.equal(result.status, 200, JSON.stringify(result.value));
+      return result.value.receiptAcknowledgement.documentReceipt;
+    }
+    const firstSlot = { source, kind: 'w2', formNumber: 2, part: 'whole', caption: null };
+    const earlier = await upload(firstSlot);
+    const second = await upload({ source, kind: 'w2', formNumber: 2, part: 'page-2', caption: null });
+    const first = await upload({ ...firstSlot, replacesVersionId: earlier.versionId });
+    const selectedVersionIds = [first.versionId, second.versionId];
+    const reviewInput = { taxFilingCaseId, selectedVersionIds };
+    await request('review', reviewInput, 409);
+    assert.equal((await backend.processDocuments()).results.filter(row => row.outcome === 'safe').length, 2);
+    const original = await request('review', reviewInput);
+    const held = await upload({ kind: 'support', formNumber: 1, part: 'whole', caption: 'Unselected fictional support' });
+    const wholeDraft = await request('review', { taxFilingCaseId });
+    assert.equal(wholeDraft.gates.find(row => row.id === 'file-safety').status, 'pending');
+    assert.deepEqual(wholeDraft.files, [earlier, second, first, held], 'Keep the original immutable acknowledgement order.');
+    const selected = await request('review', reviewInput);
+    assert.notEqual(selected.draftFilesHash, original.draftFilesHash);
+    assert.match(selected.draftFilesHash, /^[0-9a-f]{64}$/);
+    assert.deepEqual(selected.files, [first, second]);
+    assert.deepEqual(selected.requirements[0].versionIds, selectedVersionIds);
+    assert.ok(selected.gates.every(row => row.status === 'ready'));
+    for (const invalid of [[first.versionId], [...selectedVersionIds].reverse(), [earlier.versionId, second.versionId],
+      [randomUUID()], [held.versionId]]) {
+      await request('review', { taxFilingCaseId, selectedVersionIds: invalid }, 409);
+    }
+    for (const invalid of [[], [first.versionId, first.versionId]]) {
+      await request('review', { taxFilingCaseId, selectedVersionIds: invalid }, 400);
+    }
+    const intent = { ...reviewInput, expectedRevision: selected.revision, reviewToken: selected.reviewToken,
+      requestId: randomUUID(), confirmed: true };
+    await request('send-review', { ...intent, reviewToken: original.reviewToken }, 409);
+    const ack = await request('send-review', intent);
+    assert.equal(ack.confirmation.caseStatus, 'DRAFT');
+    assert.deepEqual(await request('send-review', intent), ack);
+    await request('send-review', { ...intent, selectedVersionIds: [second.versionId] }, 409);
+    const { selectedVersionIds: omitted, ...withoutSelection } = intent;
+    assert.deepEqual(omitted, selectedVersionIds);
+    await request('send-review', withoutSelection, 409);
+    assert.deepEqual((await request('read', { taxFilingCaseId })).intake.documentReceipts, wholeDraft.files);
+    const newer = await request('save', { taxFilingCaseId, expectedRevision: selected.revision,
+      requestId: randomUUID(), answers: { ...answers, guided: { ...answers.guided, employers: [
+        ...answers.guided.employers, { id: randomUUID(), name: 'Second required employer' }] } } });
+    assert.ok(newer.intake.revision > selected.revision);
+    await request('review', reviewInput, 409);
+    assert.deepEqual(await request('send-review', intent), ack, 'An exact historical acknowledgement survives later edits.');
+  });
+
+  test('private file request binds one checked upload to its exact case and assigned Staff', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 150_000,
+  }, async t => {
+    const documentRequestMail = process.env.JAMBO_INTAKE_DOCUMENT_REQUEST_MAIL_CAPTURE === '1';
+    const { backend, taxFilingCaseId, sourceId, request: intake, staff, fictionalFixturePdf } =
+      await openTexasDocumentDraft(t, 'Fictional requested-file employer', {
+        staffFacts: true, privateFileRequests: true, documentRequestMail,
+      });
+    async function requested(method, requestId, input, status = 200, caseId = taxFilingCaseId) {
+      const result = await backend.requestedFiles(method, requestId, input, caseId);
+      assert.equal(result.status, status, `${method}: ${JSON.stringify(result.value)}`);
+      return result.value;
+    }
+    const upload = pngFields(singlePixelPng());
+    const w2 = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), kind: 'w2', owner: 'primary',
+      formNumber: 1, part: 'whole', caption: null, source: { type: 'employer', id: sourceId, record: 'w2' }, ...upload });
+    assert.equal(w2.status, 200, JSON.stringify(w2.value));
+    const selectedVersionIds = [w2.value.receipt.versionId];
+    assert.equal((await backend.processDocuments(selectedVersionIds[0])).results[0].outcome, 'safe');
+    const review = await intake('review', { taxFilingCaseId, selectedVersionIds });
+    const send = { taxFilingCaseId, selectedVersionIds, expectedRevision: review.revision, reviewToken: review.reviewToken,
+      requestId: randomUUID(), confirmed: true };
+    const saved = await intake('send-review', send);
+    const submissionId = saved.confirmation.id;
+    const setup = await backend.prepareStaffFacts({ submissionId, sourceId, formNumber: 1, documentVersionIds: selectedVersionIds });
+    const scope = { taxFilingCaseId, submissionId, expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+    assert.equal((await staff('listAttachments', scope)).value.data.canRequestFiles, true);
+    const requestId = randomUUID();
+    const instruction = 'Add the fictional equipment receipt.';
+    const issue = { ...scope, requestId, instruction, slots: [{ tag: 'supporting-document', allowedContentTypes: ['image/png'] },
+      { tag: 'business-income', allowedContentTypes: ['application/pdf'] }] };
+    await staff('requestFiles', { ...issue, instruction: 'First line\nSecond line' }, 400);
+    await staff('requestFiles', { ...issue, instruction: 'é'.repeat(121) }, 400);
+    if (documentRequestMail) {
+      assert.deepEqual(await backend.failNextDocumentRequestNotice(), { armed: true });
+      await staff('requestFiles', issue, 503);
+      assert.equal((await staff('listAttachments', scope)).value.data.canRequestFiles, true);
+      await requested('GET', requestId, undefined, 403);
+    }
+    const issued = (await staff('requestFiles', { ...issue, instruction: ' ' + instruction + ' ' })).value.data;
+    assert.deepEqual(issued.request, { requestId, status: 'awaiting-files', requestedFileCount: 2, receivedFileCount: 0, instruction });
+    assert.deepEqual((await staff('requestFiles', issue)).value.data, issued);
+    await staff('requestFiles', { ...issue, instruction: 'A different instruction.' }, 409);
+    assert.deepEqual((await staff('listAttachments', scope)).value.data.request, issued.request);
+    if (documentRequestMail) {
+      const capture = await backend.captureDocumentRequestMail(requestId);
+      assert.deepEqual({ count: capture.count, publicationReads: capture.publicationReads, liveMail: capture.liveMail },
+        { count: 1, publicationReads: 2, liveMail: false });
+      assert.equal(new URL(capture.href).pathname, `/en/dashboard/tax-filing-cases/${taxFilingCaseId}/requested-files/${requestId}`);
+      for (const change of ['contact', 'language', 'client-access']) {
+        assert.equal(await backend.readDocumentRequestMailLink(requestId, change), null, change);
+      }
+      assert.equal(await backend.readDocumentRequestMailLink(requestId), capture.href);
+    }
+    await staff('requestFiles', { ...issue, taxFilingCaseId: backend.unrelatedCaseId }, 403);
+    assert.notEqual(backend.unrelatedCaseId, taxFilingCaseId);
+    await requested('GET', requestId, undefined, 403, backend.unrelatedCaseId);
+    await requested('GET', randomUUID(), undefined, 403);
+    const waiting = await requested('GET', requestId);
+    assert.equal(waiting.instruction, instruction);
+    assert.deepEqual(waiting.slots.map(({ tag, allowedContentTypes, receipt, safety }) => ({ tag, allowedContentTypes, receipt, safety })),
+      issue.slots.map(item => ({ ...item, receipt: null, safety: null })));
+    const slotId = waiting.slots[0].slotId;
+    const uploadCall = { operation: 'upload-requested-file', slotId, ...upload };
+    await requested('POST', requestId, { ...uploadCall, slotId: waiting.slots[1].slotId }, 403);
+    await requested('POST', requestId, uploadCall, 403, backend.unrelatedCaseId);
+    const receipt = await requested('POST', requestId, uploadCall);
+    assert.equal(receipt.receipt.sha256, upload.sha256);
+    assert.deepEqual(await requested('POST', requestId, uploadCall), receipt);
+    assert.deepEqual(await requested('POST', requestId, { operation: 'retry-requested-file', slotId }), receipt);
+    const versions = (await backend.documentProcessingRows()).filter(row => row.upload_request_id === slotId);
+    assert.equal(versions.length, 1);
+    assert.equal(versions[0].version_id, receipt.receipt.versionId);
+    assert.equal(versions[0].job_id, receipt.receipt.versionId);
+    const pending = await requested('GET', requestId);
+    assert.equal(pending.status, 'awaiting-files');
+    assert.equal(pending.receivedFileCount, 1);
+    assert.equal(pending.slots[0].safety.status, 'pending');
+    await requested('POST', requestId, { operation: 'preview-requested-file', slotId,
+      versionId: receipt.receipt.versionId, previewId: randomUUID(), page: 1 }, 403);
+    assert.equal((await backend.processDocuments(receipt.receipt.versionId)).results[0].outcome, 'safe');
+    const completed = await requested('GET', requestId);
+    const checked = completed.slots[0].safety;
+    assert.equal(checked.status, 'safe');
+    assert.equal(checked.versionId, receipt.receipt.versionId);
+    assert.equal(completed.instruction, instruction);
+    const clientPreview = { operation: 'preview-requested-file', slotId,
+      versionId: checked.versionId, previewId: checked.preview.id, page: 1 };
+    for (const denied of [
+      await backend.requestedFiles('POST', requestId, { ...clientPreview, slotId: waiting.slots[1].slotId }),
+      await backend.requestedFiles('POST', requestId, { ...clientPreview, previewId: randomUUID() }),
+      await backend.requestedFiles('POST', requestId, { ...clientPreview, versionId: randomUUID() }),
+      await backend.requestedFiles('POST', requestId, clientPreview, backend.unrelatedCaseId),
+      await backend.requestedFiles('POST', randomUUID(), clientPreview),
+    ]) {
+      assert.equal(denied.status, 403);
+      assert.equal(denied.png, undefined);
+    }
+    const clientCopy = await backend.requestedFiles('POST', requestId, clientPreview);
+    assert.equal(clientCopy.status, 200, JSON.stringify(clientCopy.value));
+    assert.equal(clientCopy.headers['content-type'], 'image/png');
+    assert.equal(clientCopy.headers['cache-control'], 'private, no-store');
+    assert.equal(clientCopy.headers['cross-origin-resource-policy'], 'same-origin');
+    const preview = { ...scope, versionId: checked.versionId, previewId: checked.preview.id, page: 1 };
+    const beforeGrant = (await staff('listAttachments', scope)).value.data;
+    assert.deepEqual(beforeGrant.attachments, [{ versionId: checked.versionId, tag: 'supporting-document', safety: checked, canPreview: false }]);
+    await staff('previewAttachment', preview, 403);
+    await backend.grantRequestedFilePreview(requestId, checked.versionId);
+    const allowed = await staff('previewAttachment', preview);
+    assert.match(allowed.png.sha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual(clientCopy.png, allowed.png);
+    await staff('previewAttachment', { ...preview, taxFilingCaseId: backend.unrelatedCaseId }, 403);
+    assert.deepEqual((await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId })).value.data.submission.review.files
+      .map(file => file.versionId), selectedVersionIds);
+    if (documentRequestMail) {
+      const pdf = fictionalFixturePdf(['Fictional supporting business receipt.']);
+      await requested('POST', requestId, { ...uploadCall, slotId: waiting.slots[1].slotId,
+        contentType: 'application/pdf', sizeBytes: pdf.length, sha256: sha(pdf), fileData: pdf.toString('base64') });
+      assert.equal((await requested('GET', requestId)).status, 'files-received');
+      assert.equal(await backend.readDocumentRequestMailLink(requestId), null);
+      assert.deepEqual(await backend.withdrawDocumentRequestClient(requestId), { revoked: true });
+      await requested('GET', requestId, undefined, 403);
+      const revoked = await backend.requestedFiles('POST', requestId, clientPreview);
+      assert.equal(revoked.status, 403);
+      assert.equal(revoked.png, undefined);
+    }
+  });
+
+  test('native development S3 upload preserves the exact checked file and assigned preview through Send', {
+    skip: process.env.JAMBO_INTAKE_S3_NATIVE_CHECK !== '1' || !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 240_000,
+  }, async t => {
+    const { backend, taxFilingCaseId, request, sourceId, source } = await openTexasDocumentDraft(t,
+      'Fictional development S3 employer', { s3Documents: true, staffFacts: true });
+    const bytes = singlePixelPng();
+    const upload = { operation: 'upload', requestId: randomUUID(), source, kind: 'w2', owner: 'primary',
+      formNumber: 1, part: 'whole', caption: null, ...pngFields(bytes) };
+    const priorCount = await backend.storedUploadCount();
+    const denied = await backend.documents('POST', { ...upload, requestId: randomUUID(), source: { ...source, id: randomUUID() } });
+    assert.equal(denied.status, 409); assert.equal(await backend.storedUploadCount(), priorCount);
+    let acknowledged = await backend.documents('POST', upload);
+    if (acknowledged.status === 503 && acknowledged.value.failedUpload?.requestId === upload.requestId) {
+      // The native handler confirmed custody. Retry only the saved request;
+      // do not issue a new upload or choose a different provider version.
+      t.diagnostic('Retrying the exact retained upload receipt after an unavailable response.');
+      acknowledged = await backend.documents('POST', { operation: 'retry-upload', requestId: upload.requestId });
+    }
+    assert.equal(acknowledged.status, 200, JSON.stringify(acknowledged.value));
+    const file = acknowledged.value.receiptAcknowledgement.documentReceipt;
+    assert.equal(file.receipt.sha256, sha(bytes)); assert.equal(file.receipt.sizeBytes, bytes.length);
+    const retry = await backend.documents('POST', { operation: 'retry-upload', requestId: upload.requestId });
+    assert.equal(retry.status, 200, JSON.stringify(retry.value));
+    assert.deepEqual(retry.value.receiptAcknowledgement, acknowledged.value.receiptAcknowledgement);
+    assert.deepEqual((await backend.documents('POST', upload)).value.receiptAcknowledgement, acknowledged.value.receiptAcknowledgement);
+    // A cloud-custodied upload has one immutable intent record and one
+    // sealed locator, not one local raw-file record.
+    assert.equal(await backend.storedUploadCount(), priorCount + 2);
+    assert.deepEqual(await backend.documentCounts(), { versions: 1, currentReceipts: 1, processingJobs: 1 });
+    const processingRows = await backend.documentProcessingRows();
+    assert.equal(processingRows.length, 1, 'One saved upload must create exactly one durable processing job.');
+    const [queued] = processingRows;
+    assert.equal(queued.version_id, file.versionId); assert.equal(queued.job_id, file.versionId);
+    assert.equal(queued.queue_name, 'case-document-processing');
+    assert.deepEqual(queued.task, { caseId: taxFilingCaseId, versionId: file.versionId, attemptId: file.versionId });
+    const original = queued.source_metadata.custody;
+    assert.equal(original.provider, 's3-development');
+    assert.equal(original.key, 'synthetic/quarantine/original/' + file.versionId);
+    assert.ok(original.versionId && original.versionId !== 'null'); assert.equal(original.sha256, file.receipt.sha256);
+    assert.ok(!JSON.stringify(acknowledged.value).includes(original.versionId), 'Provider version remains server-only.');
+    t.diagnostic('Synthetic S3 original version ' + JSON.stringify(original));
+    const selectedVersionIds = [file.versionId], reviewInput = { taxFilingCaseId, selectedVersionIds };
+    await request('review', reviewInput, 409);
+    const processing = await backend.processDocuments();
+    assert.deepEqual(processing.results, [{ versionId: file.versionId, outcome: 'safe', reason: 'clean' }]);
+    const documentResponse = await backend.documents('GET');
+    assert.equal(documentResponse.status, 200);
+    const safety = documentResponse.value.safety.find(row => row.versionId === file.versionId);
+    assert.equal(safety.status, 'safe'); assert.equal(safety.current, true); assert.equal(safety.preview.pageCount, 1);
+    const [evidence] = await backend.documentCustodyRows();
+    assert.equal(evidence.version_id, file.versionId); assert.equal(evidence.outcome, 'safe');
+    assert.deepEqual(evidence.original_custody, original);
+    const [page] = evidence.derivative_manifest;
+    assert.equal(page.custody.provider, 's3-development'); assert.equal(page.custody.storeId, original.storeId);
+    assert.equal(page.custody.key, 'synthetic/quarantine/derivative/' + page.id);
+    assert.ok(page.custody.versionId && page.custody.versionId !== 'null'); assert.equal(page.custody.sha256, page.sha256);
+    t.diagnostic('Synthetic S3 derivative version ' + JSON.stringify(page.custody));
+    const previewInput = { operation: 'preview', versionId: file.versionId, previewId: safety.preview.id, page: 1 };
+    const clientPreview = await backend.documents('POST', previewInput);
+    assert.equal(clientPreview.status, 200); assert.equal(clientPreview.png.sha256, page.sha256);
+    assert.equal(clientPreview.headers['cache-control'], 'private, no-store');
+    assert.equal((await backend.documents('POST', { ...previewInput, versionId: randomUUID() })).status, 403);
+    const review = await request('review', reviewInput);
+    assert.ok(review.gates.every(gate => gate.status === 'ready'));
+    const intent = { ...reviewInput, expectedRevision: review.revision, reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true };
+    const sent = await request('send-review', intent);
+    assert.deepEqual(await request('send-review', intent), sent);
+    const setup = await backend.prepareStaffFacts({ submissionId: sent.confirmation.id, sourceId, formNumber: 1, documentVersionIds: selectedVersionIds });
+    const common = { ...setup.selection, expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+    const staffRead = await backend.staffPreparation('readFacts', common);
+    assert.equal(staffRead.status, 200);
+    const staffData = staffRead.value.data;
+    assert.equal(staffData.source.binding.submissionId, sent.confirmation.id);
+    assert.equal(staffData.source.binding.document.versionId, selectedVersionIds[0]);
+    assert.equal(staffData.source.binding.document.receipt.sha256, file.receipt.sha256);
+    assert.equal(staffData.source.binding.pages, undefined, 'Whole-form W-2 has no separate page-member list.');
+    const staffPreview = await backend.staffPreparation('previewDocument', { ...common,
+      pageDocumentVersionId: file.versionId, previewId: safety.preview.id, page: 1 });
+    assert.equal(staffPreview.status, 200); assert.equal(staffPreview.png.sha256, page.sha256);
+    await backend.revokeStaffFacts('preview');
+    assert.equal((await backend.staffPreparation('previewDocument', { ...common,
+      pageDocumentVersionId: file.versionId, previewId: safety.preview.id, page: 1 })).status, 403);
+    t.diagnostic('Development S3 verified encrypted originals and previews, the saved job, Send retry and preview withdrawal. Processing was fixture-driven. Worker wake and device timing were outside this check.');
+  });
+
+  test('California household early Add saves two distinct job links and one exact seven-file assigned-Staff package', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 360_000,
+  }, async t => {
+    const profile = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 3 };
+    const { backend, taxFilingCaseId, request, staff, adopted, fixturePdfFromStream } =
+      await openDocumentDraft(t, profile, { realDocumentCase: 'california-household', staffFacts: true });
+    const businesses = ['Fictional Cedar Services', 'Fictional Maple Repairs'].map(name => ({ id: randomUUID(), name,
+      activity: 'Fictional contract services', payment: 'mixed', has1099: 'yes', incomeRecords: 'yes',
+      hasExpenses: 'yes', expenseRecords: 'yes', vehicleUse: 'yes' }));
+    const forms = businesses.map((business, index) => ({ id: randomUUID(), type: '1099-nec',
+      payer: index === 0 ? 'Fictional Cedar Payer' : 'Fictional Maple Payer', businessId: business.id }));
+    const employer = { id: randomUUID(), name: null };
+    const dependents = ['Fictional child one', 'Fictional child two', 'Fictional child three'].map((name, index) => ({
+      id: randomUUID(), name, relationship: 'child', birthDate: `201${index + 2}-06-15`, monthsAtHome: 12,
+      fullTimeStudent: 'no', disabled: 'no', selfSupport: 'no', filerSupport: 'yes', jointReturn: 'no', otherClaimant: 'no' }));
+    const answers = { ...profile, guided: { questionnaireVersion: 3, hasDependents: 'yes', dependents,
+      qualifyingPerson: 'child', homeCosts: 'yes', wages: 'yes', employers: [employer],
+      business: 'yes', businesses, has1099Forms: 'yes', forms1099: forms } };
+    const partial = { ...answers, guided: { ...answers.guided, businesses: [{ id: businesses[0].id, name: '' }],
+      forms1099: [{ id: forms[0].id }] } };
+    const addIntent = { taxFilingCaseId, expectedRevision: adopted.intake.revision, requestId: randomUUID(), answers: partial };
+    const addAck = await request('save', addIntent), afterAdd = await backend.retainedIntakeRows();
+    assert.deepEqual(await request('save', addIntent), addAck);
+    assert.deepEqual(await backend.retainedIntakeRows(), afterAdd, 'A lost Add acknowledgement cannot create another saved revision.');
+    const resumed = (await request('read', { taxFilingCaseId })).intake;
+    assert.equal(resumed.revision, addAck.intake.revision);
+    assert.deepEqual(resumed.answers.guided.forms1099, partial.guided.forms1099);
+    assert.deepEqual(resumed.answers.guided.businesses, partial.guided.businesses);
+    const notReady = await request('review', { taxFilingCaseId });
+    assert.ok(notReady.questions.some(question => question.code === 'missing-answers'));
+    assert.equal(notReady.gates.find(gate => gate.id === 'documents').status, 'blocked');
+    const discarded = randomUUID();
+    const addedThenRemoved = await request('save', { taxFilingCaseId, expectedRevision: resumed.revision, requestId: randomUUID(),
+      answers: { ...partial, guided: { ...partial.guided, forms1099: [...partial.guided.forms1099, { id: discarded }] } } });
+    const removed = await request('save', { taxFilingCaseId, expectedRevision: addedThenRemoved.intake.revision,
+      requestId: randomUUID(), answers: partial });
+    function fictionalPdf(label) {
+      const stream = `BT /F1 14 Tf 50 730 Td (FICTIONAL 2026 SUPPORT RECORD) Tj\n0 -30 Td (${label}) Tj ET\n`;
+      return fixturePdfFromStream(stream);
+    }
+    const received = [];
+    async function upload(source, caption, expected = 200, replacesVersionId) {
+      const bytes = fictionalPdf(caption), requestId = randomUUID();
+      const kind = source.type === 'employer' ? 'w2' : 'support';
+      const intent = { operation: 'upload', requestId, kind, owner: 'primary', source,
+        formNumber: 1, part: 'whole', caption: kind === 'w2' ? null : caption, contentType: 'application/pdf', sizeBytes: bytes.length,
+        ...(replacesVersionId ? { replacesVersionId } : {}),
+        sha256: createHash('sha256').update(bytes).digest('hex'), fileData: bytes.toString('base64') };
+      const response = await backend.documents('POST', intent);
+      assert.equal(response.status, expected, JSON.stringify(response.value));
+      if (expected !== 200) { assert.equal(response.value.code, 'INTAKE_CHANGED'); return; }
+      const file = response.value.receiptAcknowledgement.documentReceipt;
+      assert.deepEqual(file.source, source); assert.equal(file.receipt.sha256, intent.sha256);
+      assert.equal(file.receipt.sizeBytes, bytes.length); assert.equal(file.kind, kind);
+      assert.equal(file.formNumber, 1); assert.equal(file.part, 'whole');
+      received.push({ file, requestId, sha256: intent.sha256, source });
+      return file;
+    }
+    const priorDenied = await backend.retainedIntakeRows();
+    const storedBeforeDenied = await backend.storedUploadCount();
+    await upload({ type: 'form1099', id: randomUUID(), record: '1099' }, 'Unacknowledged source', 409);
+    assert.equal(await backend.storedUploadCount(), storedBeforeDenied, 'An unsaved source leaves no private original.');
+    await upload({ type: 'form1099', id: discarded, record: '1099' }, 'Removed source', 409);
+    assert.equal(await backend.storedUploadCount(), storedBeforeDenied, 'A removed source leaves no private original.');
+    assert.deepEqual(await backend.retainedIntakeRows(), priorDenied);
+    assert.deepEqual(await backend.documentProcessingRows(), [], 'A denied source creates no admitted version or processing job.');
+    const inactive = await backend.documents('GET');
+    assert.equal(inactive.status, 200);
+    assert.deepEqual(inactive.value.items, [], 'Denied custody is not an acknowledged document.');
+    await upload({ type: 'employer', id: employer.id, record: 'w2' }, 'Fictional 2026 W-2');
+    await upload({ type: 'business', id: businesses[0].id, record: 'income' }, businesses[0].name + ' income record');
+    await upload({ type: 'form1099', id: forms[0].id, record: '1099' }, forms[0].payer + ' 1099-NEC');
+    // The actual fixture bounds a processing batch to 120 seconds. Let the
+    // first three ordinary uploads settle while the remaining facts are filled.
+    const earlyProcessed = await backend.processDocuments();
+    assert.equal(earlyProcessed.results.length, 3);
+    for (const row of received) assert.equal(earlyProcessed.results.find(result => result.versionId === row.file.versionId)?.outcome, 'safe');
+    const afterEarlyUpload = (await request('read', { taxFilingCaseId })).intake;
+    assert.equal(afterEarlyUpload.revision, removed.intake.revision, 'File receipts do not act as answer edits.');
+    assert.deepEqual(afterEarlyUpload.answers.guided.forms1099, partial.guided.forms1099);
+    assert.deepEqual(afterEarlyUpload.documentReceipts, received.map(row => row.file));
+    const uncertainAnswers = { ...answers, guided: { ...answers.guided, forms1099: [
+      { id: forms[0].id, type: 'unsure', payer: null, businessId: 'unsure' }, forms[1],
+    ] } };
+    await request('save', { taxFilingCaseId, expectedRevision: afterEarlyUpload.revision,
+      requestId: randomUUID(), answers: uncertainAnswers });
+    await upload({ type: 'business', id: businesses[0].id, record: 'expenses' }, businesses[0].name + ' expense record');
+    await upload({ type: 'business', id: businesses[1].id, record: 'income' }, businesses[1].name + ' income record');
+    await upload({ type: 'business', id: businesses[1].id, record: 'expenses' }, businesses[1].name + ' expense record');
+    await upload({ type: 'form1099', id: forms[1].id, record: '1099' }, forms[1].payer + ' 1099-NEC');
+    let selectedVersionIds = received.map(row => row.file.versionId), formsReceived = received.filter(row => row.source.type === 'form1099');
+    assert.equal(new Set(selectedVersionIds).size, 7);
+    assert.notEqual(formsReceived[0].sha256, formsReceived[1].sha256);
+    assert.notEqual(formsReceived[0].file.receipt.documentId, formsReceived[1].file.receipt.documentId);
+    const processingRows = await backend.documentProcessingRows();
+    assert.equal(processingRows.length, 7);
+    for (const expected of received) {
+      const row = processingRows.find(row => row.version_id === expected.file.versionId);
+      assert.ok(row); assert.equal(row.upload_request_id, expected.requestId);
+      assert.equal(row.document_id, expected.file.receipt.documentId); assert.equal(row.sha256, expected.sha256);
+      assert.equal(Number(row.size_bytes), expected.file.receipt.sizeBytes); assert.deepEqual(row.receipt, expected.file.receipt);
+      assert.deepEqual(row.source_metadata.document, expected.file);
+      assert.equal(row.source_metadata.uploaderUserId, backend.userId);
+      assert.equal(row.job_id, expected.file.versionId); assert.equal(row.queue_name, 'case-document-processing');
+      assert.deepEqual(row.task, { caseId: taxFilingCaseId, versionId: expected.file.versionId, attemptId: expected.file.versionId });
+    }
+    await request('review', { taxFilingCaseId, selectedVersionIds }, 409);
+    const processed = await backend.processDocuments();
+    assert.equal(processed.results.length, 7);
+    for (const versionId of selectedVersionIds) assert.equal(processed.results.find(row => row.versionId === versionId)?.outcome, 'safe');
+    const documents = await backend.documents('GET');
+    assert.equal(documents.status, 200);
+    assert.deepEqual(documents.value.items.map(file => file.versionId).sort(), [...selectedVersionIds].sort());
+    for (const expected of received) {
+      assert.deepEqual(documents.value.items.find(file => file.versionId === expected.file.versionId), expected.file);
+      const safety = documents.value.safety.find(row => row.versionId === expected.file.versionId);
+      assert.equal(safety?.status, 'safe'); assert.equal(safety.current, true);
+      assert.equal(safety.sha256, expected.sha256); assert.equal(safety.documentId, expected.file.receipt.documentId);
+    }
+    const uncertainReview = await request('review', { taxFilingCaseId, selectedVersionIds });
+    assert.deepEqual(uncertainReview.answers.guided.forms1099, uncertainAnswers.guided.forms1099);
+    assert.ok(uncertainReview.gates.every(gate => gate.status === 'ready'));
+    for (const field of ['type', 'payer', 'businessId']) {
+      assert.ok(uncertainReview.questions.some(question => question.id === `uncertain:form1099:${forms[0].id}:${field}`
+        && question.sourceId === forms[0].id), 'Explicit uncertainty stays visible to Staff.');
+    }
+    const completed = await request('save', { taxFilingCaseId, expectedRevision: uncertainReview.revision,
+      requestId: randomUUID(), answers });
+    assert.deepEqual(completed.intake.documentReceipts, received.map(row => row.file));
+    const review = await request('review', { taxFilingCaseId, selectedVersionIds });
+    assert.deepEqual(review.answers.guided.forms1099, forms); assert.deepEqual(review.answers.guided.businesses, businesses);
+    assert.deepEqual(review.files.map(file => file.versionId), selectedVersionIds);
+    assert.ok(review.gates.every(gate => gate.status === 'ready'));
+    for (const expected of received) {
+      const kind = expected.source.type === 'employer' ? 'w2' : expected.source.type === 'form1099'
+        ? 'form1099' : expected.source.record === 'income' ? 'business-income' : 'business-expenses';
+      const requirement = review.requirements.find(row => row.sourceId === expected.source.id && row.kind === kind);
+      assert.equal(requirement?.status, 'complete'); assert.deepEqual(requirement.versionIds, [expected.file.versionId]);
+    }
+    await request('review', { taxFilingCaseId, selectedVersionIds: [...selectedVersionIds].reverse() }, 409);
+    await request('review', { taxFilingCaseId, selectedVersionIds: selectedVersionIds.slice(0, -1) }, 409);
+
+    const firstVersion = formsReceived[0].file.versionId, secondVersion = formsReceived[1].file.versionId;
+    const chosenForms = [{ id: forms[0].id, businessId: businesses[0].id, purpose: 'business',
+      staffReadPrintedDetailsVersionId: firstVersion }, { ...forms[1], staffReadPrintedDetailsVersionId: secondVersion }];
+    const withChoices = rows => ({ ...answers, guided: { ...answers.guided, forms1099: rows } });
+    const beforeDeniedChoice = await backend.retainedIntakeRows();
+    await request('save', { taxFilingCaseId, expectedRevision: review.revision, requestId: randomUUID(),
+      answers: withChoices([{ ...chosenForms[0], staffReadPrintedDetailsVersionId: secondVersion }, chosenForms[1]]) }, 409);
+    await request('save', { taxFilingCaseId, expectedRevision: review.revision, requestId: randomUUID(),
+      answers: { ...withChoices(chosenForms), guided: { ...withChoices(chosenForms).guided, has1099Forms: 'no' } } }, 409);
+    assert.deepEqual(await backend.retainedIntakeRows(), beforeDeniedChoice, 'Cross-form and hidden choices cannot be saved.');
+
+    const { purpose: ignoredPurpose, ...noPurpose } = chosenForms[0];
+    assert.equal(ignoredPurpose, 'business');
+    const incompleteChoice = await request('save', { taxFilingCaseId, expectedRevision: review.revision,
+      requestId: randomUUID(), answers: withChoices([noPurpose, chosenForms[1]]) });
+    const incompleteReview = await request('review', { taxFilingCaseId, selectedVersionIds });
+    assert.ok(incompleteReview.questions.some(question => question.code === 'missing-answers'));
+    assert.equal(incompleteReview.gates.find(gate => gate.id === 'documents').status, 'blocked',
+      'A deferred, potentially 1099-K printed type cannot waive the payment-purpose question.');
+    const choiceIntent = { taxFilingCaseId, expectedRevision: incompleteChoice.intake.revision,
+      requestId: randomUUID(), answers: withChoices(chosenForms) };
+    const choiceAck = await request('save', choiceIntent), retainedChoice = await backend.retainedIntakeRows();
+    assert.deepEqual(await request('save', choiceIntent), choiceAck);
+    assert.deepEqual(await backend.retainedIntakeRows(), retainedChoice, 'A group choice exact retry cannot create another revision.');
+    assert.deepEqual((await request('read', { taxFilingCaseId })).intake.answers.guided.forms1099, chosenForms);
+    const choiceReview = await request('review', { taxFilingCaseId, selectedVersionIds });
+    assert.ok(choiceReview.gates.every(gate => gate.status === 'ready'));
+    for (const form of chosenForms) assert.ok(choiceReview.questions.some(question =>
+      question.code === 'staff-read-1099-details' && question.sourceId === form.id));
+    assert.deepEqual(choiceReview.answers.guided.forms1099, chosenForms);
+
+    const replacement = await upload(formsReceived[0].source, 'Fictional Cedar Payer replacement 1099', 200, firstVersion);
+    assert.equal(replacement.receipt.documentId, formsReceived[0].file.receipt.documentId);
+    assert.notEqual(replacement.versionId, firstVersion);
+    const staleDraft = (await request('read', { taxFilingCaseId })).intake;
+    assert.equal(staleDraft.revision, choiceAck.intake.revision, 'A replacement does not rewrite the answer revision.');
+    assert.deepEqual(staleDraft.answers.guided.forms1099, chosenForms, 'The prior choice remains retained, not silently transferred.');
+    const staleReview = await request('review', { taxFilingCaseId });
+    assert.ok(staleReview.questions.some(question => question.code === 'staff-read-1099-details-changed' && question.sourceId === forms[0].id));
+    assert.ok(staleReview.questions.some(question => question.code === 'staff-read-1099-details' && question.sourceId === forms[1].id));
+    assert.ok(staleReview.questions.some(question => question.code === 'missing-answers'));
+    assert.equal(staleReview.gates.find(gate => gate.id === 'documents').status, 'blocked');
+    await request('send-review', { taxFilingCaseId, selectedVersionIds, expectedRevision: choiceReview.revision,
+      reviewToken: choiceReview.reviewToken, requestId: randomUUID(), confirmed: true }, 409);
+    const finalForms = [{ ...chosenForms[0], staffReadPrintedDetailsVersionId: replacement.versionId }, chosenForms[1]];
+    const renewed = await request('save', { taxFilingCaseId, expectedRevision: staleDraft.revision,
+      requestId: randomUUID(), answers: withChoices(finalForms) });
+    assert.deepEqual(renewed.intake.documentReceipts, received.map(row => row.file));
+    assert.equal(renewed.intake.documentReceipts.length, 8, 'Old receipts remain immutable history.');
+    selectedVersionIds = received.filter(row => row.file.versionId !== firstVersion).map(row => row.file.versionId);
+    formsReceived = [received.find(row => row.file.versionId === replacement.versionId), received.find(row => row.file.versionId === secondVersion)];
+    await request('review', { taxFilingCaseId, selectedVersionIds }, 409);
+    const replacedChecks = await backend.processDocuments();
+    assert.equal(replacedChecks.results.find(row => row.versionId === replacement.versionId)?.outcome, 'safe');
+    const finalReview = await request('review', { taxFilingCaseId, selectedVersionIds });
+    assert.deepEqual(finalReview.answers.guided.forms1099, finalForms);
+    assert.deepEqual(finalReview.files.map(file => file.versionId), selectedVersionIds);
+    assert.ok(finalReview.gates.every(gate => gate.status === 'ready'));
+    assert.ok(!finalReview.questions.some(question => question.code === 'staff-read-1099-details-changed'));
+    const businessFiles = finalReview.files.filter(file => file.source?.type === 'business');
+    assert.equal(businessFiles.length, 4);
+    const clientAttachment = businessFiles[0];
+    const clientSafety = documents.value.safety.find(row => row.versionId === clientAttachment.versionId);
+    const clientAttachmentPreview = await backend.documents('POST', { operation: 'preview',
+      versionId: clientAttachment.versionId, previewId: clientSafety.preview.id, page: 1 });
+    assert.equal(clientAttachmentPreview.status, 200);
+    const sendIntent = { taxFilingCaseId, selectedVersionIds, expectedRevision: finalReview.revision,
+      reviewToken: finalReview.reviewToken, requestId: randomUUID(), confirmed: true };
+    const sent = await request('send-review', sendIntent), retained = await backend.retainedIntakeRows();
+    assert.deepEqual(await request('send-review', sendIntent), sent);
+    assert.deepEqual(await backend.retainedIntakeRows(), retained, 'An exact Send retry keeps the original ordered acknowledgement.');
+    const sentFormOrder = finalReview.files.filter(file => file.source?.type === 'form1099');
+    const setup = await backend.prepareStaffFacts({ kind: 'submitted1099', businessAttachments: true, submissionId: sent.confirmation.id,
+      documentVersionIds: selectedVersionIds, sources: sentFormOrder.map(file => ({ sourceId: file.source.id, documentVersionId: file.versionId })) });
+    const detail = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId: sent.confirmation.id });
+    assert.equal(detail.status, 200, JSON.stringify(detail.value));
+    assert.deepEqual(detail.value.data.viewer, setup.viewer);
+    assert.deepEqual(detail.value.data.submission.review.files.map(file => file.versionId), selectedVersionIds);
+    assert.deepEqual(detail.value.data.submission.review.answers.guided.forms1099, finalForms);
+    const common = row => ({ taxFilingCaseId, submissionId: sent.confirmation.id, sourceId: row.source.id,
+      documentVersionId: row.file.versionId, expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId });
+    const observed = [];
+    for (const row of formsReceived) {
+      const data = (await staff('readSubmitted1099', common(row))).value.data;
+      assert.deepEqual(Object.keys(data).sort(), ['authorityToken', 'documentVersionId', 'safety', 'sourceId', 'submissionId', 'taxFilingCaseId', 'viewer']);
+      assert.deepEqual(data.viewer, setup.viewer); assert.equal(data.taxFilingCaseId, taxFilingCaseId);
+      assert.equal(data.submissionId, sent.confirmation.id); assert.equal(data.sourceId, row.source.id);
+      assert.equal(data.documentVersionId, row.file.versionId); assert.equal(data.safety.status, 'safe'); assert.equal(data.safety.current, true);
+      assert.equal(data.safety.sha256, row.sha256); assert.match(data.authorityToken, /^[a-f0-9]{64}$/);
+      observed.push(data);
+    }
+    const previewInput = index => ({ ...common(formsReceived[index]), previewId: observed[index].safety.preview.id, page: 1 });
+    function assertPng(response) {
+      assert.ok(response.png); assert.equal(response.headers['content-type'], 'image/png');
+      assert.equal(response.headers['cache-control'], 'private, no-store'); assert.equal(response.headers['x-content-type-options'], 'nosniff');
+      assert.equal(response.headers['cross-origin-resource-policy'], 'same-origin');
+      assert.match(response.headers['content-security-policy'], /default-src 'none'; sandbox/);
+      const bytes = Buffer.from(response.png.base64, 'base64');
+      assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), response.png.sha256);
+    }
+    assertPng(await staff('previewSubmitted1099', previewInput(0))); assertPng(await staff('previewSubmitted1099', previewInput(1)));
+    const attachmentScope = { taxFilingCaseId, submissionId: sent.confirmation.id,
+      expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+    const attachmentPreview = { ...attachmentScope, versionId: clientAttachment.versionId, previewId: clientSafety.preview.id, page: 1 };
+    await t.test('assigned Staff sees exact business tags and can open only checked copies with live preview grants', async () => {
+      const list = (await staff('listAttachments', attachmentScope)).value.data;
+      assert.deepEqual(list.viewer, setup.viewer);
+      assert.equal(list.taxFilingCaseId, taxFilingCaseId);
+      assert.equal(list.submissionId, sent.confirmation.id);
+      assert.equal(Object.hasOwn(list, 'request'), false);
+      assert.deepEqual(list.attachments.map(({ versionId, tag, canPreview }) => ({ versionId, tag, canPreview })),
+        businessFiles.map(file => ({ versionId: file.versionId,
+          tag: file.source.record === 'income' ? 'business-income' : 'business-expenses', canPreview: true })));
+      assert.ok(list.attachments.every(item => item.safety.status === 'safe' && item.safety.current));
+      const staffPreview = await staff('previewAttachment', attachmentPreview);
+      assertPng(staffPreview);
+      assert.equal(staffPreview.png.sha256, clientAttachmentPreview.png.sha256);
+      await staff('previewAttachment', { ...attachmentPreview, versionId: businessFiles[1].versionId }, 403);
+      await staff('previewAttachment', { ...attachmentPreview, versionId: formsReceived[0].file.versionId,
+        previewId: observed[0].safety.preview.id }, 403);
+      await backend.revokeStaffFacts('preview', clientAttachment.versionId);
+      await staff('previewAttachment', attachmentPreview, 403);
+      const remaining = (await staff('listAttachments', attachmentScope)).value.data.attachments;
+      assert.deepEqual(remaining.map(({ versionId, safety, canPreview }) => ({ versionId, safety, canPreview })),
+        list.attachments.map(({ versionId, safety }) => ({ versionId, safety, canPreview: versionId !== clientAttachment.versionId })));
+    });
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), documentVersionId: firstVersion }, 403);
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), documentVersionId: formsReceived[1].file.versionId }, 403);
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), sourceId: randomUUID() }, 403);
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), documentVersionId: randomUUID() }, 403);
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), submissionId: randomUUID() }, 403);
+    await staff('previewSubmitted1099', { ...previewInput(0), previewId: observed[1].safety.preview.id }, 403);
+    await staff('readSubmitted1099', { ...common(formsReceived[0]), documentVersionId: received[0].file.versionId }, 403);
+    await backend.revokeStaffFacts('preview', formsReceived[0].file.versionId);
+    await staff('readSubmitted1099', common(formsReceived[0]), 403); await staff('previewSubmitted1099', previewInput(0), 403);
+    assertPng(await staff('previewSubmitted1099', previewInput(1)));
+    const historical = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId: sent.confirmation.id });
+    assert.equal(historical.status, 200); assert.deepEqual(historical.value.data.submission, detail.value.data.submission);
+    await backend.revokeStaffFacts('assignment');
+    await staff('readSubmitted1099', common(formsReceived[1]), 403); await staff('previewSubmitted1099', previewInput(1), 403);
+    await staff('listAttachments', attachmentScope, 403);
+    t.diagnostic('California household with seven files. Checked job links, Staff choices, payment purpose, retries, replacement, retained receipt and Staff preview. Fixture-driven processing excludes automatic wake, phone, extraction and filing checks.');
+  });
+
+  test('assigned Staff requests one selected Form 2 page and the client sends its checked replacement without reopening Intake', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 240_000,
+  }, async t => {
+    const s3Documents = process.env.JAMBO_INTAKE_S3_NATIVE_CHECK === '1';
+    const { backend, taxFilingCaseId, sourceId, source, request, staff, answers, fixturePdfFromStream } =
+      await openTexasDocumentDraft(t, 'Fictional requested-page employer', {
+        staffFacts: true, replacementRequests: true, s3Documents,
+      });
+    const fileFields = { kind: 'w2', owner: 'primary', source, formNumber: 2, caption: null, ...pngFields(singlePixelPng()) };
+    async function upload(fields) {
+      const response = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), ...fileFields, ...fields });
+      assert.equal(response.status, 200, JSON.stringify(response.value));
+      return response.value.receiptAcknowledgement.documentReceipt;
+    }
+    const excluded = await upload({ formNumber: 1, part: 'whole' });
+    const first = await upload({ part: 'whole' });
+    const second = await upload({ part: 'page-2' });
+    const selectedVersionIds = [first.versionId, second.versionId];
+    const processed = await backend.processDocuments();
+    for (const versionId of selectedVersionIds) assert.equal(processed.results.find(row => row.versionId === versionId)?.outcome, 'safe');
+    const review = await request('review', { taxFilingCaseId, selectedVersionIds });
+    const originalSend = await request('send-review', { taxFilingCaseId, selectedVersionIds,
+      expectedRevision: review.revision, reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+    const setup = await backend.prepareStaffFacts({ submissionId: originalSend.confirmation.id,
+      sourceId, formNumber: 2, documentVersionIds: selectedVersionIds });
+    const common = { ...setup.selection, expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+    async function staffSubmission(submissionId) {
+      const response = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId });
+      assert.equal(response.status, 200, JSON.stringify(response.value));
+      assert.deepEqual(response.value.data.viewer, setup.viewer);
+      return response.value.data.submission;
+    }
+    const originalStaffReceipt = await staffSubmission(originalSend.confirmation.id);
+    assert.equal(originalStaffReceipt.confirmation.caseStatus, 'DRAFT');
+    assert.equal(originalStaffReceipt.review.confirmation.caseStatus, 'DRAFT');
+    assert.equal(originalStaffReceipt.confirmation.revision, review.revision);
+    assert.equal(originalStaffReceipt.review.revision, review.revision);
+    assert.deepEqual(originalStaffReceipt.review.files.map(file => file.versionId), selectedVersionIds);
+    const initial = (await staff('readFacts', common)).value.data;
+    assert.equal(initial.capabilities.canRequestReplacement, true);
+    assert.deepEqual(initial.source.binding.pages.map(member => member.document.versionId), selectedVersionIds);
+    const readings = { box1: { state: 'amount', value: '30000.00' }, box2: { state: 'amount', value: '1650.00' }, box10: { state: 'blank' } };
+    await staff('recordFacts', { ...common, action: 'check', requestId: randomUUID(), expectedSourceToken: initial.source.token,
+      expectedReviewRevision: initial.revision, readings });
+    const checked = (await staff('readFacts', common)).value.data;
+    await staff('recordFacts', { ...common, action: 'approve', requestId: randomUUID(), expectedSourceToken: checked.source.token,
+      expectedReviewRevision: checked.revision });
+    assert.equal((await staff('readFacts', common)).value.data.review.approved, true);
+    const retainedBeforeRequest = await backend.retainedIntakeRows();
+    const intent = { ...common, expectedSourceToken: initial.source.token, pageDocumentVersionId: second.versionId,
+      requestId: randomUUID(), instruction: 'Please replace Page 2 with a clearer photo of this W-2.' };
+    await staff('requestReplacement', { ...intent, pageDocumentVersionId: excluded.versionId }, 403);
+    const requested = (await staff('requestReplacement', intent)).value.data;
+    assert.equal(requested.workflowState, 'CLIENT_ACTION_REQUIRED');
+    assert.equal(requested.pageDocumentVersionId, second.versionId);
+    assert.equal(requested.submissionId, originalSend.confirmation.id);
+    assert.deepEqual((await staff('requestReplacement', intent)).value.data, requested);
+    const replacementInput = { taxFilingCaseId, replacementRequestId: requested.replacementRequestId };
+    const status = await request('read-replacement', replacementInput);
+    assert.deepEqual(await request('read-replacement', { taxFilingCaseId }), status);
+    assert.equal(status.status, 'requested'); assert.equal(status.instruction, intent.instruction);
+    assert.equal(status.formNumber, 2); assert.equal(status.part, 'page-2');
+    assert.equal(status.submissionId, originalSend.confirmation.id); assert.equal(status.replacementFile, null);
+    await request('read-replacement', { ...replacementInput, taxFilingCaseId: randomUUID() }, 403);
+    await request('review-replacement', replacementInput, 409);
+    await request('save', { taxFilingCaseId, expectedRevision: review.revision, requestId: randomUUID(), answers }, 403);
+    const ordinaryUpload = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(),
+      ...fileFields, part: 'page-3' });
+    assert.equal(ordinaryUpload.status, 403, JSON.stringify(ordinaryUpload.value));
+    // A valid whole-form PDF is still rejected for a numbered page.
+    const stream = 'BT /F1 14 Tf 50 730 Td (FICTIONAL CLEAR REPLACEMENT PAGE TWO) Tj\n'
+      + '0 -30 Td (Box 1 wages: 30000.00) Tj 0 -30 Td (Box 2 withholding: 1650.00) Tj\n'
+      + '0 -30 Td (Box 10: visibly blank) Tj ET\n';
+    const pdfBytes = fixturePdfFromStream(stream);
+    // A distinct, valid two-pixel PNG exercises the numbered-page photo path.
+    const replacementBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=', 'base64');
+    const uploadIntent = { operation: 'upload-replacement', requestId: randomUUID(), ...fileFields,
+      sizeBytes: replacementBytes.length,
+      sha256: createHash('sha256').update(replacementBytes).digest('hex'), fileData: replacementBytes.toString('base64'),
+      part: 'page-2', replacementRequestId: requested.replacementRequestId, replacesVersionId: second.versionId };
+    const wrongPage = await backend.documents('POST', { ...uploadIntent, part: 'whole' });
+    assert.equal(wrongPage.status, 403, JSON.stringify(wrongPage.value));
+    const wrongMedia = await backend.documents('POST', { ...uploadIntent, contentType: 'application/pdf', sizeBytes: pdfBytes.length,
+      sha256: createHash('sha256').update(pdfBytes).digest('hex'), fileData: pdfBytes.toString('base64') });
+    assert.equal(wrongMedia.status, 400, JSON.stringify(wrongMedia.value));
+    const uploaded = await backend.documents('POST', uploadIntent);
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.value));
+    const replacement = uploaded.value.receiptAcknowledgement.documentReceipt;
+    assert.notEqual(replacement.versionId, second.versionId);
+    assert.notEqual(replacement.receipt.sha256, second.receipt.sha256);
+    assert.equal(replacement.receipt.sha256, uploadIntent.sha256);
+    assert.equal(replacement.receipt.documentId, second.receipt.documentId);
+    assert.equal(replacement.part, 'page-2'); assert.equal(replacement.formNumber, 2);
+    const conflictBytes = Buffer.concat([replacementBytes, Buffer.from('\n% fictional duplicate conflict\n')]);
+    const conflictingUpload = await backend.documents('POST', { ...uploadIntent, sizeBytes: conflictBytes.length,
+      sha256: createHash('sha256').update(conflictBytes).digest('hex'), fileData: conflictBytes.toString('base64') });
+    assert.equal(conflictingUpload.status, 409, JSON.stringify(conflictingUpload.value));
+    const retry = await backend.documents('POST', { operation: 'retry-replacement', requestId: uploadIntent.requestId,
+      replacementRequestId: requested.replacementRequestId });
+    assert.equal(retry.status, 200, JSON.stringify(retry.value));
+    assert.deepEqual(retry.value.receiptAcknowledgement.documentReceipt, replacement);
+    const pending = await request('read-replacement', replacementInput);
+    assert.equal(pending.status, 'received'); assert.equal(pending.safety.status, 'pending');
+    await request('review-replacement', replacementInput, 409);
+    const replacementProcessing = await backend.processDocuments();
+    assert.equal(replacementProcessing.results.find(row => row.versionId === replacement.versionId)?.outcome, 'safe');
+    const ready = await request('read-replacement', replacementInput);
+    assert.equal(ready.safety.status, 'safe'); assert.equal(ready.confirmation, null);
+    const clientPreviewInput = { operation: 'preview-replacement', replacementRequestId: requested.replacementRequestId,
+      versionId: replacement.versionId, previewId: ready.safety.preview.id, page: 1 };
+    const clientPreview = await backend.documents('POST', clientPreviewInput);
+    assert.equal(clientPreview.status, 200, JSON.stringify(clientPreview.value));
+    assert.ok(clientPreview.png, 'The current client receives the checked replacement PNG.');
+    const oldClientPreview = await backend.documents('POST', { ...clientPreviewInput, versionId: second.versionId });
+    assert.equal(oldClientPreview.status, 403, JSON.stringify(oldClientPreview.value));
+    const replacementReview = await request('review-replacement', replacementInput);
+    assert.deepEqual(replacementReview.files.map(file => file.versionId), [first.versionId, replacement.versionId]);
+    assert.equal(replacementReview.replacementRequestId, requested.replacementRequestId);
+    const sendIntent = { ...replacementInput, expectedRevision: replacementReview.revision,
+      reviewToken: replacementReview.reviewToken, requestId: randomUUID(), confirmed: true };
+    await request('send-replacement', { ...sendIntent, confirmed: false }, 400);
+    await request('send-replacement', { ...sendIntent, reviewToken: review.reviewToken }, 409);
+    const sent = await request('send-replacement', sendIntent);
+    assert.equal(sent.confirmation.caseStatus, 'PREP_IN_PROGRESS');
+    assert.notEqual(sent.confirmation.id, originalSend.confirmation.id);
+    assert.deepEqual(await request('send-replacement', sendIntent), sent);
+    assert.deepEqual((await request('read-replacement', replacementInput)).confirmation, sent.confirmation);
+    await request('read-replacement', { taxFilingCaseId }, 403);
+    const replacementStaffReceipt = await staffSubmission(sent.confirmation.id);
+    assert.equal(replacementStaffReceipt.confirmation.caseStatus, 'PREP_IN_PROGRESS');
+    assert.equal(replacementStaffReceipt.review.confirmation, null);
+    assert.equal(replacementStaffReceipt.confirmation.revision, replacementReview.revision);
+    assert.equal(replacementStaffReceipt.review.revision, replacementReview.revision);
+    assert.equal(replacementReview.revision, review.revision, 'Replacing the requested page does not reopen or edit saved answers.');
+    assert.deepEqual(replacementStaffReceipt.review.files.map(file => file.versionId), [first.versionId, replacement.versionId]);
+    assert.deepEqual(await staffSubmission(originalSend.confirmation.id), originalStaffReceipt,
+      'The original Staff receipt keeps its exact historical DRAFT confirmation and page order.');
+    const retainedAfterSend = await backend.retainedIntakeRows();
+    const beforeHandoffs = retainedBeforeRequest.tax_filing_case_guided_intake_handoff;
+    const afterHandoffs = retainedAfterSend.tax_filing_case_guided_intake_handoff;
+    assert.equal(beforeHandoffs.length, 1); assert.equal(afterHandoffs.length, 2);
+    assert.equal(retainedBeforeRequest.tax_filing_preparation_fact_review.length, 2);
+    assert.deepEqual(retainedAfterSend.tax_filing_preparation_fact_review,
+      retainedBeforeRequest.tax_filing_preparation_fact_review,
+      'The complete original check and approval rows remain immutable after replacement Send.');
+    assert.deepEqual(afterHandoffs.find(row => row.value.id === originalSend.confirmation.id), beforeHandoffs[0]);
+    assert.deepEqual(afterHandoffs.find(row => row.value.id === sent.confirmation.id).value.snapshot.files
+      .map(file => file.versionId), [first.versionId, replacement.versionId]);
+    const nextCommon = { ...common, submissionId: sent.confirmation.id };
+    await staff('readFacts', common, 409);
+    const updated = (await staff('readFacts', nextCommon)).value.data;
+    assert.deepEqual(updated.source.binding.pages.map(member => member.document.versionId), [first.versionId, replacement.versionId]);
+    assert.equal(updated.review.current, false); assert.equal(updated.review.approved, false);
+    const preview = (member, expected = 200) => staff('previewDocument', { ...nextCommon,
+      pageDocumentVersionId: member.document.versionId, previewId: member.safety.preview.id, page: 1 }, expected);
+    assert.ok((await preview(updated.source.binding.pages[0])).png);
+    await preview(updated.source.binding.pages[1], 403);
+    const explicitGrant = await backend.grantStaffReplacementPreview(requested.replacementRequestId);
+    assert.equal(explicitGrant.versionId, replacement.versionId);
+    const checkedReplacement = await preview(updated.source.binding.pages[1]);
+    assert.equal(checkedReplacement.png.sha256, clientPreview.png.sha256);
+    const newCheck = { ...nextCommon, action: 'check', requestId: randomUUID(), expectedSourceToken: updated.source.token,
+      expectedReviewRevision: updated.revision, readings };
+    const checkedAgain = await staff('recordFacts', newCheck);
+    assert.deepEqual((await staff('recordFacts', newCheck)).value.data, checkedAgain.value.data);
+    const currentCheck = (await staff('readFacts', nextCommon)).value.data;
+    const newApproval = { ...nextCommon, action: 'approve', requestId: randomUUID(), expectedSourceToken: currentCheck.source.token,
+      expectedReviewRevision: currentCheck.revision };
+    const approval = await staff('recordFacts', newApproval);
+    assert.deepEqual((await staff('recordFacts', newApproval)).value.data, approval.value.data);
+    const approvedNow = (await staff('readFacts', nextCommon)).value.data;
+    assert.equal(approvedNow.review.current, true);
+    assert.equal(approvedNow.review.approved, true);
+    assert.deepEqual(approvedNow.source.binding.pages.map(member => member.document.versionId), [first.versionId, replacement.versionId]);
+    const finalRows = (await backend.retainedIntakeRows()).tax_filing_preparation_fact_review;
+    assert.equal(finalRows.length, 4);
+    for (const earlier of retainedBeforeRequest.tax_filing_preparation_fact_review) {
+      assert.deepEqual(finalRows.find(row => row.value.id === earlier.value.id), earlier);
+    }
+    if (s3Documents) {
+      const rows = await backend.documentCustodyRows();
+      const exact = rows.find(row => row.version_id === replacement.versionId);
+      assert.equal(exact.original_custody.provider, 's3-development');
+      assert.equal(exact.derivative_manifest[0].custody.provider, 's3-development');
+      assert.equal(exact.derivative_manifest[0].sha256, checkedReplacement.png.sha256);
+    }
+    await backend.revokeStaffFacts('form');
+    await staff('readFacts', nextCommon, 403);
+    await preview(updated.source.binding.pages[1], 403);
+    assert.deepEqual((await request('read-replacement', replacementInput)).confirmation, sent.confirmation,
+      'Revoking Staff form authority does not remove the client\'s exact completed receipt.');
+    await backend.revokeStaffFacts('assignment');
+    await request('read-replacement', replacementInput, 403);
+    t.diagnostic('Form 2 replacement through approval on ' + (s3Documents ? 'private development S3' : 'local storage')
+      + '. Prior Send preserved. New preview grant required. Synthetic image only. Worker wake and legibility untested.');
+  });
+
+  test('missing processor profile never publishes a derivative', async () => {
+    const load = await loadSources(['server/tax-filing-cases/document-processor', 'server/tax-filing-cases/document-processor-node'], new Map());
+    let publications = 0;
+    const processor = load('server/tax-filing-cases/document-processor').createDocumentProcessor(undefined, {
+      async publishDerivative() { publications++; throw new Error('Unexpected publication'); },
+    });
+    const bytes = Buffer.from('%PDF- INTEGRITY ONLY, intentionally not a valid PDF');
+    const value = await processor.process({ bytes, sha256: createHash('sha256').update(bytes).digest('hex'),
+      sizeBytes: bytes.length, contentType: 'application/pdf' }, randomUUID(), new AbortController().signal, 1000);
+    assert.equal(value.outcome, 'failed'); assert.equal(value.reason, 'unavailable');
+    assert.deepEqual(value.derivativeManifest, []); assert.equal(publications, 0);
+  });
+
+  test('verified local processor scans the original and inactive page and blocks EICAR', {
+    skip: !process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE,
+    timeout: 300_000,
+  }, async t => {
+    const fs = await import('node:fs/promises');
+    const profilePath = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+    assert.ok(path.isAbsolute(profilePath));
+    const info = await fs.lstat(profilePath);
+    assert.equal(info.isFile(), true); assert.equal(info.isSymbolicLink(), false);
+    assert.equal(info.uid, process.getuid()); assert.equal(info.mode & 0o022, 0); assert.ok(info.size <= 65_536);
+    const profileBytes = await fs.readFile(profilePath);
+    t.diagnostic('Actual trusted processor profile SHA256 ' + createHash('sha256').update(profileBytes).digest('hex'));
+    const profile = JSON.parse(profileBytes.toString('utf8'));
+    const root = await fs.mkdtemp(join(fileURLToPath(new URL('../../../../docs/output/.tmp/', import.meta.url)), 'document-engine-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    profile.scratchRoot = join(root, 'scratch');
+    const inputDirectory = join(root, 'isolation-input'), databaseDirectory = join(root, 'isolation-db'), workDirectory = join(root, 'isolation-work');
+    for (const directory of [inputDirectory, databaseDirectory, workDirectory]) await fs.mkdir(directory, { mode: 0o700 });
+    const fictionalSecret = join(root, 'fictional-outside-credential.txt');
+    await fs.writeFile(fictionalSecret, 'FICTIONAL OUTSIDE DATA, NOT A REAL CREDENTIAL', { mode: 0o600 });
+    const opensslConfiguration = join(inputDirectory, 'empty-openssl.cnf');
+    await fs.writeFile(opensslConfiguration, '', { mode: 0o600 });
+    const { execFile } = await import('node:child_process');
+    const inSandbox = (executable, args, environment = []) => new Promise(resolve => {
+      const child = execFile(profile.executor.path, ['-f', profile.executor.profilePath, '-DJOB_INPUT=' + inputDirectory,
+        '-DJOB_DB=' + databaseDirectory, '-DJOB_WORK=' + workDirectory, '-DEXECUTABLE=' + executable,
+        '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C', 'LC_ALL=C', 'TMPDIR=' + workDirectory,
+        'XDG_CACHE_HOME=' + workDirectory, 'OPENSSL_CONF=' + opensslConfiguration, ...environment, executable, ...args], { cwd: workDirectory,
+        env: { PATH: '/usr/bin:/bin' }, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 131072 },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr, pid: child.pid }));
+    });
+    const readableInput = join(inputDirectory, 'allowed-synthetic.txt');
+    await fs.writeFile(readableInput, 'FICTIONAL ALLOWED INPUT', { mode: 0o600 });
+    const allowedCat = await inSandbox('/bin/cat', [readableInput]);
+    t.diagnostic('Sandbox allowed-cat ' + JSON.stringify({ code: allowedCat.error?.code, signal: allowedCat.error?.signal,
+      killed: allowedCat.error?.killed, stderr: allowedCat.stderr, bytes: allowedCat.stdout.length }));
+    assert.ifError(allowedCat.error); assert.equal(allowedCat.stdout, 'FICTIONAL ALLOWED INPUT');
+    const catVersion = await inSandbox('/bin/cat', [fictionalSecret]);
+    assert.ok(catVersion.error, 'Reading an outside fictional credential must fail');
+    assert.equal(catVersion.stdout, ''); assert.match(catVersion.stderr, /Operation not permitted|Permission denied/i,
+      JSON.stringify({ code: catVersion.error?.code, signal: catVersion.error?.signal, killed: catVersion.error?.killed }));
+    const curlVersion = await inSandbox('/usr/bin/curl', ['--version']);
+    assert.ifError(curlVersion.error); assert.match(curlVersion.stdout, /^curl /);
+    const namedPageSize = await inSandbox('/usr/sbin/sysctl', ['-n', 'hw.pagesize']);
+    t.diagnostic('Sandbox named page size ' + JSON.stringify(namedPageSize));
+    const nativePageSize = await inSandbox('/usr/bin/getconf', ['PAGESIZE']);
+    t.diagnostic('Sandbox native page size ' + JSON.stringify({ code: nativePageSize.error?.code,
+      signal: nativePageSize.error?.signal, pid: nativePageSize.pid, stdout: nativePageSize.stdout, stderr: nativePageSize.stderr }));
+    assert.ifError(nativePageSize.error); assert.ok(Number(nativePageSize.stdout.trim()) >= 4096);
+    const { createServer } = await import('node:http');
+    let connections = 0;
+    const probe = createServer((_request, response) => { connections++; response.end('unexpected'); });
+    await new Promise((resolve, reject) => { probe.once('error', reject); probe.listen(0, '127.0.0.1', resolve); });
+    try {
+      const address = probe.address(); assert.ok(address && typeof address !== 'string');
+      const network = await inSandbox('/usr/bin/curl', ['-q', '--noproxy', '*', '--connect-timeout', '1', '--max-time', '2',
+        '-sS', `http://127.0.0.1:${address.port}/`]);
+      assert.ok(network.error, 'Sandbox network access must fail');
+      assert.equal(connections, 0); assert.equal(network.stdout, '');
+    } finally {
+      probe.closeAllConnections();
+      await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
+    }
+    const { createDocumentRecordStorage } = await import('../../src/server/tax-filing-cases/intake-file-records.mjs');
+    const store = await createDocumentRecordStorage(root);
+    const load = await loadSources(['server/tax-filing-cases/document-processor', 'server/tax-filing-cases/document-processor-node'], new Map());
+    let publications = 0;
+    const processor = load('server/tax-filing-cases/document-processor').createDocumentProcessor(profile, {
+      async publishDerivative(attemptId, page, bytes, _signal, useCustody = false) {
+        publications++;
+        return store.publishDerivative(attemptId, page, bytes, useCustody);
+      },
+    }, { diagnostic: value => t.diagnostic('Owned tool result ' + JSON.stringify(value)) });
+    function fictionalPdf(extra = '') {
+      const stream = `BT /F1 14 Tf 50 730 Td (FICTIONAL 2026 W-2 REVIEW SAMPLE) Tj
+        0 -30 Td (Box 1 wages: 30000.00) Tj 0 -30 Td (Box 2 withholding: 1650.00) Tj
+        0 -30 Td (Box 10: visibly blank) Tj ET\n`;
+      const objects = [`<< /Type /Catalog /Pages 2 0 R ${extra ? '/Names << /EmbeddedFiles << /Names [(eicar.com) 6 0 R] >> >>' : ''} >>`, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+        `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}endstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+      if (extra) objects.push('<< /Type /Filespec /F (eicar.com) /EF << /F 7 0 R >> >>',
+        `<< /Type /EmbeddedFile /Length ${Buffer.byteLength(extra)} >>\nstream\n${extra}\nendstream`);
+      let text = '%PDF-1.4\n', offsets = [0];
+      objects.forEach((object, index) => { offsets.push(Buffer.byteLength(text)); text += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+      const xref = Buffer.byteLength(text);
+      text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (const offset of offsets.slice(1)) text += `${String(offset).padStart(10, '0')} 00000 n \n`;
+      text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+      return Buffer.from(text);
+    }
+    const source = (bytes, contentType = 'application/pdf') => ({
+      bytes, sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length, contentType,
+    });
+    const original = fictionalPdf(), originalHash = createHash('sha256').update(original).digest('hex');
+    const clean = await processor.process(source(original), randomUUID(), new AbortController().signal, 120_000);
+    assert.equal(clean.outcome, 'safe'); assert.equal(clean.reason, 'clean');
+    assert.equal(clean.derivativeManifest.length, 1); assert.equal(publications, 1);
+    assert.equal(createHash('sha256').update(original).digest('hex'), originalHash, 'Original bytes are preserved exactly');
+    const page = await store.readDerivative(clean.derivativeManifest[0].id);
+    assert.deepEqual(page.receipt, clean.derivativeManifest[0]);
+    assert.notEqual(page.receipt.sha256, originalHash); assert.equal(page.receipt.contentType, 'image/png');
+    assert.equal(clean.provenance.scanner.engine, 'clamav');
+    assert.equal(clean.provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
+    assert.equal(clean.provenance.pages.length, 1); assert.equal(clean.provenance.pages[0].verdict, 'clean');
+    // EICAR is the standard benign antivirus test string, not live malware.
+    const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+    const blocked = await processor.process(source(fictionalPdf(eicar)), randomUUID(), new AbortController().signal, 120_000);
+    assert.equal(blocked.outcome, 'blocked'); assert.equal(blocked.reason, 'malware');
+    assert.deepEqual(blocked.derivativeManifest, []); assert.equal(publications, 1);
+    const cancelled = new AbortController(); cancelled.abort();
+    const aborted = await processor.process(source(original), randomUUID(), cancelled.signal, 120_000);
+    assert.notEqual(aborted.outcome, 'safe'); assert.deepEqual(aborted.derivativeManifest, []); assert.equal(publications, 1);
+    const publisher = { publishDerivative: (attemptId, page, bytes, _signal, useCustody = false) =>
+      store.publishDerivative(attemptId, page, bytes, useCustody) };
+    const factory = load('server/tax-filing-cases/document-processor').createDocumentProcessor;
+    for (const invalid of [
+      { ...profile, signatures: { ...profile.signatures, publishedAt: '2000-01-01T00:00:00.000Z' } },
+      { ...profile, clamscan: { ...profile.clamscan, sha256: '0'.repeat(64) } },
+    ]) {
+      const held = await factory(invalid, publisher).process(source(original), randomUUID(), new AbortController().signal, 120_000);
+      assert.equal(held.outcome, 'failed'); assert.equal(held.reason, 'unavailable');
+      assert.deepEqual(held.derivativeManifest, []);
+    }
+    const mismatched = await processor.process({ ...source(original), sha256: '0'.repeat(64) }, randomUUID(),
+      new AbortController().signal, 120_000);
+    assert.equal(mismatched.reason, 'integrity'); assert.deepEqual(mismatched.derivativeManifest, []);
+    const elapsed = await processor.process(source(original), randomUUID(), new AbortController().signal, 1);
+    assert.equal(elapsed.reason, 'timeout'); assert.deepEqual(elapsed.derivativeManifest, []);
+    const malformed = await processor.process(source(Buffer.from('%PDF-1.4\nINTENTIONALLY INCOMPLETE SYNTHETIC FILE')), randomUUID(),
+      new AbortController().signal, 120_000);
+    assert.notEqual(malformed.outcome, 'safe'); assert.deepEqual(malformed.derivativeManifest, []);
+    assert.equal(publications, 1, 'No rejected input or profile publishes another page');
+    // A phone-sized JPEG must exercise the real reduction to a 1600-pixel preview.
+    const pdfPath = join(inputDirectory, 'fictional-w2.pdf');
+    const photoPrefix = join(workDirectory, 'phone-w2');
+    await fs.writeFile(pdfPath, original, { mode: 0o600 });
+    const rendered = await inSandbox(profile.pdftoppm.path, ['-f', '1', '-l', '1', '-singlefile',
+      '-scale-to', '1920', '-jpeg', pdfPath, photoPrefix], ['DYLD_LIBRARY_PATH=' + profile.libraryDirectories.join(':')]);
+    assert.ifError(rendered.error);
+    const photo = source(await fs.readFile(photoPrefix + '.jpg'), 'image/jpeg');
+    assert.ok(photo.sizeBytes <= 256 * 1024);
+    const checked = await processor.process(photo, randomUUID(), new AbortController().signal, 120_000);
+    assert.equal(checked.outcome, 'safe');
+    assert.equal(checked.provenance.inputSha256, photo.sha256);
+    assert.equal(checked.provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
+    assert.equal(checked.derivativeManifest.length, 1);
+    const preview = await store.readDerivative(checked.derivativeManifest[0].id);
+    assert.deepEqual(preview.receipt, checked.derivativeManifest[0]);
+    assert.equal(preview.receipt.contentType, 'image/png');
+    assert.deepEqual(checked.provenance.pages, [{ id: preview.receipt.id, sha256: preview.receipt.sha256, verdict: 'clean', parsed: true }]);
+    assert.ok(preview.bytes.readUInt32BE(16) > 0 && preview.bytes.readUInt32BE(16) < 1600);
+    assert.equal(preview.bytes.readUInt32BE(20), 1600);
+    assert.equal(publications, 2);
+    const scratch = await fs.readdir(profile.scratchRoot);
+    assert.deepEqual(scratch, [], 'Every owned processing scratch directory settled before return');
+  });
+
+  // These deliberately incomplete PDF/PNG fixtures exercise storage integrity
+  // only. They establish no parser, malware or authorized-preview acceptance.
+  const pdf = value => Buffer.from('%PDF-1.7\nSynthetic integrity fixture: ' + value);
+  const png = value => Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from(value)]);
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  async function storageFixture(t) {
+    const fs = await import('node:fs/promises');
+    const output = fileURLToPath(new URL('../../../../docs/output/.tmp/', import.meta.url));
+    await fs.mkdir(output, { recursive: true });
+    const directory = await fs.mkdtemp(join(output, 'document-integrity-'));
+    await fs.chmod(directory, 0o700);
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const primitives = await import(new URL('../../src/server/tax-filing-cases/intake-file-records.mjs', import.meta.url));
+    return { directory, fs, primitives, store: await primitives.createDocumentRecordStorage(directory) };
+  }
+  function submission(bytes, fields = {}) {
+    return { requestId: randomUUID(), caseId: randomUUID(), userId: 'synthetic-document-owner',
+      sessionId: 'synthetic-original-session', contentType: 'application/pdf', sizeBytes: bytes.length,
+      sha256: sha(bytes), fileData: bytes.toString('base64'), section: null, boxOne: null,
+      subject: 'primary', kind: 'w2', caption: null, formNumber: 1, part: 'whole', ...fields };
+  }
+
+  test('development S3 custody binds exact encrypted versions, recovers a sealed intent and preserves local originals', async t => {
+    const { directory, fs, primitives, store: local } = await storageFixture(t);
+    const load = await loadSources(['server/tax-filing-cases/intake-s3-custody'], new Map());
+    const { createIntakeS3Custody } = load('server/tax-filing-cases/intake-s3-custody');
+    const configuration = { bucket: 'jambo-finance-tax-dev-fictional', expectedBucketOwner: '111122223333', region: 'us-east-2',
+      kmsKeyArn: 'arn:aws:kms:us-east-2:111122223333:key/11111111-2222-4333-8444-555555555555' };
+    const objects = new Map(), operations = [];
+    let failRead = false, wrongVersion = false, ambiguous = false;
+    const denied = () => Object.assign(new Error('Fictional provider detail must not be exposed'), { $metadata: { httpStatusCode: 403 } });
+    const common = input => {
+      assert.equal(input.Bucket, configuration.bucket); assert.equal(input.ExpectedBucketOwner, configuration.expectedBucketOwner);
+    };
+    const writer = { async send(command) {
+      const input = command.input;
+      common(input); assert.equal(command.constructor.name, 'PutObjectCommand');
+      assert.match(input.Key, /^synthetic\/quarantine\/(original|derivative)\/[0-9a-f-]+$/);
+      assert.equal(input.IfNoneMatch, '*'); assert.equal(input.ServerSideEncryption, 'aws:kms');
+      assert.equal(input.SSEKMSKeyId, configuration.kmsKeyArn); assert.equal(input.BucketKeyEnabled, true);
+      assert.equal(input.ChecksumSHA256, createHash('sha256').update(input.Body).digest('base64'));
+      assert.ok(!objects.has(input.Key), 'A retained exact version must never be written twice.');
+      const version = randomUUID(), bytes = Buffer.from(input.Body);
+      objects.set(input.Key, { version, bytes, contentType: input.ContentType, metadata: input.Metadata, checksum: input.ChecksumSHA256 });
+      operations.push('put');
+      return { VersionId: version, ServerSideEncryption: 'aws:kms', SSEKMSKeyId: configuration.kmsKeyArn,
+        BucketKeyEnabled: true, ChecksumSHA256: input.ChecksumSHA256 };
+    } };
+    const reader = { async send(command) {
+      const input = command.input; common(input);
+      if (command.constructor.name === 'ListObjectVersionsCommand') {
+        operations.push('list');
+        const object = objects.get(input.Prefix);
+        const versions = object ? [{ Key: input.Prefix, VersionId: object.version, Size: object.bytes.length }] : [];
+        if (ambiguous && object) versions.push({ ...versions[0], VersionId: randomUUID() });
+        return { IsTruncated: false, Versions: versions, Name: configuration.bucket, Prefix: input.Prefix };
+      }
+      assert.equal(command.constructor.name, 'GetObjectCommand');
+      operations.push('getExact');
+      assert.ok(input.VersionId, 'Never fetch the current/latest version.');
+      assert.equal(input.ChecksumMode, undefined);
+      const object = objects.get(input.Key);
+      assert.equal(input.VersionId, object.version);
+      if (failRead) throw denied();
+      return { VersionId: wrongVersion ? randomUUID() : object.version,
+        ServerSideEncryption: 'aws:kms', SSEKMSKeyId: configuration.kmsKeyArn, BucketKeyEnabled: true,
+        ContentType: object.contentType, ContentLength: object.bytes.length, Metadata: object.metadata,
+        Body: (async function* () { yield object.bytes; })() };
+    } };
+    const custody = createIntakeS3Custody(configuration, { writer, reader });
+    const legacyInput = submission(pdf('retained local original')), legacyReceipt = await local.receive(legacyInput);
+    const legacyRaw = await fs.readFile(join(directory, 'primary', legacyInput.requestId + '.json'));
+    const selectedCase = randomUUID(), otherCase = randomUUID();
+    const cloud = await primitives.createDocumentRecordStorage(directory, custody, selectedCase);
+    const bytes = pdf('fictional new cloud original'), input = submission(bytes, { caseId: selectedCase });
+    failRead = true;
+    await assert.rejects(cloud.receive(input), error => error.code === 'INTAKE_S3_CUSTODY_DENIED');
+    assert.equal(objects.size, 1, 'Provider write occurred but verification was interrupted.');
+    const networkCount = operations.length;
+    const pending = await cloud.readIntentMetadata(input.requestId);
+    assert.equal(pending.pendingCustody, true); assert.equal(pending.custody, undefined);
+    assert.deepEqual(await cloud.requestIds(), [legacyInput.requestId]);
+    await assert.rejects(cloud.readMetadata(input.requestId), error => error.code === 'ENOENT');
+    assert.equal(operations.length, networkCount, 'Metadata enumeration and preflight perform no provider I/O.');
+    const intent = JSON.parse(await fs.readFile(join(directory, 'primary', input.requestId + '.json'), 'utf8'));
+    assert.equal(Object.hasOwn(intent.input, 'fileData'), false);
+    const otherSelectionWhilePending = await primitives.createDocumentRecordStorage(directory, custody, otherCase);
+    await assert.rejects(otherSelectionWhilePending.read(input.requestId), /outside the selected development Case/);
+    assert.equal(operations.length, networkCount, 'A no-longer-selected pending intent cannot recover through the provider.');
+    failRead = false;
+    const recovered = await cloud.read(input.requestId);
+    assert.equal(recovered.receipt.versionId, pending.receipt.versionId);
+    assert.deepEqual(recovered.bytes, bytes);
+    assert.equal(recovered.custody.key, 'synthetic/quarantine/original/' + recovered.receipt.versionId);
+    assert.equal(recovered.custody.versionId, objects.get(recovered.custody.key).version);
+    const sealedNetworkCount = operations.length;
+    assert.deepEqual((await cloud.readMetadata(input.requestId)).custody, recovered.custody);
+    assert.deepEqual(await cloud.requestIds(), [legacyInput.requestId, input.requestId].sort());
+    assert.equal(operations.length, sealedNetworkCount);
+    assert.deepEqual(await cloud.receive(input), recovered.receipt);
+    assert.equal(operations.filter(operation => operation === 'put').length, 1);
+    assert.deepEqual((await cloud.read(legacyInput.requestId)).receipt, legacyReceipt);
+    assert.deepEqual(await fs.readFile(join(directory, 'primary', legacyInput.requestId + '.json')), legacyRaw);
+    const localNetworkCount = operations.length;
+    const otherInput = submission(pdf('other Case stays local'), { caseId: otherCase });
+    const otherReceipt = await cloud.receive(otherInput);
+    const otherSaved = await cloud.read(otherInput.requestId);
+    assert.deepEqual(otherSaved.receipt, otherReceipt);
+    assert.equal(otherSaved.custody, undefined);
+    assert.equal(operations.length, localNetworkCount, 'Other configured cases never contact S3 for a new original.');
+    const changedSelection = await primitives.createDocumentRecordStorage(directory, custody, otherCase);
+    assert.deepEqual((await changedSelection.read(input.requestId)).custody, recovered.custody,
+      'Changing the selection preserves exact reads of already sealed cloud originals.');
+    assert.deepEqual((await changedSelection.read(otherInput.requestId)).bytes, otherSaved.bytes);
+    assert.equal((await changedSelection.read(otherInput.requestId)).custody, undefined);
+    wrongVersion = true;
+    await assert.rejects(cloud.read(input.requestId), error => error.code === 'INTAKE_S3_CUSTODY_INTEGRITY');
+    wrongVersion = false;
+    const identity = { kind: 'original', id: recovered.receipt.versionId, sha256: sha(bytes),
+      sizeBytes: bytes.length, contentType: 'application/pdf' };
+    ambiguous = true;
+    await assert.rejects(custody.recover(identity), error => error.code === 'INTAKE_S3_CUSTODY_HISTORY');
+    ambiguous = false;
+    const localPreview = await cloud.publishDerivative(randomUUID(), 1, png('retained local preview'), false);
+    assert.equal(localPreview.custody, undefined);
+    const normalWriteStart = operations.length;
+    const checked = await cloud.publishDerivative(randomUUID(), 1, png('fictional cloud preview'), true);
+    assert.deepEqual(operations.slice(normalWriteStart), ['put', 'getExact'], 'Successful new custody needs no version listing or unversioned read.');
+    assert.equal(checked.custody.key, 'synthetic/quarantine/derivative/' + checked.id);
+    const preview = await cloud.readDerivative(checked.id);
+    assert.deepEqual(preview.custody, checked.custody);
+    assert.deepEqual(preview.bytes, png('fictional cloud preview'));
+    const reviewRecord = JSON.parse(await fs.readFile(join(directory, 'derivatives', checked.id + '.json'), 'utf8'));
+    assert.equal(Object.hasOwn(reviewRecord, 'fileData'), false);
+  });
+
+  test('original receipt and exact bytes survive replay while changed payload conflicts', { timeout: 10000 }, async t => {
+    const { store } = await storageFixture(t);
+    const bytes = pdf('original');
+    const input = submission(bytes);
+    const receipt = await store.receive(input);
+    assert.equal(receipt.state, 'received');
+    assert.equal(receipt.sha256, sha(bytes));
+    assert.equal(receipt.sizeBytes, bytes.length);
+    assert.notEqual(receipt.versionId, input.requestId);
+    assert.deepEqual(await store.receive({ ...input }), receipt);
+    const saved = await store.read(input.requestId);
+    assert.deepEqual(saved.receipt, receipt);
+    assert.deepEqual(saved.bytes, bytes);
+    const changed = pdf('conflicting bytes');
+    await assert.rejects(store.receive({ ...input, fileData: changed.toString('base64'),
+      sizeBytes: changed.length, sha256: sha(changed) }), error => error.statusCode === 409);
+    assert.deepEqual((await store.read(input.requestId)).bytes, bytes);
+    assert.deepEqual((await store.read(input.requestId)).receipt, receipt);
+    assert.equal(await store.count(), 1);
+  });
+
+  test('W-2 page uploads preserve old slots, append distinct pages and reject collisions before storing bytes', async t => {
+    const { directory, store } = await storageFixture(t);
+    const { createNativeIntakeMockStorage } = await import('./tax-filing-case-intake-fixture.mjs');
+    const { nextGuidedW2Part, hasCompleteGuidedW2Parts, isGuidedDocumentPart, isGuidedDocumentReceipts } =
+      await import('../../src/features/client-account/intake-contracts.ts');
+    const storage = await createNativeIntakeMockStorage(directory);
+    const taxFilingCaseId = randomUUID(), source = { type: 'employer', id: randomUUID(), record: 'w2' };
+    const context = { taxFilingCaseId, userId: 'sample-owner' };
+    const photo = png('page integrity fixture');
+    const upload = part => ({ ...context, sessionId: 'sample-session', requestId: randomUUID(), kind: 'w2',
+      owner: 'primary', formNumber: 1, part, caption: null, source, contentType: 'image/png',
+      sizeBytes: photo.length, fileData: photo.toString('base64'), sha256: sha(photo) });
+    const legacySlot = [taxFilingCaseId, 'w2', 'primary', 'employer', source.id, 'w2'];
+    const uploads = [upload('whole'), upload('page-1'), upload('page-2'), upload('page-3')];
+    const receipts = [];
+    for (const input of uploads) {
+      const saved = await storage.receive(input);
+      receipts.push(saved.documentReceipt);
+      const expectedId = sha(JSON.stringify(input.part === 'whole' ? legacySlot : [...legacySlot, 1, input.part]));
+      assert.equal(saved.documentReceipt.receipt.documentId, expectedId);
+      assert.equal(saved.documentReceipt.part, input.part);
+    }
+    assert.equal(isGuidedDocumentReceipts(receipts), true);
+    assert.equal(nextGuidedW2Part([]), 'whole');
+    assert.equal(nextGuidedW2Part(['whole', 'page-2']), 'page-3');
+    assert.equal(nextGuidedW2Part(['page-1', 'page-2']), 'page-3');
+    assert.equal(nextGuidedW2Part(['page-1', 'page-3', 'page-3']), 'page-2');
+    assert.equal(hasCompleteGuidedW2Parts(['whole']), true);
+    assert.equal(hasCompleteGuidedW2Parts(['page-1']), false);
+    assert.equal(hasCompleteGuidedW2Parts(['page-1', 'page-2', 'page-3']), true);
+    assert.equal(hasCompleteGuidedW2Parts(['whole', 'page-3']), false);
+    const third = receipts.at(-1), thirdUpload = uploads.at(-1);
+    const occupied = async documentId => {
+      assert.equal(documentId, third.receipt.documentId);
+      throw Object.assign(new Error('Occupied slot'), { statusCode: 409 });
+    };
+    await assert.rejects(storage.receive(upload('page-3'), undefined, occupied), error => error.statusCode === 409);
+    assert.equal(await store.count(), 4, 'Rejected collision leaves nothing for subsequent GET recovery');
+    assert.deepEqual((await storage.receive(thirdUpload, undefined, occupied)).documentReceipt, third);
+    const clearer = await storage.receive({ ...upload('page-3'), replacesVersionId: third.versionId }, third);
+    assert.equal(clearer.documentReceipt.receipt.documentId, third.receipt.documentId);
+    assert.notEqual(clearer.documentReceipt.versionId, third.versionId);
+    assert.deepEqual((await storage.read(thirdUpload.requestId, context)).documentReceipt, third);
+    for (const part of ['page-0', 'page-03', 'page--1', 'page-1.5', 'page-1e3', 'page-9007199254740992']) {
+      assert.equal(isGuidedDocumentPart(part), false);
+      await assert.rejects(storage.receive(upload(part)), error => error.statusCode === 400);
+    }
+    const pdfPage = pdf('numbered W-2 input');
+    await assert.rejects(storage.receive({ ...upload('page-3'), contentType: 'application/pdf', sizeBytes: pdfPage.length,
+      sha256: sha(pdfPage), fileData: pdfPage.toString('base64') }), error => error.statusCode === 400);
+    await assert.rejects(storage.receive({ ...upload('page-3'), source: undefined, kind: 'support', caption: 'Fictional receipt' }),
+      error => error.statusCode === 400);
+    assert.equal(isGuidedDocumentPart('page-417'), true);
+    assert.equal(await store.count(), 5);
+    const secondForm = await storage.receive({ ...upload('whole'), formNumber: 2 });
+    const lastForm = await storage.receive({ ...upload('whole'), formNumber: 100 });
+    for (const { documentReceipt: file } of [secondForm, lastForm]) {
+      assert.equal(file.receipt.documentId, sha(JSON.stringify([...legacySlot, file.formNumber, 'whole'])));
+      assert.equal(isGuidedDocumentReceipts([file]), true);
+    }
+    await assert.rejects(storage.receive({ ...upload('whole'), formNumber: 100, replacesVersionId: secondForm.documentReceipt.versionId },
+      secondForm.documentReceipt), error => error.statusCode === 403);
+    for (const formNumber of [0, 1.5, 101, '2']) {
+      await assert.rejects(storage.receive({ ...upload('whole'), formNumber }), error => error.statusCode === 400);
+    }
+    assert.equal(await store.count(), 7);
+  });
+
+  test('replacement preserves the older version and original-only backup restores exact receipts', { timeout: 10000 }, async t => {
+    const { store, primitives, directory } = await storageFixture(t);
+    const firstBytes = pdf('first version');
+    const input = submission(firstBytes);
+    const first = await store.receive(input);
+    const nextBytes = pdf('clearer replacement');
+    const replacementInput = submission(nextBytes, { caseId: input.caseId });
+    const replacement = await store.receive(replacementInput);
+    assert.equal(replacement.documentId, first.documentId);
+    assert.notEqual(replacement.versionId, first.versionId);
+    assert.deepEqual((await store.read(input.requestId)).receipt, first);
+    assert.deepEqual((await store.read(input.requestId)).bytes, firstBytes);
+    assert.deepEqual((await store.read(replacementInput.requestId)).receipt, replacement);
+    assert.deepEqual((await store.read(replacementInput.requestId)).bytes, nextBytes);
+    assert.deepEqual(await store.requestIds(), [input.requestId, replacementInput.requestId].sort());
+    // A derivative neither selects a current version nor joins the originals backup.
+    await store.publishDerivative(randomUUID(), 1, png('derived integrity fixture'));
+    const key = Buffer.alloc(32, 7); // Disposable fixture key, never a retained credential.
+    await store.backUp([input.requestId, replacementInput.requestId], key);
+    const restored = await primitives.restoreDocumentRecordBackup(directory, key);
+    assert.equal(restored.length, 2);
+    for (const [index, expectedReceipt, expectedBytes] of [[0, first, firstBytes], [1, replacement, nextBytes]]) {
+      assert.deepEqual(restored[index].receipt, expectedReceipt);
+      assert.deepEqual(restored[index].bytes, expectedBytes);
+      assert.equal(restored[index].bytes.length, expectedReceipt.sizeBytes);
+      assert.equal(sha(restored[index].bytes), expectedReceipt.sha256);
+    }
+  });
+
+  test('derivative publication is deterministic and refuses corruption, paths and unsafe filesystem entries', { timeout: 10000 }, async t => {
+    const { store, directory, fs } = await storageFixture(t);
+    const attemptId = randomUUID(), bytes = png('one page');
+    const [receipt, repeated] = await Promise.all([
+      store.publishDerivative(attemptId, 1, bytes), store.publishDerivative(attemptId, 1, Buffer.from(bytes)),
+    ]);
+    assert.deepEqual(repeated, receipt);
+    assert.deepEqual(receipt, { id: sha(JSON.stringify([attemptId, 1, sha(bytes)])), page: 1,
+      sha256: sha(bytes), sizeBytes: bytes.length, contentType: 'image/png' });
+    assert.deepEqual(await store.readDerivative(receipt.id), { receipt, bytes });
+    const second = await store.publishDerivative(attemptId, 2, bytes);
+    assert.notEqual(second.id, receipt.id);
+    for (const page of [0, 21, 1.5]) {
+      await assert.rejects(store.publishDerivative(attemptId, page, bytes), error => error.statusCode === 400);
+    }
+    await assert.rejects(store.publishDerivative('../../outside', 1, bytes), error => error.statusCode === 400);
+    await assert.rejects(store.readDerivative('../outside'), error => error.statusCode === 400);
+    await assert.rejects(store.publishDerivative(attemptId, 1, pdf('not PNG')), error => error.statusCode === 400);
+    const oversized = Buffer.alloc(4 * 1024 * 1024 + 1);
+    bytes.copy(oversized);
+    await assert.rejects(store.publishDerivative(attemptId, 1, oversized), error => error.statusCode === 400);
+    const filename = join(directory, 'derivatives', `${receipt.id}.json`);
+    const encoded = await fs.readFile(filename);
+    const corrupt = JSON.parse(encoded.toString('utf8'));
+    corrupt.receipt.sizeBytes += 1;
+    await fs.writeFile(filename, JSON.stringify(corrupt), { mode: 0o600 });
+    await assert.rejects(store.readDerivative(receipt.id), /Invalid private derivative integrity/);
+    await assert.rejects(store.publishDerivative(attemptId, 1, bytes), /Invalid private derivative integrity/);
+    await fs.writeFile(filename, '{', { mode: 0o600 });
+    await assert.rejects(store.readDerivative(receipt.id), SyntaxError);
+    await fs.writeFile(filename, encoded, { mode: 0o600 });
+    assert.deepEqual((await store.readDerivative(receipt.id)).bytes, bytes);
+    const target = join(directory, 'symlink-target.json');
+    await fs.writeFile(target, encoded, { mode: 0o600 });
+    await fs.unlink(filename);
+    await fs.symlink(target, filename);
+    assert.equal((await fs.lstat(filename)).isSymbolicLink(), true);
+    await assert.rejects(store.readDerivative(receipt.id), error => error.code === 'ELOOP');
+    await fs.unlink(filename);
+    await fs.writeFile(filename, encoded, { mode: 0o600 });
+    await fs.chmod(directory, 0o755);
+    try { await assert.rejects(store.readDerivative(receipt.id), /private document directory is unavailable/); }
+    finally { await fs.chmod(directory, 0o700); }
+    assert.deepEqual(await store.readDerivative(receipt.id), { receipt, bytes });
+  });
+
+  test('public safety structure binds exact receipts and never upgrades incomplete evidence', async () => {
+    const name = 'features/client-account/intake-contracts';
+    const load = await loadSources([name], new Map());
+    const { isGuidedDocumentReceipts, isIntakeDocumentSafety } = load(name);
+    const versionId = randomUUID(), documentId = sha('synthetic immutable slot'), bytes = pdf('receipt');
+    const file = { versionId, receipt: { documentId, versionId, sha256: sha(bytes), sizeBytes: bytes.length, state: 'received' },
+      kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole', caption: null, contentType: 'application/pdf' };
+    assert.equal(isGuidedDocumentReceipts([file]), true);
+    const binding = { versionId, documentId, sha256: file.receipt.sha256, sizeBytes: file.receipt.sizeBytes, current: true };
+    const checkedAt = '2026-11-25T12:00:00.000Z';
+    const preview = { id: randomUUID(), pageCount: 1, contentType: 'image/png' };
+    assert.equal(isIntakeDocumentSafety(undefined, [file]), false);
+    assert.equal(isIntakeDocumentSafety([], [file]), true); // No evidence, no safe entry or byte grant.
+    for (const status of ['pending', 'processing', 'blocked', 'failed']) {
+      const incomplete = { ...binding, status, reason: status === 'blocked' ? 'malware' : status === 'failed' ? 'timeout' : null,
+        checkedAt: ['pending', 'processing'].includes(status) ? null : checkedAt, preview: null };
+      assert.equal(isIntakeDocumentSafety([incomplete], [file]), true);
+      assert.equal(isIntakeDocumentSafety([{ ...incomplete, preview }], [file]), false);
+    }
+    const safe = { ...binding, status: 'safe', reason: null, checkedAt, preview };
+    assert.equal(isIntakeDocumentSafety([safe], [file]), true);
+    for (const changed of [{ current: false }, { current: undefined }, { sha256: sha('wrong bytes') },
+      { documentId: sha('wrong slot') }, { versionId: randomUUID() }, { sizeBytes: bytes.length + 1 },
+      { checkedAt: null }, { reason: 'malware' }, { unknown: true }]) {
+      assert.equal(isIntakeDocumentSafety([{ ...safe, ...changed }], [file]), false);
+    }
+    for (const changed of [{ id: '../outside' }, { pageCount: 0 }, { pageCount: 21 }, { pageCount: 1.5 },
+      { contentType: 'application/pdf' }, { unknown: true }]) {
+      assert.equal(isIntakeDocumentSafety([{ ...safe, preview: { ...preview, ...changed } }], [file]), false);
+    }
+    assert.equal(isIntakeDocumentSafety([{ ...safe, status: 'unknown' }], [file]), false);
+    // Structural validity alone is not trusted scan evidence or authorization.
+  });
+});

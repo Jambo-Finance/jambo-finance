@@ -3,6 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { Button } from '@/components/controls/button';
+import { NativeSelect } from '@/components/controls/native-select';
 import { TextField } from '@/components/controls/text-field';
 import { Timestamp } from '@/components/formatting/timestamp';
 import { MessageField } from './message-field';
@@ -228,7 +229,8 @@ function SupportPage({ parent, locale, mode, ticketId, queue }: {
         onClick={() => void perform('composer', () => controller.retry())}>{labels.retry}</Button>
         <Button variant='secondary' disabled={state.busy} onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.discard}</Button></div>
     </div>}
-    <div ref={privateContent} hidden={!ready} className={!requester && ticketId ? 'support-case-desk' : undefined}>
+    <div ref={privateContent} hidden={!ready} className={!requester ? 'support-case-desk' : undefined}
+      data-support-view={!requester ? ticketId ? 'ticket' : 'inbox' : undefined}>
       {ready && <>
         {!ticketId && <div className='support-toolbar'>
           <Button variant='secondary' disabled={state.busy || state.uncertain || state.history === 'loading'}
@@ -242,7 +244,10 @@ function SupportPage({ parent, locale, mode, ticketId, queue }: {
           locale={locale} disabled={busy} detail={!!ticketId} />}
         {state.view ? <TicketDetail state={state} controller={controller} labels={labels} locale={locale}
           disabled={busy} perform={perform} history={history}
-          onRefresh={() => void perform('heading', () => controller.refresh(), false)} /> : requester && <>
+          onRefresh={() => void perform('heading', () => controller.refresh(), false)} /> : !requester ?
+          <section className='support-selection support-glass support-glass-reading' aria-label={labels.requestDetails}>
+            <p>{labels.select}</p>
+          </section> : <>
           <CreateRequest state={state} controller={controller} labels={labels} disabled={busy}
             onCreate={() => void perform('composer', () => controller.create())} />
           <section className='support-list-section' aria-labelledby='general-support-list-title' aria-busy={loadingHistory}>
@@ -276,7 +281,7 @@ function StaffQueuePanel({ state, controller, labels, locale, disabled, detail }
 }) {
   const admin = state.binding?.manageAccess;
   const filters: StaffQueue[] = ['all', 'active', 'available', admin ? 'needsApproval' : 'myRequests', 'myWork'];
-  return <section className='support-list-section support-case-queue' data-detail={detail || undefined}
+  return <section className='support-list-section support-case-queue support-glass support-glass-reading' data-detail={detail || undefined}
     aria-labelledby='general-support-queue-title' aria-busy={state.queueStatus === 'loading'}>
     <h2 id='general-support-queue-title' tabIndex={-1} data-support-focus={detail ? undefined : 'heading'}>{labels.inbox}</h2>
     <div className='support-queue-filters' role='group' aria-label={labels.queue.filter}>
@@ -289,7 +294,7 @@ function StaffQueuePanel({ state, controller, labels, locale, disabled, detail }
     {state.queueStatus === 'ready' && !state.tickets.length && <p className='support-empty'>{labels.queue.empty}</p>}
     {!!state.tickets.length && <ul className='support-list'>
       {state.tickets.map(ticket => <li key={ticket.id}><StaffQueueLink ticket={ticket} labels={labels}
-        locale={locale} queue={state.queue} current={state.ticketId === ticket.id} /></li>)}
+        locale={locale} queue={state.queue} current={state.ticketId === ticket.id} disabled={disabled} /></li>)}
     </ul>}
     {state.nextAfterId && state.queueStatus === 'ready' && <Button variant='secondary' disabled={disabled}
       onClick={() => void controller.moreTickets()}>{labels.loadMore}</Button>}
@@ -298,15 +303,21 @@ function StaffQueuePanel({ state, controller, labels, locale, disabled, detail }
   </section>;
 }
 
-function StaffQueueLink({ ticket, labels, locale, current, queue }: {
-  ticket: Ticket; labels: GeneralSupportLabels; locale: Locale; current: boolean; queue: StaffQueue;
+function StaffQueueLink({ ticket, labels, locale, current, queue, disabled }: {
+  ticket: Ticket; labels: GeneralSupportLabels; locale: Locale; current: boolean; queue: StaffQueue; disabled: boolean;
 }) {
   return <Link href={staffQueueHref(queue, ticket.id)} className='support-ticket-link'
-    aria-current={current ? 'page' : undefined}>
+    aria-current={current ? 'page' : undefined} aria-disabled={disabled || undefined}
+    onClick={event => { if (disabled) event.preventDefault(); }}>
     <strong>{ticket.subject}</strong>
-    <span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
-    <span>{ticket.requester.fullName ?? labels.nameUnavailable}</span>
-    <span className='support-secondary'><StaffName person={ticket.assignee} labels={labels} /> · <Timestamp value={ticket.updatedAt} locale={locale} /></span>
+    <span className='support-ticket-requester'>
+      <span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
+      <span><span className='sr-only'>{labels.requester} </span>{ticket.requester.fullName ?? labels.nameUnavailable}</span>
+    </span>
+    <span className='support-secondary support-ticket-assignment'>
+      <span><span className='sr-only'>{labels.assignedTo} </span><StaffName person={ticket.assignee} labels={labels} /></span>
+      <Timestamp value={ticket.updatedAt} locale={locale} />
+    </span>
   </Link>;
 }
 
@@ -345,7 +356,7 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform, hi
   const admin = state.binding?.mode === 'staff' && state.binding.manageAccess && view.permissions.assign;
   const hasGaps = view.messages.some((message, index) => index > 0
     && BigInt(message.number) > BigInt(view.messages[index - 1].number) + BigInt(1));
-  return <article className='support-detail'>
+  return <article className={requester ? 'support-detail' : 'support-detail support-glass support-glass-reading'}>
     {requester ? <header className='support-ticket-heading support-requester-heading'>
       <div className='support-requester-actions'>
         <Link className='support-back' href='/account/support'>{labels.back}</Link>
@@ -415,11 +426,11 @@ function TicketActions({ state, controller, labels, locale, disabled, perform, a
     {admin && <section className='support-assignment'>
       {!state.staffOpen ? <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff()}>{labels.assign}</Button> : <>
         {state.staff.length ? <form name='general-support-assignment' onSubmit={event => { event.preventDefault(); void perform('heading', () => controller.assign()); }}>
-          <label className='support-field' htmlFor={assignmentId}>{labels.assignTo}<select id={assignmentId} name='targetUserId'
+          <label className='support-field' htmlFor={assignmentId}>{labels.assignTo}<NativeSelect id={assignmentId} name='targetUserId' containerClassName='w-full'
             required disabled={disabled} value={state.selectedStaff} onChange={event => controller.edit({ selectedStaff: event.target.value })}>
             <option value=''>{labels.assignTo}</option>{state.staff.map(person => <option key={person.userId} value={person.userId}>
               {person.fullName ?? labels.nameUnavailable} · {labels[person.role]}</option>)}
-          </select></label><Button type='submit' disabled={disabled}>{labels.assign}</Button>
+          </NativeSelect></label><Button type='submit' disabled={disabled}>{labels.assign}</Button>
         </form> : <p>{labels.noStaff}</p>}
         {state.nextStaff && <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff(true)}>{labels.loadMore}</Button>}
       </>}

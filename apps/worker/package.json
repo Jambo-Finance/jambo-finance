@@ -27,5 +27,12 @@
     "@types/pg": "8.23.1",
     "@types/web-push": "3.6.4",
     "typescript": "6.0.3"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/main.d.ts",
+      "import": "./dist/main.js",
+      "default": "./dist/main.js"
+    }
   }
 }

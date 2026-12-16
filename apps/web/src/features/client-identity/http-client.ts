@@ -1,9 +1,12 @@
 import type { IdentityClient, IdentityErrorCode, IdentityStatusResult } from './contracts';
+import { validConfirmPracticeAuthorization, validPracticeAnswer, validPracticeReview, validPracticeAuthorizationResult, validPracticeAuthorizationStatus,
+  validReadPracticeAuthorization, validPracticeAuthorizationExpected, type PracticeAuthorizationClient } from './practice-authorization-contracts';
 
 const caseIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const states = new Set(['not-submitted', 'pending', 'corrections-requested', 'approved']);
 const codes = new Set<IdentityErrorCode>(['UNAUTHORIZED', 'FORBIDDEN', 'INVALID_REQUEST',
-  'IDENTITY_CHANGED', 'IDENTITY_COLLECTION_UNAVAILABLE', 'IDENTITY_UNAVAILABLE']);
+  'IDENTITY_CHANGED', 'IDENTITY_COLLECTION_UNAVAILABLE', 'IDENTITY_UNAVAILABLE',
+  'PRACTICE_AUTHORIZATION_CHANGED', 'PRACTICE_AUTHORIZATION_UNAVAILABLE', 'REQUEST_KEY_REUSED']);
 const maximumBytes = 32_768;
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, unknown> => object(value)
@@ -45,21 +48,24 @@ async function during<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** GET only. This module contains no identity-input or file-collection transport. */
-export function createIdentityClient(options: { fetch?: typeof fetch; timeoutMilliseconds?: number } = {}): IdentityClient {
+type IdentityClientOptions = { fetch?: typeof fetch; timeoutMilliseconds?: number };
+
+/** Shared bounded JSON reader. No method accepts identity inputs or files. */
+export function createIdentityJsonRequest(options: IdentityClientOptions, maximumResponseBytes = maximumBytes) {
   const transport = options.fetch ?? fetch;
   const timeout = options.timeoutMilliseconds ?? 15_000;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30_000) throw new Error('A bounded identity deadline is required.');
-  return { async read(taxFilingCaseId, parent) {
+  return async (path: string, parent: AbortSignal, body?: string): Promise<unknown> => {
     parent.throwIfAborted();
-    if (!caseIdPattern.test(taxFilingCaseId)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+    if (body !== undefined && new TextEncoder().encode(body).length > 8_192) throw new IdentityRequestError('INVALID_REQUEST', 413);
     const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
     let outgoing: Promise<Response> | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      outgoing = transport(`/api/account/identity-review?${new URLSearchParams({ taxFilingCaseId })}`, {
-        method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-        headers: { accept: 'application/json' }, signal,
+      outgoing = transport(path, {
+        method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        ...(body === undefined ? {} : { body }), signal,
       });
       const response = await during(outgoing, signal);
       if (response.status === 401 || response.status === 403) {
@@ -70,7 +76,7 @@ export function createIdentityClient(options: { fetch?: typeof fetch; timeoutMil
         void response.body?.cancel().catch(() => {}); throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
       }
       const length = response.headers.get('content-length');
-      if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumBytes)) {
+      if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumResponseBytes)) {
         void response.body.cancel().catch(() => {}); throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
       }
       reader = response.body.getReader();
@@ -79,7 +85,7 @@ export function createIdentityClient(options: { fetch?: typeof fetch; timeoutMil
         const chunk = await during(reader.read(), signal);
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
-        if (bytes > maximumBytes) throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
+        if (bytes > maximumResponseBytes) throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
         chunks.push(chunk.value);
       }
       const joined = new Uint8Array(bytes); let offset = 0;
@@ -91,8 +97,7 @@ export function createIdentityClient(options: { fetch?: typeof fetch; timeoutMil
           ? value.code as IdentityErrorCode : fallback(response.status);
         throw new IdentityRequestError(code, response.status);
       }
-      if (!exact(value, ['data']) || !validIdentityStatus(value.data)) throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
-      return value.data;
+      return value;
     } catch (error) {
       if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       if (error instanceof IdentityRequestError) throw error;
@@ -101,5 +106,72 @@ export function createIdentityClient(options: { fetch?: typeof fetch; timeoutMil
       if (reader) { void reader.cancel().catch(() => {}); reader.releaseLock(); }
       else void outgoing?.then(response => response.body?.cancel()).catch(() => {});
     }
+  };
+}
+
+/** Ordinary Identity status remains GET-only and has no collection method. */
+export function createIdentityClient(options: IdentityClientOptions = {}): IdentityClient {
+  const request = createIdentityJsonRequest(options);
+  return { async read(taxFilingCaseId, parent) {
+    parent.throwIfAborted();
+    if (!caseIdPattern.test(taxFilingCaseId)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+    const value = await request(`/api/account/identity-review?${new URLSearchParams({ taxFilingCaseId })}`, parent);
+    if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    if (!exact(value, ['data']) || !validIdentityStatus(value.data)) throw new IdentityRequestError('IDENTITY_UNAVAILABLE', 502);
+    return value.data;
   } };
+}
+
+/** The explicit marker selects the server's separately gated practice parser. */
+export function createPracticeAuthorizationClient(options: IdentityClientOptions = {}): PracticeAuthorizationClient {
+  const request = createIdentityJsonRequest(options, 65_536);
+  const path = '/api/account/identity-review?practice=authorization';
+  return {
+    async read(input, signal) {
+      if (!validReadPracticeAuthorization(input)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+      const value = await request(path, signal, JSON.stringify({ operation: 'read', input }));
+      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+      if (!exact(value, ['data']) || !validPracticeAuthorizationStatus(value.data)) {
+        throw new IdentityRequestError('PRACTICE_AUTHORIZATION_UNAVAILABLE', 502);
+      }
+      return value.data;
+    },
+    async saveDetails(input, signal) {
+      if (!exact(input, ['entry', 'expected', 'details']) || !validReadPracticeAuthorization(input.entry)
+        || !validPracticeAuthorizationExpected(input.expected)
+        || !exact(input.details, ['ssn', 'birthDate', 'street', 'city', 'state', 'zip', 'idPdf'])) {
+        throw new IdentityRequestError('INVALID_REQUEST', 400);
+      }
+      const value = await request(path, signal, JSON.stringify({ operation: 'save-filing-details', input }));
+      if (!exact(value, ['data']) || !validPracticeAuthorizationStatus(value.data) || value.data.verification?.step !== 'review') {
+        throw new IdentityRequestError('PRACTICE_AUTHORIZATION_UNAVAILABLE', 502);
+      }
+      return value.data;
+    },
+    async review(input, signal) {
+      if (!validPracticeReview(input)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+      const value = await request(path, signal, JSON.stringify({ operation: 'review', input }));
+      if (!exact(value, ['data']) || !validPracticeAuthorizationStatus(value.data) || !value.data.verification) {
+        throw new IdentityRequestError('PRACTICE_AUTHORIZATION_UNAVAILABLE', 502);
+      }
+      return value.data;
+    },
+    async verify(input, signal) {
+      if (!validPracticeAnswer(input)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+      const value = await request(path, signal, JSON.stringify({ operation: 'verify', input }));
+      if (!exact(value, ['data']) || !validPracticeAuthorizationStatus(value.data) || !value.data.verification) {
+        throw new IdentityRequestError('PRACTICE_AUTHORIZATION_UNAVAILABLE', 502);
+      }
+      return value.data;
+    },
+    async confirm(input, signal) {
+      if (!validConfirmPracticeAuthorization(input)) throw new IdentityRequestError('INVALID_REQUEST', 400);
+      const value = await request(path, signal, JSON.stringify({ operation: 'confirm', input }));
+      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+      if (!exact(value, ['data']) || !validPracticeAuthorizationResult(value.data)) {
+        throw new IdentityRequestError('PRACTICE_AUTHORIZATION_UNAVAILABLE', 502);
+      }
+      return value.data;
+    },
+  };
 }

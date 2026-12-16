@@ -2,8 +2,9 @@ import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import process from 'node:process';
 import { promisify } from 'node:util';
-import { createECDH, createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createECDH, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -13,20 +14,707 @@ import assert from 'node:assert/strict';
 import { encryptProofCode, encryptCaseReply, hashCaseReply } from '@jambo-finance/mail/crypto';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '@jambo-finance/mail/transport';
 import { createDeliveryProcessor } from '../dist/process-delivery.js';
+import { createCaseNoticeReader } from '../dist/case-notice-reader.js';
 import { readWorkerSettings, requireCaseReferenceDatabaseUrl } from '../dist/settings.js';
 import { drainMail } from '../dist/drain.js';
+import { startWorker } from '../dist/main.js';
 import { ZeptoMailReferenceError } from '../dist/zeptomail-reference.js';
 import { caseReferenceQueueName, caseReferenceQueueOptions, createCaseReferenceJobs, validateCaseReferenceQueue, createCaseReferenceRateLimitSettlement } from '../dist/case-reference-jobs.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
 import { createSendPacer } from '../dist/rate-limit.js';
-import { caseReplySourceId } from '@jambo-finance/mail/queue';
+import { caseReplySourceId, replacementNeededSourceId, reviewReadySourceId } from '@jambo-finance/mail/queue';
 import { createStaffNoticeProcessor, PostgresStaffNoticeDeliveryRepository } from '../dist/staff-notice-delivery.js';
 import { createStaffPushSender } from '../dist/staff-push.js';
 import { createCaseOutboundReferenceCapture, createCaseProviderExportSource } from '../dist/case-outbound-reference.js';
+import { createDocumentProcessingJobs } from '../dist/document-processing-jobs.js';
 import { inspectCaseOutboundMime } from '@jambo-finance/case-mailbox/inspection';
 import { readCaseLarkImapPassword } from '@jambo-finance/case-mailbox/lark';
 
 const key = Buffer.alloc(32, 17);
+
+const documentPolicy = Object.freeze({ queueName: 'case-document-processing', policy: 'singleton',
+  expireInSeconds: 180, heartbeatSeconds: 60, touchIntervalSeconds: 20, processorBudgetMilliseconds: 120000,
+  retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15, maxAgeMilliseconds: 300000 });
+
+test('parked document worker recovers a job without a wake', {
+  skip: process.env.JAMBO_TEST_SECTION !== 'document-missed-wake', timeout: 165_000,
+}, async t => {
+  const { createFixture } = await import('../../web/tests/database/fixture.mjs');
+  const { PgBoss } = await import('pg-boss');
+  const { renderQueueConstruction } = await import('@jambo-finance/mail/migrations');
+  const { buildPgBossQueueGrantStatements } = await import('../../web/scripts/general-support-mail-permissions.mjs');
+  const { pool, directory, close } = await createFixture({ schema: 'empty' });
+  t.after(close);
+  const role = 'document_wake_fixture_worker';
+  const { queueName, touchIntervalSeconds: _touch, processorBudgetMilliseconds: _budget,
+    maxAgeMilliseconds: _age, ...nativePolicy } = documentPolicy;
+  await pool.query(renderQueueConstruction());
+  await pool.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+  for (const statement of buildPgBossQueueGrantStatements(role)) await pool.query(statement);
+  const producer = new PgBoss({ db: { executeSql: (sql, values) => pool.query(sql, values) }, schema: 'application_jobs',
+    migrate: false, createSchema: false, schedule: false, supervise: false, registerInstance: false,
+    useListenNotify: false, persistWarnings: false, persistQueueStats: false });
+  let worker;
+  const socketPath = join(directory, 'documents.sock');
+  const databaseUrl = `postgresql://${role}@localhost/postgres?host=${encodeURIComponent(directory)}&port=${pool.options.port}`;
+  const versionId = randomUUID();
+  const task = { caseId: randomUUID(), versionId, attemptId: versionId };
+  const calls = [], logs = [];
+  const waitFor = async (check, timeout, description) => {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const result = await check();
+      if (result) return result;
+      await delay(100);
+    }
+    assert.fail(description);
+  };
+  const awaitIdle = () => waitFor(() => {
+    const status = worker.snapshot();
+    return status.phase === 'idle' && status.queuedCount === 0 && status.observedAt && status;
+  }, 5000, 'The dedicated worker must park with an empty queue');
+  try {
+    await producer.start();
+    await producer.createQueue(queueName, { ...nativePolicy, partition: false, notify: false });
+    worker = await startWorker({ DATABASE_URL: databaseUrl, PUBLIC_APP_ORIGIN: 'https://example.invalid',
+      JAMBO_DOCUMENT_WAKE_SOCKET_PATH: socketPath, MAIL_POLL_SECONDS: '1', MAIL_WORKER_CONCURRENCY: '1' },
+    event => logs.push(event.event), { documentProcessingOnly: true,
+      documentProcessing: { policy: documentPolicy, ports: {
+        async reconcile() { return false; },
+        async process(value, claim, remaining, signal) {
+          signal.throwIfAborted();
+          assert.deepEqual(value, task);
+          assert.deepEqual(claim, { jobId: versionId, retryCount: 0 });
+          assert.ok(remaining > 0 && remaining <= documentPolicy.processorBudgetMilliseconds);
+          calls.push(performance.now());
+        },
+      } },
+    });
+    await awaitIdle();
+    const parkedAt = performance.now();
+    const { rows: [parked] } = await pool.query('SELECT count(*)::integer AS connections FROM pg_stat_activity WHERE usename=$1', [role]);
+    assert.equal(parked.connections, 0, 'The idle worker must release both database pools');
+    // Native queue, no producer notification, no socket arm and no restarted worker.
+    assert.equal(await producer.send(queueName, task, { id: versionId }), versionId);
+    const enqueuedAt = performance.now();
+    const [saved] = await producer.findJobs(queueName, { id: versionId, limit: 1 });
+    assert.equal(saved?.state, 'created');
+    assert.equal(worker.snapshot().phase, 'idle');
+    const settled = await waitFor(async () => {
+      const [job] = await producer.findJobs(queueName, { id: versionId, limit: 1 });
+      assert.notEqual(job?.state, 'failed');
+      return job?.state === 'completed' && job;
+    }, 140_000, 'The idle recovery sweep must complete the unsignaled job');
+    assert.equal(settled.retryCount, 0);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0] - parkedAt >= 115_000, 'An immediate claim would bypass the missed-wake path');
+    assert.deepEqual(logs, ['document-processing.worker-started']);
+    await awaitIdle();
+    t.diagnostic(`Unsignaled job claimed after ${((calls[0] - enqueuedAt) / 1000).toFixed(3)}s. Completed once on its first attempt.`);
+  } finally {
+    try { await worker?.stop(); } finally { await producer.stop(); }
+  }
+  await assert.rejects(lstat(socketPath), { code: 'ENOENT' });
+});
+
+describe('Document processing jobs', () => {
+  const policy = documentPolicy;
+  const task = Object.freeze({ caseId: '10000000-0000-4000-8000-000000000001',
+    versionId: '10000000-0000-4000-8000-000000000002', attemptId: '10000000-0000-4000-8000-000000000002' });
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const copy = value => ({ ...value, data: { ...value.data } });
+  function documentFixture(fixtureTask = task) {
+    const clock = new Date();
+    const state = { row: { name: policy.queueName, id: fixtureTask.attemptId, data: { ...fixtureTask }, state: 'active',
+      policy: 'singleton', retryCount: 0, retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15,
+      expireInSeconds: 180, heartbeatSeconds: 60, heartbeatOn: new Date(clock), startedOn: new Date(clock),
+      createdOn: new Date(clock.getTime() - 1000), singletonKey: null, singletonOn: null,
+      groupId: null, groupTier: null, blocked: false, blocking: false, pendingDependencies: 0, deadLetter: null },
+      queue: { name: policy.queueName, ...policy, partition: false, notify: false, deadLetter: null },
+      active: 0, opened: 0, released: 0, ended: 0, touches: 0, completes: 0, failures: 0,
+      callbacks: [], reconciles: 0, events: [], hookErrors: [], claimExclusions: [] };
+    const behavior = {};
+    async function guarded(work) {
+      try { return await work(); } catch (error) { state.hookErrors.push(error); throw error; }
+    }
+    const pool = {
+      async connect() {
+        state.opened++;
+        let working, action, released = false, claiming = false;
+        const client = {
+          async query(text, values) {
+            return guarded(async () => {
+              assert.equal(released, false, 'A released checkout cannot issue SQL');
+              state.events.push(['query', text]);
+              if (text === 'BEGIN') { assert.equal(working, undefined); working = copy(state.row); state.active++; return { rows: [] }; }
+              if (text === 'COMMIT') {
+                assert.ok(working); state.row = working; working = undefined; state.active--;
+                if (action === 'complete' && behavior.completeAckLost) throw new Error('synthetic lost completion COMMIT');
+                return { rows: [] };
+              }
+              if (text === 'ROLLBACK') { if (working) state.active--; working = undefined; return { rows: [] }; }
+              assert.ok(working, 'Every claim and native command uses its owned transaction');
+              if (text.startsWith('SELECT set_config')) return { rows: [] };
+              if (text.startsWith('SELECT pg_catalog.has_function_privilege')) return { rows: [{ allowed: behavior.claimInstalled === true }] };
+              if (text.includes('FROM application_jobs.claim_document_processing_job(')) {
+                claiming = true;
+                assert.deepEqual(values, [values[0]], 'The claim receives exactly one exclusion array');
+                assert.ok(Array.isArray(values[0]) && values[0].length <= 2);
+                state.claimExclusions.push([...values[0]]);
+                return { rows: behavior.claimed ?? [] };
+              }
+              if (text.includes('FROM application_jobs.job')) {
+                const [name, id, retryCount] = values;
+                return { rows: working.name === name && working.id === id && working.retryCount === retryCount
+                  && working.state === 'active' ? [{ id }] : [] };
+              }
+              if (text.startsWith('SELECT clock_timestamp')) {
+                if (behavior.preflight) await behavior.preflight();
+                return { rows: [{ now: new Date() }] };
+              }
+              if (text === 'fixture:find') {
+                if (claiming) await behavior.beforeClaimRead?.();
+                return { rows: [copy(working)] };
+              }
+              if (text === 'fixture:touch' || text === 'fixture:complete' || text === 'fixture:fail') {
+                const [id, retryCount] = values;
+                const matches = working.id === id && working.retryCount === retryCount && working.state === 'active';
+                if (!matches) return { rows: [{ affected: 0, settled: [] }] };
+                action = text.slice('fixture:'.length);
+                if (action === 'touch') { state.touches++; working.heartbeatOn = new Date(); behavior.onTouch?.(); }
+                if (action === 'complete') { state.completes++; working.state = 'completed'; }
+                if (action === 'fail') { state.failures++; working.state = 'retry'; }
+                return { rows: [{ affected: 1, settled: [id] }] };
+              }
+              assert.fail('Unexpected document fixture query');
+            });
+          },
+          release(destroy) {
+            assert.equal(released, false); released = true; state.released++;
+            if (working) { state.active--; working = undefined; }
+            state.events.push(['release', destroy]);
+          },
+        };
+        return client;
+      },
+      async end() { state.ended++; assert.fail('The adapter must not end a borrowed pool'); },
+    };
+    const boss = {
+      async getQueue(name) { state.events.push(['queue', name]); return { ...state.queue }; },
+      async findJobs(name, options) {
+        assert.equal(name, policy.queueName); assert.ok(options.db); assert.equal(options.limit, 1);
+        return (await options.db.executeSql('fixture:find', [options.id])).rows;
+      },
+      async touch(name, attempt, options) {
+        assert.equal(name, policy.queueName); assert.ok(options.db);
+        return (await options.db.executeSql('fixture:touch', [attempt.id, attempt.retryCount])).rows[0];
+      },
+      async complete(name, attempt, data, options) {
+        assert.equal(name, policy.queueName); assert.equal(data, undefined); assert.ok(options.db);
+        return (await options.db.executeSql('fixture:complete', [attempt.id, attempt.retryCount])).rows[0];
+      },
+      async fail(name, attempt, data, options) {
+        assert.equal(name, policy.queueName); assert.deepEqual(data, { reason: 'document-processing-failed' }); assert.ok(options.db);
+        return (await options.db.executeSql('fixture:fail', [attempt.id, attempt.retryCount])).rows[0];
+      },
+    };
+    const ports = {
+      async reconcile(signal) { state.reconciles++; assert.ok(signal instanceof AbortSignal);
+        return behavior.reconcile ? behavior.reconcile(signal) : false; },
+      async process(value, claim, remaining, signal) {
+        state.callbacks.push({ value, claim, remaining, signal });
+        state.events.push(['callback']);
+        if (behavior.process) return behavior.process(value, claim, remaining, signal);
+      },
+    };
+    return { state, behavior, boss, pool, ports, job: () => copy(state.row),
+      create: (changes = {}) => createDocumentProcessingJobs({ boss, queuePool: pool, ports, policy, ...changes }),
+      clean() { assert.equal(state.active, 0); assert.equal(state.opened, state.released); assert.equal(state.ended, 0); } };
+  }
+
+  test('document readiness rejects a clock-only sample, a failed drain and expired scanner definitions', async t => {
+    const { PgBoss } = await import('pg-boss');
+    const { Pool } = await import('pg');
+    const { readMailWorkerSnapshot, sendMailWorkerArm } = await import('@jambo-finance/mail/wake');
+    const { state, ports } = documentFixture();
+    const release = deferred();
+    const expiresAt = Date.parse('2026-12-16T12:00:00Z');
+    let now = expiresAt - 1, available = false, samples = 0, fail = false, fetching = false;
+    function requireCurrentSignatures() { if (now >= expiresAt) throw new Error('expired'); }
+    t.mock.method(PgBoss.prototype, 'start', async () => { if (fail) throw new Error('failed drain'); });
+    t.mock.method(PgBoss.prototype, 'stop', async () => {});
+    t.mock.method(PgBoss.prototype, 'getQueue', async () => available ? state.queue : null);
+    t.mock.method(PgBoss.prototype, 'supervise', async () => {});
+    t.mock.method(PgBoss.prototype, 'fetch', async () => { fetching = true; await release.promise; return []; });
+    t.mock.method(Pool.prototype, 'query', async () => {
+      samples++;
+      return { rows: [{ observedAt: new Date(), queueCount: 1, queuedCount: 0, oldestQueuedAt: null, nextDueAt: null }] };
+    });
+    const directory = await mkdtemp('/tmp/jambo-document-ready-');
+    const socket = join(directory, 'status.sock');
+    let worker;
+    const phase = async expected => {
+      const deadline = performance.now() + 2000;
+      while (worker.snapshot().phase !== expected && performance.now() < deadline) await delay(5);
+      const status = await readMailWorkerSnapshot(socket);
+      assert.equal(status.phase, expected);
+      return status;
+    };
+    try {
+      worker = await startWorker({ DATABASE_URL: 'postgresql://synthetic.invalid/documents',
+        PUBLIC_APP_ORIGIN: 'https://example.invalid', JAMBO_DOCUMENT_WAKE_SOCKET_PATH: socket, MAIL_POLL_SECONDS: '5' },
+      () => {}, { documentProcessingOnly: true, documentProcessing: { policy, ports, requireCurrentSignatures } });
+      assert.equal((await phase('degraded')).observedAt, null);
+      assert.ok(samples > 0);
+      available = true;
+      await sendMailWorkerArm(socket);
+      const deadline = performance.now() + 2000;
+      while (!fetching && performance.now() < deadline) await delay(5);
+      assert.ok(fetching);
+      assert.equal((await phase('draining')).observedAt, null);
+      release.resolve();
+      assert.ok((await phase('idle')).observedAt);
+      fail = true;
+      await sendMailWorkerArm(socket);
+      const failed = await phase('degraded');
+      assert.equal(failed.observedAt, null);
+      assert.equal(failed.queuedCount, null);
+      fail = false;
+      await sendMailWorkerArm(socket);
+      assert.ok((await phase('idle')).observedAt);
+      const beforeExpiry = samples;
+      now = expiresAt;
+      const expired = await readMailWorkerSnapshot(socket);
+      assert.equal(expired.phase, 'degraded');
+      assert.equal(expired.observedAt, null);
+      assert.equal(expired.queuedCount, null);
+      assert.equal(samples, beforeExpiry);
+      assert.equal(state.callbacks.length, 0);
+    } finally {
+      release.resolve();
+      await worker?.stop();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('document rollback requires an empty queue in a single read-only transaction', async t => {
+    const { Client } = await import('pg');
+    const { requireEmptyDocumentQueue } = await import('../dist/main.js');
+    const check = () => requireEmptyDocumentQueue('postgresql://jambo_document_queue@synthetic.invalid/documents?sslmode=verify-full');
+    const calls = [];
+    let rows;
+    t.mock.method(Client.prototype, 'connect', async function () { calls.push(this.user); });
+    t.mock.method(Client.prototype, 'end', async () => { calls.push('end'); });
+    t.mock.method(Client.prototype, 'query', async (sql, values) => {
+      if (!sql.startsWith('SELECT')) { calls.push(sql); return; }
+      calls.push('read');
+      assert.deepEqual(values, ['case-document-processing']);
+      assert.match(sql, /current_user = 'jambo_document_queue' AND session_user = current_user/);
+      assert.match(sql, /NOT pg_catalog\.pg_is_in_recovery\(\)/);
+      assert.match(sql, /NOT pg_catalog\.row_security_active\('application_jobs\.job'::regclass\)/);
+      assert.match(sql, /FROM application_jobs\.queue WHERE name = \$1$/);
+      assert.match(sql, /NOT EXISTS \(SELECT 1 FROM application_jobs\.job WHERE name = \$1\s+AND state IN \('created', 'retry', 'active'\)\)/);
+      if (!rows) throw new Error('unavailable');
+      return { rows };
+    });
+    for (const result of [[{ empty: true }], [], [{ empty: false }], [{ empty: 'true' }], undefined]) {
+      rows = result;
+      if (rows?.[0]?.empty === true) await check();
+      else await assert.rejects(check(), /unavailable/);
+      assert.deepEqual(calls.splice(0), ['jambo_document_queue', 'BEGIN READ ONLY', "SET LOCAL statement_timeout = '5s'", 'read', 'ROLLBACK', 'end']);
+    }
+  });
+
+  test('document-only settings read no Mail, push, capture, Lark or delivery-key configuration', () => {
+    const expected = { DATABASE_URL: 'postgresql://synthetic.invalid/documents', PUBLIC_APP_ORIGIN: 'https://example.invalid',
+      MAIL_POLL_SECONDS: '5', MAIL_WAKE_SOCKET_PATH: '/tmp/isolated-documents.sock' };
+    const reads = [];
+    const environment = new Proxy(expected, { get(target, name) {
+      assert.ok(['DATABASE_URL', 'PUBLIC_APP_ORIGIN', 'MAIL_POLL_SECONDS', 'MAIL_WORKER_CONCURRENCY', 'MAIL_WAKE_SOCKET_PATH',
+        'JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY'].includes(name),
+        'Document-only parsing must not even read a delivery/provider activation field');
+      reads.push(name); return target[name];
+    } });
+    const settings = readWorkerSettings(environment, { documentProcessingOnly: true });
+    assert.deepEqual(settings, { databaseUrl: expected.DATABASE_URL, pollSeconds: 5, concurrency: 1,
+      socketPath: expected.MAIL_WAKE_SOCKET_PATH, origin: expected.PUBLIC_APP_ORIGIN, documentProcessingOnly: true });
+    assert.equal(reads.includes('MAIL_WORKER_CONCURRENCY'), true);
+    assert.deepEqual(readWorkerSettings({ ...expected, NODE_ENV: 'development', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '2' },
+      { documentProcessingOnly: true }), { ...settings, parallelDocumentChecks: true });
+    assert.deepEqual(readWorkerSettings({ ...expected, NODE_ENV: 'production', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '1' },
+      { documentProcessingOnly: true }), settings);
+    assert.throws(() => readWorkerSettings(expected), /ZEPTOMAIL|MAIL_DELIVERY_KEY/,
+      'Ordinary startup must keep requiring its real delivery credentials');
+    for (const changes of [{ MAIL_POLL_SECONDS: '0' }, { MAIL_WORKER_CONCURRENCY: '0' }, { MAIL_WAKE_SOCKET_PATH: 'relative' },
+      { PUBLIC_APP_ORIGIN: 'invalid' }, { DATABASE_URL: '' }, { JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '2' },
+      { NODE_ENV: 'production', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '2' },
+      { NODE_ENV: 'development', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '3' }]) {
+      assert.throws(() => readWorkerSettings({ ...expected, ...changes }, { documentProcessingOnly: true }));
+    }
+  });
+
+  test('document-only mode requires an explicit service and matching settings before any I/O', async () => {
+    const environment = new Proxy({}, { get() { assert.fail('Missing composition must fail before configuration is read'); } });
+    await assert.rejects(startWorker(environment, () => assert.fail('No startup log before admission'),
+      { documentProcessingOnly: true }), /requires its composed service/);
+    for (const value of ['true', 1, null]) {
+      await assert.rejects(startWorker(environment, () => assert.fail('No startup log before admission'),
+        { documentProcessingOnly: value }), /Invalid document worker mode/);
+      assert.throws(() => readWorkerSettings(environment, { documentProcessingOnly: value }), /Invalid document worker mode/);
+    }
+    const f = documentFixture();
+    await assert.rejects(drainMail({ settings: { documentProcessingOnly: true,
+      get databaseUrl() { assert.fail('Missing document ports must precede pool construction'); } },
+    documentProcessingOnly: true, signal: new AbortController().signal }), /requires its settings and composed service/);
+    await assert.rejects(drainMail({ settings: { concurrency: 1,
+      get databaseUrl() { assert.fail('Mode mismatch must precede pool construction'); } },
+    documentProcessingOnly: true, documentProcessing: { ports: f.ports, policy }, signal: new AbortController().signal }),
+    /requires its settings and composed service/);
+    assert.equal(f.state.opened, 0); assert.equal(f.state.callbacks.length, 0); f.clean();
+  });
+
+  test('construction is inert and readiness rejects a different concurrency or recovery policy', async () => {
+    const f = documentFixture(), adapter = f.create(); assert.deepEqual(f.state.events, []);
+    assert.equal(adapter.queueName, policy.queueName); await adapter.validate();
+    for (const delta of [{ policy: 'standard' }, { heartbeatSeconds: null }, { retryLimit: 3 }, { notify: true }, { deadLetter: 'other' }]) {
+      const original = f.state.queue; f.state.queue = { ...original, ...delta };
+      try { await assert.rejects(adapter.validate(), /unavailable/); } finally { f.state.queue = original; }
+    }
+    assert.throws(() => f.create({ policy: { ...policy, processorBudgetMilliseconds: 180000 } }), /unavailable/);
+    await assert.rejects(drainMail({ settings: { concurrency: 1,
+      get databaseUrl() { assert.fail('Lane admission must precede pool configuration'); } },
+    documentProcessing: { ports: f.ports, policy }, signal: new AbortController().signal }), /requires two existing worker lanes/);
+    assert.equal(f.state.reconciles, 0);
+    assert.equal(f.state.opened, 0); assert.equal(f.state.callbacks.length, 0); f.clean();
+  });
+
+  test('a job admits only its exact three IDs and configured ungrouped singleton attempt', async () => {
+    const f = documentFixture(), adapter = f.create();
+    for (const delta of [{ data: { ...task, raw: 'forbidden' } }, { data: { ...task, caseId: 'invalid' } },
+      { data: { ...task, attemptId: task.caseId }, id: task.caseId }, { id: task.caseId },
+      { singletonKey: 'another-lane' }, { groupId: 'group' }, { retryCount: 3 }]) {
+      await assert.rejects(adapter.process({ ...f.job(), ...delta }, performance.now(), new AbortController().signal), /unavailable/);
+    }
+    assert.equal(f.state.opened, 0); assert.equal(f.state.callbacks.length, 0); f.clean();
+  });
+
+  test('parallel mode admits only the reviewed alternate slot and the database claim’s exact native retry', async () => {
+    const f = documentFixture(), ordinary = f.create(), adapter = f.create({ concurrency: 2 });
+    const signal = new AbortController().signal;
+    await assert.rejects(ordinary.claim(signal), /unavailable/);
+    await assert.rejects(adapter.validate(), /unavailable/);
+    f.behavior.claimInstalled = true;
+    await adapter.validate();
+    assert.equal(await adapter.claim(signal), undefined);
+    f.state.row.singletonKey = 'document-check-slot-2';
+    f.behavior.claimed = [{ id: task.attemptId, retryCount: 1 }];
+    await assert.rejects(adapter.claim(signal), /unavailable/);
+    f.state.row.retryCount = 1;
+    assert.deepEqual(await adapter.claim(signal), f.job());
+    await assert.rejects(ordinary.process(f.job(), performance.now(), signal), /unavailable/);
+    await adapter.process(f.job(), performance.now(), signal);
+    assert.equal(f.state.completes, 1);
+    assert.deepEqual(f.state.callbacks[0].claim, { jobId: task.attemptId, retryCount: 1 });
+    assert.deepEqual(f.state.hookErrors, []); f.clean();
+  });
+
+  test('two independent files run together, while a version cannot own two local slots', async () => {
+    const otherTask = { ...task, versionId: '10000000-0000-4000-8000-000000000004',
+      attemptId: '10000000-0000-4000-8000-000000000004' };
+    const first = documentFixture(), second = documentFixture(otherTask);
+    second.state.row.singletonKey = 'document-check-slot-2';
+    const firstEntered = deferred(), secondEntered = deferred(), firstRelease = deferred(), secondRelease = deferred();
+    first.behavior.process = async () => { firstEntered.resolve(); await firstRelease.promise; };
+    second.behavior.process = async () => { secondEntered.resolve(); await secondRelease.promise; };
+    const connections = [first.pool, second.pool, first.pool, second.pool];
+    const adapter = first.create({ concurrency: 2, queuePool: { connect: () => connections.shift().connect() },
+      ports: { reconcile: first.ports.reconcile, process: (...args) =>
+        (args[0].versionId === task.versionId ? first.ports : second.ports).process(...args) } });
+    const signal = new AbortController().signal;
+    const running = [adapter.process(first.job(), performance.now(), signal)];
+    try {
+      await firstEntered.promise;
+      const sameVersion = { ...first.job(), singletonKey: 'document-check-slot-2', retryCount: 1 };
+      await assert.rejects(adapter.process(sameVersion, performance.now(), signal), /unavailable/);
+      running.push(adapter.process(second.job(), performance.now(), signal));
+      await secondEntered.promise;
+      assert.equal(first.state.completes + second.state.completes, 0, 'Both checks entered before either finished');
+      await assert.rejects(adapter.reconcile(signal), /unavailable/);
+      const thirdTask = { ...task, versionId: '10000000-0000-4000-8000-000000000006',
+        attemptId: '10000000-0000-4000-8000-000000000006' };
+      await assert.rejects(adapter.process(documentFixture(thirdTask).job(), performance.now(), signal), /unavailable/);
+      firstRelease.resolve(); await running[0];
+      assert.equal(second.state.completes, 0);
+      secondRelease.resolve(); await running[1];
+      assert.equal(first.state.completes, 1); assert.equal(second.state.completes, 1);
+      assert.deepEqual(connections, []);
+    } finally { firstRelease.resolve(); secondRelease.resolve(); await Promise.allSettled(running); }
+    first.clean(); second.clean();
+  });
+
+  test('parallel claim rolls back if its exact callback starts during native readback', async () => {
+    const f = documentFixture(), adapter = f.create({ concurrency: 2 }), signal = new AbortController().signal;
+    const reading = deferred(), finishRead = deferred(), entered = deferred(), finishCallback = deferred();
+    f.behavior.claimed = [{ id: task.attemptId, retryCount: 0 }];
+    f.behavior.beforeClaimRead = async () => { reading.resolve(); await finishRead.promise; };
+    f.behavior.process = async () => { entered.resolve(); await finishCallback.promise; };
+    const pendingClaim = assert.rejects(adapter.claim(signal), /unavailable/);
+    let callback;
+    try {
+      await reading.promise;
+      assert.deepEqual(f.state.claimExclusions, [[]]);
+      callback = adapter.process(f.job(), performance.now(), signal);
+      await entered.promise;
+      finishRead.resolve(); await pendingClaim;
+      assert.equal(f.state.events.filter(([kind]) => kind === 'query').at(-1)[1], 'ROLLBACK');
+      assert.equal(f.state.callbacks.length, 1);
+      assert.equal(f.state.completes, 0);
+      finishCallback.resolve(); await callback;
+      assert.equal(f.state.completes, 1);
+    } finally {
+      finishRead.resolve(); finishCallback.resolve(); await Promise.allSettled([pendingClaim, callback]);
+    }
+    f.clean();
+  });
+
+  test('a stale retry or changed stored task cannot start processing or settle a newer claim', async () => {
+    const f = documentFixture(), adapter = f.create(), fetched = f.job();
+    f.state.row.retryCount = 1;
+    await adapter.process(fetched, performance.now(), new AbortController().signal);
+    assert.equal(f.state.callbacks.length, 0); assert.equal(f.state.touches, 0);
+    f.state.row.retryCount = 0; f.state.row.data = { ...task, versionId: task.caseId };
+    await assert.rejects(adapter.process(fetched, performance.now(), new AbortController().signal), /unavailable/);
+    assert.equal(f.state.callbacks.length, 0); assert.equal(f.state.completes + f.state.failures, 0); f.clean();
+  });
+
+  test('successful exact work runs without a transaction and settles through its native attempt', async () => {
+    const f = documentFixture(), fetched = f.job(); let callbackError;
+    f.behavior.process = async (value, claim, remaining, signal) => {
+      try {
+        assert.equal(f.state.active, 0); assert.deepEqual(value, task);
+        assert.deepEqual(claim, { jobId: task.attemptId, retryCount: 0 });
+        assert.ok(Object.isFrozen(value)); assert.ok(Object.isFrozen(claim));
+        assert.ok(remaining > 0 && remaining <= 120000); assert.equal(signal.aborted, false);
+        fetched.id = task.caseId; fetched.retryCount = 99; fetched.data.caseId = task.versionId;
+        assert.deepEqual(value, task); assert.deepEqual(claim, { jobId: task.attemptId, retryCount: 0 });
+      } catch (error) { callbackError = error; throw error; }
+    };
+    await f.create().process(fetched, performance.now(), new AbortController().signal);
+    assert.ifError(callbackError); assert.equal(f.state.callbacks.length, 1);
+    assert.equal(f.state.touches, 1); assert.equal(f.state.completes, 1); assert.equal(f.state.failures, 0);
+    assert.equal(f.state.row.id, task.attemptId); assert.equal(f.state.row.retryCount, 0);
+    assert.equal(f.state.row.state, 'completed'); assert.deepEqual(f.state.hookErrors, []); f.clean();
+  });
+
+  test('a settled processor failure fails the same native attempt once without exposing its error', async () => {
+    const f = documentFixture(); f.behavior.process = async () => { throw new Error('Synthetic engine private diagnostic'); };
+    await f.create().process(f.job(), performance.now(), new AbortController().signal);
+    assert.equal(f.state.callbacks.length, 1); assert.equal(f.state.failures, 1); assert.equal(f.state.completes, 0);
+    assert.equal(f.state.row.state, 'retry'); assert.ok(!JSON.stringify(f.state.events).includes('private diagnostic')); f.clean();
+  });
+
+  test('a lost completion acknowledgement never converts accepted processing into another failure', async () => {
+    const f = documentFixture(); f.behavior.completeAckLost = true;
+    await assert.rejects(f.create().process(f.job(), performance.now(), new AbortController().signal), /unavailable/);
+    assert.equal(f.state.row.state, 'completed'); assert.equal(f.state.completes, 1); assert.equal(f.state.failures, 0);
+    assert.equal(f.state.callbacks.length, 1); f.clean();
+  });
+
+  test('the callback budget includes fetch age and preflight time, and an exhausted fetch cannot run', async () => {
+    const f = documentFixture(); f.behavior.preflight = () => delay(25);
+    await f.create().process(f.job(), performance.now() - 50000, new AbortController().signal);
+    assert.equal(f.state.callbacks.length, 1);
+    assert.ok(f.state.callbacks[0].remaining < 69990, 'Preflight latency must reduce the already-aged budget');
+    assert.ok(f.state.callbacks[0].remaining > 0); f.clean();
+    const exhausted = documentFixture();
+    await assert.rejects(exhausted.create().process(exhausted.job(), performance.now() - 120001, new AbortController().signal), /unavailable/);
+    assert.equal(exhausted.state.opened, 0); assert.equal(exhausted.state.callbacks.length, 0); exhausted.clean();
+  });
+
+  test('caller cancellation leaves the claim for expiry and retains the cross-factory gate until an ignored callback settles', async () => {
+    const f = documentFixture(), entered = deferred(), release = deferred(), controller = new AbortController();
+    f.behavior.process = async () => { entered.resolve(); await release.promise; };
+    const adapter = f.create({ concurrency: 2 });
+    const pending = adapter.process(f.job(), performance.now(), controller.signal);
+    const refused = assert.rejects(pending, /unavailable/);
+    try {
+      await entered.promise; controller.abort(); await refused;
+      assert.equal(f.state.row.state, 'active'); assert.equal(f.state.failures + f.state.completes, 0); f.clean();
+      const restarted = f.create();
+      await assert.rejects(restarted.validate(), /unavailable/);
+      await assert.rejects(restarted.process(f.job(), performance.now(), new AbortController().signal), /unavailable/);
+      assert.equal(await adapter.claim(new AbortController().signal), undefined);
+      assert.deepEqual(f.state.claimExclusions, [[task.attemptId]], 'A callback retains its native job ID even after cancellation');
+      assert.equal(f.state.callbacks.length, 1);
+    } finally { controller.abort(); release.resolve(); await Promise.allSettled([pending]); await delay(0); }
+    assert.equal(await adapter.claim(new AbortController().signal), undefined);
+    assert.deepEqual(f.state.claimExclusions, [[task.attemptId], []]);
+    await f.create().validate(); f.clean();
+  });
+
+  test('heartbeat work uses fenced transactions and leaves no scheduled touch after settlement', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = documentFixture(), entered = deferred(), release = deferred(), touched = deferred();
+    f.behavior.process = async () => { entered.resolve(); await release.promise; };
+    f.behavior.onTouch = () => { if (f.state.touches === 2) touched.resolve(); };
+    const pending = f.create().process(f.job(), performance.now(), new AbortController().signal);
+    try {
+      await entered.promise; t.mock.timers.tick(20000); await touched.promise;
+      release.resolve(); await pending;
+      const touches = f.state.touches; t.mock.timers.tick(200000); await Promise.resolve();
+      assert.equal(f.state.touches, touches); assert.equal(f.state.completes, 1);
+      assert.deepEqual(f.state.hookErrors, []); f.clean();
+    } finally { release.resolve(); await Promise.allSettled([pending]); t.mock.timers.reset(); }
+  });
+
+  test('reconciliation delegates without database work and bounds an ignored callback without reopening the gate', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = documentFixture(), entered = deferred(), release = deferred();
+    f.behavior.reconcile = async () => { entered.resolve(); return release.promise; };
+    const pending = f.create().reconcile(new AbortController().signal), refused = assert.rejects(pending, /unavailable/);
+    try {
+      await entered.promise; t.mock.timers.tick(120000); await refused;
+      await assert.rejects(f.create().validate(), /unavailable/);
+      await assert.rejects(f.create().reconcile(new AbortController().signal), /unavailable/);
+      assert.equal(f.state.reconciles, 1); assert.equal(f.state.opened, 0);
+    } finally { release.resolve(false); await Promise.allSettled([pending]); t.mock.timers.reset(); await delay(0); }
+    delete f.behavior.reconcile;
+    assert.equal(await f.create().reconcile(new AbortController().signal), false); f.clean();
+  });
+
+  test('the automatic two-file worker fills open slots and the database bounds independent claimants',
+    { skip: !process.env.JAMBO_CASE_REFERENCE_TEST_SOCKET, timeout: 45_000 }, async () => {
+      const socket = process.env.JAMBO_CASE_REFERENCE_TEST_SOCKET;
+      assert.match(socket, /^\/private\/tmp\/jambo-case-reference-fixture-[a-z0-9]+$/);
+      const { default: { Client, Pool } } = await import('pg');
+      const { PgBoss } = await import('pg-boss');
+      const { renderQueueConstruction } = await import('@jambo-finance/mail/migrations');
+      const { buildPgBossQueueGrantStatements, buildDocumentProcessingClaimGrantStatements } = await import(
+        '../../web/scripts/general-support-mail-permissions.mjs');
+      const suffix = randomBytes(5).toString('hex'), database = `document_parallel_${suffix}`, role = `document_worker_${suffix}`;
+      const root = { host: socket, port: 55435, database: 'postgres', user: 'case_reference_fixture_owner' };
+      const bootstrap = new Client(root);
+      const records = Array.from({ length: 4 }, () => {
+        const versionId = randomUUID();
+        return { task: { caseId: randomUUID(), versionId, attemptId: versionId }, release: deferred() };
+      });
+      const [first, second, third, fourth] = records;
+      const seen = [], logs = [], peers = [];
+      let admin, native, peer, worker, createdDatabase = false, createdRole = false;
+      const workerSocket = join(socket, `documents-parallel-${suffix}.sock`);
+      const { queueName, touchIntervalSeconds: _touch, processorBudgetMilliseconds: _budget,
+        maxAgeMilliseconds: _age, ...nativePolicy } = policy;
+      const wait = async (description, check, timeout = 8000) => {
+        const deadline = performance.now() + timeout;
+        while (performance.now() < deadline) {
+          const value = await check();
+          if (value) return value;
+          await delay(20);
+        }
+        assert.fail(description);
+      };
+      try {
+        await bootstrap.connect();
+        const guard = (await bootstrap.query("SELECT current_user AS owner,current_setting('listen_addresses') AS listen")).rows[0];
+        assert.deepEqual(guard, { owner: root.user, listen: '' });
+        await bootstrap.query(`CREATE DATABASE ${database}`); createdDatabase = true;
+        await bootstrap.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+        createdRole = true;
+        admin = new Client({ ...root, database }); await admin.connect();
+        await admin.query(renderQueueConstruction());
+        const boss = new PgBoss({ db: { executeSql: (sql, values) => admin.query(sql, values) }, schema: 'application_jobs',
+          migrate: false, createSchema: false, schedule: false, supervise: false, registerInstance: false,
+          useListenNotify: false, persistWarnings: false, persistQueueStats: false });
+        await boss.start(); native = boss;
+        await boss.createQueue(queueName, { ...nativePolicy, partition: false, notify: false });
+        const enqueue = async ({ task: value }) => {
+          assert.equal(await boss.send(queueName, value, { id: value.attemptId }), value.attemptId);
+          const [job] = await boss.findJobs(queueName, { id: value.attemptId, limit: 1 });
+          assert.equal(job.singletonKey, null, 'Previously queued jobs use the original null key');
+        };
+        // Prove the queued records are usable without rewriting them during setup.
+        await enqueue(first); await enqueue(second); await enqueue(third);
+        const secondId = second.task.attemptId, thirdId = third.task.attemptId;
+        const fourthId = fourth.task.attemptId;
+        const sql = await readFile(new URL('../../web/migrations/drafts/case-document-processing-two-files.sql', import.meta.url), 'utf8');
+        await admin.query(sql);
+        for (const statement of [...buildPgBossQueueGrantStatements(role), ...buildDocumentProcessingClaimGrantStatements(role)]) await admin.query(statement);
+        const databaseUrl = `postgresql://${role}@localhost/${database}?host=${encodeURIComponent(socket)}&port=${root.port}`;
+        peer = new Pool({ connectionString: databaseUrl, max: 2, application_name: `document-parallel-peer-${suffix}` });
+        // Hold two separate connections, without borrowing the worker's pool.
+        peers.push(await peer.connect()); peers.push(await peer.connect());
+        const eventuallyActive = versionId => seen.find(row => row.versionId === versionId);
+        const observe = id => boss.findJobs(queueName, { id, limit: 1 }).then(([job]) => job);
+        const assertClaim = async (versionId, singletonKey) => {
+          const job = await observe(versionId);
+          assert.equal(job.state, 'active'); assert.equal(job.singletonKey, singletonKey);
+        };
+        try {
+          worker = await startWorker({ NODE_ENV: 'development', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '2',
+            DATABASE_URL: databaseUrl, PUBLIC_APP_ORIGIN: base.origin, MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: workerSocket },
+          event => logs.push(event), { documentProcessingOnly: true, documentProcessing: { policy, ports: {
+            async reconcile() { return false; },
+            async process(value, claim, remaining, signal) {
+              assert.equal(value.attemptId, claim.jobId); assert.equal(value.versionId, claim.jobId);
+              assert.ok(remaining > 0 && remaining <= 120000); signal.throwIfAborted();
+              const record = records.find(candidate => candidate.task.attemptId === value.attemptId);
+              assert.ok(record); seen.push({ versionId: claim.jobId, retryCount: claim.retryCount });
+              await record.release.promise;
+              if (claim.jobId === secondId && claim.retryCount === 0) throw new Error('Synthetic test retry');
+            },
+          } } });
+          assert.equal(worker.snapshot().concurrency, 2);
+          await wait('The first two original jobs must process together', () => seen.length === 2);
+          await assertClaim(first.task.attemptId, null);
+          await assertClaim(secondId, 'document-check-slot-2');
+          assert.equal((await observe(thirdId)).state, 'created');
+          const refused = await Promise.all(peers.map(connection => connection.query('SELECT * FROM application_jobs.claim_document_processing_job()')));
+          assert.deepEqual(refused.map(result => result.rows), [[], []], 'Independent connections cannot claim a third active file');
+          first.release.resolve();
+          await wait('A free slot is reused while the other file is still checking', () => eventuallyActive(thirdId));
+          await assertClaim(thirdId, null);
+          assert.equal((await observe(secondId)).state, 'active');
+          await enqueue(fourth);
+          second.release.resolve();
+          const retried = await wait('Native fail must make the second slot available', async () => {
+            const job = await observe(secondId); return job.state === 'retry' && job;
+          });
+          assert.equal(retried.singletonKey, null);
+          assert.equal(retried.retryCount, 0);
+          await wait('The second slot is independently reusable after failure', () => eventuallyActive(fourthId));
+          await assertClaim(fourthId, 'document-check-slot-2');
+          fourth.release.resolve();
+          await wait('Native completion resets the alternate slot', async () => {
+            const job = await observe(fourthId); return job.state === 'completed' && job.singletonKey === null;
+          });
+          third.release.resolve();
+          await wait('The same second file retries with one new native generation', async () => {
+            const job = await observe(secondId); return job.state === 'completed' && job.retryCount === 1 && job.singletonKey === null;
+          }, 12_000);
+          await wait('The automatic worker returns to idle', () => worker.snapshot().phase === 'idle');
+          assert.deepEqual(seen.filter(row => row.versionId === secondId).map(row => row.retryCount), [0, 1]);
+          assert.equal(seen.length, 5);
+          assert.equal(logs.some(row => row.event.endsWith('.unavailable') || row.event === 'mail.outcome'), false);
+        } finally { for (const connection of peers.splice(0)) connection.release(); }
+      } finally {
+        for (const connection of peers) connection.release();
+        for (const record of records) record.release.resolve();
+        const cleanup = await Promise.allSettled([worker?.stop(), peer?.end(), native?.stop({ graceful: false })]);
+        try {
+          await admin?.end();
+          if (createdDatabase) await bootstrap.query(`DROP DATABASE ${database} WITH (FORCE)`);
+          if (createdRole) await bootstrap.query(`DROP ROLE ${role}`);
+        } finally { await bootstrap.end(); }
+        assert.ok(cleanup.every(result => result.status === 'fulfilled'), 'The owned worker and queue connections close');
+      }
+      await assert.rejects(lstat(workerSocket), { code: 'ENOENT' });
+    });
+});
+
 const now = new Date('2030-01-01T00:00:00Z');
 const base = {
   id: '11111111-1111-4111-8111-111111111111', kind: 'staff-reply',
@@ -50,7 +738,7 @@ function captureZeptoMail(fixture, respond = () => Response.json({ data: [{ code
   return requests;
 }
 
-function fixture(changes = {}) {
+function fixture(changes = {}, processorOptions = {}) {
   let record = { ...base, ...changes };
   const calls = { sent: [], eligibility: 0, accepted: [], skipped: [], failed: [], logs: [] };
   let eligibility = async () => null;
@@ -71,7 +759,7 @@ function fixture(changes = {}) {
   };
   const process = createDeliveryProcessor({ repository, origin: base.origin, deliveryKey: key, now: () => now,
     async send(message, signal) { calls.sent.push(message); assert.ok(signal); return send(message, signal); },
-    log(event) { calls.logs.push(event); } });
+    log(event) { calls.logs.push(event); }, ...processorOptions });
   return { process, calls, repository,
     setEligibility(value) { eligibility = value; }, setSend(value) { send = value; },
     setAcceptance(value) { acceptance = value; }, setFailure(value) { saveFailure = value; } };
@@ -656,6 +1344,693 @@ test('pending guest access with no verified-session expiry can receive its curre
   assert.equal(await repository.eligibility(proof), 'expired');
   row.access_expires_at = null; row.expires_at = new Date('2029-12-31T23:59:59Z');
   assert.equal(await repository.eligibility(proof), 'expired');
+});
+
+describe('Review-ready worker', () => {
+  const approvedAt = new Date('2030-01-01T00:00:00Z');
+  const notice = {
+    id: '11111111-1111-4111-8111-111111111111', kind: 'review-ready', ticketId: null,
+    taxFilingCaseId: '22222222-2222-4222-8222-222222222222', caseMessageId: null,
+    caseReturnReviewEventId: '33333333-3333-4333-8333-333333333333',
+    caseReturnVersionId: '44444444-4444-4444-8444-444444444444', caseReturnReviewRevision: 5,
+    caseReturnClientGrantId: '55555555-5555-4555-8555-555555555555',
+    requesterUserId: 'synthetic-review-client', requesterGuestId: null, membershipRevision: 3,
+    recipientEmail: 'review-client@example.invalid', locale: 'sw', origin: 'https://example.invalid',
+    state: 'sending', attempts: 1, revision: 2, replayCount: 0, challengeGeneration: null,
+    casePayloadHash: null, encryptedPayload: null, expiresAt: null,
+    attemptToken: '66666666-6666-4666-8666-666666666666', leaseExpiresAt: new Date('2030-01-01T00:01:00Z'),
+  };
+  notice.sourceId = reviewReadySourceId(notice.caseReturnReviewEventId, notice.requesterUserId);
+  const link = `${notice.origin}/sw/dashboard/tax-filing-cases/${notice.taxFilingCaseId}/conversation`;
+
+  test('synthetic startup refuses live defaults and a network database before starting the worker', async () => {
+    const environment = {
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://fixture_review_ready_mail@localhost/postgres?host=%2Ftmp%2Ffixture',
+      PUBLIC_APP_ORIGIN: notice.origin, MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: '/tmp/review-ready-test.sock',
+      MAIL_DELIVERY_KEY: key.toString('base64'), ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+      ZEPTOMAIL_SEND_TOKEN: 'synthetic-key', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid',
+    };
+    const dependencies = {
+      readReviewReadyLink: async () => assert.fail('Refused startup must not read a publication.'),
+      send: async () => assert.fail('Refused startup must not call the sender.'),
+    };
+    const log = () => assert.fail('Refused startup must not start the worker.');
+    await assert.rejects(startWorker({ ...environment, NODE_ENV: 'production' }, log, dependencies), /test caller/);
+    await assert.rejects(startWorker(environment, log, { ...dependencies, send: undefined }), /synthetic sender/);
+    await assert.rejects(startWorker(environment, log, { ...dependencies, documentProcessingOnly: true }), /test caller/);
+    await assert.rejects(startWorker({ ...environment, STAFF_NOTICE_DELIVERY_ENABLED: 'true' }, log, dependencies), /isolated mail lane/);
+    for (const database of [
+      'postgresql://fixture_review_ready_mail@localhost/postgres',
+      'postgresql://fixture_review_ready_mail@external.example.invalid/postgres?host=%2Ftmp%2Ffixture',
+      environment.DATABASE_URL + '&host=external.example.invalid',
+      environment.DATABASE_URL + '&user=override',
+    ]) {
+      await assert.rejects(startWorker({ ...environment, DATABASE_URL: database }, log, dependencies), /local PostgreSQL socket/);
+    }
+  });
+
+  function fixture(options = {}) {
+    const { record = notice, ...overrides } = options;
+    const calls = { sources: [], messages: [], accepted: [], skipped: [], failed: [] };
+    const repository = {
+      async claim() {
+        if (calls.accepted.length) return null;
+        return calls.failed.some(([reason]) => reason === 'transport-failed') ? 'review-required' : record;
+      },
+      async eligibility() { assert.fail('Review-ready must not use ordinary mail eligibility.'); },
+      async accepted(claimed, receipt) { calls.accepted.push([claimed.id, receipt]); return true; },
+      async skipped(_claimed, reason) { calls.skipped.push(reason); return true; },
+      async failed(_claimed, reason, terminal) { calls.failed.push([reason, terminal]); return true; },
+    };
+    async function readReviewReadyLink(source) {
+      assert.ok(Object.isFrozen(source));
+      calls.sources.push(source);
+      return link;
+    }
+    const process = createDeliveryProcessor({ repository, origin: notice.origin, deliveryKey: key,
+      now: () => approvedAt, readReviewReadyLink, async send(message) {
+        calls.messages.push(message);
+        return 'zeptomail:synthetic-review-ready';
+      }, ...overrides });
+    return { process, calls };
+  }
+
+  test('checks the pinned approval and client grant before and after rendering, then records one receipt', async () => {
+    const { process, calls } = fixture();
+    assert.equal((await process(notice.id)).state, 'accepted');
+    assert.equal((await process(notice.id)).state, 'already-terminal');
+    const expected = { deliveryId: notice.id, attemptToken: notice.attemptToken, eventId: notice.caseReturnReviewEventId,
+      taxFilingCaseId: notice.taxFilingCaseId, returnVersionId: notice.caseReturnVersionId,
+      reviewRevision: notice.caseReturnReviewRevision, clientGrantId: notice.caseReturnClientGrantId,
+      recipientUserId: notice.requesterUserId, membershipRevision: notice.membershipRevision,
+      recipientEmail: notice.recipientEmail, locale: notice.locale, origin: notice.origin };
+    assert.deepEqual(calls.sources, [expected, expected]);
+    assert.deepEqual(calls.accepted, [[notice.id, 'zeptomail:synthetic-review-ready']]);
+    assert.equal(calls.messages.length, 1);
+    const [sent] = calls.messages;
+    assert.equal(sent.clientReference, notice.id);
+    assert.equal(sent.to, notice.recipientEmail);
+    assert.ok(sent.html.includes(link) && sent.text.includes(link));
+    assert.equal(sent.omitReplyTo, true);
+    assert.equal(sent.caseDeliveryId, undefined);
+    assert.ok(!sent.text.includes(notice.caseReturnVersionId) && !sent.text.includes(notice.caseReturnClientGrantId));
+  });
+
+  test('a replaced approval, replaced grant or changed link during pacing stops delivery', async t => {
+    for (const change of ['approval', 'grant', 'link']) {
+      await t.test(change, async () => {
+        let currentApproval = notice.caseReturnReviewEventId;
+        let currentGrant = notice.caseReturnClientGrantId;
+        let currentLink = link;
+        const { process, calls } = fixture({
+          async readReviewReadyLink(source) {
+            return source.eventId === currentApproval && source.clientGrantId === currentGrant ? currentLink : null;
+          },
+          async pace(submit) {
+            if (change === 'approval') currentApproval = '77777777-7777-4777-8777-777777777777';
+            else if (change === 'grant') currentGrant = '77777777-7777-4777-8777-777777777777';
+            else currentLink = link + '?changed=1';
+            return submit();
+          },
+        });
+        const result = await process(notice.id);
+        assert.equal(result.state, 'skipped');
+        assert.equal(result.reason, change === 'link' ? 'superseded' : 'source-unavailable');
+        assert.deepEqual(calls.messages, []);
+      });
+    }
+  });
+
+  test('missing binding, unavailable lookup and an invalid destination never reach the sender', async () => {
+    const malformed = fixture({ record: { ...notice, caseReturnClientGrantId: null } });
+    assert.equal((await malformed.process(notice.id)).reason, 'source-unavailable');
+    assert.deepEqual(malformed.calls.sources, []);
+    const uncomposed = fixture({ readReviewReadyLink: undefined });
+    await assert.rejects(uncomposed.process(notice.id), /requires retry or review/);
+    assert.deepEqual(uncomposed.calls.failed, [['eligibility-unavailable', false]]);
+    const unsafe = fixture({ async readReviewReadyLink() { return 'https://other.example.invalid/'; } });
+    await assert.rejects(unsafe.process(notice.id), /requires retry or review/);
+    assert.deepEqual(unsafe.calls.failed, [['payload-invalid', true]]);
+    for (const rejected of [malformed, uncomposed, unsafe]) assert.deepEqual(rejected.calls.messages, []);
+  });
+
+  test('an expired attempt cannot send after waiting, even if the approval still appears current', async () => {
+    let time = approvedAt;
+    const { process, calls } = fixture({ now: () => time, async pace(submit) {
+      time = notice.leaseExpiresAt;
+      return submit();
+    } });
+    await assert.rejects(process(notice.id), /requires retry or review/);
+    assert.deepEqual(calls.messages, []);
+    assert.deepEqual(calls.failed, [['interrupted', false]]);
+  });
+
+  test('the private review-ready reader can recover before submission and the retry sends once', async t => {
+    const directory = await mkdtemp('/tmp/jambo-case-notice-');
+    const socketPath = join(directory, 'web.sock');
+    const connections = new Set(), requests = [];
+    const server = createServer(socket => {
+      connections.add(socket);
+      socket.once('close', () => connections.delete(socket));
+      socket.on('error', () => socket.destroy());
+      socket.setEncoding('utf8');
+      let frame = '';
+      socket.on('data', chunk => {
+        frame += chunk;
+        if (!frame.endsWith('\n')) return;
+        requests.push(JSON.parse(frame));
+        socket.end(requests.length === 2 ? '{"ok":false}\n' : `${JSON.stringify({ ok: true, href: link })}\n`);
+      });
+    });
+    t.after(async () => {
+      for (const socket of connections) socket.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      await rm(directory, { recursive: true });
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    const record = { ...notice };
+    const readCurrent = createCaseNoticeReader(socketPath, notice.origin);
+    const { process, calls } = fixture({ record, readReviewReadyLink: (source, signal) => readCurrent('review-ready', source, signal) });
+
+    await assert.rejects(process(record.id), /requires retry or review/);
+    assert.deepEqual(calls.failed, [['eligibility-unavailable', false]]);
+    assert.deepEqual(calls.messages, []);
+    assert.deepEqual(calls.accepted, []);
+
+    const firstAttempt = { kind: 'review-ready', deliveryId: record.id, attemptToken: record.attemptToken };
+    record.attemptToken = '77777777-7777-4777-8777-777777777777';
+    record.attempts++;
+    const retry = { ...firstAttempt, attemptToken: record.attemptToken };
+    assert.equal((await process(record.id)).state, 'accepted');
+    assert.equal((await process(record.id)).state, 'already-terminal');
+    assert.deepEqual(requests, [firstAttempt, firstAttempt, retry, retry]);
+    assert.equal(calls.messages.length, 1);
+    assert.equal(calls.messages[0].clientReference, record.id);
+    assert.deepEqual(calls.accepted, [[record.id, 'zeptomail:synthetic-review-ready']]);
+  });
+
+  test('an uncertain review-ready send is held and an exact queue retry does not send again', async () => {
+    let sends = 0;
+    const { process, calls } = fixture({ async send() {
+      sends++;
+      throw new Error('Synthetic acceptance uncertainty');
+    } });
+    assert.equal((await process(notice.id)).reason, 'transport-failed');
+    assert.equal((await process(notice.id)).reason, 'transport-failed');
+    assert.equal(sends, 1);
+    assert.deepEqual(calls.failed, [['transport-failed', true]]);
+    assert.deepEqual(calls.accepted, []);
+  });
+
+  test('only the new kind reads the new claim columns', async () => {
+    for (const kind of ['staff-reply', 'review-ready']) {
+      const queries = [];
+      const client = { release() {}, async query(sql) {
+        queries.push(sql);
+        if (sql.startsWith('SELECT')) return { rows: [{
+          ...notice, kind, state: 'pending', databaseNow: approvedAt, lastFailureCode: null,
+        }] };
+        return { rows: [notice] };
+      } };
+      const repository = new PostgresDeliveryRepository({ async connect() { return client; } });
+      await repository.claim(notice.id);
+      assert.doesNotMatch(queries[1], /case_return_client_grant_id/);
+      assert.equal(queries[2].includes('case_return_client_grant_id'), kind === 'review-ready');
+      assert.equal(await repository.eligibility(notice), 'source-unavailable');
+    }
+  });
+});
+
+describe('Replacement-needed worker', () => {
+  const requestId = '33333333-3333-4333-8333-333333333333';
+  const caseId = '22222222-2222-4222-8222-222222222222';
+  const notice = { kind: 'replacement-needed', ticketId: null, caseMessageId: null, taxFilingCaseId: caseId,
+    caseReplacementRequestId: requestId, sourceId: replacementNeededSourceId(requestId, base.requesterUserId), membershipRevision: 3 };
+  const link = `${base.origin}/en/dashboard/tax-filing-cases/${caseId}/intake?replacementRequestId=${requestId}`;
+
+  test('checks the exact request twice and captures one notice without Reply-To', async () => {
+    const readings = [];
+    const f = fixture(notice, { async readReplacementNeededLink(source, signal) {
+      assert.ok(Object.isFrozen(source));
+      signal?.throwIfAborted();
+      readings.push(source);
+      return link;
+    } });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(base.id)).state, 'accepted');
+    assert.equal((await f.process(base.id)).state, 'already-terminal');
+    const expected = { deliveryId: base.id, attemptToken: base.attemptToken, replacementRequestId: requestId,
+      taxFilingCaseId: caseId, recipientUserId: base.requesterUserId, membershipRevision: 3,
+      recipientEmail: base.recipientEmail, locale: base.locale, origin: base.origin };
+    assert.deepEqual(readings, [expected, expected]);
+    assert.equal(f.calls.eligibility, 0);
+    assert.equal(f.calls.accepted.length, 1);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].reply_to, undefined);
+    assert.ok(requests[0].htmlbody.includes(link) && requests[0].textbody.includes(link));
+  });
+
+  test('a completed request, changed link or expired attempt during pacing never sends', async t => {
+    for (const change of ['completed', 'link', 'lease']) await t.test(change, async () => {
+      let clock = now, destination = link, readings = 0;
+      const f = fixture(notice, { now: () => clock,
+        async readReplacementNeededLink() { readings++; return destination; }, async pace(submit) {
+          if (change === 'completed') destination = null;
+          else if (change === 'link') destination = link + '#changed';
+          else clock = base.leaseExpiresAt;
+          return submit();
+        } });
+      if (change === 'lease') {
+        await assert.rejects(f.process(base.id), /requires retry or review/);
+        assert.deepEqual(f.calls.failed, [{ code: 'interrupted', terminal: false }]);
+      } else {
+        const result = await f.process(base.id);
+        assert.equal(result.reason, change === 'completed' ? 'source-unavailable' : 'superseded');
+      }
+      assert.equal(readings, 2);
+      assert.deepEqual(f.calls.sent, []);
+    });
+  });
+
+  test('a mismatched binding, missing reader or other request URL fails closed', async () => {
+    const wrong = '55555555-5555-4555-8555-555555555555';
+    const malformed = fixture({ ...notice, caseReplacementRequestId: wrong }, {
+      async readReplacementNeededLink() { assert.fail('The request must match the saved source before lookup.'); },
+    });
+    assert.equal((await malformed.process(base.id)).reason, 'source-unavailable');
+    const uncomposed = fixture(notice);
+    await assert.rejects(uncomposed.process(base.id), /requires retry or review/);
+    assert.deepEqual(uncomposed.calls.failed, [{ code: 'eligibility-unavailable', terminal: false }]);
+    const differentLink = fixture(notice, { async readReplacementNeededLink() { return link.replace(requestId, wrong); } });
+    await assert.rejects(differentLink.process(base.id), /requires retry or review/);
+    assert.deepEqual(differentLink.calls.failed, [{ code: 'payload-invalid', terminal: true }]);
+    for (const rejected of [malformed, uncomposed, differentLink]) assert.deepEqual(rejected.calls.sent, []);
+  });
+
+  test('the new claim column is limited to replacement notices and generic eligibility refuses them', async () => {
+    for (const kind of ['staff-reply', 'review-ready', 'replacement-needed']) {
+      const queries = [];
+      const record = { ...base, ...notice, kind, state: 'pending', databaseNow: now, lastFailureCode: null };
+      const client = { release() {}, async query(sql) { queries.push(sql); return { rows: [record] }; } };
+      const repository = new PostgresDeliveryRepository({ async connect() { return client; } });
+      await repository.claim(base.id);
+      assert.doesNotMatch(queries[1], /case_replacement_request_id/);
+      assert.equal(queries[2].includes('case_replacement_request_id'), kind === 'replacement-needed');
+      assert.equal(queries[2].includes('case_return_review_event_id'), kind === 'review-ready');
+      if (kind === 'replacement-needed') assert.equal(await repository.eligibility(record), 'source-unavailable');
+    }
+  });
+
+  test('replacement capture startup rejects live, mixed-lane and network settings', async () => {
+    const environment = {
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://fixture_replacement_mail@localhost/postgres?host=%2Ftmp%2Ffixture',
+      PUBLIC_APP_ORIGIN: base.origin, MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: '/tmp/replacement-needed-test.sock',
+      MAIL_DELIVERY_KEY: key.toString('base64'), ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+      ZEPTOMAIL_SEND_TOKEN: 'synthetic-key', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid',
+    };
+    const dependencies = {
+      readReplacementNeededLink: async () => assert.fail('Refused startup must not read a request.'),
+      send: async () => assert.fail('Refused startup must not call a sender.'),
+    };
+    const log = () => assert.fail('Refused startup must not start the worker.');
+    await assert.rejects(startWorker({ ...environment, NODE_ENV: 'production' }, log, dependencies), /test caller/);
+    await assert.rejects(startWorker(environment, log, { ...dependencies, send: undefined }), /synthetic sender/);
+    await assert.rejects(startWorker({ ...environment, STAFF_NOTICE_DELIVERY_ENABLED: 'true' }, log, dependencies), /isolated mail lane/);
+    await assert.rejects(startWorker({ ...environment, DATABASE_URL: 'postgresql://fixture_replacement_mail@localhost/postgres' },
+      log, dependencies), /local PostgreSQL socket/);
+  });
+});
+
+describe('Filing-update worker', () => {
+  const caseId = '22222222-2222-4222-8222-222222222222';
+  const filingEventId = '33333333-3333-4333-8333-333333333333';
+  const clientGrantId = '55555555-5555-4555-8555-555555555555';
+  const notice = { kind: 'filing-update', sourceId: filingEventId, ticketId: null, caseMessageId: null,
+    taxFilingCaseId: caseId, caseReturnClientGrantId: clientGrantId, membershipRevision: 3 };
+  const link = `${base.origin}/en/dashboard/tax-filing-cases/${caseId}/conversation`;
+
+  test('checks the exact event and publication grant twice and captures one private case link', async () => {
+    const reads = [];
+    const f = fixture(notice, { async readFilingUpdateLink(source) {
+      assert.ok(Object.isFrozen(source));
+      reads.push(source);
+      return link;
+    } });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(base.id)).state, 'accepted');
+    assert.equal((await f.process(base.id)).state, 'already-terminal');
+    const expected = { deliveryId: base.id, attemptToken: base.attemptToken, filingEventId, taxFilingCaseId: caseId,
+      clientGrantId, recipientUserId: base.requesterUserId, membershipRevision: 3,
+      recipientEmail: base.recipientEmail, locale: base.locale, origin: base.origin };
+    assert.deepEqual(reads, [expected, expected]);
+    assert.equal(f.calls.eligibility, 0);
+    assert.equal(f.calls.accepted.length, 1);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].reply_to, undefined);
+    for (const body of [requests[0].htmlbody, requests[0].textbody]) {
+      assert.ok(body.includes(link));
+      assert.ok(!body.includes(filingEventId) && !body.includes(clientGrantId));
+    }
+  });
+
+  test('a changed filing event, revoked grant or expired attempt prevents capture after pacing', async t => {
+    for (const change of ['event', 'grant', 'lease']) await t.test(change, async () => {
+      let event = filingEventId, grant = clientGrantId, clock = now, reads = 0;
+      const f = fixture(notice, { now: () => clock, async readFilingUpdateLink(source) {
+        reads++;
+        return source.filingEventId === event && source.clientGrantId === grant ? link : null;
+      }, async pace(submit) {
+        if (change === 'event') event = null;
+        else if (change === 'grant') grant = null;
+        else clock = base.leaseExpiresAt;
+        return submit();
+      } });
+      if (change === 'lease') {
+        await assert.rejects(f.process(base.id), /requires retry or review/);
+        assert.deepEqual(f.calls.failed, [{ code: 'interrupted', terminal: false }]);
+      } else {
+        assert.equal((await f.process(base.id)).reason, 'source-unavailable');
+      }
+      assert.equal(reads, 2);
+      assert.deepEqual(f.calls.sent, []);
+    });
+  });
+
+  test('a missing grant, missing reader or another case link never reaches the sender', async () => {
+    const noGrant = fixture({ ...notice, caseReturnClientGrantId: null }, {
+      async readFilingUpdateLink() { assert.fail('A malformed row must not read the filing event.'); },
+    });
+    assert.equal((await noGrant.process(base.id)).reason, 'source-unavailable');
+    const uncomposed = fixture(notice);
+    await assert.rejects(uncomposed.process(base.id), /requires retry or review/);
+    assert.deepEqual(uncomposed.calls.failed, [{ code: 'eligibility-unavailable', terminal: false }]);
+    const wrongCase = fixture(notice, { async readFilingUpdateLink() { return link.replace(caseId, filingEventId); } });
+    await assert.rejects(wrongCase.process(base.id), /requires retry or review/);
+    assert.deepEqual(wrongCase.calls.failed, [{ code: 'payload-invalid', terminal: true }]);
+    for (const rejected of [noGrant, uncomposed, wrongCase]) assert.deepEqual(rejected.calls.sent, []);
+  });
+
+  test('filing claims read the publication grant alone and never query ticket eligibility', async () => {
+    const queries = [];
+    const record = { ...base, ...notice, state: 'pending', databaseNow: now, lastFailureCode: null };
+    const client = { release() {}, async query(sql) { queries.push(sql); return { rows: [record] }; } };
+    const repository = new PostgresDeliveryRepository({ async connect() { return client; } });
+    await repository.claim(base.id);
+    assert.doesNotMatch(queries[1], /case_return_client_grant_id/);
+    assert.match(queries[2], /case_return_client_grant_id/);
+    assert.doesNotMatch(queries[2], /case_return_review_event_id|case_replacement_request_id/);
+    assert.equal(await repository.eligibility(record), 'source-unavailable');
+  });
+
+  test('filing capture refuses production or an ordinary sender at startup', async () => {
+    const environment = {
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://fixture_filing_mail@localhost/postgres?host=%2Ftmp%2Ffixture',
+      PUBLIC_APP_ORIGIN: base.origin, MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: '/tmp/filing-update-test.sock',
+      MAIL_DELIVERY_KEY: key.toString('base64'), ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+      ZEPTOMAIL_SEND_TOKEN: 'synthetic-key', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid',
+    };
+    const dependencies = {
+      readFilingUpdateLink: async () => assert.fail('Refused startup must not read the filing event.'),
+      send: async () => assert.fail('Refused startup must not call the sender.'),
+    };
+    const log = () => assert.fail('Refused startup must not start the worker.');
+    await assert.rejects(startWorker({ ...environment, NODE_ENV: 'production' }, log, dependencies), /test caller/);
+    await assert.rejects(startWorker(environment, log, { ...dependencies, send: undefined }), /synthetic sender/);
+    await assert.rejects(startWorker({ ...environment, STAFF_NOTICE_DELIVERY_ENABLED: 'true' }, log, dependencies), /isolated mail lane/);
+    await assert.rejects(startWorker({ ...environment, DATABASE_URL: 'postgresql://fixture_filing_mail@localhost/postgres' },
+      log, dependencies), /local PostgreSQL socket/);
+  });
+});
+
+describe('Document-request worker', () => {
+  const caseId = '22222222-2222-4222-8222-222222222222';
+  const fileRequestId = '44444444-4444-4444-8444-444444444444';
+  const notice = { kind: 'document-request', sourceId: fileRequestId, ticketId: null, caseMessageId: null,
+    taxFilingCaseId: caseId, membershipRevision: 3, locale: 'sw' };
+  const link = `${base.origin}/sw/dashboard/tax-filing-cases/${caseId}/requested-files/${fileRequestId}`;
+
+  test('checks the saved request and recipient twice, then captures only the exact private link', async () => {
+    const reads = [];
+    const f = fixture(notice, { async readDocumentRequestLink(source) { reads.push(source); return link; } });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(base.id)).state, 'accepted');
+    assert.equal((await f.process(base.id)).state, 'already-terminal');
+    const publication = { deliveryId: base.id, attemptToken: base.attemptToken, taxFilingCaseId: caseId, fileRequestId,
+      recipientUserId: base.requesterUserId, recipientEmail: base.recipientEmail, membershipRevision: 3, locale: 'sw', origin: base.origin };
+    assert.deepEqual(reads, [publication, publication]);
+    assert.equal(f.calls.eligibility, 0);
+    assert.equal(f.calls.accepted.length, 1);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].reply_to, undefined);
+    assert.ok(requests[0].htmlbody.includes(link) && requests[0].textbody.includes(link));
+  });
+
+  test('completion or access change while waiting prevents capture', async () => {
+    let current = true, reads = 0;
+    const f = fixture(notice, {
+      async readDocumentRequestLink() { reads++; return current ? link : null; },
+      async pace(submit) { current = false; return submit(); },
+    });
+    assert.equal((await f.process(base.id)).reason, 'source-unavailable');
+    assert.equal(reads, 2);
+    assert.deepEqual(f.calls.sent, []);
+  });
+
+  test('a malformed request, missing Case reader or another request link cannot send', async () => {
+    const invalid = fixture({ ...notice, sourceId: 'not-a-request' }, {
+      async readDocumentRequestLink() { assert.fail('A malformed request cannot reach Case.'); },
+    });
+    assert.equal((await invalid.process(base.id)).reason, 'source-unavailable');
+    const missing = fixture(notice);
+    await assert.rejects(missing.process(base.id), /requires retry or review/);
+    assert.deepEqual(missing.calls.failed, [{ code: 'eligibility-unavailable', terminal: false }]);
+    const different = fixture(notice, { async readDocumentRequestLink() { return link.replace(fileRequestId, caseId); } });
+    await assert.rejects(different.process(base.id), /requires retry or review/);
+    assert.deepEqual(different.calls.failed, [{ code: 'payload-invalid', terminal: true }]);
+    for (const f of [invalid, missing, different]) assert.deepEqual(f.calls.sent, []);
+  });
+
+  test('refuses a mismatched or malformed document claim before a protected read', async () => {
+    let reads = 0;
+    const readDocumentRequestLink = async () => { reads++; return link; };
+    const mismatched = fixture({ ...notice, id: '55555555-5555-4555-8555-555555555555' }, { readDocumentRequestLink });
+    await assert.rejects(mismatched.process(base.id), /requires retry or review/);
+    assert.deepEqual(mismatched.calls.sent, []);
+    assert.deepEqual(mismatched.calls.accepted, []);
+    assert.deepEqual(mismatched.calls.failed, []);
+    assert.deepEqual(mismatched.calls.skipped, []);
+
+    for (const malformed of [
+      { sourceId: '44444444-4444-1444-8444-444444444444' },
+      { taxFilingCaseId: '22222222-2222-4222-C222-222222222222' },
+      { attemptToken: '44444444-4444-4444-8444-44444444444A' },
+    ]) {
+      const f = fixture({ ...notice, ...malformed }, { readDocumentRequestLink });
+      assert.equal((await f.process(base.id)).reason, 'source-unavailable');
+      assert.equal(f.calls.eligibility, 0);
+      assert.deepEqual(f.calls.sent, []);
+      assert.deepEqual(f.calls.accepted, []);
+    }
+    assert.equal(reads, 0);
+  });
+
+  test('the composed document-request reader requires a synthetic sender and an isolated socket', async () => {
+    const environment = {
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://fixture_document_mail@localhost/postgres?host=%2Ftmp%2Ffixture',
+      PUBLIC_APP_ORIGIN: base.origin, MAIL_POLL_SECONDS: '1', MAIL_WAKE_SOCKET_PATH: '/tmp/document-request-test.sock',
+      MAIL_DELIVERY_KEY: key.toString('base64'), ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+      ZEPTOMAIL_SEND_TOKEN: 'synthetic-key', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid',
+    };
+    const dependencies = {
+      readDocumentRequestLink: async () => assert.fail('Refused startup must not read the request.'),
+      send: async () => assert.fail('Refused startup must not call the sender.'),
+    };
+    const log = () => assert.fail('Refused startup must not start the worker.');
+    await assert.rejects(startWorker({ ...environment, NODE_ENV: 'production' }, log, dependencies), /test caller/);
+    await assert.rejects(startWorker(environment, log, { ...dependencies, send: undefined }), /synthetic sender/);
+    await assert.rejects(startWorker({ ...environment, DATABASE_URL: 'postgresql://fixture_document_mail@localhost/postgres' },
+      log, dependencies), /local PostgreSQL socket/);
+    assert.equal(readWorkerSettings(environment).caseNoticeReaderSocketPath, undefined);
+    const caseNoticeReaderSocketPath = '/tmp/private-case-notice-test.sock';
+    const staged = { ...environment, CASE_NOTICE_READER_SOCKET_PATH: caseNoticeReaderSocketPath };
+    assert.equal(readWorkerSettings(staged).caseNoticeReaderSocketPath, caseNoticeReaderSocketPath);
+    assert.throws(() => readWorkerSettings({ ...staged, CASE_NOTICE_READER_SOCKET_PATH: environment.MAIL_WAKE_SOCKET_PATH }), /separate private socket/);
+    await assert.rejects(startWorker(staged, log, dependencies), /cannot use the private reader socket/);
+  });
+
+  test('the private Unix reader sends only the current attempt and refuses revocation or invalid framing', async t => {
+    const directory = await mkdtemp('/tmp/jambo-case-notice-');
+    const socketPath = join(directory, 'web.sock');
+    const sockets = new Set(), requests = [];
+    let answer = socket => socket.end(`${JSON.stringify({ ok: true, href: link })}\n`);
+    const server = createServer(socket => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+      let frame = '';
+      socket.setEncoding('utf8');
+      socket.on('data', bytes => {
+        frame += bytes;
+        if (!frame.endsWith('\n')) return;
+        requests.push(JSON.parse(frame));
+        answer(socket);
+      });
+    });
+    t.after(async () => {
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      await rm(directory, { recursive: true });
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    const readCurrent = createCaseNoticeReader(socketPath, base.origin);
+    const readDocumentRequestLink = (source, signal) => readCurrent('document-request', source, signal);
+    const admitted = fixture(notice, { readDocumentRequestLink });
+    assert.equal((await admitted.process(base.id)).state, 'accepted');
+    const request = { kind: 'document-request', deliveryId: base.id, attemptToken: base.attemptToken };
+    assert.deepEqual(requests, [request, request]);
+    assert.equal(admitted.calls.sent.length, 1);
+
+    const revoked = fixture(notice, { readDocumentRequestLink, async pace(submit) {
+      answer = socket => socket.end('{"ok":true,"href":null}\n');
+      return submit();
+    } });
+    assert.equal((await revoked.process(base.id)).reason, 'source-unavailable');
+    assert.deepEqual(revoked.calls.sent, []);
+
+    answer = socket => {
+      socket.write(`${JSON.stringify({ ok: true, href: link })}\n`);
+      setImmediate(() => socket.end('{"ok":true,"href":null}\n'));
+    };
+    const malformed = fixture(notice, { readDocumentRequestLink });
+    await assert.rejects(malformed.process(base.id), /requires retry or review/);
+    assert.deepEqual(malformed.calls.sent, []);
+
+    const cancellation = new AbortController();
+    answer = () => cancellation.abort();
+    await assert.rejects(readCurrent('document-request', request, cancellation.signal), /unavailable/);
+  });
+});
+
+test('Ordinary document request wakes a parked Mail worker', {
+  skip: process.env.JAMBO_TEST_SECTION !== 'document-request-wake', timeout: 120_000,
+}, async t => {
+  const { Socket } = await import('node:net');
+  const { readdir, realpath } = await import('node:fs/promises');
+  const { Pool } = await import('pg');
+  const { loadSources } = await import('../../web/tests/database/client-case-conversation-runtime.mjs');
+  const { startSavedOrdinaryStaffIntakeBackend } = await import('../../web/tests/database/tax-filing-case-intake-fixture.mjs');
+  const netConnect = Socket.prototype.connect;
+  t.mock.method(Socket.prototype, 'connect', function (...args) {
+    const address = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const path = typeof address === 'string' ? address : address?.path;
+    assert.match(path ?? '', /^(?:\/private)?\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+\/[^/]+$/,
+      'The Mail check only connects to its private fixture sockets');
+    return netConnect.apply(this, args);
+  });
+  t.mock.method(globalThis, 'fetch', () => assert.fail('Outbound requests are unavailable in the Mail check'));
+  assert.equal(process.env.MAIL_WAKE_SOCKET_PATH, undefined);
+  assert.equal(process.env.MAIL_WAKE_RELAY_SECRET, undefined);
+  const origin = 'http://localhost:43891';
+  const archive = new URL('../../../docs/output/.tmp/account-browser/run-4ivty0/review.json', import.meta.url);
+  const report = JSON.parse(await readFile(archive, 'utf8'));
+  const listenerName = 'server/mail-worker/protected-notice-listener';
+  const load = await loadSources([listenerName], new Map());
+  const { listenForProtectedNoticeReader } = load(listenerName);
+
+  async function waitFor(check, description) {
+    const end = performance.now() + 10_000;
+    do {
+      const value = await check();
+      if (value) return value;
+      await delay(20);
+    } while (performance.now() < end);
+    assert.fail(description);
+  }
+
+  for (const revoke of [false, true]) await t.test(revoke ? 'withdrawal between reads prevents capture' : 'one wake captures one notice', async () => {
+    const saved = await startSavedOrdinaryStaffIntakeBackend({ publicOrigin: origin, report,
+      preassignedEligibility: true, ordinaryFileRequest: true });
+    await using cleanup = new AsyncDisposableStack();
+    cleanup.defer(async () => {
+      await saved.close();
+      await assert.rejects(lstat(saved.fixtureDirectory), { code: 'ENOENT' });
+    });
+    const [postgresSocket, ...others] = (await readdir(saved.fixtureDirectory)).filter(name => /^\.s\.PGSQL\.\d+$/.test(name));
+    assert.ok(postgresSocket && !others.length);
+    const port = Number(postgresSocket.split('.').at(-1));
+    const owner = new Pool({ host: saved.fixtureDirectory, port, database: 'postgres', user: 'tax_filing_case_schema_fixture', max: 1 });
+    cleanup.defer(() => owner.end());
+    const workerDatabase = new URL(`postgresql://fixture_document_request_mail@localhost:${port}/postgres`);
+    workerDatabase.searchParams.set('host', saved.fixtureDirectory);
+    const directory = await realpath(saved.fixtureDirectory);
+    const wakeSocket = join(directory, 'request-mail.sock');
+    const readerSocket = join(directory, 'request-reader.sock');
+    const requestId = randomUUID();
+    const command = { operation: 'requestFiles', input: { requestId, taxFilingCaseId: saved.taxFilingCaseId,
+      submissionId: saved.submissionId, expectedViewerUserId: saved.viewer.userId, expectedViewerSessionId: saved.viewer.sessionId,
+      slots: [{ tag: 'supporting-document', allowedContentTypes: ['application/pdf'] }] } };
+    const href = `${origin}/en/dashboard/tax-filing-cases/${saved.taxFilingCaseId}/requested-files/${requestId}`;
+    const reads = [], captures = [];
+    const listener = await listenForProtectedNoticeReader(readerSocket, async (input) => {
+      const destination = await saved.readNotice(input);
+      reads.push({ input, destination });
+      if (revoke && reads.length === 1 && destination === href) await saved.withdrawAuthority();
+      return destination;
+    });
+    cleanup.defer(async () => { await listener.close(); await assert.rejects(lstat(readerSocket), { code: 'ENOENT' }); });
+    const receipt = 'zeptomail:fictional-document-request';
+    const worker = await startWorker({ NODE_ENV: 'test', DATABASE_URL: workerDatabase.href, PUBLIC_APP_ORIGIN: origin,
+      MAIL_POLL_SECONDS: '60', MAIL_WAKE_SOCKET_PATH: wakeSocket, CASE_NOTICE_READER_SOCKET_PATH: readerSocket,
+      MAIL_DELIVERY_KEY: Buffer.alloc(32, 73).toString('base64'), ZEPTOMAIL_SEND_TOKEN: 'fictional-token',
+      ZEPTOMAIL_FROM_ADDRESS: 'fixture@example.invalid', ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+    }, () => {}, { async send(message) { captures.push(message); return receipt; } });
+    cleanup.defer(async () => { await worker.stop(); await assert.rejects(lstat(wakeSocket), { code: 'ENOENT' }); });
+    await waitFor(() => {
+      const status = worker.snapshot();
+      assert.notEqual(status.phase, 'degraded');
+      return status.phase === 'idle' && status.observedAt && status.queuedCount === 0 && status.nextDueAt === null;
+    }, 'Mail Worker did not park on the empty queue');
+    const create = () => saved.request({ pathname: '/api/staff-workspace/preparation', method: 'POST',
+      headers: { cookie: saved.browserCookie }, body: command });
+    process.env.MAIL_WAKE_SOCKET_PATH = wakeSocket;
+    try {
+      const response = await create();
+      assert.equal(response.status, 200, JSON.stringify(response.value));
+      assert.equal(response.value.data.request.status, 'awaiting-files');
+      if (!revoke) assert.deepEqual(await create(), response);
+    } finally { delete process.env.MAIL_WAKE_SOCKET_PATH; }
+    const row = await waitFor(async () => {
+      assert.notEqual(worker.snapshot().phase, 'degraded');
+      const { rows } = await owner.query(`SELECT d.id, d.state, d.attempts, d.recipient_email, d.provider_message_id,
+        d.skip_reason, j.state AS job_state, j.data FROM mail_delivery d
+        JOIN application_jobs.job j ON j.name='application-mail' AND j.id=d.id
+        WHERE d.kind='document-request' AND d.source_id=$1`, [requestId]);
+      assert.equal(rows.length, 1);
+      return rows[0].job_state === 'completed' && worker.snapshot().phase === 'idle' ? rows[0] : null;
+    }, 'The queued notice did not settle after the Staff request woke Mail');
+    assert.deepEqual(row.data, { deliveryId: row.id });
+    assert.equal(row.attempts, 1);
+    assert.equal(row.state, revoke ? 'skipped' : 'accepted');
+    assert.equal(row.provider_message_id, revoke ? null : receipt);
+    assert.equal(row.skip_reason, revoke ? 'source-unavailable' : null);
+    assert.equal(reads.length, 2);
+    assert.deepEqual(reads.map(read => read.destination), [href, revoke ? null : href]);
+    assert.deepEqual(reads[0].input, reads[1].input);
+    assert.deepEqual(reads[0].input, { kind: 'document-request', deliveryId: row.id, attemptToken: reads[0].input.attemptToken });
+    assert.equal(captures.length, revoke ? 0 : 1);
+    if (!revoke) {
+      assert.equal(captures[0].clientReference, row.id);
+      assert.equal(captures[0].to, row.recipient_email);
+      assert.ok(captures[0].html.includes(href) && captures[0].text.includes(href));
+    }
+    await saved.verify();
+  });
 });
 
 describe('Case delivery', () => {
@@ -2308,6 +3683,157 @@ describe('Case reference jobs', () => {
           assert.equal(restarted.retryCount, committed.retryCount);
           await nativePool.end(); nativePool = null;
           await assertNoWorkerConnections();
+        });
+
+        await t.test('document-only drain processes its native queue without claiming or changing ordinary Mail', { timeout: 30_000 }, async recovery => {
+          const { queueName, touchIntervalSeconds: _touch, processorBudgetMilliseconds: _budget,
+            maxAgeMilliseconds: _age, ...nativePolicy } = documentPolicy;
+          await boss.createQueue(queueName, { ...nativePolicy, partition: false, notify: false });
+          const task = { caseId: identity(800), versionId: identity(801), attemptId: identity(801) };
+          const ordinaryId = await enqueueOrdinary(69);
+          const queued = (await boss.findJobs(deliveryQueueName, { id: ordinaryId, limit: 1 }))[0];
+          const delivery = (await admin.query('SELECT * FROM mail_delivery WHERE id=$1', [ordinaryId])).rows[0];
+          const before = { lists, events: events.length, logs: logs.length };
+          const flowClock = (await admin.query('SELECT flow_on FROM application_jobs.version')).rows;
+          const seen = [], retries = [];
+          const releaseEmpty = Promise.withResolvers();
+          let emptyChecks = 0, observedBeforeEmpty;
+          await boss.send(queueName, task, { id: task.attemptId });
+          const socketPath = join(socket, `documents-${suffix}.sock`);
+          const nativeConnect = Pool.prototype.connect;
+          let injected = false, borrowedEnded = false, worker;
+          const connectionFault = recovery.mock.method(Pool.prototype, 'connect', function (...args) {
+            const pending = Reflect.apply(nativeConnect, this, args);
+            // pool.query uses callback checkout; fail only the document adapter's
+            // real borrowed connection, after pg-pool has removed its idle handler.
+            if (args.length !== 0 || this.options.application_name !== 'jambo-finance-mail-queue') return pending;
+            return pending.then(client => {
+              if (!injected) {
+                injected = true;
+                client.once('end', () => { borrowedEnded = true; });
+                client.connection.stream.destroy(Object.assign(new Error('Synthetic borrowed document connection loss'), { code: 'EHOSTUNREACH' }));
+              }
+              return client;
+            });
+          });
+          try {
+            worker = await startWorker({ DATABASE_URL: workerUrl, PUBLIC_APP_ORIGIN: base.origin,
+            MAIL_POLL_SECONDS: '5', MAIL_WORKER_CONCURRENCY: '1', MAIL_WAKE_SOCKET_PATH: socketPath,
+            STAFF_NOTICE_DELIVERY_ENABLED: 'true', STAFF_WEB_PUSH_ENABLED: 'true', CASE_EMAIL_REFERENCE_CAPTURE_ENABLED: 'true',
+          }, event => logs.push(event), { documentProcessingOnly: true,
+            documentProcessing: { policy: documentPolicy, ports: {
+              async reconcile() {
+                if (seen.length !== 1) return false;
+                emptyChecks++;
+                if (emptyChecks !== 1) throw new Error('An observed empty document lane must settle without another same-generation reconcile');
+                observedBeforeEmpty = worker.snapshot().observedAt;
+                await releaseEmpty.promise;
+                return false;
+              },
+              async process(value, claim, remaining, active) {
+                assert.deepEqual(value, task); assert.equal(claim.jobId, task.attemptId);
+                assert.ok(remaining > 0 && remaining <= 120000); assert.equal(active.aborted, false); seen.push(value.attemptId); retries.push(claim.retryCount);
+              },
+            } },
+            get send() { assert.fail('Document-only must not construct or use a sender'); },
+            get push() { assert.fail('Document-only must not construct or use push'); },
+            get referenceCapture() { assert.fail('Document-only must not construct or use reference capture'); },
+          });
+            const failureDeadline = performance.now() + 5000;
+            const failureReported = () => logs.slice(before.logs).some(event =>
+              event.event === 'document-processing.unavailable' || event.event === 'document-processing.drain-unavailable');
+            while ((!injected || !failureReported()) && performance.now() < failureDeadline) await delay(10);
+            assert.equal(injected, true, 'The native document connection must actually be interrupted');
+            assert.equal(failureReported(), true, 'A lost borrowed connection must reach guarded failure reporting');
+            assert.deepEqual(seen, [], 'Failed admission must not invoke the document processor');
+            assert.equal((await boss.findJobs(queueName, { id: task.attemptId, limit: 1 }))[0].state, 'active');
+            // Advance only this synthetic claim's age. The ordinary native
+            // supervisor and unchanged retry policy must recover it themselves.
+            const expired = await admin.query(`UPDATE application_jobs.job
+              SET started_on=application_jobs.job_now()-interval '181 seconds',
+                heartbeat_on=application_jobs.job_now()-interval '181 seconds'
+              WHERE name=$1 AND id=$2 AND state='active'`, [queueName, task.attemptId]);
+            assert.equal(expired.rowCount, 1);
+            const deadline = performance.now() + 18000;
+            while ((emptyChecks === 0 || worker.snapshot().observedAt === observedBeforeEmpty) && performance.now() < deadline) await delay(10);
+            assert.equal(emptyChecks, 1, 'The recovered task must reach its first empty reconciliation');
+            assert.notEqual(worker.snapshot().observedAt, observedBeforeEmpty,
+              'A fresh queue observation must finish while the empty document reconciliation is still pending');
+            assert.equal(worker.snapshot().phase, 'draining');
+            assert.equal(worker.snapshot().queuedCount, 0);
+            releaseEmpty.resolve();
+            while (worker.snapshot().phase !== 'idle' && performance.now() < deadline) await delay(10);
+            assert.equal(borrowedEnded, true, 'The broken native client must close');
+            assert.equal(worker.snapshot().phase, 'idle');
+            assert.equal(emptyChecks, 1, 'The same empty generation must park without another reconciliation');
+            assert.equal(worker.snapshot().queuedCount, 0);
+            assert.equal(worker.snapshot().lastOutcome, null);
+            assert.deepEqual(seen, [task.attemptId]);
+            assert.deepEqual(retries, [1], 'Only the recovered native attempt may process the document');
+            const completed = (await boss.findJobs(queueName, { id: task.attemptId, limit: 1 }))[0];
+            assert.equal(completed.state, 'completed'); assert.equal(completed.retryCount, 1);
+            assert.deepEqual((await boss.findJobs(deliveryQueueName, { id: ordinaryId, limit: 1 }))[0], queued,
+              'Native document supervision must not claim, fail or update an ordinary Mail job');
+            assert.deepEqual((await admin.query('SELECT * FROM mail_delivery WHERE id=$1', [ordinaryId])).rows[0], delivery);
+            assert.equal(lists, before.lists); assert.equal(events.length, before.events);
+            assert.equal(logs.slice(before.logs).some(event => event.event === 'mail.outcome'), false);
+            assert.deepEqual((await admin.query('SELECT flow_on FROM application_jobs.version')).rows, flowClock,
+              'Document-only startup must not run the global native dependency-flow resolver');
+            await assertNoWorkerConnections();
+          } finally {
+            releaseEmpty.resolve();
+            try { if (worker) await worker.stop(); } finally { connectionFault.mock.restore(); }
+          }
+          await assert.rejects(lstat(socketPath), { code: 'ENOENT' });
+          await assertNoWorkerConnections();
+        });
+
+        await t.test('document singleton keeps later Mail wakes moving and closes active-only waits', { timeout: 30_000 }, async () => {
+          const { queueName, touchIntervalSeconds: _touch, processorBudgetMilliseconds: _budget,
+            maxAgeMilliseconds: _age, ...nativePolicy } = documentPolicy;
+          await boss.createQueue(queueName, { ...nativePolicy, partition: false, notify: false });
+          const tasks = [90, 91].map(n => ({ caseId: identity(n + 100), versionId: identity(n + 200), attemptId: identity(n + 200) }));
+          const seen = []; let generation = 0, entered, release;
+          const started = new Promise(resolve => { entered = resolve; });
+          const gate = new Promise(resolve => { release = resolve; });
+          const stop = new AbortController();
+          const ports = { async reconcile() { return false; }, async process(value, claim, remaining, active) {
+            seen.push(value.attemptId); assert.equal(claim.jobId, value.attemptId);
+            assert.ok(remaining > 0 && remaining <= 120000); assert.equal(active.aborted, false);
+            entered(); await gate;
+          } };
+          nativePool = new Pool({ connectionString: workerUrl, max: 2, application_name: `document-second-consumer-${suffix}` });
+          const peer = new PgBoss({ db: { executeSql: (sql, values) => nativePool.query(sql, values) },
+            schema: 'application_jobs', migrate: false, createSchema: false, schedule: false, supervise: false,
+            registerInstance: false, useListenNotify: false, persistWarnings: false, persistQueueStats: false });
+          let running;
+          try {
+            await peer.start();
+            await boss.send(queueName, tasks[0], { id: tasks[0].attemptId });
+            running = drainMail({ settings: { ...ordinarySettings, databaseUrl: workerUrl, concurrency: 2,
+              referenceCapture: null, staffNotices: false }, documentProcessing: { ports, policy: documentPolicy },
+            send: fakeSend, pace: action => action(), push: null, pushPace: action => action(),
+            signal: stop.signal, generation: () => generation, startupCleanup: async () => {},
+            log: event => logs.push(event), observe: value => observations.push(value) });
+            await Promise.race([started, running.then(() => { throw new Error('Document drain ended before the gate'); }),
+              delay(5000, undefined, { signal: stop.signal }).then(() => { throw new Error('Document callback did not start'); })]);
+            await boss.send(queueName, tasks[1], { id: tasks[1].attemptId });
+            assert.deepEqual(await peer.fetch(queueName, { batchSize: 1, includeMetadata: true }), [],
+              'A second real consumer cannot claim a different singleton task while the first is active');
+            const id = await enqueueOrdinary(68); generation++;
+            const until = performance.now() + 5000;
+            while (!events.some(event => event[0] === 'send' && event[1] === id) && performance.now() < until) await delay(10);
+            assert.ok(events.some(event => event[0] === 'send' && event[1] === id), 'New Mail progresses before the document gate is released');
+            assert.deepEqual(seen, [tasks[0].attemptId]);
+            assert.equal((await boss.findJobs(queueName, { id: tasks[0].attemptId, limit: 1 }))[0].state, 'active');
+            release(); await running;
+            assert.deepEqual(seen, tasks.map(value => value.attemptId));
+            for (const value of tasks) assert.equal((await boss.findJobs(queueName, { id: value.attemptId, limit: 1 }))[0].state, 'completed');
+            await assertNoWorkerConnections();
+          } finally {
+            stop.abort(); release(); if (running) await Promise.allSettled([running]);
+            await peer.stop({ graceful: false }); await nativePool.end(); nativePool = null;
+          }
         });
       } finally {
         ordinarySettings.deliveryKey.fill(0);

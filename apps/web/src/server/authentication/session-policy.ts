@@ -10,7 +10,7 @@ export const staffWarningSeconds = 2 * 60;
 // Current founders/Workspace Admins retain the thirty-minute idle limit.
 export const adminIdleSeconds = 30 * 60;
 export const adminWarningSeconds = 2 * 60;
-export const founderExportFreshnessSeconds = 5 * 60;
+export const founderExportFreshnessSeconds = 15 * 60;
 // Independently selected credential-add policy; no document/export authority.
 export const passkeyEnrollmentFreshnessSeconds = 5 * 60;
 export const recoveryCodeRegenerationFreshnessSeconds = 5 * 60;

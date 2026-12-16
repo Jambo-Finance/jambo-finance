@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
 import { armMailWorker, caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueCaseStaffNotice, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
-  replayDelivery, StaffPushTestRateLimitError } from '../dist/queue.js';
-import { renderCaseStaffNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
+  enqueueDocumentRequestNotice, enqueueFilingUpdateNotice, enqueueReplacementNeededNotice, enqueueReviewReadyNotice, replacementNeededSourceId, replayDelivery, StaffPushTestRateLimitError } from '../dist/queue.js';
+import { getCasePostSendNoticeContent, renderCasePostSendNotice, renderCaseStaffNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice,
+  renderPracticeSigningRequestNotice } from '../dist/render.js';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
 import { createZeptoMailFeedbackHandler } from '../dist/zeptomail-feedback.js';
 
@@ -31,6 +33,542 @@ const input = {
 const action = `${input.origin}/${input.locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`;
 const rendered = { subject: 'Synthetic public reply', html: `<p>Private public reply &lt;script&gt;</p><a href="${action}">Open</a>`,
   text: `Private public reply <script>\n${action}` };
+
+function caseNoticeQueueFixture(kind) {
+  const retainedColumns = {
+    'review-ready': ['tax_filing_case_id', 'case_return_review_event_id', 'case_return_version_id', 'case_return_review_revision',
+      'case_return_client_grant_id', 'requester_user_id', 'membership_revision', 'recipient_email', 'locale', 'origin'],
+    'replacement-needed': ['tax_filing_case_id', 'case_replacement_request_id', 'requester_user_id', 'membership_revision',
+      'recipient_email', 'locale', 'origin'],
+    'filing-update': ['tax_filing_case_id', 'case_return_client_grant_id', 'requester_user_id', 'membership_revision',
+      'recipient_email', 'locale', 'origin'],
+    'document-request': ['tax_filing_case_id', 'requester_user_id', 'membership_revision', 'recipient_email', 'locale', 'origin'],
+  };
+  assert.ok(Object.hasOwn(retainedColumns, kind));
+  const columns = retainedColumns[kind];
+  const rows = new Map(), jobs = [];
+  const db = {
+    async executeSql(sql, values) {
+      if (sql.startsWith('INSERT INTO mail_delivery')) {
+        const insertedColumns = sql.match(/\(([^)]+)\)\s*VALUES/)[1].replace(/\s/g, '');
+        assert.equal(insertedColumns, ['id', 'kind', 'source_id', ...columns].join(','));
+        assert.ok(sql.includes(`'${kind}'`));
+        assert.match(sql, /ON CONFLICT \(kind,source_id\) DO NOTHING/);
+        assert.doesNotMatch(sql, /case_message_id|encrypted_payload|requester_guest_id/);
+        const [id, sourceId, ...retained] = values;
+        assert.equal(retained.length, columns.length);
+        if (rows.has(sourceId)) return { rows: [] };
+        rows.set(sourceId, { id, ...Object.fromEntries(columns.map((column, index) => [column, retained[index]])) });
+        return { rows: [{ id }] };
+      }
+      if (sql.startsWith(`SELECT id,tax_filing_case_id,${columns[1]}`)) {
+        assert.ok(sql.includes(`kind='${kind}' AND source_id=$1`));
+        const retained = rows.get(values[0]);
+        return { rows: retained ? [retained] : [] };
+      }
+      if (sql.startsWith('INSERT INTO application_jobs.job')) {
+        const [id, queue, data] = values;
+        assert.equal(queue, 'application-mail');
+        assert.deepEqual(JSON.parse(data), { deliveryId: id });
+        assert.ok([...rows.values()].some(row => row.id === id), 'the intent precedes the job');
+        jobs.push(id);
+        return { rows: [{ id }] };
+      }
+      assert.fail(`Unexpected database call in the ${kind} producer`);
+    },
+  };
+  return { db, rows, jobs };
+}
+
+describe('Review-ready delivery', () => {
+  const event = Object.freeze({
+    eventId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    taxFilingCaseId: input.taxFilingCaseId,
+    returnVersionId: '88888888-8888-4888-8888-888888888888',
+    reviewRevision: 5,
+    action: 'approve',
+    phase: 'approved',
+    actorKind: 'staff',
+    actorUserId: 'synthetic-reviewer',
+    recordedAt: '2030-01-01T00:00:00Z',
+  });
+  const notice = Object.freeze({
+    event, recipientUserId: input.recipientUserId, membershipRevision: 3,
+    clientGrantId: '55555555-5555-4555-8555-555555555555',
+    recipientEmail: input.recipientEmail, origin: input.origin, locale: input.locale,
+  });
+
+  const fixture = () => caseNoticeQueueFixture('review-ready');
+
+  test('an approved event creates an exact recipient intent and one durable ID-only job', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueReviewReadyNotice(db, notice);
+    const sameId = await enqueueReviewReadyNotice(db, {
+      ...notice, event: { ...event, eventId: event.eventId.toUpperCase(), requestId: event.requestId.toUpperCase() },
+    });
+    assert.equal(sameId, id);
+    assert.deepEqual(jobs, [id]);
+    assert.deepEqual([...rows.values()], [{
+      id, tax_filing_case_id: event.taxFilingCaseId, case_return_review_event_id: event.eventId,
+      case_return_version_id: event.returnVersionId, case_return_review_revision: event.reviewRevision,
+      case_return_client_grant_id: notice.clientGrantId,
+      requester_user_id: notice.recipientUserId, membership_revision: notice.membershipRevision,
+      recipient_email: notice.recipientEmail, locale: notice.locale, origin: notice.origin,
+    }]);
+  });
+
+  test('a non-approval or invalid approval binding creates no intent', async () => {
+    const db = { async executeSql() { assert.fail('A rejected binding must not access the queue'); } };
+    for (const invalid of [
+      { action: 'request-changes' }, { phase: 'declined' }, { actorKind: 'client' },
+      { reviewRevision: 0 }, { returnVersionId: 'wrong' },
+    ]) {
+      await assert.rejects(enqueueReviewReadyNotice(db, { ...notice, event: { ...event, ...invalid } }));
+    }
+    await assert.rejects(enqueueReviewReadyNotice(db, { ...notice, membershipRevision: 0 }), /case recipient/);
+  });
+
+  test('local capture retains the approved event without a Mail job', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueReviewReadyNotice(db, notice, 'capture-only');
+    assert.equal(await enqueueReviewReadyNotice(db, notice), id);
+    assert.equal(rows.size, 1);
+    assert.deepEqual(jobs, []);
+  });
+
+  test('identical event-recipient identity cannot widen the retained version, revision, address or locale', async () => {
+    const { db, rows, jobs } = fixture();
+    await enqueueReviewReadyNotice(db, notice);
+    for (const changed of [
+      { clientGrantId: '66666666-6666-4666-8666-666666666666' },
+      { membershipRevision: 4 },
+      { recipientEmail: 'changed@example.invalid' },
+      { locale: 'en' },
+      { event: { ...event, reviewRevision: 6 } },
+      { event: { ...event, returnVersionId: '99999999-9999-4999-8999-999999999999' } },
+    ]) await assert.rejects(enqueueReviewReadyNotice(db, { ...notice, ...changed }), /correlation conflicts/);
+    assert.equal(rows.size, 1);
+    assert.equal(jobs.length, 1);
+  });
+
+  test('manual replay SQL excludes the new kind while its review contract is pending', async () => {
+    let checks = 0;
+    const db = { async executeSql(sql) {
+      checks++;
+      assert.match(sql, /kind NOT IN \('proof-code','review-ready','replacement-needed','filing-update','document-request'\)/);
+      return { rows: [] };
+    } };
+    await assert.rejects(replayDelivery(db, {
+      deliveryId: input.deliveryId, expectedRevision: 2, reviewId: event.requestId, acknowledgeDuplicateRisk: true,
+    }), /not eligible for reviewed replay/);
+    assert.equal(checks, 1);
+  });
+
+  test('the existing support renderer refuses review-ready records', async () => {
+    await assert.rejects(renderDeliveryEmail({ ...record, kind: 'review-ready' }, now), /Unsupported mail purpose/);
+  });
+});
+
+describe('Replacement-needed delivery', () => {
+  const notice = Object.freeze({
+    replacementRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    taxFilingCaseId: input.taxFilingCaseId,
+    recipientUserId: input.recipientUserId, membershipRevision: input.membershipRevision,
+    recipientEmail: input.recipientEmail, locale: input.locale, origin: input.origin,
+  });
+  const fixture = () => caseNoticeQueueFixture('replacement-needed');
+
+  test('an exact request and named Client create one intent and one ID-only job on every exact retry', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueReplacementNeededNotice(db, notice);
+    assert.equal(await enqueueReplacementNeededNotice(db, { ...notice }), id);
+    assert.equal(await enqueueReplacementNeededNotice(db, {
+      ...notice, replacementRequestId: notice.replacementRequestId.toUpperCase(),
+      taxFilingCaseId: notice.taxFilingCaseId.toUpperCase(),
+    }), id);
+    const sourceId = replacementNeededSourceId(notice.replacementRequestId, notice.recipientUserId);
+    assert.equal(replacementNeededSourceId(notice.replacementRequestId.toUpperCase(), notice.recipientUserId), sourceId);
+    assert.deepEqual([...rows], [[sourceId, {
+      id, tax_filing_case_id: notice.taxFilingCaseId, case_replacement_request_id: notice.replacementRequestId,
+      requester_user_id: notice.recipientUserId, membership_revision: notice.membershipRevision,
+      recipient_email: notice.recipientEmail, locale: notice.locale, origin: notice.origin,
+    }]]);
+    assert.deepEqual(jobs, [id]);
+    assert.equal(await enqueueReplacementNeededNotice(fixture().db, notice), id);
+  });
+
+  test('local capture keeps the exact intent outside the Mail queue even on retry', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueReplacementNeededNotice(db, notice, 'capture-only');
+    assert.equal(await enqueueReplacementNeededNotice(db, notice, 'capture-only'), id);
+    assert.equal(await enqueueReplacementNeededNotice(db, notice), id);
+    assert.equal(rows.size, 1);
+    assert.deepEqual(jobs, []);
+    await assert.rejects(enqueueReplacementNeededNotice(db, notice, 'invalid'), /delivery mode/);
+    assert.deepEqual(jobs, []);
+  });
+
+  test('different saved requests and named Clients have separate source and delivery identities', async () => {
+    const { db, rows, jobs } = fixture();
+    const variants = [notice,
+      { ...notice, replacementRequestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+      { ...notice, recipientUserId: 'other-synthetic-client' }];
+    const ids = [];
+    for (const variant of variants) ids.push(await enqueueReplacementNeededNotice(db, variant));
+    assert.equal(new Set(variants.map(value => replacementNeededSourceId(value.replacementRequestId, value.recipientUserId))).size, 3);
+    assert.equal(new Set(ids).size, 3);
+    assert.equal(rows.size, 3);
+    assert.deepEqual(jobs, ids);
+  });
+
+  test('the same request and Client cannot change or bypass any retained correlation field', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueReplacementNeededNotice(db, notice);
+    for (const changed of [
+      { taxFilingCaseId: record.ticketId }, { membershipRevision: notice.membershipRevision + 1 },
+      { recipientEmail: 'changed@example.invalid' }, { locale: 'en' }, { origin: 'https://other.example.invalid' },
+    ]) await assert.rejects(enqueueReplacementNeededNotice(db, { ...notice, ...changed }), /correlation conflicts/);
+    assert.equal(rows.size, 1);
+    assert.deepEqual(jobs, [id]);
+
+    for (const [field, value] of [
+      ['id', record.ticketId], ['tax_filing_case_id', record.ticketId],
+      ['case_replacement_request_id', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'],
+      ['requester_user_id', 'other-synthetic-client'], ['membership_revision', notice.membershipRevision + 1],
+      ['recipient_email', 'changed@example.invalid'], ['locale', 'en'], ['origin', 'https://other.example.invalid'],
+    ]) {
+      const retained = fixture();
+      const retainedId = await enqueueReplacementNeededNotice(retained.db, notice);
+      retained.rows.get(replacementNeededSourceId(notice.replacementRequestId, notice.recipientUserId))[field] = value;
+      await assert.rejects(enqueueReplacementNeededNotice(retained.db, notice), /correlation conflicts/);
+      assert.equal(retained.rows.size, 1);
+      assert.deepEqual(retained.jobs, [retainedId]);
+    }
+  });
+
+  test('invalid bindings and private extras fail before any SQL', async () => {
+    let calls = 0;
+    const db = { async executeSql() {
+      calls++;
+      assert.fail('A rejected replacement binding must not access the queue');
+    } };
+    for (const invalid of [undefined, null, [], 'not-a-publication']) {
+      await assert.rejects(enqueueReplacementNeededNotice(db, invalid));
+    }
+    for (const changed of [
+      { replacementRequestId: undefined }, { replacementRequestId: 'not-a-uuid' },
+      { replacementRequestId: notice.replacementRequestId.replace('-4aaa-', '-3aaa-') },
+      { replacementRequestId: notice.replacementRequestId.replace('-8aaa-', '-7aaa-') },
+      { replacementRequestId: notice.replacementRequestId + '\n' },
+      { taxFilingCaseId: 'not-a-case' }, { taxFilingCaseId: notice.taxFilingCaseId + '\r' },
+      { recipientUserId: '' }, { recipientUserId: ' synthetic-client' }, { recipientUserId: 'client\n' },
+      { recipientUserId: 'x'.repeat(513) }, { membershipRevision: 0 }, { membershipRevision: 1.5 },
+      { membershipRevision: 2_147_483_648 }, { recipientEmail: 'not-an-email' },
+      { recipientEmail: notice.recipientEmail + '\n' }, { locale: 'fr' }, { locale: undefined },
+      { origin: 'http://other.example.invalid' }, { origin: notice.origin + '/path' },
+      { origin: 'https://name:secret@example.invalid' },
+      { event: { action: 'request-changes' } }, { deliveryId: input.deliveryId }, { actionUrl: action },
+      { message: 'SENSITIVE_REQUEST_REASON' }, { reason: 'SENSITIVE_REQUEST_REASON' },
+      { documentName: 'private.pdf' }, { amountCents: 12500 },
+    ]) await assert.rejects(enqueueReplacementNeededNotice(db, { ...notice, ...changed }));
+    assert.equal(calls, 0);
+  });
+
+  test('manual replay excludes replacement notices without creating a job', async () => {
+    let calls = 0;
+    const db = { async executeSql(sql) {
+      calls++;
+      assert.match(sql, /kind NOT IN \('proof-code','review-ready','replacement-needed','filing-update','document-request'\)/);
+      return { rows: [] };
+    } };
+    await assert.rejects(replayDelivery(db, {
+      deliveryId: input.deliveryId, expectedRevision: 2,
+      reviewId: notice.replacementRequestId, acknowledgeDuplicateRisk: true,
+    }), /not eligible for reviewed replay/);
+    assert.equal(calls, 1);
+  });
+
+  test('the existing support renderer refuses replacement-needed records', async () => {
+    await assert.rejects(renderDeliveryEmail({ ...record, kind: 'replacement-needed' }, now), /Unsupported mail purpose/);
+  });
+});
+
+describe('Filing-update delivery', () => {
+  const notice = Object.freeze({
+    filingEventId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    taxFilingCaseId: input.taxFilingCaseId,
+    clientGrantId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    recipientUserId: input.recipientUserId, membershipRevision: input.membershipRevision,
+    recipientEmail: input.recipientEmail, locale: input.locale, origin: input.origin,
+  });
+  const fixture = () => caseNoticeQueueFixture('filing-update');
+
+  test('one normalized event UUID retains one exact Client publication and one ID-only job on retry', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueFilingUpdateNotice(db, notice);
+    assert.equal(await enqueueFilingUpdateNotice(db, { ...notice }), id);
+    assert.equal(await enqueueFilingUpdateNotice(db, {
+      ...notice, filingEventId: notice.filingEventId.toUpperCase(),
+      taxFilingCaseId: notice.taxFilingCaseId.toUpperCase(), clientGrantId: notice.clientGrantId.toUpperCase(),
+    }), id);
+    assert.deepEqual([...rows], [[notice.filingEventId, {
+      id, tax_filing_case_id: notice.taxFilingCaseId, case_return_client_grant_id: notice.clientGrantId,
+      requester_user_id: notice.recipientUserId, membership_revision: notice.membershipRevision,
+      recipient_email: notice.recipientEmail, locale: notice.locale, origin: notice.origin,
+    }]]);
+    assert.deepEqual(jobs, [id]);
+    assert.equal(await enqueueFilingUpdateNotice(fixture().db, notice), id);
+  });
+
+  test('different filing events retain their exact source UUIDs and separate delivery IDs', async () => {
+    const { db, rows, jobs } = fixture();
+    const other = { ...notice, filingEventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' };
+    const ids = [await enqueueFilingUpdateNotice(db, notice), await enqueueFilingUpdateNotice(db, other)];
+    assert.notEqual(ids[0], ids[1]);
+    assert.deepEqual([...rows.keys()], [notice.filingEventId, other.filingEventId]);
+    assert.deepEqual(jobs, ids);
+  });
+
+  test('local capture retains an exact filing event without a Mail job', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueFilingUpdateNotice(db, notice, 'capture-only');
+    assert.equal(await enqueueFilingUpdateNotice(db, notice), id);
+    assert.equal(rows.size, 1);
+    assert.deepEqual(jobs, []);
+  });
+
+  test('one event cannot fork its notice by changing the Client, grant or any other retained field', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueFilingUpdateNotice(db, notice);
+    for (const changed of [
+      { taxFilingCaseId: record.ticketId }, { clientGrantId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' },
+      { recipientUserId: 'other-synthetic-client' }, { membershipRevision: notice.membershipRevision + 1 },
+      { recipientEmail: 'changed@example.invalid' }, { locale: 'en' }, { origin: 'https://other.example.invalid' },
+    ]) {
+      await assert.rejects(enqueueFilingUpdateNotice(db, { ...notice, ...changed }), /correlation conflicts/);
+      assert.equal(await enqueueFilingUpdateNotice(fixture().db, { ...notice, ...changed }), id,
+        'delivery identity depends on the event, while retained fields prevent rebinding');
+    }
+    assert.deepEqual([...rows.keys()], [notice.filingEventId]);
+    assert.deepEqual(jobs, [id]);
+
+    for (const [field, value] of [
+      ['id', record.ticketId], ['tax_filing_case_id', record.ticketId],
+      ['case_return_client_grant_id', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'],
+      ['requester_user_id', 'other-synthetic-client'], ['membership_revision', notice.membershipRevision + 1],
+      ['recipient_email', 'changed@example.invalid'], ['locale', 'en'], ['origin', 'https://other.example.invalid'],
+    ]) {
+      const retained = fixture();
+      const retainedId = await enqueueFilingUpdateNotice(retained.db, notice);
+      retained.rows.get(notice.filingEventId)[field] = value;
+      await assert.rejects(enqueueFilingUpdateNotice(retained.db, notice), /correlation conflicts/);
+      assert.deepEqual([...retained.rows.keys()], [notice.filingEventId]);
+      assert.deepEqual(retained.jobs, [retainedId]);
+    }
+  });
+
+  test('invalid filing fields and private extras are rejected before any SQL', async () => {
+    let calls = 0;
+    const db = { async executeSql() {
+      calls++;
+      assert.fail('A rejected filing binding must not access the queue');
+    } };
+    for (const invalid of [undefined, null, [], 'not-a-publication']) {
+      await assert.rejects(enqueueFilingUpdateNotice(db, invalid));
+    }
+    for (const changed of [
+      { filingEventId: undefined }, { filingEventId: 'not-an-event' }, { filingEventId: notice.filingEventId + '\n' },
+      { filingEventId: notice.filingEventId.replace('-4aaa-', '-3aaa-') },
+      { filingEventId: notice.filingEventId.replace('-8aaa-', '-7aaa-') },
+      { taxFilingCaseId: undefined }, { taxFilingCaseId: 'not-a-case' }, { taxFilingCaseId: notice.taxFilingCaseId + '\r' },
+      { clientGrantId: undefined }, { clientGrantId: 'not-a-grant' }, { clientGrantId: notice.clientGrantId + '\n' },
+      { clientGrantId: notice.clientGrantId.replace('-4bbb-', '-3bbb-') },
+      { recipientUserId: undefined }, { recipientUserId: '' }, { recipientUserId: ' synthetic-client' },
+      { recipientUserId: 'client\n' }, { recipientUserId: 'x'.repeat(513) },
+      { membershipRevision: undefined }, { membershipRevision: 0 }, { membershipRevision: 1.5 },
+      { membershipRevision: 2_147_483_648 }, { recipientEmail: undefined }, { recipientEmail: 'not-an-email' },
+      { recipientEmail: notice.recipientEmail + '\n' }, { locale: undefined }, { locale: 'fr' },
+      { origin: undefined }, { origin: 'http://other.example.invalid' }, { origin: notice.origin + '/path' },
+      { origin: 'https://name:secret@example.invalid' },
+      { deliveryId: input.deliveryId }, { actionUrl: action }, { event: { status: 'accepted' } },
+      { jurisdiction: 'federal' }, { status: 'accepted' }, { returnVersionId: record.ticketId },
+      { message: 'SENSITIVE_FILING_REASON' }, { documentName: 'private.pdf' }, { amountCents: 12500 },
+      { attachments: ['private.pdf'] },
+    ]) await assert.rejects(enqueueFilingUpdateNotice(db, { ...notice, ...changed }));
+    assert.equal(calls, 0);
+  });
+
+  test('manual replay excludes filing notices without creating a job', async () => {
+    let calls = 0;
+    const db = { async executeSql(sql) {
+      calls++;
+      assert.match(sql, /kind NOT IN \('proof-code','review-ready','replacement-needed','filing-update','document-request'\)/);
+      return { rows: [] };
+    } };
+    await assert.rejects(replayDelivery(db, {
+      deliveryId: input.deliveryId, expectedRevision: 2,
+      reviewId: notice.filingEventId, acknowledgeDuplicateRisk: true,
+    }), /not eligible for reviewed replay/);
+    assert.equal(calls, 1);
+  });
+
+  test('the existing support renderer refuses filing-update records', async () => {
+    await assert.rejects(renderDeliveryEmail({ ...record, kind: 'filing-update' }, now), /Unsupported mail purpose/);
+  });
+});
+
+describe('Document-request delivery', () => {
+  const notice = Object.freeze({
+    fileRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', taxFilingCaseId: input.taxFilingCaseId,
+    recipientUserId: input.recipientUserId, membershipRevision: input.membershipRevision,
+    recipientEmail: input.recipientEmail, locale: input.locale, origin: input.origin,
+  });
+  const fixture = () => caseNoticeQueueFixture('document-request');
+  const requestUrl = locale => `${notice.origin}/${locale}/dashboard/tax-filing-cases/${notice.taxFilingCaseId}/requested-files/${notice.fileRequestId}`;
+  const renderInput = locale => ({ kind: 'document-request', fileRequestId: notice.fileRequestId,
+    taxFilingCaseId: notice.taxFilingCaseId, locale, origin: notice.origin, actionUrl: requestUrl(locale), sentAt: now });
+
+  test('the exact saved request UUID retains one Client binding and one ID-only job across exact retries', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueDocumentRequestNotice(db, notice);
+    assert.equal(await enqueueDocumentRequestNotice(db, { ...notice }), id);
+    assert.equal(await enqueueDocumentRequestNotice(db, { ...notice,
+      fileRequestId: notice.fileRequestId.toUpperCase(), taxFilingCaseId: notice.taxFilingCaseId.toUpperCase() }), id);
+    assert.deepEqual([...rows], [[notice.fileRequestId, {
+      id, tax_filing_case_id: notice.taxFilingCaseId, requester_user_id: notice.recipientUserId,
+      membership_revision: notice.membershipRevision, recipient_email: notice.recipientEmail,
+      locale: notice.locale, origin: notice.origin,
+    }]]);
+    assert.deepEqual(jobs, [id]);
+    assert.equal(await enqueueDocumentRequestNotice(fixture().db, notice), id);
+  });
+
+  test('different saved requests keep separate source and delivery identities', async () => {
+    const { db, rows, jobs } = fixture();
+    const other = { ...notice, fileRequestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' };
+    const ids = [await enqueueDocumentRequestNotice(db, notice), await enqueueDocumentRequestNotice(db, other)];
+    assert.notEqual(ids[0], ids[1]);
+    assert.deepEqual([...rows.keys()], [notice.fileRequestId, other.fileRequestId]);
+    assert.deepEqual(jobs, ids);
+  });
+
+  test('capture-only retains the exact request without a job and a queue retry cannot activate it', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueDocumentRequestNotice(db, notice, 'capture-only');
+    assert.equal(await enqueueDocumentRequestNotice(db, { ...notice }, 'capture-only'), id);
+    assert.equal(await enqueueDocumentRequestNotice(db, notice, 'queue'), id);
+    assert.equal(rows.size, 1);
+    assert.deepEqual(jobs, []);
+  });
+
+  test('the same saved request cannot change its Case, recipient, revision, address, language or origin', async () => {
+    const { db, rows, jobs } = fixture();
+    const id = await enqueueDocumentRequestNotice(db, notice);
+    for (const changed of [
+      { taxFilingCaseId: record.ticketId }, { recipientUserId: 'other-synthetic-client' },
+      { membershipRevision: notice.membershipRevision + 1 }, { recipientEmail: 'changed@example.invalid' },
+      { locale: 'en' }, { origin: 'https://other.example.invalid' },
+    ]) await assert.rejects(enqueueDocumentRequestNotice(db, { ...notice, ...changed }), /correlation conflicts/);
+    rows.get(notice.fileRequestId).id = record.ticketId;
+    await assert.rejects(enqueueDocumentRequestNotice(db, notice), /correlation conflicts/);
+    assert.deepEqual([...rows.keys()], [notice.fileRequestId]);
+    assert.deepEqual(jobs, [id]);
+  });
+
+  test('invalid request bindings, delivery modes and private extras fail before any SQL', async () => {
+    let calls = 0;
+    const db = { async executeSql() { calls++; assert.fail('Rejected request metadata must not reach the queue'); } };
+    for (const invalid of [undefined, null, [], 'not-a-publication']) {
+      await assert.rejects(enqueueDocumentRequestNotice(db, invalid));
+    }
+    for (const changed of [
+      { fileRequestId: undefined }, { fileRequestId: 'current' }, { fileRequestId: notice.fileRequestId + '\n' },
+      { fileRequestId: notice.fileRequestId.replace('-4aaa-', '-3aaa-') },
+      { fileRequestId: notice.fileRequestId.replace('-8aaa-', '-7aaa-') },
+      { taxFilingCaseId: 'not-a-case' }, { recipientUserId: '' }, { membershipRevision: 0 },
+      { recipientEmail: 'not-an-email' }, { locale: 'fr' }, { origin: notice.origin + '/path' },
+      { instruction: 'SENSITIVE_REQUEST_INSTRUCTION' }, { instruction: undefined },
+      { slots: [{ tag: 'private-category' }] }, { clientName: 'PRIVATE_CLIENT' },
+      { message: 'SENSITIVE_REASON' }, { documentName: 'private.pdf' }, { amountCents: 12500 },
+      { attachments: ['private.pdf'] }, { actionUrl: requestUrl('sw') }, { deliveryId: input.deliveryId },
+    ]) await assert.rejects(enqueueDocumentRequestNotice(db, { ...notice, ...changed }));
+    for (const mode of ['live', '', null]) await assert.rejects(enqueueDocumentRequestNotice(db, notice, mode));
+    assert.equal(calls, 0);
+  });
+
+  test('manual replay excludes document requests without scheduling a new job', async () => {
+    let calls = 0;
+    const db = { async executeSql(sql) {
+      calls++;
+      assert.match(sql, /kind NOT IN \('proof-code','review-ready','replacement-needed','filing-update','document-request'\)/);
+      return { rows: [] };
+    } };
+    await assert.rejects(replayDelivery(db, { deliveryId: input.deliveryId, expectedRevision: 2,
+      reviewId: notice.fileRequestId, acknowledgeDuplicateRisk: true }), /not eligible for reviewed replay/);
+    assert.equal(calls, 1);
+  });
+
+  test('the existing support renderer refuses document-request records', async () => {
+    await assert.rejects(renderDeliveryEmail({ ...record, kind: 'document-request' }, now), /Unsupported mail purpose/);
+  });
+
+  for (const locale of ['en', 'sw']) {
+    test(`document-request ${locale} binds both actions to the exact private request and keeps the message generic`, async t => {
+      t.mock.method(globalThis, 'fetch', () => assert.fail('Rendering must not contact a provider.'));
+      const bound = renderInput(locale), output = await renderCasePostSendNotice(bound);
+      const copy = getCasePostSendNoticeContent('document-request', locale, notice.taxFilingCaseId);
+      assert.equal(output.subject, copy.subject);
+      assert.deepEqual([...output.html.matchAll(/href="([^"]+)"/g)].map(match => match[1]), [requestUrl(locale), requestUrl(locale)]);
+      assert.deepEqual(output.text.match(/https:\/\/\S+/g), [requestUrl(locale)]);
+      assert.ok(output.text.includes(copy.intro) && output.text.includes(copy.advisory));
+      assert.doesNotMatch(output.html + output.text, /Case reference|Kumbukumbu ya jalada/);
+      assert.doesNotMatch(output.html, /<div\b[^>]*class="mail-inset"/);
+      assert.doesNotMatch(output.html + output.text, /has requested a document|already sent the document|SENSITIVE|PRIVATE_CLIENT|\.pdf|token=|USD\s*\d|\$\s*\d/i);
+      assert.match(output.html, /prefers-color-scheme:\s*dark/);
+      assert.match(output.html, new RegExp(`lang="${locale === 'sw' ? 'sw-TZ' : 'en'}"`));
+      assert.deepEqual(await renderCasePostSendNotice({ ...bound, fileRequestId: notice.fileRequestId.toUpperCase() }), output);
+      if (locale === 'en') for (const unsupported of [undefined, 'fr']) {
+        assert.deepEqual(await renderCasePostSendNotice({ ...bound, locale: unsupported }), output);
+      }
+    });
+  }
+
+  test('a bound document request rejects a different destination, invalid identity and mixed request bindings', async () => {
+    for (const locale of ['en', 'sw']) {
+      const bound = renderInput(locale);
+      for (const actionUrl of [
+        requestUrl(locale).replace(notice.fileRequestId, record.ticketId),
+        requestUrl(locale).replace(notice.taxFilingCaseId, record.ticketId),
+        requestUrl(locale).replace(`/${locale}/`, locale === 'en' ? '/sw/' : '/en/'),
+        requestUrl(locale).replace('example.invalid', 'other.example.invalid'),
+        requestUrl(locale).replace('https://', 'http://'),
+        requestUrl(locale).replace('/dashboard/', '/account/'),
+        requestUrl(locale).replace(notice.fileRequestId, notice.fileRequestId.toUpperCase()),
+        requestUrl(locale).replace(notice.fileRequestId, notice.fileRequestId.replace('-', '%2D')),
+        requestUrl(locale).replace('/requested-files/' + notice.fileRequestId, '/conversation'),
+        requestUrl(locale) + '/', requestUrl(locale) + '?token=synthetic', requestUrl(locale) + '#request',
+        requestUrl(locale) + '\n', '/requested-files/' + notice.fileRequestId,
+      ]) await assert.rejects(renderCasePostSendNotice({ ...bound, actionUrl }), /bound file request link/);
+      for (const fileRequestId of [undefined, null, '', 'current', 'not-a-request', notice.fileRequestId + '\n',
+        notice.fileRequestId.replace('-4aaa-', '-3aaa-'), notice.fileRequestId.replace('-8aaa-', '-7aaa-')]) {
+        await assert.rejects(renderCasePostSendNotice({ ...bound, fileRequestId }));
+      }
+      for (const kind of ['review-ready', 'replacement-needed', 'signature-request', 'filing-update']) {
+        await assert.rejects(renderCasePostSendNotice({ ...bound, kind }), /Only a document notice/);
+      }
+      await assert.rejects(renderCasePostSendNotice({ ...bound, replacementRequestId: undefined }), /Only one saved request/);
+      await assert.rejects(renderCasePostSendNotice({ ...bound, kind: 'replacement-needed',
+        fileRequestId: undefined, replacementRequestId: notice.fileRequestId }), /Only one saved request/);
+      const { fileRequestId: _fileRequestId, ...unbound } = bound;
+      await assert.rejects(renderCasePostSendNotice(unbound), /case conversation link/);
+      for (const privateField of [{ instruction: 'SENSITIVE_REQUEST_INSTRUCTION' }, { documentName: 'private.pdf' },
+        { slots: [{ tag: 'private-category' }] }, { amountCents: 12500 }]) {
+        await assert.rejects(renderCasePostSendNotice({ ...bound, ...privateField }), /Only approved post-Send notice inputs/);
+      }
+    }
+  });
+});
 
 test('one Staff notice batches ID-only channel jobs, verifies all retained intents, and arms once', async t => {
   const rows = new Map(), jobs = [], sequences = [];
@@ -326,7 +864,7 @@ describe('Queue and reviewed replay', () => {
       reviewId: '99999999-9999-4999-8999-999999999999', acknowledgeDuplicateRisk: true });
     assert.ok(calls[0].sql.includes('payload_purged_at IS NULL AND expires_at>clock_timestamp()'));
     assert.ok(!calls[0].sql.includes('encrypted_payload'));
-    assert.ok(calls[0].sql.includes("kind!='proof-code'"));
+    assert.ok(calls[0].sql.includes("kind NOT IN ('proof-code','review-ready','replacement-needed','filing-update','document-request')"));
     assert.equal(calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job')).length, 1);
   });
 
@@ -557,8 +1095,8 @@ describe('ZeptoMail feedback', () => {
 
   function feedbackRequest(payload, {
     timestamp = nowMs,
-    producerSignature = signature(payload, timestamp),
     body = new URLSearchParams({ event: payload }).toString(),
+    producerSignature = signature(body, timestamp),
     contentType = 'application/x-www-form-urlencoded',
     method = 'POST',
   } = {}) {
@@ -599,8 +1137,10 @@ describe('ZeptoMail feedback', () => {
       fblFrom: recipient, to: [recipient, otherRecipient], ip: '192.0.2.17',
     }] }];
     const events = [];
-    const response = await receiver(async batch => { events.push(...batch.events); })(feedbackRequest(JSON.stringify(payload)));
+    const receive = receiver(async batch => { events.push(...batch.events); });
+    const response = await receive(feedbackRequest(JSON.stringify(payload)));
     assert.equal(response.status, 200);
+    assert.equal((await receive(feedbackRequest(JSON.stringify({ ...payload, event_name: ['email_open'] })))).status, 400);
     assert.deepEqual(events, [{ kind: 'complaint-review', providerRequestId, clientReference: null, recipient: null }]);
   });
 
@@ -625,9 +1165,13 @@ describe('ZeptoMail feedback', () => {
   test('rejects unsigned, forged, wrongly scoped, stale, future, or ambiguous deliveries', async () => {
     const payload = JSON.stringify(bounce());
     const forgedPayload = payload.replace(privateMarker, 'synthetic-forged-marker');
-    const signed = signature(payload);
+    const wire = new URLSearchParams({ event: payload }).toString();
+    const signed = signature(wire);
     const requests = [
       feedbackRequest(payload, { producerSignature: null }),
+      feedbackRequest(payload, { producerSignature: signature(payload) }),
+      // Both encodings contain the same JSON, but only the original bytes were signed.
+      feedbackRequest(payload, { body: wire.replace('%7B', '%7b'), producerSignature: signed }),
       feedbackRequest(forgedPayload, { producerSignature: signed }),
       feedbackRequest(payload, { producerSignature: `${signed};ts=${nowMs}` }),
       feedbackRequest(payload, { timestamp: nowMs - 300_001 }),
@@ -682,6 +1226,229 @@ describe('ZeptoMail feedback', () => {
   });
 });
 
+
+describe('Practice signing request capture', () => {
+  const taxFilingCaseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const returnVersionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const reviewRevision = 5;
+  const origin = 'https://portal.example.invalid';
+  const protectedPath = `/dashboard?practiceReturn=${taxFilingCaseId}&returnVersionId=${returnVersionId}&reviewRevision=${reviewRevision}`;
+  const fields = (locale = 'en') => ({ deliveryMode: 'capture-only', locale, taxFilingCaseId, returnVersionId,
+    reviewRevision, protectedPath, origin, sentAt: now });
+  const expectedUrl = locale => `${origin}/${locale}${protectedPath}`;
+
+  for (const locale of ['en', 'sw']) {
+    test(`${locale} renders the reviewed practice packet with only the exact protected action`, async t => {
+      t.mock.method(globalThis, 'fetch', () => assert.fail('Practice notice rendering must not contact a provider.'));
+      const copy = JSON.parse(await readFile(new URL(`../src/message-catalogs/practice-signing-request/${locale}.json`, import.meta.url), 'utf8'));
+      const output = await renderPracticeSigningRequestNotice(fields(locale));
+      assert.equal(output.subject, copy.subject);
+      for (const key of ['heading', 'intro', 'cta', 'advisory']) {
+        assert.equal(typeof copy[key], 'string');
+        assert.ok(output.text.includes(copy[key]), `The selected ${key} must be present in plain text.`);
+        const escaped = copy[key].replace(/[&<>"']/g, value => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;' })[value]);
+        assert.ok(output.html.includes(escaped), `The selected ${key} must be present in HTML.`);
+      }
+      const htmlLinks = [...output.html.matchAll(/href="([^"]+)"/g)].map(match => match[1].replace(/&amp;/g, '&'));
+      assert.deepEqual(htmlLinks, [expectedUrl(locale), expectedUrl(locale)]);
+      assert.deepEqual(output.text.match(/https:\/\/\S+/g), [expectedUrl(locale)]);
+      assert.doesNotMatch(output.html + output.text, /Case reference|Kumbukumbu ya jalada|SENSITIVE|PRIVATE_SIGNER|synthetic-client|\.pdf|token=|USD\s*\d|\$\s*\d/i);
+      assert.doesNotMatch(output.html, /<div\b[^>]*class="mail-inset"|<(?:script|form|iframe)\b/);
+      assert.ok(!output.subject.includes(taxFilingCaseId) && !output.subject.includes(returnVersionId));
+      assert.match(output.text, locale === 'sw' ? /mazoezi/i : /practice/i);
+      assert.match(output.html, /prefers-color-scheme:\s*dark/);
+      assert.match(output.html, /max-width:\s*480px/);
+      assert.match(output.html, new RegExp(`lang="${locale === 'sw' ? 'sw-TZ' : 'en'}"`));
+    });
+  }
+
+  test('a practice packet rejects mismatched, expanded, localized or redirected protected paths', async () => {
+    for (const locale of ['en', 'sw']) {
+      for (const path of [
+        protectedPath.replace(taxFilingCaseId, record.ticketId),
+        protectedPath.replace(returnVersionId, record.ticketId),
+        protectedPath.replace('reviewRevision=5', 'reviewRevision=6'),
+        '/dashboard', protectedPath.replace('/dashboard?', '/account?'),
+        `/${locale}${protectedPath}`, `/${locale === 'en' ? 'sw' : 'en'}${protectedPath}`,
+        origin + `/${locale}${protectedPath}`,
+        protectedPath + '&extra=synthetic', protectedPath + '&reviewRevision=5',
+        protectedPath + `&practiceReturn=${taxFilingCaseId}`, protectedPath + '#packet', protectedPath + '\n',
+      ]) await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(locale), protectedPath: path }));
+      await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(locale), taxFilingCaseId: record.ticketId }));
+      await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(locale), returnVersionId: record.ticketId }));
+      await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(locale), reviewRevision: 6 }));
+    }
+  });
+
+  test('only captured delivery and the admitted English or Swahili locale can render the practice notice', async () => {
+    for (const deliveryMode of [undefined, null, 'queue', 'live', '']) {
+      await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(), deliveryMode }));
+    }
+    for (const locale of [undefined, null, '', 'fr', 'sw-TZ', { language: 'sw' }]) {
+      await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(), locale }));
+    }
+  });
+
+  test('invalid packet identities, revisions, timestamps and private fields cannot enter a practice notice', async () => {
+    for (const invalid of [undefined, null, [], 'not-a-practice-packet']) {
+      await assert.rejects(renderPracticeSigningRequestNotice(invalid));
+    }
+    for (const changed of [
+      { taxFilingCaseId: undefined }, { taxFilingCaseId: 'not-a-case' },
+      { taxFilingCaseId: taxFilingCaseId.replace('-4aaa-', '-3aaa-') },
+      { taxFilingCaseId: taxFilingCaseId.toUpperCase() },
+      { returnVersionId: undefined }, { returnVersionId: 'not-a-return' },
+      { returnVersionId: returnVersionId.replace('-8bbb-', '-7bbb-') },
+      { returnVersionId: returnVersionId.toUpperCase() },
+      { reviewRevision: 0 }, { reviewRevision: -1 }, { reviewRevision: 1.5 },
+      { reviewRevision: '5' }, { reviewRevision: 2_147_483_648 }, { reviewRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { sentAt: new Date('invalid') }, { sentAt: '2030-01-01T00:00:00Z' },
+      { origin: 'http://foreign.example.invalid' }, { origin: origin + '/private' },
+      { origin: 'https://name:secret@portal.example.invalid' },
+      { signerUserId: 'PRIVATE_SIGNER' }, { signerGrantId: record.ticketId },
+      { signerGeneration: 3 }, { signerName: 'PRIVATE_SIGNER' }, { recipientEmail: 'private@example.invalid' },
+      { eventId: record.ticketId }, { requestId: record.ticketId }, { actionUrl: expectedUrl('en') },
+      { instruction: 'SENSITIVE_INSTRUCTION' }, { documentName: 'private.pdf' }, { amountCents: 12500 },
+      { attachments: ['private.pdf'] },
+    ]) await assert.rejects(renderPracticeSigningRequestNotice({ ...fields(), ...changed }));
+  });
+});
+
+describe('Case post-Send rendering', () => {
+  const kinds = ['review-ready', 'document-request', 'replacement-needed', 'signature-request', 'filing-update'];
+  const origin = 'https://portal.example.invalid';
+  const caseId = '11111111-1111-4111-8111-111111111111';
+  const sentAt = new Date('2026-12-07T12:00:00Z');
+  const url = locale => `${origin}/${locale}/dashboard/tax-filing-cases/${caseId}/conversation`;
+  const replacementRequestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const replacementUrl = locale => `${origin}/${locale}/dashboard/tax-filing-cases/${caseId}/intake?replacementRequestId=${replacementRequestId}`;
+  const fields = (kind = 'review-ready', locale = 'en') => ({ kind, locale, taxFilingCaseId: caseId,
+    origin, actionUrl: url(locale), sentAt });
+
+  for (const kind of kinds) for (const locale of ['en', 'sw']) {
+    test(`${kind} ${locale} keeps private data in the case and uses one exact protected destination`, async t => {
+      t.mock.method(globalThis, 'fetch', () => assert.fail('Rendering must not contact a provider.'));
+      const output = await renderCasePostSendNotice(fields(kind, locale));
+      const copy = getCasePostSendNoticeContent(kind, locale, caseId);
+      assert.equal(output.subject, copy.subject);
+      assert.deepEqual(copy.details, [{ label: locale === 'sw' ? 'Kumbukumbu ya jalada' : 'Case reference', value: caseId }]);
+      assert.equal(Object.hasOwn(copy, 'message'), false);
+      assert.deepEqual([...output.html.matchAll(/href="([^"]+)"/g)].map(x => x[1]), [url(locale), url(locale)]);
+      assert.deepEqual(output.text.match(/https:\/\/\S+/g), [url(locale)]);
+      for (const body of [output.html, output.text]) {
+        assert.ok(body.includes(copy.intro));
+        assert.ok(body.includes(copy.advisory));
+        assert.ok(body.includes(locale === 'sw' ? 'Timu ya Jambo Finance.' : 'The Jambo Finance team.'));
+        assert.doesNotMatch(body, /reply by email|reply to this email|kujibu kwa barua pepe|token=|\.pdf|SENSITIVE|USD\s*\d|\$\s*\d/i);
+      }
+      assert.match(output.html, /prefers-color-scheme:\s*dark/);
+      assert.match(output.html, /max-width:\s*480px/);
+      assert.match(output.html, new RegExp(`lang="${locale === 'sw' ? 'sw-TZ' : 'en'}"`));
+      assert.doesNotMatch(output.html, /<(script|form|iframe)\b/i);
+    });
+  }
+
+  for (const locale of ['en', 'sw']) {
+    test(`replacement-needed ${locale} binds the exact saved request in its Intake action and fallback`, async t => {
+      t.mock.method(globalThis, 'fetch', () => assert.fail('Rendering must not contact a provider.'));
+      const bound = { ...fields('replacement-needed', locale), replacementRequestId, actionUrl: replacementUrl(locale) };
+      const output = await renderCasePostSendNotice(bound);
+      const copy = getCasePostSendNoticeContent('replacement-needed', locale, caseId);
+      assert.equal(output.subject, copy.subject);
+      assert.deepEqual([...output.html.matchAll(/href="([^"]+)"/g)].map(value => value[1]),
+        [replacementUrl(locale), replacementUrl(locale)]);
+      assert.deepEqual(output.text.match(/https:\/\/\S+/g), [replacementUrl(locale)]);
+      assert.ok(output.text.includes(copy.intro));
+      assert.ok(output.text.includes(copy.advisory));
+      assert.doesNotMatch(output.html + output.text, /token=|\.pdf|SENSITIVE|USD\s*\d|\$\s*\d/i);
+      assert.deepEqual(await renderCasePostSendNotice({ ...bound, replacementRequestId: replacementRequestId.toUpperCase() }), output);
+    });
+  }
+
+  test('a bound replacement rejects a mismatched or malformed link and any unapproved input', async () => {
+    for (const locale of ['en', 'sw']) {
+      const bound = { ...fields('replacement-needed', locale), replacementRequestId, actionUrl: replacementUrl(locale) };
+      for (const actionUrl of [
+        url(locale), replacementUrl(locale).split('?')[0],
+        replacementUrl(locale).replace(replacementRequestId, record.ticketId),
+        replacementUrl(locale).replace(caseId, record.ticketId),
+        replacementUrl(locale).replace(`/${locale}/`, locale === 'en' ? '/sw/' : '/en/'),
+        replacementUrl(locale).replace('portal.example.invalid', 'other.example.invalid'),
+        replacementUrl(locale).replace('https://', 'http://'),
+        replacementUrl(locale).replace('/dashboard/', '/account/'),
+        replacementUrl(locale).replace('replacementRequestId=', 'replacementrequestid='),
+        replacementUrl(locale).replace(replacementRequestId, ''),
+        replacementUrl(locale).replace(replacementRequestId, replacementRequestId.toUpperCase()),
+        replacementUrl(locale).replace(replacementRequestId, replacementRequestId.replace('-', '%2D')),
+        replacementUrl(locale) + `&replacementRequestId=${replacementRequestId}`,
+        replacementUrl(locale) + '&token=synthetic', replacementUrl(locale) + '#request',
+        replacementUrl(locale) + '\n', '/intake?replacementRequestId=' + replacementRequestId,
+      ]) await assert.rejects(renderCasePostSendNotice({ ...bound, actionUrl }), /case conversation link or bound replacement link/);
+
+      for (const changed of [
+        { replacementRequestId: undefined }, { replacementRequestId: null }, { replacementRequestId: '' },
+        { replacementRequestId: 'not-a-uuid' }, { replacementRequestId: 'current' },
+        { replacementRequestId: replacementRequestId + '\n' },
+        { replacementRequestId: replacementRequestId.replace('-4aaa-', '-3aaa-') },
+        { replacementRequestId: replacementRequestId.replace('-8aaa-', '-7aaa-') },
+        { message: 'SENSITIVE_REQUEST_REASON' }, { documentName: 'private.pdf' }, { amountCents: 12500 },
+      ]) await assert.rejects(renderCasePostSendNotice({ ...bound, ...changed }));
+
+      await assert.rejects(renderCasePostSendNotice({
+        ...fields('replacement-needed', locale), actionUrl: replacementUrl(locale),
+      }), /case conversation link or bound replacement link/);
+      for (const kind of kinds.filter(kind => kind !== 'replacement-needed')) {
+        await assert.rejects(renderCasePostSendNotice({ ...bound, kind }), /Only a replacement notice/);
+      }
+    }
+  });
+
+  test('missing and unsupported page languages use English copy and the English route', async () => {
+    const english = await renderCasePostSendNotice(fields());
+    for (const locale of [undefined, null, '', 'fr', 'sw-TZ', { language: 'sw' }]) {
+      assert.deepEqual(await renderCasePostSendNotice({ ...fields(), locale }), english);
+    }
+    assert.throws(() => getCasePostSendNoticeContent('review-ready', 'fr', caseId), /locale/);
+  });
+
+  test('an unsafe link, wrong case, language, route or origin cannot enter a Client notice', async () => {
+    const valid = fields();
+    for (const actionUrl of [url('sw'), url('en') + '?token=synthetic', url('en') + '#return',
+      url('en').replace(caseId, record.ticketId), url('en').replace('/conversation', '/intake'),
+      url('en').replace('/dashboard/', '/account/'), url('en').replace('portal.example.invalid', 'other.example.invalid'),
+      url('en').replace('https://', 'http://'), url('en') + '\n',
+      `${origin}/en/staff/work/general-support/${caseId}`]) {
+      await assert.rejects(renderCasePostSendNotice({ ...valid, actionUrl }), /case conversation link/);
+    }
+    for (const origin of ['http://foreign.example.invalid', 'https://name:secret@example.invalid', valid.origin + '/path']) {
+      await assert.rejects(renderCasePostSendNotice({ ...valid, origin }), /origin/);
+    }
+  });
+
+  test('unknown purposes, invalid IDs and private extras fail before rendering', async () => {
+    for (const override of [{ kind: 'case-reply' }, { kind: '__proto__' }, { kind: 'request-changes' },
+      { taxFilingCaseId: caseId + '\n' }, { taxFilingCaseId: caseId.replace('-4111-', '-3111-') },
+      { taxFilingCaseId: 'CASE-EXAMPLE' }, { sentAt: new Date('invalid') },
+      { message: 'SENSITIVE_USER_EXPLANATION' }, { amountCents: 12500 }, { documentName: 'private.pdf' },
+      { eventId: 'domain-lookup-only' }, { returnVersionId: 'domain-lookup-only' }]) {
+      await assert.rejects(renderCasePostSendNotice({ ...fields(), ...override }));
+    }
+  });
+
+  test('repeatable rendering reports current portal state without claiming signature or filing success', async () => {
+    for (const kind of kinds) {
+      const first = await renderCasePostSendNotice(fields(kind));
+      assert.deepEqual(await renderCasePostSendNotice(fields(kind)), first);
+      assert.match(first.text, /check the (?:request |current )status in your case/i);
+    }
+    const filing = await renderCasePostSendNotice(fields('filing-update'));
+    assert.match(filing.text, /federal return and any state returns separately/);
+    assert.doesNotMatch(filing.text, /your federal return was transmitted|your return has been accepted/i);
+    const signing = await renderCasePostSendNotice(fields('signature-request'));
+    assert.match(signing.text, /Opening this link does not complete a signature or submit the return/);
+  });
+});
+
 describe('General Support rendering', () => {
   test('Case Staff alerts use both locales and protected conversation links without private contents', async () => {
     for (const locale of ['en', 'sw']) for (const kind of ['assigned', 'client-reply']) {
@@ -732,4 +1499,250 @@ describe('General Support rendering', () => {
       }
     }
   });
+});
+
+describe('ZeptoMail local complaint intake', { skip: process.env.JAMBO_TEST_SECTION !== 'mail-feedback-local' }, () => {
+  test('the Web route records one review across retries, preserves conflicts, and acknowledges only stored data',
+    { timeout: 150_000 }, async t => {
+      const { copyFile, mkdir, readFile, writeFile } = await import('node:fs/promises');
+      const { createRequire } = await import('node:module');
+      const { fileURLToPath } = await import('node:url');
+      const { setTimeout } = await import('node:timers/promises');
+      const web = new URL('../../../apps/web/', import.meta.url);
+      const { createFixture } = await import(new URL('tests/database/fixture.mjs', web));
+      const { startWorkspaceHost } = await import(new URL('tests/browser/workspace-host.mjs', web));
+      const webRequire = createRequire(new URL('package.json', web));
+      const { Pool } = webRequire('pg');
+      const { drizzle } = webRequire('drizzle-orm/node-postgres');
+      const { migrate } = webRequire('drizzle-orm/node-postgres/migrator');
+      const fixture = await createFixture({ schema: 'empty' });
+      const { pool } = fixture;
+      const restrictedPools = [];
+      t.after(async () => {
+        try { await Promise.all(restrictedPools.map(connection => connection.end())); }
+        finally { await fixture.close(); }
+      });
+
+      const tag = '0026_zeptomail_feedback_receipts';
+      const journal = JSON.parse(await readFile(new URL('migrations/meta/_journal.json', web), 'utf8'));
+      const index = journal.entries.findIndex(entry => entry.tag === tag);
+      assert.equal(index, 26);
+      assert.equal(journal.entries[index - 1].tag, '0025_preparation_w2_form_numbers');
+      const registeredSql = await readFile(new URL(`migrations/${tag}.sql`, web), 'utf8');
+      async function stage(name, entries, injectFailure = false) {
+        const folder = fixture.directory + '/' + name;
+        await mkdir(folder + '/meta', { recursive: true });
+        await writeFile(folder + '/meta/_journal.json', JSON.stringify({ ...journal, entries }));
+        for (const entry of entries) {
+          const file = `${entry.tag}.sql`;
+          if (injectFailure && entry.tag === tag) {
+            await writeFile(folder + '/' + file, registeredSql + '\n--> statement-breakpoint\nSELECT 1 / 0;\n');
+          } else {
+            await copyFile(new URL('migrations/' + file, web), folder + '/' + file);
+          }
+        }
+        return folder;
+      }
+      const prefix = await stage('feedback-before-0026', journal.entries.slice(0, index));
+      const failure = await stage('feedback-failed-0026', journal.entries.slice(0, index + 1), true);
+      const registered = await stage('feedback-through-0026', journal.entries.slice(0, index + 1));
+      const database = drizzle(pool);
+      const history = async () => (await pool.query('SELECT id, hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+      await migrate(database, { migrationsFolder: prefix });
+      const previousHistory = await history();
+      assert.equal(previousHistory.length, index);
+      await pool.query("CREATE TABLE retained_fixture_record (id text PRIMARY KEY); INSERT INTO retained_fixture_record VALUES ('kept')");
+      await assert.rejects(migrate(database, { migrationsFolder: failure }),
+        error => (error.cause ?? error).code === '22012');
+      const { rows: [rolledBack] } = await pool.query(`
+        SELECT to_regclass('public.mail_feedback_receipt') AS receipt,
+          to_regclass('public.mail_feedback_review') AS review,
+          id AS retained FROM retained_fixture_record`);
+      assert.deepEqual(rolledBack, { receipt: null, review: null, retained: 'kept' });
+      assert.deepEqual(await history(), previousHistory);
+      await migrate(database, { migrationsFolder: registered });
+      const updatedHistory = await history();
+      assert.equal(updatedHistory.length, index + 1);
+      assert.deepEqual(updatedHistory.slice(0, -1), previousHistory);
+      assert.equal(updatedHistory.at(-1).hash, createHash('sha256').update(registeredSql).digest('hex'));
+      await pool.query(`
+        CREATE ROLE zeptomail_feedback_ingress LOGIN NOINHERIT;
+        CREATE ROLE zeptomail_feedback_reviewer LOGIN NOINHERIT;
+        CREATE ROLE zeptomail_feedback_ordinary LOGIN NOINHERIT;
+        GRANT USAGE ON SCHEMA public TO zeptomail_feedback_ingress, zeptomail_feedback_reviewer, zeptomail_feedback_ordinary;
+        GRANT INSERT (agent_key, webhook_request_id, payload_sha256, events)
+          ON public.mail_feedback_receipt TO zeptomail_feedback_ingress;
+        GRANT SELECT ON public.mail_feedback_review TO zeptomail_feedback_reviewer;
+      `);
+      function connection(user) {
+        const restricted = new Pool({ ...pool.options, user, max: 1 });
+        restrictedPools.push(restricted);
+        return restricted;
+      }
+      const ingress = connection('zeptomail_feedback_ingress');
+      const reviewer = connection('zeptomail_feedback_reviewer');
+      const ordinary = connection('zeptomail_feedback_ordinary');
+      for (const [client, role] of [[ingress, 'zeptomail_feedback_ingress'],
+        [reviewer, 'zeptomail_feedback_reviewer'], [ordinary, 'zeptomail_feedback_ordinary']]) {
+        const { rows: [identity] } = await client.query('SELECT current_user AS role, inet_server_addr() AS address');
+        assert.deepEqual(identity, { role, address: null });
+      }
+
+      const { rows: arbiters } = await pool.query(`
+        SELECT pg_get_constraintdef(c.oid) AS constraint
+        FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
+        WHERE i.indrelid = 'public.mail_feedback_receipt'::regclass
+          AND (i.indisunique OR i.indisexclusion)`);
+      assert.deepEqual(arbiters, [{ constraint: 'PRIMARY KEY (agent_key, webhook_request_id, payload_sha256)' }]);
+
+      const denied = { code: '42501' };
+      await assert.rejects(ingress.query('SELECT * FROM public.mail_feedback_receipt'), denied);
+      await assert.rejects(ingress.query('SELECT * FROM public.mail_feedback_review'), denied);
+      await assert.rejects(ingress.query('UPDATE public.mail_feedback_receipt SET received_at = now()'), denied);
+      await assert.rejects(ingress.query('DELETE FROM public.mail_feedback_receipt'), denied);
+      await assert.rejects(ingress.query(`
+        INSERT INTO public.mail_feedback_receipt (agent_key, webhook_request_id, payload_sha256, events, received_at)
+        VALUES ('local-fixture-agent', 'unauthorized-timestamp', repeat('0',64), '[{}]', now())`), denied);
+      await assert.rejects(reviewer.query('SELECT * FROM public.mail_feedback_receipt'), denied);
+      await assert.rejects(reviewer.query('DELETE FROM public.mail_feedback_receipt'), denied);
+      await assert.rejects(ordinary.query('SELECT * FROM public.mail_feedback_review'), denied);
+
+      const agentKey = 'local-fixture-agent';
+      const signingSecret = 'local-fixture-signing-secret';
+      assert.equal(pool.options.host, fixture.directory);
+      const databaseUrl = new URL('postgresql://zeptomail_feedback_ingress@localhost:' + pool.options.port + '/postgres');
+      databaseUrl.searchParams.set('host', fixture.directory);
+      databaseUrl.searchParams.set('sslmode', 'disable');
+      const route = '/api/mail-feedback/zeptomail';
+      const fixtureFile = fileURLToPath(new URL('tests/browser/staff-password-reset-fixture.tsx', web));
+
+      function complaint(webhookId, messageId) {
+        const payload = {
+          mailagent_key: agentKey, webhook_request_id: webhookId, event_name: ['fbl_complaint'],
+          event_message: [{
+            request_id: messageId, email_info: { object: 'fbl_complaint' },
+            event_data: [{ object: 'fbl_complaint', details: [{ fblFrom: 'synthetic-private-review@example.invalid', ip: '192.0.2.22' }] }],
+          }],
+        };
+        return new URLSearchParams({ event: JSON.stringify(payload) }).toString();
+      }
+
+      async function post(origin, body, key = signingSecret) {
+        const headers = { 'content-type': 'application/x-www-form-urlencoded' };
+        if (key !== null) {
+          const signature = createHmac('sha256', key).update(body).digest('base64');
+          headers['producer-signature'] = 'ts=' + Date.now() + ';s=' + encodeURIComponent(signature) + ';s-algorithm=HmacSHA256';
+        }
+        const response = await fetch(origin + route, {
+          method: 'POST', body, headers, redirect: 'error', signal: AbortSignal.timeout(18_000),
+        });
+        assert.equal(await response.text(), '');
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        return response.status;
+      }
+
+      async function reviews() {
+        const result = await reviewer.query(
+          'SELECT review_state, variant_count::int AS variant_count FROM public.mail_feedback_review ORDER BY variant_count, review_state',
+        );
+        return result.rows;
+      }
+
+      async function receiverConnections() {
+        const { rows } = await pool.query(`
+          SELECT DISTINCT usename AS role, client_addr AS address FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name = 'jambo_finance_zeptomail_feedback'`);
+        return rows;
+      }
+
+      async function runWeb(enabled, check) {
+        await startWorkspaceHost({
+          fixtureFile,
+          async prepare({ temporaryDirectory, appDirectory }) {
+            const routeDirectory = appDirectory + route;
+            await mkdir(routeDirectory, { recursive: true });
+            // Compile the actual route and server module in the existing Next test host.
+            await copyFile(new URL('src/app' + route + '/route.ts', web), routeDirectory + '/route.ts');
+            await writeFile(appDirectory + '/page.tsx', 'export default function Page() { return null; }\n');
+            await writeFile(appDirectory + '/review.css', '');
+            const settings = [
+              'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false',
+              'GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false',
+              ...(enabled ? [
+                'ZEPTOMAIL_FEEDBACK_ENABLED=true',
+                'ZEPTOMAIL_FEEDBACK_AGENT_KEY=' + agentKey,
+                'ZEPTOMAIL_FEEDBACK_SIGNING_KEY=' + signingSecret,
+                'ZEPTOMAIL_FEEDBACK_DATABASE_URL=' + databaseUrl,
+              ] : ['ZEPTOMAIL_FEEDBACK_DATABASE_URL=invalid-disabled-fixture']),
+            ];
+            await writeFile(temporaryDirectory + '/.env.local', settings.join('\n') + '\n', { mode: 0o600 });
+          },
+          async onReady({ child, publicOrigin }) {
+            const deadline = Date.now() + 18_000;
+            let status;
+            while (status === undefined) {
+              try {
+                status = await post(publicOrigin, 'event=%7B%7D', null);
+              } catch (error) {
+                if (!(error instanceof TypeError) || error.cause?.code !== 'ECONNREFUSED'
+                  || Date.now() >= deadline || child.exitCode !== null) throw error;
+                await setTimeout(100);
+              }
+            }
+            assert.equal(status, enabled ? 401 : 404);
+            await check(publicOrigin);
+            child.kill('SIGTERM');
+          },
+        });
+      }
+
+      const providerRequestId = 'local-outbound-request';
+      const body = complaint('local-webhook', providerRequestId);
+      await runWeb(true, async origin => {
+        assert.equal(await post(origin, body, 'incorrect-fixture-secret'), 401);
+        assert.deepEqual(await reviews(), []);
+        assert.deepEqual(await receiverConnections(), []);
+        assert.deepEqual(await Promise.all(Array.from({ length: 8 }, () => post(origin, body))), Array(8).fill(200));
+        assert.equal(await post(origin, body), 200);
+        assert.deepEqual(await receiverConnections(), [{ role: 'zeptomail_feedback_ingress', address: null }]);
+        assert.deepEqual(await reviews(), [{ review_state: 'complaint-review', variant_count: 1 }]);
+        const { rows: receipts } = await pool.query('SELECT events FROM public.mail_feedback_receipt');
+        assert.deepEqual(receipts, [{ events: [{ kind: 'complaint-review', providerRequestId, recipient: null, clientReference: null }] }]);
+
+        const conflicting = complaint('local-webhook', 'local-other-outbound-request');
+        assert.equal(await post(origin, conflicting), 200);
+        assert.equal(await post(origin, conflicting), 200);
+        assert.deepEqual(await reviews(), [{ review_state: 'payload-conflict', variant_count: 2 }]);
+
+        const later = complaint('local-after-outage', 'local-later-request');
+        await pool.query('ALTER TABLE public.mail_feedback_receipt RENAME TO mail_feedback_fixture_unavailable');
+        try {
+          assert.equal(await post(origin, later, 'incorrect-fixture-secret'), 401);
+          assert.equal(await post(origin, later), 503);
+        } finally {
+          await pool.query('ALTER TABLE public.mail_feedback_fixture_unavailable RENAME TO mail_feedback_receipt');
+        }
+        assert.deepEqual(await reviews(), [{ review_state: 'payload-conflict', variant_count: 2 }]);
+        assert.equal(await post(origin, later), 200);
+        assert.equal(await post(origin, later), 200);
+      });
+
+      const expected = [
+        { review_state: 'complaint-review', variant_count: 1 },
+        { review_state: 'payload-conflict', variant_count: 2 },
+      ];
+      await runWeb(true, async origin => {
+        assert.equal(await post(origin, body), 200);
+        assert.deepEqual(await reviews(), expected);
+      });
+      await runWeb(false, async origin => {
+        assert.equal(await post(origin, complaint('disabled-webhook', 'disabled-complaint')), 404);
+        await migrate(database, { migrationsFolder: registered });
+        assert.deepEqual(await history(), updatedHistory);
+        assert.deepEqual(await reviews(), expected);
+        assert.deepEqual(await receiverConnections(), []);
+        const { rows } = await pool.query('SELECT id FROM retained_fixture_record');
+        assert.deepEqual(rows, [{ id: 'kept' }]);
+      });
+    });
 });

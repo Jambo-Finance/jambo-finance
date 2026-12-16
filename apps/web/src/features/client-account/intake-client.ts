@@ -1,21 +1,25 @@
 import { readAccountSessionStatus } from '../staff-session/http-client';
+import type { AccountProfile } from '../authentication/account-contract';
+import type { PreparationQuoteReference } from '../../server/tax-filing-cases/preparation-quote-model';
 import { readAccountProfile } from './account-client';
 import type { SpouseIntakeViewer } from './intake-spouse-invitation-contract';
-import { guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts, guidedQuestionnaireVersion, isGuidedDocumentPart, isGuidedW2FormNumber, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isIntakeDocumentSafety, isIntakeDocumentSnapshot } from './intake-contracts';
+import { guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts, guidedQuestionnaireVersion, isGuidedDocumentPart, isGuidedW2FormNumber, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isHouseholdConfirmationInput, isIntakeDocumentSafety, isIntakeDocumentSnapshot } from './intake-contracts';
 import type {
   GuidedDocumentPart, GuidedDocumentReceipt, GuidedIncomeAnswers,
+  HouseholdConfirmationInput,
   IntakeAdmission, IntakeAdmissionDraft, IntakeAdmissionInput, IntakeAnswers, IntakeListInput, IntakeListResult,
   IntakeOpenInput, IntakeOpenResult, IntakeOperation, IntakeResult,
   IntakeReview, IntakeReviewConfirmation, IntakeReviewReadInput, IntakeReviewSendInput, IntakeReviewSendResult,
   IntakeUploadReceiptResult,
   IntakeReviewVersionSelection,
+  IntakePageReplacementConfirmation, IntakePageReplacementStatus, IntakePageReplacementSendResult,
 } from './intake-contracts';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const filingStatuses = new Set(['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse']);
 const residenceStates = new Set('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY'.split(' '));
 const codes = new Set(['INVALID_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN',
-  'INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED', 'INTAKE_UNAVAILABLE']);
+  'INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED', 'INTAKE_UNAVAILABLE', 'PREPARATION_QUOTE_CHANGED']);
 const legacyMaximumResponseBytes = 65_536;
 
 export class IntakeRequestError extends Error {
@@ -34,22 +38,29 @@ export type IntakeClient = {
   open(input: IntakeOpenInput, signal: AbortSignal): Promise<IntakeOpenResult>;
   read(input: { taxFilingCaseId: string }, signal: AbortSignal): Promise<IntakeResult>;
   createOrResume(input: { taxYear: 2026; requestId: string }, signal: AbortSignal): Promise<IntakeResult>;
-  save(input: { taxFilingCaseId: string; expectedRevision: number; requestId: string; answers: IntakeAnswers }, signal: AbortSignal): Promise<IntakeResult>;
+  save(input: { taxFilingCaseId: string; expectedRevision: number; requestId: string; answers: IntakeAnswers;
+    householdConfirmation?: HouseholdConfirmationInput }, signal: AbortSignal): Promise<IntakeResult>;
 };
 
 export type IntakeReviewClient = {
   read(input: IntakeReviewReadInput, signal: AbortSignal): Promise<IntakeReview>;
   send(input: IntakeReviewSendInput, signal: AbortSignal): Promise<IntakeReviewSendResult>;
+  readFileSelection?: (intake: IntakeResult['intake'], signal: AbortSignal) => Promise<readonly string[] | 'checking' | null>;
   upgradeConfiguredVersions?: IntakeConfiguredVersionsUpgrade;
 };
 export type IntakeConfiguredVersionsUpgrade = (input: {
   taxFilingCaseId: string; expectedRevision: number; expectedSelectionId: string | null; requestId: string;
 }, signal: AbortSignal) => Promise<IntakeResult & { selectionId: string }>;
-type IntakeTransportOptions = { timeoutMilliseconds?: number; allowGuidedAnswers?: true; requireVersionSelection?: true };
+type IntakeTransportOptions = { timeoutMilliseconds?: number; allowGuidedAnswers?: true };
+type IntakeReviewTransportOptions = IntakeTransportOptions & (
+  { mode?: 'local-rehearsal'; requireVersionSelection?: true }
+  | { mode: 'ordinary'; requireVersionSelection?: never }
+);
 type SpouseIntakeOperation = 'issue-spouse-invitation' | 'spouse-invitation-status' | 'accept-spouse-invitation'
   | 'revoke-spouse-invitation' | 'read-spouse-intake' | 'save-spouse-intake';
 type IntakeTransportOperation = IntakeOperation | 'review' | 'send-review' | 'upgrade-configured-versions'
-  | 'read-submission-receipt'
+  | 'read-replacement' | 'review-replacement' | 'send-replacement' | 'read-submission-receipt'
+  | 'read-preparation-quote' | 'accept-preparation-quote' | 'read-ordinary-joint-readiness'
   | SpouseIntakeOperation;
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -96,6 +107,15 @@ function validResult(value: unknown, list: boolean, includeProgress: boolean, al
         && !(entry.answers.filingStatus === 'marriedFilingJointly' && record(entry.answers.guided)
           && entry.answers.guided.questionnaireVersion === 3))) return false;
       rowKeys.push('questionnaireMode');
+    }
+    if (record(entry)) {
+      for (const key of ['householdConfirmationEnabled', 'checkedDocumentsEnabled', 'ordinaryReviewEnabled']) {
+        if (!Object.hasOwn(entry, key)) continue;
+        if (list || !allowGuided || entry.questionnaireMode !== 'questions-only' || entry[key] !== true) return false;
+        rowKeys.push(key);
+      }
+      if (entry.ordinaryReviewEnabled === true && (entry.checkedDocumentsEnabled !== true || !record(entry.answers)
+        || !record(entry.answers.guided) || entry.answers.guided.questionnaireVersion !== 3)) return false;
     }
     if (!list && allowGuided && record(entry) && Object.hasOwn(entry, 'documentReceipts')) {
       if (!isGuidedDocumentReceipts(entry.documentReceipts)) return false;
@@ -175,15 +195,15 @@ async function during<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /** Shared JSON response reader for Intake data and exact document acknowledgements. */
-async function requestIntakeJson(endpoint: string, body: string, parent: AbortSignal, timeout: number,
+async function requestIntakeJson(endpoint: string, body: string | undefined, parent: AbortSignal, timeout: number,
   maximumResponseBytes: number): Promise<unknown> {
   if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
   let response: Response;
   let outgoing: Promise<Response> | undefined;
   try {
-    outgoing = fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-      headers: { accept: 'application/json', 'content-type': 'application/json' },
+    outgoing = fetch(endpoint, { method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body, signal });
     response = await during(outgoing, signal);
   } catch {
@@ -296,9 +316,10 @@ export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeVie
       if (!input.exactTaxFilingCaseId) throw denied();
       return { kind: 'selected', ...await read({ taxFilingCaseId: input.exactTaxFilingCaseId }, signal) };
     },
-    async save({ taxFilingCaseId, expectedRevision, requestId, answers }, signal) {
+    async save({ taxFilingCaseId, expectedRevision, requestId, answers, householdConfirmation }, signal) {
       const joint = answers.guided?.joint;
-      if (taxFilingCaseId !== caseId || !grant || joint?.spouseId !== grant.spousePersonId || !joint.spouseIncome) throw denied();
+      if (householdConfirmation || taxFilingCaseId !== caseId || !grant
+        || joint?.spouseId !== grant.spousePersonId || !joint.spouseIncome) throw denied();
       return readSection(await requestSpouseIntake('save-spouse-intake', { taxFilingCaseId, expectedRevision, requestId,
         spousePersonId: grant.spousePersonId, expectedInvitationId: grant.invitationId, spouseIncome: joint.spouseIncome }, signal), expectedRevision);
     },
@@ -307,12 +328,23 @@ export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeVie
 
 function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
 
+export type IntakeFileRequestPreviewScope = Readonly<{ requestId: string; slotId: string }>;
+
 /** Reads only the current-authorized PNG derivative, never original upload bytes. */
 export async function fetchIntakeDocumentPreview(input: {
-  caseId: string; versionId: string; previewId: string; page: number;
+  caseId: string; versionId: string; previewId: string; page: number; replacementRequestId?: string;
+  fileRequest?: IntakeFileRequestPreviewScope;
 }, parent: AbortSignal): Promise<Blob> {
   if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
-  requireInput(exact(input, ['caseId', 'versionId', 'previewId', 'page'])
+  const hasReplacement = record(input) && Object.hasOwn(input, 'replacementRequestId');
+  const hasFileRequest = record(input) && Object.hasOwn(input, 'fileRequest');
+  const replacement = input?.replacementRequestId;
+  const requested = input?.fileRequest;
+  requireInput(exact(input, ['caseId', 'versionId', 'previewId', 'page', ...(hasReplacement ? ['replacementRequestId'] : []),
+    ...(hasFileRequest ? ['fileRequest'] : [])])
+    && (replacement === undefined || identifier(replacement))
+    && (!hasFileRequest || replacement === undefined && exact(requested, ['requestId', 'slotId'])
+      && identifier(requested.requestId) && identifier(requested.slotId))
     && identifier(input.caseId) && identifier(input.versionId) && identifier(input.previewId)
     && Number.isInteger(input.page) && input.page >= 1 && input.page <= 20);
   // These per-page limits match the server's documentSafetyPolicy.
@@ -321,12 +353,14 @@ export async function fetchIntakeDocumentPreview(input: {
   let response: Response;
   let outgoing: Promise<Response> | undefined;
   try {
-    const endpoint = `/api/account/intake/documents?caseId=${input.caseId}`;
+    const endpoint = `/api/account/intake/documents?caseId=${input.caseId}`
+      + (requested ? `&fileRequestId=${requested.requestId}` : replacement ? `&replacementRequestId=${replacement}` : '');
+    const operation = requested ? { operation: 'preview-requested-file', slotId: requested.slotId }
+      : replacement ? { operation: 'preview-replacement', replacementRequestId: replacement } : { operation: 'preview' };
     outgoing = fetch(endpoint, {
       method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       headers: { accept: 'image/png', 'content-type': 'application/json' },
-      body: JSON.stringify({ operation: 'preview', versionId: input.versionId,
-        previewId: input.previewId, page: input.page }), signal,
+      body: JSON.stringify({ ...operation, versionId: input.versionId, previewId: input.previewId, page: input.page }), signal,
     });
     response = await during(outgoing, signal);
   } catch {
@@ -404,11 +438,113 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: In
     createOrResume: (input, signal) => { requireInput(input.taxYear === 2026 && identifier(input.requestId));
       return request('create-or-resume', { taxYear: 2026, requestId: input.requestId }, signal); },
     save: (input, signal) => { requireInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
-      && revision(input.expectedRevision) && isIntakeAnswers(input.answers, allowGuided));
+      && revision(input.expectedRevision) && isIntakeAnswers(input.answers, allowGuided)
+      && (input.householdConfirmation === undefined || allowGuided && isHouseholdConfirmationInput(input.householdConfirmation)));
+      const guided = allowGuided && input.answers.guided ? { ...input.answers.guided } : undefined;
+      if (guided) delete guided.householdConfirmation;
       return request('save', { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
         requestId: input.requestId, answers: { filingStatus: input.answers.filingStatus,
           residenceState: input.answers.residenceState, dependentCount: input.answers.dependentCount,
-          ...(allowGuided && input.answers.guided ? { guided: input.answers.guided } : {}) } }, signal); },
+          ...(guided ? { guided } : {}) },
+        ...(input.householdConfirmation ? { householdConfirmation: input.householdConfirmation } : {}) }, signal); },
+  };
+}
+
+type RequestedFilesScope = Readonly<{ taxFilingCaseId: string; requestId: string }>;
+type RequestedFileType = GuidedDocumentReceipt['contentType'];
+type RequestedFileReceipt = GuidedDocumentReceipt['receipt'];
+type RequestedFileUpload = Readonly<{ slotId: string; contentType: RequestedFileType; sizeBytes: number; sha256: string; fileData: string }>;
+export type IntakeRequestedFileSlot = Readonly<{
+  slotId: string;
+  tag: 'business-income' | 'business-expenses' | 'supporting-document';
+  allowedContentTypes: readonly RequestedFileType[];
+  receipt: RequestedFileReceipt | null;
+  safety: import('./intake-contracts').IntakeDocumentSafety | null;
+}>;
+export type IntakeRequestedFiles = RequestedFilesScope & Readonly<{
+  viewerUserId: string;
+  status: 'awaiting-files' | 'files-received';
+  requestedFileCount: number;
+  receivedFileCount: number;
+  slots: readonly IntakeRequestedFileSlot[];
+  instruction?: string;
+}>;
+type RequestedFileAcknowledgement = RequestedFilesScope & Readonly<{
+  viewerUserId: string; slotId: string; receipt: RequestedFileReceipt;
+}>;
+
+const requestedFileTypes = new Set<unknown>(['application/pdf', 'image/jpeg', 'image/png']);
+const requestedFileTags = new Set<unknown>(['business-income', 'business-expenses', 'supporting-document']);
+const requestedFileSize = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value)
+  && value > 0 && value <= 256 * 1024;
+const requestedFileDigest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+function requestedFileReceipt(value: unknown): value is RequestedFileReceipt {
+  return exact(value, ['documentId', 'versionId', 'sizeBytes', 'sha256', 'state'])
+    && (identifier(value.documentId) || requestedFileDigest(value.documentId)) && identifier(value.versionId)
+    && requestedFileSize(value.sizeBytes) && requestedFileDigest(value.sha256) && value.state === 'received';
+}
+
+function requestedFileSlot(value: unknown): value is IntakeRequestedFileSlot {
+  if (!exact(value, ['slotId', 'tag', 'allowedContentTypes', 'receipt', 'safety']) || !identifier(value.slotId)
+    || !requestedFileTags.has(value.tag) || !Array.isArray(value.allowedContentTypes)
+    || value.allowedContentTypes.length < 1 || value.allowedContentTypes.length > requestedFileTypes.size
+    || !value.allowedContentTypes.every(type => requestedFileTypes.has(type))
+    || new Set(value.allowedContentTypes).size !== value.allowedContentTypes.length) return false;
+  if (value.receipt === null) return value.safety === null;
+  return requestedFileReceipt(value.receipt) && (value.safety === null
+    || isIntakeDocumentSafety([value.safety], [{ versionId: value.receipt.versionId, receipt: value.receipt }]));
+}
+
+/** The native file-request route owns current admission and the immutable slot receipt. */
+export function createIntakeRequestedFilesClient() {
+  async function request(scope: RequestedFilesScope, signal: AbortSignal, operation?: object) {
+    const { taxFilingCaseId, requestId } = scope;
+    requireInput(identifier(taxFilingCaseId) && identifier(requestId));
+    const endpoint = `/api/account/intake/documents?caseId=${taxFilingCaseId}&fileRequestId=${requestId}`;
+    return requestIntakeJson(endpoint, operation ? JSON.stringify(operation) : undefined, signal, 15_000, legacyMaximumResponseBytes);
+  }
+  function sameRequest(value: Record<string, unknown>, scope: RequestedFilesScope) {
+    return viewerId(value.viewerUserId) && value.taxFilingCaseId === scope.taxFilingCaseId && value.requestId === scope.requestId;
+  }
+  async function write(scope: RequestedFilesScope, slotId: string, operation: object, signal: AbortSignal) {
+    requireInput(identifier(slotId));
+    const value = await request(scope, signal, operation);
+    if (!exact(value, ['viewerUserId', 'taxFilingCaseId', 'requestId', 'slotId', 'receipt']) || !sameRequest(value, scope)
+      || value.slotId !== slotId || !requestedFileReceipt(value.receipt)) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    return value as RequestedFileAcknowledgement;
+  }
+  return {
+    async read(scope: RequestedFilesScope, signal: AbortSignal): Promise<IntakeRequestedFiles> {
+      const value = await request(scope, signal);
+      const hasInstruction = record(value) && Object.hasOwn(value, 'instruction');
+      if (!exact(value, ['viewerUserId', 'taxFilingCaseId', 'requestId', 'status', 'requestedFileCount', 'receivedFileCount', 'slots',
+        ...(hasInstruction ? ['instruction'] : [])])
+        || hasInstruction && (typeof value.instruction !== 'string' || !value.instruction.length
+          || value.instruction !== value.instruction.trim() || new TextEncoder().encode(value.instruction).byteLength > 240
+          || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value.instruction))
+        || !sameRequest(value, scope) || !Array.isArray(value.slots) || !value.slots.length || value.slots.length > 4
+        || !value.slots.every(requestedFileSlot) || new Set(value.slots.map(slot => slot.slotId)).size !== value.slots.length) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      const received = value.slots.filter(slot => slot.receipt !== null).length;
+      if (value.requestedFileCount !== value.slots.length || value.receivedFileCount !== received
+        || value.status !== (received === value.slots.length ? 'files-received' : 'awaiting-files')) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      return value as IntakeRequestedFiles;
+    },
+    async upload(scope: RequestedFilesScope, file: RequestedFileUpload, signal: AbortSignal) {
+      const { slotId, contentType, sizeBytes, sha256, fileData } = file;
+      requireInput(requestedFileTypes.has(contentType) && requestedFileSize(sizeBytes) && requestedFileDigest(sha256)
+        && typeof fileData === 'string' && fileData.length === 4 * Math.ceil(sizeBytes / 3));
+      const received = await write(scope, slotId, { operation: 'upload-requested-file', slotId, contentType, sizeBytes, sha256, fileData }, signal);
+      if (received.receipt.sha256 !== sha256 || received.receipt.sizeBytes !== sizeBytes) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      return received;
+    },
+    retry(scope: RequestedFilesScope, slotId: string, signal: AbortSignal) {
+      return write(scope, slotId, { operation: 'retry-requested-file', slotId }, signal);
+    },
   };
 }
 
@@ -424,12 +560,13 @@ function validConfirmation(value: unknown): value is IntakeReviewConfirmation {
   return exact(value, ['id', 'requestId', 'taxFilingCaseId', 'revision', 'reviewToken', 'sentAt', 'mode', 'caseStatus'])
     && identifier(value.id) && identifier(value.requestId) && identifier(value.taxFilingCaseId)
     && revision(value.revision) && reviewText(value.reviewToken) && instant(value.sentAt)
-    && value.mode === 'local-rehearsal' && value.caseStatus === 'DRAFT';
+    && ((value.mode === 'local-rehearsal' || value.mode === 'ordinary') && value.caseStatus === 'DRAFT'
+      || value.mode === 'ordinary' && value.caseStatus === 'READY_FOR_STAFF');
 }
 
 export type IntakeSubmissionReceipt = Readonly<{
   viewerUserId: string;
-  confirmation: Pick<IntakeReviewConfirmation, 'id' | 'taxFilingCaseId' | 'revision' | 'sentAt'>;
+  confirmation: Pick<IntakeReviewConfirmation, 'id' | 'taxFilingCaseId' | 'revision' | 'sentAt'> & { mode?: 'ordinary' };
   receivedFileCount: number;
 }>;
 
@@ -439,8 +576,12 @@ export async function readIntakeSubmissionReceipt({ taxFilingCaseId, submissionI
   requireInput(identifier(taxFilingCaseId) && identifier(submissionId));
   const transport = createIntakeTransport('/api/account/intake', {});
   const value = await transport.request('read-submission-receipt', { taxFilingCaseId, submissionId }, signal);
-  if (!exact(value, ['viewerUserId', 'confirmation', 'receivedFileCount']) || !viewerId(value.viewerUserId)
-    || !exact(value.confirmation, ['id', 'taxFilingCaseId', 'revision', 'sentAt'])
+  if (!exact(value, ['viewerUserId', 'confirmation', 'receivedFileCount']) || !viewerId(value.viewerUserId)) {
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const hasMode = record(value.confirmation) && Object.hasOwn(value.confirmation, 'mode');
+  if (!exact(value.confirmation, ['id', 'taxFilingCaseId', 'revision', 'sentAt', ...(hasMode ? ['mode'] : [])])
+    || hasMode && value.confirmation.mode !== 'ordinary'
     || value.confirmation.taxFilingCaseId !== taxFilingCaseId || value.confirmation.id !== submissionId
     || typeof value.confirmation.revision !== 'number' || !revision(value.confirmation.revision)
     || typeof value.confirmation.sentAt !== 'string' || !instant(value.confirmation.sentAt)
@@ -448,7 +589,76 @@ export async function readIntakeSubmissionReceipt({ taxFilingCaseId, submissionI
     || !Number.isInteger(value.receivedFileCount) || value.receivedFileCount < 0
     || value.receivedFileCount > guidedIntakeMaximumReceipts) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
   return { viewerUserId: value.viewerUserId, receivedFileCount: value.receivedFileCount,
-    confirmation: { id: submissionId, taxFilingCaseId, revision: value.confirmation.revision, sentAt: value.confirmation.sentAt } };
+    confirmation: { id: submissionId, taxFilingCaseId, revision: value.confirmation.revision, sentAt: value.confirmation.sentAt,
+      ...(hasMode ? { mode: 'ordinary' } : {}) } };
+}
+
+/** Case evidence for one saved draft. Review separately verifies the current files. */
+export async function readOrdinaryJointReadiness(
+  { taxFilingCaseId, revision: expectedRevision }: Pick<IntakeResult['intake'], 'taxFilingCaseId' | 'revision'>,
+  expectedViewerUserId: string, signal: AbortSignal,
+): Promise<boolean> {
+  requireInput(identifier(taxFilingCaseId) && revision(expectedRevision) && viewerId(expectedViewerUserId));
+  const transport = createIntakeTransport('/api/account/intake', {});
+  const data = await transport.request('read-ordinary-joint-readiness', { taxFilingCaseId }, signal);
+  if (data === null) return false;
+  if (!exact(data, ['viewerUserId', 'taxFilingCaseId', 'revision', 'ready']) || data.viewerUserId !== expectedViewerUserId
+    || data.taxFilingCaseId !== taxFilingCaseId || !revision(data.revision) || typeof data.ready !== 'boolean') {
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  return data.revision === expectedRevision && data.ready;
+}
+
+function isPreparationQuoteReference(value: unknown): value is PreparationQuoteReference {
+  return exact(value, ['quoteId', 'revision', 'amountCents', 'currency', 'termsId', 'termsSha256'])
+    && identifier(value.quoteId) && revision(value.revision) && value.revision !== 0
+    && typeof value.amountCents === 'number' && Number.isSafeInteger(value.amountCents) && value.amountCents > 0
+    && value.currency === 'USD' && identifier(value.termsId)
+    && typeof value.termsSha256 === 'string' && /^[0-9a-f]{64}$/.test(value.termsSha256);
+}
+
+export type IntakePreparationOffer = Readonly<{
+  reference: PreparationQuoteReference;
+  state: 'approved' | 'accepted';
+  termsText: string;
+}>;
+export type IntakePreparationAcceptance = Readonly<{
+  eventId: string;
+  kind: 'acceptance';
+  quoteRevision: number;
+  recordedAt: string;
+}>;
+
+export function createIntakePreparationQuoteClient(
+  { taxFilingCaseId, id: submissionId }: Pick<IntakeSubmissionReceipt['confirmation'], 'taxFilingCaseId' | 'id'>,
+  { userId, sessionId }: AccountProfile['viewer'],
+) {
+  requireInput(identifier(taxFilingCaseId) && identifier(submissionId)
+    && viewerId(userId) && userId.trim() === userId && viewerId(sessionId) && sessionId.trim() === sessionId);
+  const scope = { taxFilingCaseId, submissionId, expectedViewerUserId: userId, expectedViewerSessionId: sessionId };
+  const { request } = createIntakeTransport('/api/account/intake', { allowGuidedAnswers: true });
+  return {
+    async read(signal: AbortSignal): Promise<IntakePreparationOffer | null> {
+      const data = await request('read-preparation-quote', scope, signal);
+      if (data === null) return null;
+      if (!exact(data, ['reference', 'state', 'termsText', 'approvalId']) || !identifier(data.approvalId)
+        || (data.state !== 'approved' && data.state !== 'accepted') || !isPreparationQuoteReference(data.reference)
+        || typeof data.termsText !== 'string' || !data.termsText.trim() || !data.termsText.isWellFormed()
+        || data.termsText.includes('\0')) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      return { reference: data.reference, state: data.state, termsText: data.termsText };
+    },
+    async accept({ quote, requestId, confirmed }: Readonly<{
+      quote: PreparationQuoteReference; requestId: string; confirmed: true;
+    }>, signal: AbortSignal): Promise<IntakePreparationAcceptance> {
+      requireInput(isPreparationQuoteReference(quote) && identifier(requestId) && confirmed === true);
+      const quoteRevision = quote.revision;
+      const data = await request('accept-preparation-quote', { ...scope, quote, requestId, confirmed }, signal);
+      if (!exact(data, ['eventId', 'kind', 'quoteRevision', 'recordedAt']) || !identifier(data.eventId)
+        || data.kind !== 'acceptance' || data.quoteRevision !== quoteRevision
+        || typeof data.recordedAt !== 'string' || !instant(data.recordedAt)) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      return { eventId: data.eventId, kind: data.kind, quoteRevision, recordedAt: data.recordedAt };
+    },
+  };
 }
 
 export function isIntakeReviewVersionSelection(value: unknown): value is IntakeReviewVersionSelection {
@@ -477,22 +687,29 @@ function validReview(value: unknown): value is IntakeReview {
     || !viewerId(value.viewerUserId) || !identifier(value.taxFilingCaseId) || value.taxYear !== 2026
     || !revision(value.revision) || !isIntakeAnswers(value.answers, true) || !reviewText(value.reviewToken)
     || !isGuidedDocumentReceipts(value.files)) return false;
-  if (value.checklistVersion !== `guided-local-v${guidedQuestionnaireVersion(value.answers.guided)}`) return false;
-  if (value.versionSelection && (value.versionSelection as IntakeReviewVersionSelection).questionnaireVersion
-    !== guidedQuestionnaireVersion(value.answers.guided)) return false;
+  const version = guidedQuestionnaireVersion(value.answers.guided);
+  const ordinary = value.checklistVersion === 'guided-office-v3';
+  const selection = value.versionSelection as IntakeReviewVersionSelection | undefined;
+  if (ordinary) {
+    if (version !== 3 || selection?.taxSlayerMappingVersionId !== null || !value.draftFilesHash || value.files.length === 0) return false;
+  } else if (value.checklistVersion !== `guided-local-v${version}`) return false;
+  if (selection && selection.questionnaireVersion !== version) return false;
   if (!isGuidedIntakeReviewFacts({ checklistVersion: value.checklistVersion, requirements: value.requirements,
     questions: value.questions, gates: value.gates }, value.files)) return false;
   return value.confirmation === null || validConfirmation(value.confirmation)
     && value.confirmation.taxFilingCaseId === value.taxFilingCaseId
+    && value.confirmation.mode === (ordinary ? 'ordinary' : 'local-rehearsal')
     && value.confirmation.revision <= (value.revision as number);
 }
 
 /** Reused by the read-only Staff consumer; native Staff admission remains independent. */
 export function isIntakeReview(value: unknown): value is IntakeReview { return validReview(value); }
 
-/** The fixture explicitly opts in. The ordinary account transport stays bounded to its current contract. */
-export function createIntakeReviewClient(endpoint = '/api/account/intake', options: IntakeTransportOptions = {}): IntakeReviewClient {
+/** Each admitted Review flow keeps its own receipt mode and version selection rules. */
+export function createIntakeReviewClient(endpoint = '/api/account/intake', options: IntakeReviewTransportOptions = {}): IntakeReviewClient {
   const transport = createIntakeTransport(endpoint, options);
+  const mode = options.mode ?? 'local-rehearsal';
+  const ordinary = mode === 'ordinary';
   function requireLocalInput(valid: boolean) { requireInput(transport.allowGuided && valid); }
   return {
     ...(options.requireVersionSelection === true ? { upgradeConfiguredVersions: (input: Parameters<IntakeConfiguredVersionsUpgrade>[0], signal: AbortSignal) => {
@@ -524,11 +741,12 @@ export function createIntakeReviewClient(endpoint = '/api/account/intake', optio
     } } : {}),
     read(input, signal) {
       requireLocalInput(identifier(input.taxFilingCaseId)
-        && (input.selectedVersionIds === undefined || validSelectedVersions(input.selectedVersionIds)));
+        && (input.selectedVersionIds === undefined ? !ordinary : validSelectedVersions(input.selectedVersionIds)));
       const taxFilingCaseId = input.taxFilingCaseId;
       const ids = input.selectedVersionIds && [...input.selectedVersionIds];
       return transport.request('review', { taxFilingCaseId, ...(ids && { selectedVersionIds: ids }) }, signal).then(value => {
         if (!validReview(value) || value.taxFilingCaseId !== taxFilingCaseId
+          || (value.checklistVersion === 'guided-office-v3') !== ordinary
           || Boolean(value.draftFilesHash) !== Boolean(ids)
           || ids && (value.files.length !== ids.length || value.files.some((file, index) => file.versionId !== ids[index]))
           || options.requireVersionSelection === true && !value.versionSelection) {
@@ -540,17 +758,213 @@ export function createIntakeReviewClient(endpoint = '/api/account/intake', optio
     send(input, signal) {
       requireLocalInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
         && revision(input.expectedRevision) && reviewText(input.reviewToken) && input.confirmed === true
-        && (input.selectedVersionIds === undefined || validSelectedVersions(input.selectedVersionIds)));
+        && (input.selectedVersionIds === undefined ? !ordinary : validSelectedVersions(input.selectedVersionIds)));
       const intent = { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
         reviewToken: input.reviewToken, requestId: input.requestId, confirmed: true as const,
         ...(input.selectedVersionIds && { selectedVersionIds: [...input.selectedVersionIds] }) };
       return transport.request('send-review', intent, signal).then(value => {
         if (!exact(value, ['viewerUserId', 'confirmation']) || !viewerId(value.viewerUserId)
           || !validConfirmation(value.confirmation) || value.confirmation.taxFilingCaseId !== intent.taxFilingCaseId
+          || value.confirmation.mode !== mode
           || value.confirmation.revision !== intent.expectedRevision || value.confirmation.reviewToken !== intent.reviewToken
           || value.confirmation.requestId !== intent.requestId) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
         return value as IntakeReviewSendResult;
       });
+    },
+  };
+}
+
+export type IntakeReplacementScope = Readonly<{ taxFilingCaseId: string; replacementRequestId: string }>;
+export type IntakeReplacementReadInput = Readonly<{ taxFilingCaseId: string; replacementRequestId?: string }>;
+export type IntakeReplacementReview = Readonly<Omit<IntakeReview, 'confirmation'> & {
+  replacementRequestId: string; confirmation: null;
+}>;
+export type IntakeReplacementSendInput = IntakeReplacementScope & Readonly<{
+  expectedRevision: number; reviewToken: string; requestId: string; confirmed: true;
+}>;
+/** The existing file serializer supplies bytes and digest. Only the requested
+ * primary W-2 slot is accepted; the server still verifies bytes and authority. */
+export type IntakeReplacementUploadInput = Readonly<{
+  requestId: string; kind: 'w2'; owner: 'primary'; caption: null; formNumber: number;
+  part: GuidedDocumentPart; source: Readonly<{ type: 'employer'; id: string; record: 'w2' }>;
+  replacesVersionId: string; contentType: GuidedDocumentReceipt['contentType'];
+  sizeBytes: number; sha256: string; fileData: string;
+}>;
+export type IntakeReplacementUploadResult = Readonly<{
+  replacementRequestId: string; receipt: GuidedDocumentReceipt['receipt'];
+  receiptAcknowledgement: IntakeUploadReceiptResult;
+}>;
+export type IntakeReplacementClient = {
+  read(input: IntakeReplacementReadInput, signal: AbortSignal): Promise<IntakePageReplacementStatus>;
+  review(scope: IntakeReplacementScope, signal: AbortSignal): Promise<IntakeReplacementReview>;
+  send(input: IntakeReplacementSendInput, signal: AbortSignal): Promise<IntakePageReplacementSendResult>;
+  upload(scope: IntakeReplacementScope, file: IntakeReplacementUploadInput, signal: AbortSignal): Promise<IntakeReplacementUploadResult>;
+  retry(scope: IntakeReplacementScope, requestId: string, signal: AbortSignal): Promise<IntakeReplacementUploadResult>;
+  preview(scope: IntakeReplacementScope, versionId: string, previewId: string, page: number, signal: AbortSignal): Promise<Blob>;
+};
+
+const replacementToken = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+function validReplacementScope(value: unknown): value is IntakeReplacementScope {
+  return exact(value, ['taxFilingCaseId', 'replacementRequestId'])
+    && identifier(value.taxFilingCaseId) && identifier(value.replacementRequestId);
+}
+function validReplacementConfirmation(value: unknown): value is IntakePageReplacementConfirmation {
+  return record(value) && value.caseStatus === 'PREP_IN_PROGRESS'
+    && validConfirmation({ ...value, caseStatus: 'DRAFT' })
+    && (value.revision as number) > 0 && replacementToken(value.reviewToken);
+}
+function primaryReplacementFile(value: unknown): value is GuidedDocumentReceipt {
+  if (!isGuidedDocumentReceipts([value]) || !record(value)) return false;
+  return value.kind === 'w2' && value.owner === 'primary' && value.uploadedBy === 'primary'
+    && exact(value.source, ['type', 'id', 'record']) && value.source.type === 'employer'
+    && value.source.record === 'w2' && identifier(value.source.id) && value.caption === null;
+}
+function validReplacementReview(value: unknown): value is IntakeReview {
+  if (!validReview(value)) return false;
+  if (value.checklistVersion !== 'guided-office-v3') return true;
+  const [file] = value.files;
+  const employers = value.answers.guided?.employers;
+  return value.answers.filingStatus === 'marriedFilingJointly' && value.answers.residenceState === 'TX'
+    && value.files.length === 1 && primaryReplacementFile(file) && file.formNumber === 1 && file.part === 'whole'
+    && employers?.length === 1 && file.source?.id === employers[0].id;
+}
+
+function validReplacementStatus(value: unknown): value is IntakePageReplacementStatus {
+  if (!exact(value, ['viewerUserId', 'taxFilingCaseId', 'replacementRequestId', 'submissionId', 'sourceId',
+    'formNumber', 'part', 'pageDocumentVersionId', 'documentId', 'instruction', 'requestedAt', 'status',
+    'replacementFile', 'safety', 'confirmation']) || !viewerId(value.viewerUserId)
+    || !identifier(value.taxFilingCaseId) || !identifier(value.replacementRequestId) || !identifier(value.submissionId)
+    || !identifier(value.sourceId) || !isGuidedW2FormNumber(value.formNumber) || !isGuidedDocumentPart(value.part)
+    || !identifier(value.pageDocumentVersionId) || !(identifier(value.documentId) || replacementToken(value.documentId))
+    || typeof value.instruction !== 'string' || !value.instruction.trim() || !instant(value.requestedAt)) return false;
+  if (value.status === 'requested') return value.replacementFile === null && value.safety === null && value.confirmation === null;
+  const file = value.replacementFile;
+  if (!['received', 'sent'].includes(value.status as string) || !primaryReplacementFile(file)
+    || file.versionId === value.pageDocumentVersionId || file.receipt.documentId !== value.documentId
+    || file.formNumber !== value.formNumber || file.part !== value.part || file.source?.id !== value.sourceId
+    || !isIntakeDocumentSafety([value.safety], [file]) || !record(value.safety) || value.safety.current !== true) return false;
+  if (value.status === 'received') return value.confirmation === null;
+  return value.safety.status === 'safe' && record(value.safety.preview) && value.safety.preview.pageCount === 1
+    && validReplacementConfirmation(value.confirmation) && value.confirmation.taxFilingCaseId === value.taxFilingCaseId
+    && (value.confirmation.mode !== 'ordinary' || file.formNumber === 1 && file.part === 'whole');
+}
+function validReplacementUpload(value: unknown): value is IntakeReplacementUploadInput {
+  if (!exact(value, ['requestId', 'kind', 'owner', 'caption', 'formNumber', 'part', 'source', 'replacesVersionId',
+    'contentType', 'sizeBytes', 'sha256', 'fileData']) || !identifier(value.requestId) || value.kind !== 'w2'
+    || value.owner !== 'primary' || value.caption !== null || !isGuidedW2FormNumber(value.formNumber)
+    || !isGuidedDocumentPart(value.part) || !identifier(value.replacesVersionId)
+    || !exact(value.source, ['type', 'id', 'record']) || value.source.type !== 'employer'
+    || value.source.record !== 'w2' || !identifier(value.source.id)
+    || !['application/pdf', 'image/jpeg', 'image/png'].includes(value.contentType as string)
+    || value.contentType === 'application/pdf' && value.part !== 'whole'
+    || !Number.isSafeInteger(value.sizeBytes) || (value.sizeBytes as number) < 1
+    || (value.sizeBytes as number) > guidedIntakeMaximumBytes || !replacementToken(value.sha256)
+    || typeof value.fileData !== 'string' || value.fileData.length !== Math.ceil((value.sizeBytes as number) / 3) * 4
+    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value.fileData)) return false;
+  // Reject an inconsistent serialized size before sending private bytes. The
+  // owning storage parser verifies the digest, canonical base64 and signature.
+  const padding = value.fileData.endsWith('==') ? 2 : value.fileData.endsWith('=') ? 1 : 0;
+  return value.fileData.length / 4 * 3 - padding === value.sizeBytes;
+}
+function sameReceipt(first: GuidedDocumentReceipt['receipt'], second: unknown): boolean {
+  return exact(second, ['documentId', 'versionId', 'sizeBytes', 'sha256', 'state'])
+    && second.documentId === first.documentId && second.versionId === first.versionId
+    && second.sizeBytes === first.sizeBytes && second.sha256 === first.sha256 && second.state === first.state;
+}
+function readReplacementUpload(value: unknown, scope: IntakeReplacementScope,
+  input?: IntakeReplacementUploadInput): IntakeReplacementUploadResult {
+  if (!exact(value, ['replacementRequestId', 'receipt', 'receiptAcknowledgement'])
+    || value.replacementRequestId !== scope.replacementRequestId || !isIntakeUploadReceiptResult(value.receiptAcknowledgement)
+    || value.receiptAcknowledgement.taxFilingCaseId !== scope.taxFilingCaseId
+    || !primaryReplacementFile(value.receiptAcknowledgement.documentReceipt)
+    || !sameReceipt(value.receiptAcknowledgement.documentReceipt.receipt, value.receipt)) {
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const file = value.receiptAcknowledgement.documentReceipt;
+  if (input && (file.versionId === input.replacesVersionId || file.formNumber !== input.formNumber || file.part !== input.part
+    || file.source?.id !== input.source.id || file.contentType !== input.contentType
+    || file.receipt.sha256 !== input.sha256 || file.receipt.sizeBytes !== input.sizeBytes)) {
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  return value as IntakeReplacementUploadResult;
+}
+
+/** This separate Client port never opens ordinary Intake editing or chooses
+ * replacement pages. Native cookies and the owning request decide authority. */
+export function createIntakeReplacementClient(endpoint = '/api/account/intake',
+  options: Pick<IntakeTransportOptions, 'timeoutMilliseconds'> = {}): IntakeReplacementClient {
+  const transport = createIntakeTransport(endpoint, { ...options, allowGuidedAnswers: true });
+  const timeout = options.timeoutMilliseconds ?? 15_000;
+  const documentRequest = async (scope: IntakeReplacementScope, input: object, signal: AbortSignal) => {
+    requireInput(validReplacementScope(scope));
+    const body = JSON.stringify(input);
+    requireInput(new TextEncoder().encode(body).byteLength <= 360_000);
+    return requestIntakeJson(`/api/account/intake/documents?caseId=${scope.taxFilingCaseId}`
+      + `&replacementRequestId=${scope.replacementRequestId}`, body, signal, timeout, guidedIntakeMaximumBytes);
+  };
+  return {
+    async read(input, signal) {
+      const hasRequest = record(input) && Object.hasOwn(input, 'replacementRequestId');
+      const explicit = record(input) && input.replacementRequestId !== undefined;
+      requireInput(exact(input, ['taxFilingCaseId', ...(hasRequest ? ['replacementRequestId'] : [])])
+        && identifier(input.taxFilingCaseId) && (!explicit || identifier(input.replacementRequestId)));
+      const intent = { taxFilingCaseId: input.taxFilingCaseId,
+        ...(explicit ? { replacementRequestId: input.replacementRequestId } : {}) };
+      const value = await transport.request('read-replacement', intent, signal);
+      if (!validReplacementStatus(value) || value.taxFilingCaseId !== intent.taxFilingCaseId
+        || explicit && value.replacementRequestId !== intent.replacementRequestId) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      return value;
+    },
+    async review(scope, signal) {
+      requireInput(validReplacementScope(scope));
+      const intent = { ...scope };
+      const value = await transport.request('review-replacement', intent, signal);
+      if (!record(value) || value.replacementRequestId !== intent.replacementRequestId) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      const { replacementRequestId, ...review } = value;
+      if (!validReplacementReview(review)
+        || review.taxFilingCaseId !== intent.taxFilingCaseId || review.confirmation !== null
+        || review.revision < 1 || !replacementToken(review.reviewToken)) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      return { ...review, confirmation: null, replacementRequestId: replacementRequestId as string };
+    },
+    async send(input, signal) {
+      requireInput(exact(input, ['taxFilingCaseId', 'replacementRequestId', 'expectedRevision', 'reviewToken', 'requestId', 'confirmed'])
+        && identifier(input.taxFilingCaseId) && identifier(input.replacementRequestId) && identifier(input.requestId)
+        && revision(input.expectedRevision) && input.expectedRevision > 0 && replacementToken(input.reviewToken) && input.confirmed === true);
+      const intent = { ...input };
+      const value = await transport.request('send-replacement', intent, signal);
+      if (!exact(value, ['viewerUserId', 'replacementRequestId', 'confirmation']) || !viewerId(value.viewerUserId)
+        || value.replacementRequestId !== intent.replacementRequestId || !validReplacementConfirmation(value.confirmation)
+        || value.confirmation.taxFilingCaseId !== intent.taxFilingCaseId || value.confirmation.revision !== intent.expectedRevision
+        || value.confirmation.reviewToken !== intent.reviewToken || value.confirmation.requestId !== intent.requestId) {
+        throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      }
+      return value as IntakePageReplacementSendResult;
+    },
+    async upload(scope, file, signal) {
+      requireInput(validReplacementScope(scope) && validReplacementUpload(file));
+      const intent = { ...scope };
+      const input = { ...file, source: { ...file.source } };
+      const value = await documentRequest(intent, { operation: 'upload-replacement', replacementRequestId: intent.replacementRequestId,
+        ...input }, signal);
+      return readReplacementUpload(value, intent, input);
+    },
+    async retry(scope, requestId, signal) {
+      requireInput(validReplacementScope(scope) && identifier(requestId));
+      const intent = { ...scope };
+      const value = await documentRequest(intent, { operation: 'retry-replacement', replacementRequestId: intent.replacementRequestId,
+        requestId }, signal);
+      return readReplacementUpload(value, intent);
+    },
+    preview(scope, versionId, previewId, page, signal) {
+      requireInput(validReplacementScope(scope));
+      return fetchIntakeDocumentPreview({ caseId: scope.taxFilingCaseId, replacementRequestId: scope.replacementRequestId,
+        versionId, previewId, page }, signal);
     },
   };
 }

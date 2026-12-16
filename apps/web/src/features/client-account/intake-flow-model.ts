@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { guidedQuestionnaireVersion } from './intake-contracts';
+import { guidedQuestionnaireVersion, householdConfirmationTopics } from './intake-contracts';
 import type { GuidedBusiness, GuidedDependent, GuidedIncomeAnswers, IntakeAnswers } from './intake-contracts';
 import { residenceStates } from './residence-states';
 
@@ -9,7 +9,7 @@ type DependentStep = 'dependent-name' | 'dependent-relationship' | 'dependent-bi
   | 'dependent-student' | 'dependent-disability' | 'dependent-self-support' | 'dependent-filer-support'
   | 'dependent-joint-return' | 'dependent-other-claimant';
 type Form1099Step = 'form-1099-type' | 'form-1099-payer' | 'form-1099-business' | 'form-1099-purpose';
-export type BaseStep = 'filing' | 'dependents' | 'dependent-count' | 'qualifying-person' | 'home-costs'
+export type BaseStep = 'filing' | 'dependents' | 'dependent-count' | 'household-confirmation' | 'qualifying-person' | 'home-costs'
   | 'residence' | 'wages' | 'employer-count' | 'employer-name' | 'business' | 'business-count' | 'business-name'
   | 'business-activity' | 'business-payment' | 'business-1099'
   | 'business-income-records' | 'business-expenses' | 'business-expense-records' | 'business-vehicle-use' | 'documents' | DependentStep
@@ -94,6 +94,12 @@ export function dependentChoice(answers: IntakeAnswers) {
     ?? (answers.dependentCount === null ? undefined : answers.dependentCount === 0 ? 'no' : 'yes');
 }
 
+export function namedHouseholdPeople(answers: IntakeAnswers): readonly GuidedDependent[] {
+  const people = answers.guided?.dependents?.slice(0, answers.dependentCount ?? 0) ?? [];
+  return dependentChoice(answers) === 'yes' && people.length === answers.dependentCount
+    && people.every(person => person.name.trim()) ? people : [];
+}
+
 export type GuidedSupplementalQuestion = Readonly<{
   id: string;
   sourceId: string;
@@ -114,7 +120,7 @@ export function getGuidedSupplementalQuestions(answers: IntakeAnswers): readonly
 }
 
 
-export function intakeSteps(answers: IntakeAnswers, taxYear = 2026): Step[] {
+export function intakeSteps(answers: IntakeAnswers, taxYear = 2026, namedHouseholdConfirmation = false): Step[] {
   const steps: Step[] = ['filing'];
   if (isJointIntake(answers)) {
     steps.push('joint-spouse-name', 'joint-agreement', 'joint-marital-change', 'joint-different-states');
@@ -133,8 +139,9 @@ export function intakeSteps(answers: IntakeAnswers, taxYear = 2026): Step[] {
       if ((child || unknownRelationship) && (age === null || age >= 19 && age <= 23)) add('dependent-student');
       add('dependent-disability', 'dependent-self-support');
       if (!child || age === null || age >= 19) add('dependent-filer-support');
-      add('dependent-joint-return', 'dependent-other-claimant');
+      if (!namedHouseholdConfirmation) add('dependent-joint-return', 'dependent-other-claimant');
     }
+    if (namedHouseholdConfirmation && namedHouseholdPeople(answers).length) steps.push('household-confirmation');
   }
   if (answers.filingStatus === 'headOfHousehold') {
     steps.push('qualifying-person');
@@ -199,6 +206,14 @@ export function answered(step: Step, answers: IntakeAnswers): boolean {
     case 'dependents': return choice.safeParse(dependentChoice(answers)).success;
     case 'dependent-count': return count.safeParse(answers.dependentCount).success
       && answers.guided?.dependents?.length === answers.dependentCount;
+    case 'household-confirmation': {
+      const people = namedHouseholdPeople(answers);
+      const confirmation = answers.guided?.householdConfirmation;
+      return people.length > 0 && confirmation?.taxYear === 2026 && people.every(person => {
+        const row = confirmation.people.find(item => item.personId === person.id);
+        return householdConfirmationTopics.every(topic => row?.[topic] !== undefined);
+      });
+    }
     case 'dependent-name': return businessActivity.safeParse(dependent?.name).success;
     case 'dependent-relationship': return relationship.safeParse(dependent?.relationship).success;
     case 'dependent-birth-date': return birthDate.safeParse(dependent?.birthDate).success;

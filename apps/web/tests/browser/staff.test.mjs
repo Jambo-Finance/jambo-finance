@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -47,6 +48,21 @@ async function runStaffPageChecks() {
     const loaded = { exports: {} };
     new Function('module', 'exports', 'fetch', 'DOMException', compiled)(loaded, loaded.exports, fetch, DOMException);
     return loaded.exports;
+  }
+
+  async function mountStaffPreparationBridgeRoute(appDirectory, origin, bridgeOrigin, capability) {
+    const { mkdir, writeFile } = await import('node:fs/promises');
+    const route = path.join(appDirectory, 'api/staff-workspace/preparation');
+    await mkdir(route, { recursive: true });
+    await writeFile(path.join(route, 'route.ts'), `export const dynamic='force-dynamic';
+export async function POST(request:Request) {
+ const origin=${JSON.stringify(origin)};
+ if(request.headers.get('host')!==new URL(origin).host || request.headers.get('origin')!==origin) return new Response(null,{status:403});
+ const upstream=await fetch(${JSON.stringify(bridgeOrigin + '/api/staff-workspace/preparation')},{method:'POST',redirect:'error',cache:'no-store',
+ headers:{'content-type':'application/json','cookie':request.headers.get('cookie')??'','x-jambo-local-capability':${JSON.stringify(capability)}},body:await request.text()});
+ const headers=new Headers();for(const name of ['content-type','cache-control','x-content-type-options','content-security-policy','content-disposition','cross-origin-resource-policy','vary','x-jambo-finance-export-id','x-jambo-finance-export-length','x-jambo-finance-preview-length']) {
+ const value=upstream.headers.get(name);if(value!==null)headers.set(name,value);}
+ return new Response(upstream.body,{status:upstream.status,headers}); }`);
   }
 
   describe('Staff workspace', () => {
@@ -620,13 +636,21 @@ async function runStaffPageChecks() {
           const f = fixture({ session: { status: async () => current() }, notify: () => hints++,
             admission: async () => { const value = admission('staff-a', true); return { ...value,
               viewer: { ...value.viewer, sessionId: group === nextGroup ? 'fresh-native-session' : value.viewer.sessionId }, sessionPolicy: current() }; } });
-          await ready(f.controller); f.controller.reauthenticate('dialog'); hidden(f.controller);
+          const selection = { caseId: 'fictional-case', submissionId: 'saved-submission', versionId: 'checked-version' };
+          await ready(f.controller); f.controller.reauthenticate('dialog', selection); hidden(f.controller);
+          assert.equal(f.controller.takeOriginalDownloadReturn(selection.caseId, selection.submissionId), undefined);
           assert.equal(await f.controller.resumeAfterReauthentication(receipt('staff-a', method)), 'unavailable');
           hidden(f.controller); assert.equal(hints, 1, 'A confirmed native cookie change warns other tabs even if admission fails.');
           group = nextGroup;
           assert.equal(await f.controller.resumeAfterReauthentication(receipt('staff-a', method)), 'resumed');
           assert.equal(f.controller.getSnapshot().phase, 'active'); assert.equal(hints, 1);
-          assert.equal(f.controller.getSnapshot().admission.sessionPolicy.signInId, nextGroup); f.controller.dispose();
+          assert.equal(f.controller.getSnapshot().admission.sessionPolicy.signInId, nextGroup);
+          await ready(f.controller);
+          const submissionId = method === 'totp' ? selection.submissionId : 'different-submission';
+          assert.equal(f.controller.takeOriginalDownloadReturn(selection.caseId, submissionId),
+            method === 'totp' ? selection.versionId : undefined);
+          assert.equal(f.controller.takeOriginalDownloadReturn(selection.caseId, selection.submissionId), undefined);
+          f.controller.dispose();
         }
       });
 
@@ -928,7 +952,7 @@ async function runStaffPageChecks() {
     describe('Intake submissions', async () => {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const feature = name => path.join(app, 'src/features', name);
-      const files = ['staff-workspace/intake-submissions-client.ts', 'staff-workspace/intake-submissions.tsx',
+      const files = ['staff-workspace/intake-submissions-client.ts', 'staff-workspace/intake-submissions.tsx', 'staff-workspace/preparation.tsx',
         'staff-workspace/intake-document.tsx',
         'staff-workspace/http-client.ts', '../lib/route-identifiers.ts', 'client-account/intake-client.ts',
         'client-account/intake-contracts.ts', 'client-account/intake-review.tsx', 'client-account/intake-flow-model.ts',
@@ -966,6 +990,19 @@ async function runStaffPageChecks() {
           ruleSetVersionId: '88888888-8888-4888-8888-888888888888', taxSlayerMappingVersionId: null,
           ruleKey: 'single-hoh-2026', ruleVersion: 2, questionnaireVersion: 2, mappingKey: null, mappingVersion: null } };
       const detail = () => globalThis.structuredClone({ viewer, submission: { confirmation, review } });
+      const replacementSubmissionId = '99999999-9999-4999-8999-999999999999';
+      const replacementVersionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      function replacementDetail() {
+        const saved = detail();
+        const receipt = saved.submission.confirmation, replacement = saved.submission.review;
+        Object.assign(receipt, { id: replacementSubmissionId, requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          revision: 5, reviewToken: 'c'.repeat(64), sentAt: '2026-11-20T13:00:00.000Z', caseStatus: 'PREP_IN_PROGRESS' });
+        Object.assign(replacement, { revision: receipt.revision, reviewToken: receipt.reviewToken });
+        replacement.files.push({ ...file, part: 'page-2', versionId: replacementVersionId,
+          receipt: { ...file.receipt, documentId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', versionId: replacementVersionId } });
+        replacement.requirements[0].versionIds.push(replacementVersionId);
+        return saved;
+      }
       const row = { id: submissionId, taxFilingCaseId: caseId, taxYear: 2026, revision: 4, sentAt: confirmation.sentAt,
         mode: 'local-rehearsal', ruleSetVersionId: review.versionSelection.ruleSetVersionId, taxSlayerMappingVersionId: null };
       const list = () => globalThis.structuredClone({ viewer, submissions: [row] });
@@ -974,6 +1011,11 @@ async function runStaffPageChecks() {
       const permissionList = () => globalThis.structuredClone({ viewer, requests: [permissionRequest] });
       const permissionDetail = () => globalThis.structuredClone({ viewer, request: permissionRequest });
       const PermissionDialog = () => null;
+      const documentState = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
+        viewer, membership: { role: 'staff', revision: 1 }, sessionPolicy: { signInId: 'synthetic-staff-sign-in' },
+      } };
+      const documentContext = { useWorkspace: () => ({ state: documentState, locale: 'en', labels: catalogs.en.staff,
+        controller: { getSnapshot: () => documentState, session: { getSnapshot: () => ({ phase: 'ready' }) } } }) };
       function load(overrides = {}) {
         const cache = new Map();
         function read(filename) {
@@ -983,13 +1025,19 @@ async function runStaffPageChecks() {
           const entry = { exports: {} }; cache.set(filename, entry);
           const known = {
             'react/jsx-runtime': jsx, zod: requireApp('zod'), 'lucide-react': requireApp('lucide-react'),
-            react: filename === feature('staff-workspace/intake-submissions.tsx') && overrides.react ? overrides.react : react,
+            react: filename === feature('staff-workspace/intake-submissions.tsx') && overrides.react ? overrides.react
+              : filename === feature('staff-workspace/intake-document.tsx') && overrides.documentReact ? overrides.documentReact : react,
             '../staff-session/http-client': {}, '../tax-filing-cases/list-client': {}, './account-client': {},
             './labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
             '@/features/client-account/labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
             '../client-account/labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
             '@/components/controls/button': { Button: props => jsx.jsx('button', Object.fromEntries(
               Object.entries(props).filter(([key]) => key !== 'variant'))) },
+            '@/components/controls/dialog': { Dialog: 'div', DialogContent: 'div', DialogDescription: 'p', DialogTitle: 'h3' },
+            '@/components/controls/native-select': { NativeSelect: props => jsx.jsx('select', Object.fromEntries(
+              Object.entries(props).filter(([key]) => key !== 'containerClassName'))) },
+            '@/components/controls/text-field': { TextField: ({ label, hint, error, ...props }) =>
+              jsx.jsxs('label', { children: [label, jsx.jsx('input', props), error ?? hint] }) },
             '@/components/feedback/skeleton': { Skeleton: 'span' },
             '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
             '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
@@ -997,8 +1045,24 @@ async function runStaffPageChecks() {
             '@/localization/navigation': { Link: props => jsx.jsx('a', Object.fromEntries(
               Object.entries(props).filter(([key]) => key !== 'prefetch'))),
               usePathname: () => overrides.pathname?.() ?? '/staff' },
-            './context': overrides.context,
+            './context': overrides.context ?? documentContext,
             './mutation-dialog': { MutationDialog: PermissionDialog },
+            './prepared-return': { WorkspacePreparedReturnEntry: ({ caseId, submissionId }) =>
+              jsx.jsx('div', { 'data-prepared-entry': `${caseId}:${submissionId}` }) },
+            './practice-filing': { WorkspacePracticeFilingEntry: ({ caseId, submissionId }) =>
+              jsx.jsx('div', { 'data-practice-filing-entry': `${caseId}:${submissionId}` }) },
+            './return-evidence': { WorkspaceManualFilingEntry: ({ caseId, submissionId }) =>
+              jsx.jsx('div', { 'data-manual-filing-entry': `${caseId}:${submissionId}` }) },
+            './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
+            './preparation-facts': { PreparationFactsReview() { throw new Error('A source must be chosen before review.'); } },
+            './preparation-client': { usePreparation() { throw new Error('A saved-package entry does not open the pickup queue.'); } },
+            './preparation-facts-client': { createPreparationFactsHttpPort() { throw new Error('A source must be chosen before HTTP.'); },
+              createSubmittedAttachmentsHttpPort: () => ({ read: async () => ({ attachments: [], request: null, canRequestFiles: false }),
+                readNoticeIssues: async () => [] }),
+              createOriginalDocumentExportHttpPort: (taxFilingCaseId, currentViewer) => ({
+                read: async () => ({ taxFilingCaseId, viewer: currentViewer, files: [] }),
+                download() { throw new Error('A worksheet does not export without explicit confirmation.'); },
+              }), ...overrides.preparationFactsClient },
           };
           new Function('exports', 'require', 'document', sources.get(filename))(entry.exports, name => {
             if (name.endsWith('.css')) return {};
@@ -1071,6 +1135,9 @@ async function runStaffPageChecks() {
       test('saved submission DTOs reject oversized lists, extra fields, malformed versions and mismatched snapshots', () => {
         assert.deepEqual(readStaffIntakeSubmissionList(list()), list());
         assert.deepEqual(readStaffIntakeSubmissionDetail(detail(), caseId, submissionId), detail());
+        const draft = detail();
+        draft.submission.review.confirmation = { ...confirmation };
+        assert.deepEqual(readStaffIntakeSubmissionDetail(draft, caseId, submissionId), draft);
         for (const malformed of [{ ...list(), extra: true }, { ...list(), viewer: { ...viewer, sessionId: '\n' } },
           { ...list(), submissions: [row, row] }, { ...list(), submissions: Array.from({ length: 26 }, () => row) }]) {
           assert.throws(() => readStaffIntakeSubmissionList(malformed), invalid);
@@ -1087,6 +1154,71 @@ async function runStaffPageChecks() {
         ]) { const value = detail(); change(value); assert.throws(() => readStaffIntakeSubmissionDetail(value, caseId, submissionId), invalid); }
         assert.throws(() => readStaffIntakeSubmissionDetail(detail(), versionId, submissionId), invalid);
         assert.throws(() => readStaffIntakeSubmissionDetail(detail(), caseId, versionId), invalid);
+      });
+
+      test('a replacement saved in preparation carries one Staff receipt and still validates the exact package', () => {
+        const saved = replacementDetail();
+        assert.deepEqual(readStaffIntakeSubmissionDetail(saved, caseId, replacementSubmissionId), saved);
+        assert.throws(() => readStaffIntakeSubmissionDetail(saved, versionId, replacementSubmissionId), invalid);
+        assert.throws(() => readStaffIntakeSubmissionDetail(saved, caseId, submissionId), invalid);
+        for (const change of [
+          value => { value.submission.confirmation.caseStatus = 'CLIENT_ACTION_REQUIRED'; },
+          value => { value.submission.confirmation.revision++; },
+          value => { value.submission.review.reviewToken = 'd'.repeat(64); },
+          value => { value.submission.review.files[1].receipt.versionId = versionId; },
+          value => { value.submission.review.confirmation = { ...confirmation }; },
+          value => { value.submission.review.confirmation = { ...value.submission.confirmation }; },
+        ]) {
+          const malformed = replacementDetail();
+          change(malformed);
+          assert.throws(() => readStaffIntakeSubmissionDetail(malformed, caseId, replacementSubmissionId), invalid);
+        }
+      });
+
+      function ordinaryJointDetail() {
+        const saved = detail(), { confirmation: sent, review } = saved.submission;
+        sent.mode = 'ordinary';
+        review.confirmation = { ...sent };
+        review.checklistVersion = 'guided-office-v3';
+        review.versionSelection.ruleKey = 'fixture-ordinary-tx-joint';
+        review.versionSelection.questionnaireVersion = 3;
+        review.draftFilesHash = 'd'.repeat(64);
+        review.answers.filingStatus = 'marriedFilingJointly';
+        review.answers.residenceState = 'TX';
+        Object.assign(review.answers.guided, { questionnaireVersion: 3, has1099Forms: 'no',
+          joint: { spouseId: randomUUID(), spouseName: 'Fictional Spouse', agreement: 'yes',
+            spouseIncome: { wages: 'no', business: 'no', has1099Forms: 'no' } } });
+        review.files[0].part = 'whole';
+        review.requirements[0].status = 'complete';
+        review.questions = [];
+        return saved;
+      }
+
+      test('an ordinary joint submission requires the office checklist and the same exact Send receipt', () => {
+        const saved = ordinaryJointDetail(), sent = saved.submission.confirmation;
+        const summary = { ...row, mode: sent.mode };
+        const summaries = { viewer, submissions: [summary] };
+        assert.deepEqual(readStaffIntakeSubmissionList(summaries), summaries);
+        assert.throws(() => readStaffIntakeSubmissionList({ viewer, submissions: [{ ...summary, taxSlayerMappingVersionId: versionId }] }), invalid);
+        assert.deepEqual(readStaffIntakeSubmissionDetail(saved, caseId, submissionId), saved);
+        assert.throws(() => readStaffIntakeSubmissionDetail(saved, caseId, replacementSubmissionId), invalid);
+        for (const change of [
+          ({ confirmation }) => { confirmation.mode = 'local-rehearsal'; },
+          ({ confirmation }) => { confirmation.caseStatus = 'PREP_IN_PROGRESS'; },
+          ({ review }) => { review.checklistVersion = 'guided-local-v3'; },
+          ({ review }) => { review.confirmation = null; },
+          ({ review }) => { review.confirmation.mode = 'local-rehearsal'; },
+          ({ review }) => { review.confirmation.id = replacementSubmissionId; },
+          ({ review }) => { review.confirmation.revision--; },
+          ({ review }) => { review.confirmation.requestId = randomUUID(); },
+          ({ review }) => { review.confirmation.reviewToken = 'c'.repeat(64); },
+          ({ review }) => { review.confirmation.sentAt = '2026-11-20T13:00:00.000Z'; },
+          ({ review }) => { Object.assign(review.versionSelection, { taxSlayerMappingVersionId: versionId, mappingKey: 'mock', mappingVersion: 1 }); },
+        ]) {
+          const malformed = globalThis.structuredClone(saved);
+          change(malformed.submission);
+          assert.throws(() => readStaffIntakeSubmissionDetail(malformed, caseId, submissionId), invalid);
+        }
       });
 
       test('saved submission HTTP reads reuse Staff origin, cookies, locale, limits and cancellation', async () => {
@@ -1114,12 +1246,13 @@ async function runStaffPageChecks() {
         } finally { globalThis.fetch = saved; }
       });
 
-      function fixture({ locale = 'en', enabled = true, response = () => detail(), role = 'staff', caseConversations = false,
+      function fixture({ locale = 'en', enabled = true, ordinaryEnabled = false, response = () => detail(), role = 'staff', caseConversations = false,
         permissionResponse = input => Object.hasOwn(input, 'taxFilingCaseId') ? permissionDetail() : permissionList() } = {}) {
         const document = { hidden: false }, effects = [], slots = [], requests = [], permissionRequests = [], contexts = [], route = { pathname: '/staff' };
         let cursor = 0, cleanups = [], denials = 0, rechecks = 0, sharedList = null, sharedPermissions = null, permissionTree, intakeTree;
         const state = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
-          viewer: { ...viewer }, membership: { role }, capabilities: { caseConversations } } };
+          viewer: { ...viewer }, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'synthetic-staff-sign-in' },
+          capabilities: { caseConversations } } };
         const controller = { getSnapshot: () => state, denied() { denials++; state.phase = 'unavailable'; },
           recheckSession() { rechecks++; state.phase = 'concealed'; } };
         const request = (input, signal) => { requests.push({ input, signal }); return response(input, signal); };
@@ -1127,12 +1260,14 @@ async function runStaffPageChecks() {
           context: { useWorkspace: () => ({ controller, state, locale, labels: catalogs[locale].staff }) },
           [feature('staff-workspace/http-client.ts')]: { WorkspaceRequestError },
           [feature('staff-workspace/intake-submissions-client.ts')]: { createStaffIntakeSubmissionsClient: () => ({
-            read: request, list: signal => request({}, signal),
+            read: request, list: signal => request({}, signal), listPage: signal => request({}, signal),
           }), createStaffSpousePermissionsClient: () => ({
             read(input, signal) { permissionRequests.push({ input, signal }); return permissionResponse(input, signal); },
             list(signal) { permissionRequests.push({ input: {}, signal }); return permissionResponse({}, signal); },
+            listPage(signal) { permissionRequests.push({ input: {}, signal }); return permissionResponse({}, signal); },
           }) }, react: { createContext(value) { const context = react.createContext(value); contexts.push(context); return context; },
-            useContext: context => context === contexts[0] ? enabled : context === contexts[1] ? sharedList : sharedPermissions,
+            useContext: context => context === contexts[0] ? { rehearsal: enabled, ordinary: ordinaryEnabled }
+              : context === contexts[1] ? sharedList : sharedPermissions,
             useCallback: callback => callback,
             useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
             useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value,
@@ -1152,11 +1287,12 @@ async function runStaffPageChecks() {
           render(props = { caseId, submissionId }) { cursor = 0; intakeTree = view.WorkspaceIntakeSubmissionsPage(props);
             effects.splice(0).forEach(run => run()); return renderToStaticMarkup(intakeTree); },
           renderSharedList() { cursor = 0;
-            const provider = view.StaffIntakeSubmissionsProvider({ enabled, children: null }).props.children;
+            const provider = view.StaffIntakeSubmissionsProvider({ rehearsalEnabled: enabled, ordinaryEnabled, children: null }).props.children;
             const tree = provider.type(provider.props); sharedList = tree.props.value; sharedPermissions = tree.props.children.props.value;
             const work = view.useIntakeSubmissionsWorkAccess();
-            const preview = view.IntakeSubmissionsWorkPreview({});
-            effects.splice(0).forEach(run => run()); return { work, markup: renderToStaticMarkup(preview) }; },
+            const result = view.useIntakeWorkQueues().submissions.result;
+            const rows = result?.phase === 'ready' ? result.data.submissions : null;
+            effects.splice(0).forEach(run => run()); return { work, rows }; },
           renderPermission() { cursor = 0; permissionTree = view.WorkspaceSpousePermissionPage({ caseId });
             effects.splice(0).forEach(run => run()); return renderToStaticMarkup(permissionTree); },
           intakeElement: predicate => find(intakeTree, predicate),
@@ -1166,6 +1302,7 @@ async function runStaffPageChecks() {
 
       test('locale roundtrips keep an older selected submission instead of the distinct latest package', async () => {
         const selected = detail(), latest = detail();
+        selected.submission.review.files[0].part = 'whole'; latest.submission.review.files[0].part = 'whole';
         const latestId = '99999999-9999-4999-8999-999999999999';
         latest.submission.confirmation.id = latestId;
         latest.submission.confirmation.revision = 5;
@@ -1174,8 +1311,10 @@ async function runStaffPageChecks() {
         const original = JSON.stringify(selected);
         const response = input => input.submissionId === submissionId ? selected : latest;
         const defaultView = fixture({ response });
-        defaultView.render({ caseId }); await setImmediate();
-        assert.ok(defaultView.render({ caseId }).includes(`data-staff-intake-confirmation="${latestId}"`));
+        defaultView.render({ caseId, practiceFilingEnabled: true }); await setImmediate();
+        const latestMarkup = defaultView.render({ caseId, practiceFilingEnabled: true });
+        assert.ok(latestMarkup.includes(`data-staff-intake-confirmation="${latestId}"`));
+        assert.ok(!latestMarkup.includes('data-practice-filing-entry'), 'Filing requires an explicitly selected submission.');
         defaultView.unmount();
         const { authenticationContinuationForLocation } = clients('authentication/continuation.ts');
         for (const locale of ['en', 'sw', 'en']) {
@@ -1183,13 +1322,32 @@ async function runStaffPageChecks() {
             new URLSearchParams({ submissionId }));
           const selectedId = new URL(destination, 'https://fixture.invalid').searchParams.get('submissionId');
           const f = fixture({ locale, response });
-          f.render({ caseId, submissionId: selectedId }); await setImmediate();
+          assert.ok(!f.render({ caseId, submissionId: selectedId, practiceFilingEnabled: true }).includes('data-practice-filing-entry'));
+          await setImmediate();
           const markup = f.render({ caseId, submissionId: selectedId });
           assert.deepEqual(f.requests[0].input, { taxFilingCaseId: caseId, submissionId });
           assert.ok(markup.includes(`data-staff-intake-confirmation="${submissionId}"`));
           assert.ok(markup.includes('Sample Employer'));
           assert.ok(!markup.includes('Newer Employer'));
           assert.ok(markup.includes(`data-review-file-version="${versionId}"`));
+          assert.ok(markup.includes('href="#staff-w2-review"'));
+          assert.ok(markup.includes(`data-staff-w2-source="${versionId}"`));
+          assert.ok(!markup.includes('data-staff-native-facts'), 'The selected package offers explicit source choice before another protected read.');
+          assert.ok(!markup.includes('data-prepared-entry'), 'The ordinary reader keeps the local return pilot closed.');
+          assert.ok(!markup.includes('href="#staff-prepared-return"'));
+          assert.ok(!markup.includes('data-practice-filing-entry'), 'Filing stays off by default.');
+          assert.ok(!markup.includes('href="#staff-practice-filing"'));
+          const prepared = f.render({ caseId, submissionId, preparedReturnEnabled: true });
+          assert.ok(prepared.includes(`data-prepared-entry="${caseId}:${submissionId}"`));
+          assert.ok(prepared.includes('href="#staff-prepared-return"'));
+          assert.equal(prepared.split('id="staff-prepared-return"').length - 1, 1);
+          assert.ok(!prepared.includes('data-practice-filing-entry'));
+          const filing = f.render({ caseId, submissionId, practiceFilingEnabled: true });
+          assert.ok(filing.includes(`data-practice-filing-entry="${caseId}:${submissionId}"`));
+          assert.ok(filing.includes('href="#staff-practice-filing"'));
+          assert.equal(filing.split('id="staff-practice-filing"').length - 1, 1);
+          assert.ok(!filing.includes('data-prepared-entry'), 'Filing entry does not require preparation controls.');
+          assert.equal(f.requests.length, 1, 'Both entries reuse the exact admitted package without prefetching protected data.');
           f.unmount();
         }
         assert.equal(JSON.stringify(selected), original);
@@ -1206,9 +1364,14 @@ async function runStaffPageChecks() {
           const shortcut = f.intakeElement(node => node.props?.href === conversationHref);
           assert.ok(shortcut, 'The ready saved package links to its exact Case conversation.');
           assert.equal(shortcut.props.prefetch, false, 'The shortcut must not add a protected read before it is opened.');
-          assert.equal(shortcut.props.children, labels.conversations.open);
-          assert.ok(f.intakeElement(node => node.props?.href === '/staff/work/intake'
-            && node.props.children === labels.staff.intakeSubmissions.back));
+          assert.equal(shortcut.props['aria-label'], labels.conversations.open);
+          assert.equal(shortcut.props.title, labels.conversations.open);
+          assert.equal(shortcut.props.children.props['aria-hidden'], 'true');
+          const back = f.intakeElement(node => node.props?.href === '/staff/work/intake');
+          assert.ok(back, 'The saved worksheet links back to the submitted cases.');
+          assert.equal(back.props['aria-label'], labels.staff.intakeSubmissions.back);
+          assert.equal(back.props.title, labels.staff.intakeSubmissions.back);
+          assert.equal(back.props.children.props['aria-hidden'], 'true');
           assert.ok(markup.includes(labels.staff.intakeSubmissions.savedCopy));
           for (const section of ['household', 'income', 'files', 'questions']) assert.ok(markup.includes(`data-review-section="${section}"`));
           assert.match(markup, /<article\b[^>]*data-staff-intake-snapshot/);
@@ -1218,6 +1381,8 @@ async function runStaffPageChecks() {
           assert.equal(new Set(targets).size, targets.length);
           for (const target of targets) assert.equal(markup.split(`id="${target}"`).length - 1, 1, 'Each document link has exactly one target.');
           assert.ok(markup.includes(labels.intake.Review.household)); assert.ok(markup.includes(labels.intake.guided.choices.unsure));
+          assert.ok(markup.includes(labels.staff.preparationWorksheet.fields.filing));
+          assert.ok(!markup.includes(labels.intake.guided.questions.filing));
           assert.ok(markup.includes('Sample Employer')); assert.ok(markup.includes(`data-review-file-version="${versionId}"`));
           assert.ok(markup.includes('data-review-question="uncertain-1099"'));
           assert.ok(markup.includes(`data-staff-intake-confirmation="${confirmation.id}"`));
@@ -1237,11 +1402,42 @@ async function runStaffPageChecks() {
         }
       });
 
+      test('Staff see one replacement receipt and can choose both exact pages for preparation', async () => {
+        for (const locale of ['en', 'sw']) {
+          const saved = replacementDetail();
+          saved.submission.review.answers.guided.employers[0].name = null;
+          const before = globalThis.structuredClone(saved);
+          const f = fixture({ locale, response: input => readStaffIntakeSubmissionDetail(saved, input.taxFilingCaseId, input.submissionId) });
+          try {
+            const selection = { caseId, submissionId: replacementSubmissionId };
+            f.render(selection); await setImmediate();
+            const markup = f.render(selection);
+            assert.equal(markup.split(`data-staff-intake-confirmation="${replacementSubmissionId}"`).length - 1, 1);
+            assert.doesNotMatch(markup, /data-review-confirmation/);
+            const first = markup.indexOf(`data-review-file-version="${versionId}"`);
+            assert.ok(first >= 0 && first < markup.indexOf(`data-review-file-version="${replacementVersionId}"`));
+            assert.ok(markup.includes('href="#staff-w2-review"'));
+            assert.ok(markup.includes(`data-staff-w2-source="${versionId}"`));
+            const employer = catalogs[locale].intake.guided.employerNumber.replace('{number}', '1');
+            assert.ok(markup.includes(`${employer} · W-2 1`));
+            assert.ok(!markup.includes(`${employerId} · W-2`));
+            const sources = clients('staff-workspace/preparation.tsx').preparationFactsSources(saved.submission);
+            assert.deepEqual(sources.map(source => source.selection.pageVersionIds), [[versionId, replacementVersionId]]);
+            assert.equal(sources[0].selection.submissionId, replacementSubmissionId);
+            assert.deepEqual(f.requests.map(request => request.input), [{ taxFilingCaseId: caseId, submissionId: replacementSubmissionId }]);
+            assert.deepEqual(saved, before);
+          } finally { f.unmount(); }
+        }
+      });
+
       test('saved document presentation exposes every person and income group while the client default stays collapsed', () => {
         const { IntakeSavedPackageSummary } = clients('client-account/intake-review.tsx');
+        const { StaffIntakeDocument } = clients('staff-workspace/intake-document.tsx');
         const expanded = globalThis.structuredClone(review);
+        expanded.answers.filingStatus = 'marriedFilingJointly';
         expanded.answers.dependentCount = 1;
         Object.assign(expanded.answers.guided, {
+          questionnaireVersion: 3,
           hasDependents: 'yes', dependents: [{ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'Example Child',
             relationship: 'child', birthDate: '2018-05-01', monthsAtHome: 12, fullTimeStudent: 'no',
             disabled: 'no', selfSupport: 'no', filerSupport: 'yes', jointReturn: 'no', otherClaimant: 'unsure' }],
@@ -1249,25 +1445,1139 @@ async function runStaffPageChecks() {
           business: 'yes', businesses: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', name: 'Example Business',
             activity: 'Repairs', payment: 'mixed', has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes',
             expenseRecords: 'unsure', vehicleUse: 'unsure' }],
+          joint: { spouseId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', spouseName: 'Example Spouse', agreement: 'yes',
+            spouseIncome: { business: 'yes', businesses: [{ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', name: 'Spouse Studio' },
+              { id: 'ffffffff-ffff-4fff-8fff-ffffffffffff', name: 'Spouse Transport' }], has1099Forms: 'yes', forms1099: [
+              { id: '31319112-4da7-4f7f-8c8c-aa50386dee11', type: '1099-nec', payer: 'Studio Payer', businessId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' },
+              { id: 'c7068a5c-9306-4d6f-8a2b-836b72ce8fe9', type: '1099-k', payer: 'Transport Payer', businessId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' },
+            ] } },
         });
+        const spouseFileId = '6d36dd67-aac2-40a9-b8b7-734ca247c875';
+        expanded.files.push({ ...expanded.files[0], versionId: spouseFileId, owner: 'spouse',
+          uploadedBy: 'primary', source: undefined, caption: 'Example spouse W-2',
+          receipt: { ...expanded.files[0].receipt, versionId: spouseFileId } });
         const retained = globalThis.structuredClone(expanded);
         for (const locale of ['en', 'sw']) {
           const collapsed = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary, { review: expanded, locale }));
           assert.match(collapsed, /<details\b[^>]*data-review-section="household"/);
           assert.match(collapsed, /<details\b[^>]*data-review-answer-group="employer:1"/);
+          assert.match(collapsed, /<details\b[^>]*data-review-answer-group="spouse"/);
+          assert.ok(collapsed.includes(catalogs[locale].intake.guided.questions.filing));
           assert.doesNotMatch(collapsed, /<details\b[^>]*\bopen(?:=""|\s|>)/);
-          const document = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary,
-            { review: expanded, locale, presentation: 'document', sectionIdPrefix: 'saved-document', showClientHint: false }));
+          assert.ok(collapsed.includes(`<strong>${catalogs[locale].intake.Review.files}</strong>`));
+          const document = renderToStaticMarkup(jsx.jsx(StaffIntakeDocument,
+            { submission: { confirmation, review: expanded }, locale, labels: catalogs[locale].staff }));
           assert.doesNotMatch(document, /<(?:details|summary)(?:\s|>)/);
+          const attachments = catalogs[locale].staff.intakeSubmissions.attachments;
+          const filesLink = [...document.matchAll(/href="#([^"]+-files)">([^<]+)<\/a>/g)];
+          assert.equal(filesLink.length, 1);
+          assert.equal(filesLink[0][2], attachments);
+          assert.ok(document.includes(`<h2 id="${filesLink[0][1]}-title">${attachments}</h2>`));
+          assert.equal([...document.matchAll(/data-review-section="files"/g)].length, 1);
+          const { primary, spouse } = catalogs[locale].intake.Documents.people;
+          for (const [section, label] of [['primary-income', primary], ['spouse-income', spouse]]) {
+            const link = [...document.matchAll(/href="#([^"]+)">([^<]+)<\/a>/g)].find(match => match[1].endsWith(`-${section}`));
+            assert.ok(link, `The contents link for ${label} exists.`);
+            assert.equal(link[2], label);
+            assert.equal(document.split(`id="${link[1]}"`).length - 1, 1);
+          }
           for (const group of ['dependent:0', 'employer:0', 'employer:1', 'business:0']) {
             assert.ok(document.includes(`data-review-answer-group="${group}"`));
           }
           for (const answer of ['Example Child', 'Sample Employer', 'Second Employer', 'Example Business', 'Repairs']) assert.ok(document.includes(answer));
+          for (const [group, name, separate] of [['spouse:business:0', 'Spouse Studio', 'Example Business'],
+            ['spouse:form1099:0', 'Studio Payer', 'Transport Payer'], ['spouse:form1099:1', 'Transport Payer', 'Studio Payer']]) {
+            const section = document.split(`data-review-answer-group="${group}"`)[1]?.split('</section>')[0];
+            assert.ok(section?.includes('Example Spouse') && section.includes(name) && !section.includes(separate), group);
+          }
           assert.ok(document.includes(catalogs[locale].intake.guided.choices.unsure));
           assert.ok(document.includes(`data-review-file-version="${versionId}"`));
+          assert.deepEqual([...document.matchAll(/data-review-file-version="([^"]+)"/g)].map(match => match[1]),
+            [versionId, spouseFileId], 'The complete file list retains its saved order.');
+          const spouseFile = document.split(`data-review-file-version="${spouseFileId}"`)[1]?.split('</li>')[0];
+          assert.ok(spouseFile?.includes(`${spouse} · ${catalogs[locale].intake.Documents.uploadedBy} ${primary}`));
           assert.ok(document.includes('data-review-question="uncertain-1099"'));
           assert.deepEqual(expanded, retained);
         }
+      });
+
+      test('only the eligible exact 1099 row offers a checked copy in the Staff worksheet', () => {
+        const { StaffIntakeDocument } = load()('staff-workspace/intake-document.tsx');
+        const { IntakeSavedPackageSummary } = clients('client-account/intake-review.tsx');
+        const saved = detail().submission;
+        const versionId1099 = '31319112-4da7-4f7f-8c8c-aa50386dee11';
+        const spouseVersionId = 'c7068a5c-9306-4d6f-8a2b-836b72ce8fe9';
+        const source = { type: 'form1099', id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', record: '1099' };
+        const submitted1099 = { ...file, kind: 'support', part: 'whole', source, versionId: versionId1099,
+          receipt: { ...file.receipt, versionId: versionId1099 }, contentType: 'application/pdf' };
+        const spouse1099 = { ...submitted1099, owner: 'spouse', versionId: spouseVersionId,
+          receipt: { ...submitted1099.receipt, versionId: spouseVersionId } };
+        saved.review.draftFilesHash = 'a'.repeat(64);
+        saved.review.files.push(submitted1099, spouse1099);
+        const markup = renderToStaticMarkup(jsx.jsx(StaffIntakeDocument,
+          { submission: saved, locale: 'en', labels: catalogs.en.staff }));
+        const sourceRow = markup.split(`data-review-file-version="${versionId1099}"`)[1]?.split('</li>')[0];
+        assert.ok(sourceRow?.includes(`data-staff-submitted-preview-open="${versionId1099}"`));
+        assert.ok(sourceRow.includes('aria-haspopup="dialog"'));
+        assert.doesNotMatch(sourceRow, /download|href=|<img/);
+        assert.equal([...markup.matchAll(/data-staff-submitted-preview-open/g)].length, 1);
+        const client = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary, { review: saved.review, locale: 'en' }));
+        assert.doesNotMatch(client, /data-staff-submitted-preview/);
+      });
+
+      function worksheetDocumentFixture({ role = 'admin', locale = 'en', submission = detail().submission,
+        respond = () => ({ taxFilingCaseId: caseId, viewer, files: [{ versionId, purposes: ['tax-preparation'] }] }),
+        respondAttachments = () => ({ attachments: [], request: null, canRequestFiles: false }), respondNoticeIssues = () => [] } = {}) {
+          const document = new globalThis.EventTarget(); document.hidden = false;
+          const state = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
+            viewer: { ...viewer }, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'export-sign-in' },
+          } };
+          const session = { phase: 'ready' }, slots = [], effects = [], cleanups = [], reads = [], attachmentReads = [];
+          let cursor = 0;
+          const controller = { getSnapshot: () => state, session: { getSnapshot: () => session },
+            takeOriginalDownloadReturn() {},
+            recheckSession() { state.phase = 'concealed'; } };
+          const documentReact = { ...react, useId: () => 'original-export-fixture', useCallback: callback => callback,
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) { const i = cursor++; slots[i] ??= { value: typeof value === 'function' ? value() : value };
+              return [slots[i].value, next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }]; },
+            useEffect(run, deps) { const i = cursor++;
+              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); }); },
+          };
+          const { StaffIntakeDocument } = load({ document, documentReact,
+            context: { useWorkspace: () => ({ state, controller, locale, labels: catalogs[locale].staff }) },
+            preparationFactsClient: {
+              createOriginalDocumentExportHttpPort(selectedCase, selectedViewer) {
+                assert.equal(selectedCase, caseId); assert.deepEqual(selectedViewer, viewer);
+                return { async read(signal, locale) { reads.push({ signal, locale }); return respond(); },
+                  download() { assert.fail('Showing an option cannot export the original.'); } };
+              },
+              createSubmittedAttachmentsHttpPort(selected, selectedViewer) {
+                assert.deepEqual(selected, { taxFilingCaseId: caseId, submissionId: submission.confirmation.id });
+                assert.deepEqual(selectedViewer, viewer);
+                return {
+                  async read() { attachmentReads.push('listAttachments'); return respondAttachments(); },
+                  async readNoticeIssues() { attachmentReads.push('readNoticeIssues'); return respondNoticeIssues(); },
+                  preview() { assert.fail('Showing the worksheet cannot load attachment bytes.'); },
+                };
+              },
+            },
+          })('staff-workspace/intake-document.tsx');
+          return { state, session, reads, attachmentReads,
+            render() { cursor = 0;
+              const tree = StaffIntakeDocument({ submission, locale, labels: catalogs[locale].staff });
+              const markup = renderToStaticMarkup(tree); effects.splice(0).forEach(run => run()); return markup;
+            },
+            unmount() { cleanups.forEach(cleanup => cleanup?.()); },
+          };
+      }
+
+      test('the worksheet shows approved attachment actions, requested files and current notice issues once', async () => {
+        const saved = detail().submission;
+        const businessId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+        const incomeVersion = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+        const requestedVersion = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+        saved.review.draftFilesHash = 'a'.repeat(64);
+        saved.review.answers.guided.businesses = [{ id: businessId, name: 'Example Business' }];
+        saved.review.files.push({ ...file, versionId: incomeVersion, kind: 'support', part: 'whole', contentType: 'application/pdf',
+          source: { type: 'business', id: businessId, record: 'income' }, receipt: { ...file.receipt, versionId: incomeVersion } });
+        const retained = structuredClone(saved);
+        const copy = catalogs.en.staff.intakeSubmissions;
+        const instruction = 'Upload the fictional income record.';
+        const issues = [{ kind: 'review-ready', status: 'needs-review' }, { kind: 'filing-update', status: 'failed' }];
+        let noticeRefresh;
+        const f = worksheetDocumentFixture({ role: 'staff', submission: saved,
+          respondAttachments: () => ({ attachments: [
+            { versionId: incomeVersion, tag: 'business-income', canPreview: true, safety: { status: 'safe',
+              preview: { id: businessId, pageCount: 1, contentType: 'image/png' } } },
+            { versionId: requestedVersion, tag: 'supporting-document', canPreview: false, safety: { status: 'pending', preview: null } },
+          ], request: { requestId: businessId, status: 'awaiting-files', requestedFileCount: 2, receivedFileCount: 1, instruction },
+          canRequestFiles: false }),
+          respondNoticeIssues: () => noticeRefresh?.promise ?? issues,
+        });
+        try {
+          assert.doesNotMatch(f.render(), /data-staff-case-notice-issues|data-staff-submitted-preview-open/);
+          await setImmediate();
+          const markup = f.render();
+          assert.deepEqual(f.attachmentReads, ['listAttachments', 'readNoticeIssues']);
+          assert.equal(markup.split('data-review-section="files"').length - 1, 1);
+          assert.deepEqual([...markup.matchAll(/data-review-file-version="([^"]+)"/g)].map(match => match[1]),
+            [versionId, incomeVersion, requestedVersion]);
+          const income = markup.split(`data-review-file-version="${incomeVersion}"`)[1].split('</li>')[0];
+          assert.ok(income.includes('Example Business') && income.includes(copy.attachmentStatus.safe));
+          assert.ok(income.includes(`data-staff-submitted-preview-open="${incomeVersion}"`));
+          const requested = markup.split(`data-review-file-version="${requestedVersion}"`)[1].split('</li>')[0];
+          assert.ok(requested.includes(copy.attachmentStatus.pending));
+          assert.doesNotMatch(requested, /data-staff-submitted-preview-open|data-staff-original-export-open/);
+          assert.ok(markup.includes('data-staff-attachment-request="awaiting-files"'));
+          assert.ok(markup.includes(copy.attachmentRequest.saved) && markup.includes(instruction));
+          assert.doesNotMatch(markup, /data-staff-request-files/);
+          assert.ok(markup.includes(copy.attachmentRequest.progress.replace('{received}', '1').replace('{requested}', '2')));
+          const notice = markup.split('data-staff-case-notice-issues')[1].split('</ul>')[0];
+          assert.ok(notice.includes(copy.noticeIssues['review-ready']) && notice.includes(copy.noticeIssues['needs-review']));
+          assert.ok(notice.includes(copy.noticeIssues['filing-update']) && notice.includes(copy.noticeIssues.failed));
+          assert.equal(notice.split('data-staff-case-notice="').length - 1, 2);
+          assert.deepEqual(saved, retained, 'Requested files cannot rewrite the original Send receipt.');
+          noticeRefresh = Promise.withResolvers();
+          saved.review.files = [...saved.review.files];
+          f.render(); await setImmediate();
+          assert.doesNotMatch(f.render(), /data-staff-case-notice-issues/, 'A fresh read clears the previous notice while pending.');
+          noticeRefresh.reject(new WorkspaceRequestError('FORBIDDEN', 403));
+          await setImmediate();
+          assert.doesNotMatch(f.render(), /data-staff-case-notice-issues/, 'A denied reread of this receipt conceals the earlier notice.');
+          assert.deepEqual(f.attachmentReads.slice(2), ['listAttachments', 'readNoticeIssues']);
+          f.state.epoch++;
+          assert.doesNotMatch(f.render(), /data-staff-case-notice-issues|data-staff-attachment-request|data-staff-file-request-instruction|data-staff-submitted-preview-open/);
+        } finally { f.unmount(); }
+        const sw = worksheetDocumentFixture({ role: 'staff', locale: 'sw', submission: saved, respondNoticeIssues: () => issues });
+        try {
+          sw.render(); await setImmediate();
+          const markup = sw.render();
+          assert.ok(markup.includes(catalogs.sw.staff.intakeSubmissions.noticeIssues.failed));
+          assert.ok(markup.includes(catalogs.sw.staff.intakeSubmissions.noticeIssues['needs-review']));
+        } finally { sw.unmount(); }
+        const requestable = worksheetDocumentFixture({ role: 'staff', submission: saved,
+          respondAttachments: () => ({ attachments: [], request: null, canRequestFiles: true }) });
+        try {
+          assert.doesNotMatch(requestable.render(), /data-staff-request-files/);
+          await setImmediate();
+          assert.match(requestable.render(), /data-staff-request-files/);
+          requestable.state.epoch++;
+          assert.doesNotMatch(requestable.render(), /data-staff-request-files/);
+        } finally { requestable.unmount(); }
+      });
+
+      test('Preparation Work link opens the original fictional saved receipt', {
+        skip: !process.env.JAMBO_STAFF_PICKUP_RECEIPT_REPLAY,
+        timeout: process.env.JAMBO_STAFF_PICKUP_INSPECT === '1' ? undefined
+          : process.env.JAMBO_STAFF_PICKUP_NATIVE === 'in-app' ? 360_000 : 120_000,
+      }, async (t) => {
+        const inApp = process.env.JAMBO_STAFF_PICKUP_NATIVE === 'in-app';
+        const checkedPreview = process.env.JAMBO_STAFF_PICKUP_PREVIEW_CHECK === '1';
+        const inspection = process.env.JAMBO_STAFF_PICKUP_INSPECT === '1';
+        const finishInspectionFile = inspection ? process.env.JAMBO_STAFF_PICKUP_INSPECTION_FINISH : undefined;
+        assert.ok(!inspection || inApp && checkedPreview, 'Inspection requires the in-app checked preview fixture.');
+        assert.ok(!finishInspectionFile || path.isAbsolute(finishInspectionFile));
+        assert.ok(!checkedPreview || inApp || process.env.JAMBO_STAFF_PICKUP_NATIVE === '1',
+          'The checked W-2 preview requires the isolated native browser fixture.');
+        const input = process.env.JAMBO_STAFF_PICKUP_RECEIPT_REPLAY;
+        assert.match(input, /^run-[a-zA-Z0-9_-]+$/);
+        const report = JSON.parse(await readFile(path.join(app, '../../docs/output/.tmp/account-browser', input, 'review.json'), 'utf8'));
+        const original = report.flows.find(flow => flow.assignedStaffRead?.queueConfirmedAssignment);
+        assert.ok(report.status === 'passed' && original?.submission.exactRetryKeptOriginalReceipt && original.assignedStaffRead.sameReceipt);
+        const { taxFilingCaseId, submissionId: receiptId, selectedVersionIds, assignmentId } = original.assignedStaffRead;
+        const checkedId = original.worker.versionId, upload = original.uploads.find(item => item.versionId === checkedId);
+        for (const id of [taxFilingCaseId, receiptId, checkedId, assignmentId, upload?.source.id]) assert.match(id, /^[a-f0-9-]{36}$/);
+        assert.equal(taxFilingCaseId, original.registration.caseId);
+        assert.equal(receiptId, original.submission.id);
+        assert.equal(original.worker.outcome, 'safe');
+        assert.deepEqual(selectedVersionIds, [checkedId]);
+        assert.deepEqual(selectedVersionIds, original.submission.selectedVersionIds);
+
+        let backend, port, nativeSessionCookie;
+        if (inApp || process.env.JAMBO_STAFF_PICKUP_NATIVE === '1') {
+          const [{ createServer }, { startSavedOrdinaryStaffIntakeBackend }] = await Promise.all([
+            import('node:net'), import('../database/tax-filing-case-intake-fixture.mjs'),
+          ]);
+          const marker = createServer();
+          await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+          port = marker.address().port;
+          await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+          assert.notEqual(port, 3000);
+          backend = await startSavedOrdinaryStaffIntakeBackend({ publicOrigin: 'http://localhost:' + port, report, checkedPreview });
+          t.after(() => backend.close());
+          assert.deepEqual([backend.taxFilingCaseId, backend.submissionId, backend.versionId], [taxFilingCaseId, receiptId, checkedId]);
+          if (checkedPreview) {
+            assert.equal(backend.preview.sourceSha256, upload.sha256);
+            assert.equal(backend.preview.page.page, 1);
+            assert.equal(backend.preview.page.contentType, 'image/png');
+          }
+          const nativeCookies = backend.browserCookie.split(/;\s*/).filter(pair => /^better-auth\.session_token=\S+$/.test(pair));
+          assert.ok(nativeCookies.length === 1, 'The fixture must issue one native loopback session.');
+          [nativeSessionCookie] = nativeCookies;
+        }
+
+        // The report retains the exact identities and revision, but no full response body.
+        const saved = ordinaryJointDetail(), { confirmation: sent, review } = saved.submission;
+        const revision = original.submission.revision, sentAt = report.completedAt;
+        Object.assign(sent, { id: receiptId, taxFilingCaseId, revision, sentAt });
+        Object.assign(review, { taxFilingCaseId, revision, confirmation: { ...sent } });
+        const [document] = review.files;
+        Object.assign(document, { versionId: checkedId, source: upload.source, contentType: 'application/pdf' });
+        Object.assign(document.receipt, { versionId: checkedId, sha256: upload.sha256 });
+        review.answers.guided.employers[0].id = upload.source.id;
+        Object.assign(review.requirements[0], { id: 'w2-' + upload.source.id, sourceId: upload.source.id,
+          source: upload.source, versionIds: [checkedId] });
+        const summary = { ...row, id: receiptId, taxFilingCaseId, revision, sentAt, mode: sent.mode };
+        assert.deepEqual(readStaffIntakeSubmissionDetail(saved, taxFilingCaseId, receiptId), saved);
+
+        const [{ createServer }, { mkdir, writeFile }, { Buffer }, { Browser }, { startWorkspaceHost }] = await Promise.all([
+          import('node:http'), import('node:fs/promises'), import('node:buffer'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+        ]);
+        const fixtureFile = path.join(app, 'tests/browser/general-support-fixture.tsx');
+        const capability = randomUUID() + randomUUID(), signInId = randomUUID(), sessionRevision = randomUUID();
+        const entryPath = inApp ? '/api/practice-saved-staff-' + randomUUID() : null;
+        const marker = inApp ? `jambo-fixture-${randomUUID()}=${randomUUID()}${randomUUID()}` : null;
+        const markerCookie = headers => (headers.cookie ?? '').split(/;\s*/).includes(marker);
+        let entryUsed = false, inAppDone = false;
+        const idleExpiresAt = new Date(Date.now() + 900_000).toISOString();
+        const sessionPolicy = () => ({ state: 'active', policy: 'staff', reason: null, signInId, revision: sessionRevision,
+          serverNow: new Date().toISOString(), idleExpiresAt, warningAt: new Date(Date.parse(idleExpiresAt) - 120_000).toISOString(),
+          absoluteExpiresAt: idleExpiresAt });
+        const available = { caseId: taxFilingCaseId, taxYear: 2026, level: 'senior' };
+        const assignment = { id: assignmentId, caseId: taxFilingCaseId, taxYear: 2026, state: 'assigned',
+          requesterName: 'Fictional Staff', requestedAt: sentAt, expiresAt: null,
+          flaggedForOperations: false, canActivateBackup: false, sourceAssignmentId: null };
+        const preparationPath = '/api/staff-workspace/preparation', intakePath = '/api/staff/intake-submissions';
+        const nativeRequests = new Map([
+          ['/api/staff-workspace', ['entry']],
+          [preparationPath, ['read', 'pickup', ...(checkedPreview ? ['listAttachments', 'previewAttachment'] : [])]],
+          [intakePath, ['listPage', 'read']],
+        ]);
+        const servedPreviews = [];
+        let pickedUp = false, assignmentRead = false, exactRead = false, nativeAssignmentId;
+        const errors = [];
+        const bridge = createServer(async (request, response) => {
+          const reply = (status, data) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+          if (request.headers['x-jambo-local-capability'] !== capability) { reply(403, {}); return; }
+          if (inApp && request.method === 'GET' && [entryPath, entryPath + '?done=1'].includes(request.url)) {
+            const cookie = marker + '; Path=/api; HttpOnly; SameSite=Strict';
+            const headers = { 'Cache-Control': 'private, no-store' };
+            if (request.url === entryPath && !entryUsed) {
+              entryUsed = true;
+              response.writeHead(204, { ...headers, 'Set-Cookie': cookie + (inspection ? '' : '; Max-Age=300') }).end();
+            } else if (request.url === entryPath + '?done=1' && !inAppDone && markerCookie(request.headers)
+              && nativeAssignmentId && assignmentRead && exactRead
+              && (!checkedPreview || servedPreviews.length === 1 || inspection && servedPreviews.length > 0)) {
+              response.once('finish', () => { inAppDone = true; });
+              response.writeHead(204, { ...headers, 'Set-Cookie': cookie + '; Max-Age=0' }).end();
+            } else reply(404, {});
+            return;
+          }
+          try {
+            let raw = '';
+            for await (const part of request) { raw += part; assert.ok(raw.length <= 8192); }
+            const { operation, input } = raw ? JSON.parse(raw) : {};
+            const pathname = request.url;
+            if (backend) {
+              const sessionStatus = pathname === '/api/staff-workspace/session/status' && request.method === 'GET';
+              const sessionActivity = inApp && checkedPreview && pathname === '/api/staff-workspace/session/activity'
+                && request.method === 'POST';
+              if (!sessionStatus && !sessionActivity && (request.method !== 'POST' || !nativeRequests.get(pathname)?.includes(operation))) {
+                reply(403, { code: 'FORBIDDEN' }); return;
+              }
+              if (inApp ? !entryUsed || inAppDone || !markerCookie(request.headers)
+                : !(request.headers.cookie ?? '').split(/;\s*/).includes(nativeSessionCookie)) {
+                reply(403, { code: 'FORBIDDEN' }); return;
+              }
+              const headers = Object.fromEntries(['origin', 'sec-fetch-site', 'accept', 'content-type', 'x-jambo-finance-locale']
+                .flatMap(name => typeof request.headers[name] === 'string' ? [[name, request.headers[name]]] : []));
+              headers.cookie = nativeSessionCookie;
+              const result = await backend.request({ pathname, method: request.method, headers, ...(raw ? { body: raw } : {}) });
+              const data = result.value?.data;
+              if (result.status === 200 && pathname === preparationPath && operation === 'pickup') {
+                assert.equal(nativeAssignmentId, undefined, 'There must be one pickup.');
+                assert.match(data.id, /^[a-f0-9-]{36}$/);
+                assert.notEqual(data.id, assignmentId);
+                assert.equal(data.caseId, taxFilingCaseId);
+                assert.equal(data.state, 'assigned');
+                assert.deepEqual(data.viewer, backend.viewer);
+                nativeAssignmentId = data.id;
+              } else if (result.status === 200 && pathname === preparationPath && operation === 'read' && nativeAssignmentId) {
+                assignmentRead = data.mine.some(row => row.id === nativeAssignmentId && row.caseId === taxFilingCaseId
+                  && row.intakeSubmissionId === receiptId && row.state === 'assigned')
+                  && !data.available.some(row => row.caseId === taxFilingCaseId);
+                assert.deepEqual(data.viewer, backend.viewer);
+              } else if (result.status === 200 && pathname === intakePath && operation === 'read') {
+                assert.equal(assignmentRead, true);
+                assert.deepEqual(input, { taxFilingCaseId, submissionId: receiptId });
+                const { viewer, submission } = readStaffIntakeSubmissionDetail(data, taxFilingCaseId, receiptId);
+                assert.deepEqual(viewer, backend.viewer);
+                assert.equal(submission.confirmation.revision, revision);
+                assert.deepEqual(submission.review.files.map(file => file.versionId), selectedVersionIds);
+                exactRead = true;
+              }
+              if (checkedPreview && result.status === 200 && pathname === preparationPath && operation === 'listAttachments') {
+                assert.ok(exactRead);
+                assert.deepEqual([data.viewer, data.taxFilingCaseId, data.submissionId], [backend.viewer, taxFilingCaseId, receiptId]);
+                const attachment = data.attachments.find(file => file.versionId === checkedId);
+                assert.deepEqual([attachment.tag, attachment.canPreview, attachment.safety.current, attachment.safety.status],
+                  ['w2', true, true, 'safe']);
+                assert.equal(attachment.safety.sha256, backend.preview.sourceSha256);
+                assert.equal(attachment.safety.sizeBytes, backend.preview.sourceSizeBytes);
+                assert.equal(attachment.safety.preview.id, backend.preview.previewId);
+              }
+              if (operation === 'previewAttachment' && result.png) {
+                assert.ok(checkedPreview && result.status === 200 && pathname === preparationPath);
+                const bytes = Buffer.from(result.png.base64, 'base64');
+                const sha256 = createHash('sha256').update(bytes).digest('hex');
+                assert.deepEqual([bytes.length, sha256], [result.png.sizeBytes, result.png.sha256]);
+                assert.deepEqual([bytes.length, sha256], [backend.preview.page.sizeBytes, backend.preview.page.sha256]);
+                servedPreviews.push({ input, sha256, bytes: bytes.length });
+                response.writeHead(result.status, result.headers).end(bytes);
+                return;
+              }
+              reply(result.status, result.value);
+              return;
+            }
+            if (pathname === '/api/staff-workspace' && operation === 'entry') {
+              const policy = sessionPolicy();
+              reply(200, { data: { sessionPolicy: policy, admission: {
+                viewer: { ...viewer, fullName: 'Fictional Staff', email: 'staff@example.invalid' },
+                membership: { role: 'staff', state: 'active', revision: 1 }, sessionPolicy: policy,
+                capabilities: { caseConversations: false, generalSupport: false, manageCaseConversations: false, manageGeneralSupport: false },
+              } } });
+            } else if (pathname === '/api/staff-workspace/session/status' || pathname === '/api/staff-workspace/session/activity') {
+              reply(200, sessionPolicy());
+            } else if (pathname === '/api/staff-workspace/preparation' && operation === 'read') {
+              if (pickedUp) assignmentRead = true;
+              reply(200, { data: { viewer, available: pickedUp ? [] : [available], mine: pickedUp ? [assignment] : [],
+                approvals: [], operations: [], assigned: [] } });
+            } else if (pathname === '/api/staff-workspace/preparation' && operation === 'pickup') {
+              assert.equal(pickedUp, false);
+              assert.deepEqual(input, { caseId: taxFilingCaseId, requestId: input.requestId,
+                expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId });
+              assert.match(input.requestId, /^[a-f0-9-]{36}$/);
+              pickedUp = true;
+              reply(200, { data: { viewer, id: assignmentId, caseId: taxFilingCaseId, state: 'assigned' } });
+            } else if (pathname === '/api/staff/intake-submissions' && operation === 'listPage') {
+              reply(200, { data: { viewer, submissions: assignmentRead ? [summary] : [], nextCursor: null } });
+            } else if (pathname === '/api/staff/intake-submissions' && operation === 'read' && assignmentRead) {
+              assert.deepEqual(input, { taxFilingCaseId, submissionId: receiptId });
+              exactRead = true;
+              reply(200, { data: saved });
+            } else if (pathname === '/api/staff-workspace/preparation'
+              && ['listAttachments', 'readNoticeIssues', 'readOriginalExportOptions'].includes(operation)) {
+              reply(403, { code: 'FORBIDDEN' });
+            } else {
+              assert.fail('Unexpected browser fixture request: ' + request.method + ' ' + pathname + ' ' + operation);
+            }
+          } catch (error) { errors.push(error); reply(500, {}); }
+        });
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+        const bridgeOrigin = 'http://127.0.0.1:' + bridge.address().port;
+        async function verifyUnchangedReceipt() {
+          assert.deepEqual(await backend.verify({ assignmentId: nativeAssignmentId }), {
+            taxFilingCaseId, submissionId: receiptId, versionId: checkedId, revision, assignmentId: nativeAssignmentId,
+            unchanged: true,
+          });
+        }
+        try {
+          await startWorkspaceHost({ fixtureFile, hostname: 'localhost', ...(port ? { port } : {}), nativeAuth: true,
+            bridge: { origin: bridgeOrigin, capability },
+            async prepare({ appDirectory, publicOrigin }) {
+              const work = path.join(appDirectory, 'en/staff/work');
+              const directory = path.join(work, 'intake', taxFilingCaseId);
+              await mkdir(directory, { recursive: true });
+              await mkdir(path.join(work, 'preparation'));
+              await writeFile(path.join(work, 'layout.tsx'), [
+                "import type { ReactNode } from 'react';",
+                'import { GeneralSupportFixtureLayout } from ' + JSON.stringify(fixtureFile) + ';',
+                "import { getAuthenticationMessages } from '@/features/authentication/messages';",
+                "import { StaffIntakeSubmissionsProvider } from '@/features/staff-workspace/intake-submissions';",
+                'export default async function Layout({ children }: { children: ReactNode }) {',
+                "return <GeneralSupportFixtureLayout surface='staff' locale='en' origin={" + JSON.stringify(publicOrigin)
+                  + "} authenticationMessages={await getAuthenticationMessages('en')}>",
+                '<StaffIntakeSubmissionsProvider rehearsalEnabled={false} ordinaryEnabled>{children}</StaffIntakeSubmissionsProvider>',
+                '</GeneralSupportFixtureLayout>; }',
+              ].join('\n'));
+              for (const [target, module, component, props] of [
+                [work, 'work', 'WorkspaceWorkPage', ''],
+                [path.join(work, 'preparation'), 'preparation', 'WorkspacePreparationPage', ''],
+                [directory, 'intake-submissions', 'WorkspaceIntakeSubmissionsPage',
+                  ' caseId={' + JSON.stringify(taxFilingCaseId) + '} submissionId={submissionId}'],
+              ]) {
+                const page = target === directory
+                  ? "import { notFound } from 'next/navigation';\n"
+                    + 'export default async function Page({ searchParams }: { searchParams: Promise<{ submissionId?: string | string[] }> }) {'
+                    + 'const { submissionId } = await searchParams; if (submissionId !== ' + JSON.stringify(receiptId) + ') notFound();'
+                  : 'export default function Page() {';
+                await writeFile(path.join(target, 'page.tsx'), 'import { ' + component
+                  + " } from '@/features/staff-workspace/" + module + "';\n" + page + 'return <' + component + props + ' />; }');
+              }
+              if (inApp) {
+                const entry = path.join(appDirectory, entryPath.slice(1));
+                await mkdir(entry, { recursive: true });
+                await writeFile(path.join(entry, 'route.ts'), `export const dynamic = 'force-dynamic';
+export async function GET(request: Request) {
+  const { search } = new URL(request.url);
+  const headers = new Headers({ 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex' });
+  if (request.headers.get('host') !== ${JSON.stringify(new URL(publicOrigin).host)} || (search && search !== '?done=1')) {
+    return new Response(null, { status: 404, headers });
+  }
+  const upstream = await fetch(${JSON.stringify(bridgeOrigin + entryPath)} + search, { cache: 'no-store',
+    headers: { 'x-jambo-local-capability': ${JSON.stringify(capability)}, cookie: request.headers.get('cookie') ?? '' } });
+  if (upstream.status !== 204) return new Response(null, { status: upstream.status, headers });
+  for (const cookie of upstream.headers.getSetCookie()) headers.append('set-cookie', cookie);
+  if (search) return new Response(null, { status: 204, headers });
+  headers.set('location', '/en/staff/work/preparation');
+  return new Response(null, { status: 303, headers });
+}
+`);
+              }
+            },
+            async onReady({ publicOrigin, child }) {
+              let browser;
+              try {
+                if (inApp) {
+                  const deadline = Date.now() + 270_000;
+                  process.stdout.write(JSON.stringify({ event: 'in-app-original-staff-ready', url: publicOrigin + entryPath,
+                    taxFilingCaseId, submissionId: receiptId, revision, checkedVersionId: checkedId,
+                    ...(inspection ? { holdForExplicitFinish: true } : {}) }) + '\n');
+                  while (!inAppDone && (Date.now() < deadline || inspection && servedPreviews.length > 0)
+                    && child.exitCode === null && child.signalCode === null) {
+                    if (errors.length) throw errors[0];
+                    if (finishInspectionFile && servedPreviews.length > 0) {
+                      try { await access(finishInspectionFile); inAppDone = true; break; }
+                      catch (error) { if (error.code !== 'ENOENT') throw error; }
+                    }
+                    await delay(inspection ? 500 : 125);
+                  }
+                  assert.ok(inAppDone, 'The Codex in-app browser must open and finish inspecting the exact original receipt.');
+                  assert.deepEqual(errors, []);
+                  await verifyUnchangedReceipt();
+                  if (checkedPreview) {
+                    const expected = { input: {
+                      taxFilingCaseId, submissionId: receiptId, expectedViewerUserId: backend.viewer.userId,
+                      expectedViewerSessionId: backend.viewer.sessionId, versionId: checkedId,
+                      previewId: backend.preview.previewId, page: backend.preview.page.page,
+                    }, sha256: backend.preview.page.sha256, bytes: backend.preview.page.sizeBytes };
+                    assert.ok(servedPreviews.length > 0 && (inspection || servedPreviews.length === 1));
+                    for (const served of servedPreviews) assert.deepEqual(served, expected);
+                    t.diagnostic('Codex in-app opened the checked W-2 PNG of ' + backend.preview.page.sizeBytes
+                      + ' bytes from the exact saved receipt.');
+                  }
+                  t.diagnostic('Codex in-app Work opened the original case ' + taxFilingCaseId + ', receipt ' + receiptId
+                    + ' (revision ' + revision + '), and checked W-2 version ' + checkedId + '. The saved rows were unchanged.');
+                  return;
+                }
+                browser = await Browser.launch();
+                const page = await browser.newPage({ width: 820, height: 1050 });
+                if (backend) {
+                  const separator = nativeSessionCookie.indexOf('=');
+                  try {
+                    const cookie = await page.send('Network.setCookie', { url: publicOrigin, name: nativeSessionCookie.slice(0, separator),
+                      value: nativeSessionCookie.slice(separator + 1), httpOnly: true, sameSite: 'Lax', path: '/' });
+                    assert.equal(cookie.success, true);
+                  } catch { assert.fail('The isolated browser could not install its fictional session.'); }
+                }
+                await page.goto(publicOrigin + '/en/staff/work/preparation', { settleMs: 0 });
+                async function waitForVisible(selector) {
+                  for (let attempt = 0; attempt < 240; attempt++) {
+                    if (errors.length) throw errors[0];
+                    if (await page.eval(selector => !!globalThis.document.querySelector(selector)?.getClientRects().length, selector)) return;
+                    await delay(75);
+                  }
+                  assert.fail('Staff did not show ' + selector);
+                }
+                async function click(selector) {
+                  await waitForVisible(selector);
+                  await page.eval(selector => globalThis.document.querySelector(selector).click(), selector);
+                }
+                const exactRow = '[data-preparation-case="' + taxFilingCaseId + '"]';
+                const available = '[data-preparation-section="available"] ' + exactRow;
+                const selectedPath = '/en/staff/work/intake/' + taxFilingCaseId + '?submissionId=' + receiptId;
+                const workPath = backend ? selectedPath : '/en/staff/work';
+                const workLink = '[data-preparation-section="mine"] ' + exactRow + ' a[href="' + workPath + '"]';
+                await waitForVisible(available);
+                assert.equal(await page.eval(selector => Boolean(globalThis.document.querySelector(selector)), workLink), false);
+                await click(available + ' [data-preparation-action="pickup"]');
+                await waitForVisible(workLink);
+                const workStarted = globalThis.performance.now();
+                await click(workLink);
+                assert.equal(assignmentRead, true);
+                if (!backend) {
+                  await click('[data-work-item="intake:' + receiptId + '"]');
+                  await click('a[href="' + selectedPath + '"]');
+                }
+                await waitForVisible('[data-staff-intake-confirmation="' + receiptId + '"]');
+                await waitForVisible('[data-review-file-version="' + checkedId + '"]');
+                const workMs = Math.round(globalThis.performance.now() - workStarted);
+                assert.equal(await page.eval(() => globalThis.location.pathname + globalThis.location.search), selectedPath);
+                assert.equal(exactRead, true);
+                if (checkedPreview) {
+                  const binding = { taxFilingCaseId, submissionId: receiptId, expectedViewerUserId: backend.viewer.userId,
+                    expectedViewerSessionId: backend.viewer.sessionId, versionId: checkedId,
+                    previewId: backend.preview.previewId, page: backend.preview.page.page };
+                  async function assertNoPreview(input) {
+                    const result = await backend.request({ pathname: preparationPath, method: 'POST', headers: {
+                      origin: publicOrigin, 'sec-fetch-site': 'same-origin', accept: 'image/png',
+                      'content-type': 'application/json', 'x-jambo-finance-locale': 'en', cookie: nativeSessionCookie,
+                    }, body: JSON.stringify({ operation: 'previewAttachment', input }) });
+                    assert.equal(result.status, 403);
+                    assert.equal(result.png, undefined);
+                  }
+                  const action = '[data-review-file-version="' + checkedId + '"] [data-staff-submitted-preview-open="' + checkedId + '"]';
+                  const image = '[data-staff-submitted-preview="' + checkedId + '"] img';
+                  await waitForVisible(action);
+                  await assertNoPreview({ ...binding, versionId: randomUUID() });
+                  const previewStarted = globalThis.performance.now();
+                  await click(action);
+                  await waitForVisible(image);
+                  const decoded = await page.eval(async selector => {
+                    const element = globalThis.document.querySelector(selector);
+                    await element.decode();
+                    const bytes = await (await globalThis.fetch(element.src)).arrayBuffer();
+                    const hash = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+                    return { width: element.naturalWidth, height: element.naturalHeight, bytes: bytes.byteLength,
+                      sha256: Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('') };
+                  }, image);
+                  const previewMs = Math.round(globalThis.performance.now() - previewStarted);
+                  assert.ok(decoded.width > 0 && decoded.height > 0);
+                  assert.deepEqual(servedPreviews, [{ input: binding, sha256: decoded.sha256, bytes: decoded.bytes }]);
+                  await backend.revokeCheckedPreview();
+                  await assertNoPreview(binding);
+                  t.diagnostic('The checked W-2 page opened in ' + previewMs + ' ms in one sample. The browser decoded the same '
+                    + decoded.bytes + '-byte PNG (SHA-256 ' + decoded.sha256 + '). A wrong version and the revoked grant both returned 403 without image bytes.');
+                }
+                assert.deepEqual(errors, []);
+                if (backend) {
+                  await verifyUnchangedReceipt();
+                  t.diagnostic('Native pickup ' + nativeAssignmentId + ' and Staff receipt read HTTP 200 for archived case '
+                    + taxFilingCaseId + ', receipt ' + receiptId + ' (revision ' + revision + '), W-2 version ' + checkedId
+                    + '. Clicked Pick up case and Work, then the worksheet rendered in ' + workMs + ' ms after the Work click.');
+                } else {
+                  t.diagnostic('Replayed original case ' + taxFilingCaseId + ', assignment ' + assignmentId + ', receipt ' + receiptId
+                    + ' (revision ' + revision + ') and checked W-2 version ' + checkedId + ' by clicking Pickup, Work and Open submission.');
+                }
+              } finally { await browser?.close(); child.kill('SIGTERM'); }
+            },
+          });
+        } finally {
+          await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
+        }
+      });
+
+      test('assigned Staff opens one checked business attachment on an 820 pixel tablet worksheet', {
+        skip: process.env.JAMBO_STAFF_ATTACHMENTS_BROWSER !== '1', timeout: 360_000,
+      }, async (t) => {
+        assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+        assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+        const locale = process.env.JAMBO_STAFF_ATTACHMENTS_BROWSER_LOCALE ?? 'en';
+        assert.ok(locale === 'en' || locale === 'sw', 'Use an existing English or Swahili locale.');
+        const { staff: staffCopy, intake: intakeCopy } = catalogs[locale];
+        const dashboardCopy = JSON.parse(await readFile(new URL(`../../message-catalogs/dashboard/${locale}.json`, import.meta.url), 'utf8'));
+        const profile = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+        assert.ok(profile && path.isAbsolute(profile), 'An explicit trusted server processor profile is required.');
+        const [{ mkdir, mkdtemp, writeFile }, { createServer }, { createServer: portMarker }, { Buffer }, { performance },
+          { Browser }, { startWorkspaceHost }, { startNativeGuidedIntakeBackend }] = await Promise.all([
+          import('node:fs/promises'), import('node:http'), import('node:net'), import('node:buffer'), import('node:perf_hooks'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+          import('../database/tax-filing-case-intake-fixture.mjs'),
+        ]);
+        const marker = portMarker();
+        await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+        const port = marker.address().port, origin = `http://localhost:${port}`;
+        await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+        const backend = await startNativeGuidedIntakeBackend({ publicOrigin: origin, questionsOnly: true, realDocuments: true,
+          staffFacts: true, privateFileRequests: true, reviewedReturn: true, processorProfilePath: profile });
+        t.after(() => backend.close());
+        const output = path.join(app, '../../docs/output/.tmp');
+        const taxFilingCaseId = backend.caseId, sourceId = randomUUID();
+        async function intake(operation, input) {
+          const result = await backend.request(operation, input);
+          assert.equal(result.status, 200, `Fictional Intake ${operation}: ${JSON.stringify(result.value)}`);
+          return result.value.data;
+        }
+        const opened = await intake('create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+        const basics = { filingStatus: 'single', residenceState: 'TX', dependentCount: 0 };
+        const savedBasics = await intake('save', { taxFilingCaseId, expectedRevision: opened.intake.revision,
+          requestId: randomUUID(), answers: basics });
+        const versioned = await intake('upgrade-configured-versions', { taxFilingCaseId, expectedRevision: savedBasics.intake.revision,
+          expectedSelectionId: null, requestId: randomUUID() });
+        await intake('save', { taxFilingCaseId, expectedRevision: versioned.intake.revision, requestId: randomUUID(),
+          answers: { ...basics, guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'yes',
+            employers: [{ id: sourceId, name: 'Fictional requested-file employer' }], business: 'no', has1099Forms: 'no' } } });
+        const w2 = await readFile(path.join(output, 'w2-capture-quality-2026-11-29', 'printable-sample-w2.pdf'));
+        const received = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), kind: 'w2', owner: 'primary',
+          formNumber: 1, part: 'whole', caption: null, source: { type: 'employer', id: sourceId, record: 'w2' },
+          contentType: 'application/pdf', sizeBytes: w2.length, sha256: createHash('sha256').update(w2).digest('hex'),
+          fileData: w2.toString('base64') });
+        assert.equal(received.status, 200);
+        const documentVersionId = received.value.receipt.versionId;
+        assert.equal((await backend.processDocuments(documentVersionId)).results[0].outcome, 'safe');
+        const selectedVersionIds = [documentVersionId];
+        const review = await intake('review', { taxFilingCaseId, selectedVersionIds });
+        const send = await intake('send-review', { taxFilingCaseId, selectedVersionIds, expectedRevision: review.revision,
+          reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+        const submissionId = send.confirmation.id;
+        const { viewer: acceptedStaff } = await backend.prepareStaffFacts({ submissionId, sourceId, formNumber: 1,
+          documentVersionIds: selectedVersionIds });
+        const scope = { taxFilingCaseId, submissionId, expectedViewerUserId: acceptedStaff.userId,
+          expectedViewerSessionId: acceptedStaff.sessionId };
+        const options = await backend.staffPreparation('listAttachments', scope);
+        assert.equal(options.status, 200);
+        assert.equal(options.value.data.canRequestFiles, true, 'The exact saved package permits this assigned Staff request.');
+        const saved = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId });
+        assert.equal(saved.status, 200);
+        assert.deepEqual(saved.value.data.viewer, acceptedStaff);
+        const submitted = saved.value.data.submission;
+        assert.equal(submitted.confirmation.id, submissionId);
+        assert.deepEqual(submitted.review.files.map(file => file.versionId), selectedVersionIds);
+        const capability = randomUUID() + randomUUID(), unavailableRequestId = randomUUID();
+        const errors = [], served = [], issued = [], clientReads = [], clientUploads = [], deniedClientReads = [];
+        const bridge = createServer(async (request, response) => {
+          try {
+            if (request.headers['x-jambo-local-capability'] !== capability) { response.writeHead(403).end(); return; }
+            const target = new URL(request.url, origin), pathname = target.pathname;
+            const requestedFile = pathname === '/api/account/intake/documents';
+            const requestId = issued[0]?.data?.request?.requestId;
+            const selectedRequest = target.searchParams.get('fileRequestId');
+            if (target.origin !== origin || target.hash || (requestedFile
+              ? !requestId || !['GET', 'POST'].includes(request.method) || target.searchParams.size !== 2
+                || target.searchParams.get('caseId') !== taxFilingCaseId
+                || !(selectedRequest === requestId || request.method === 'GET' && selectedRequest === unavailableRequestId)
+              : target.search)) { response.writeHead(404).end(); return; }
+            if (requestedFile && request.method === 'POST' && (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
+              || (request.headers['content-encoding'] ?? 'identity') !== 'identity')) { response.writeHead(415).end(); return; }
+            const parts = []; let length = 0;
+            const maximum = requestedFile && request.method === 'POST' ? 360_000 : 4096;
+            for await (const chunk of request) { length += chunk.length; assert.ok(length <= maximum); parts.push(chunk); }
+            const body = parts.length > 0 ? JSON.parse(Buffer.concat(parts).toString('utf8')) : undefined;
+            let result;
+            if (pathname === '/api/staff-workspace' && ['entry', 'admission'].includes(body?.operation)) {
+              result = await backend.staffWorkspace(body.operation, body.input);
+            } else if (['status', 'activity', 'lock'].some(action => pathname === `/api/staff-workspace/session/${action}`)) {
+              result = await backend.staffWorkspace(pathname.split('/').at(-1), body);
+            } else if (pathname === '/api/staff-workspace/preparation' && ['listAttachments', 'requestFiles', 'previewAttachment'].includes(body?.operation)) {
+              result = await backend.staffPreparation(body.operation, body.input);
+              if (body.operation === 'requestFiles') issued.push({ input: body.input, status: result.status, data: result.value?.data });
+              if (body.operation === 'previewAttachment' && result.png) served.push({ versionId: body.input.versionId,
+                previewId: body.input.previewId, page: body.input.page, sha256: result.png.sha256 });
+            } else if (pathname === '/api/staff-workspace/preparation' && ['readNoticeIssues', 'readOriginalExportOptions'].includes(body?.operation)) {
+              result = { status: 403, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-store' },
+                value: { code: 'FORBIDDEN' } };
+            } else if (['/api/account/dashboard', '/api/account/profile'].includes(pathname) && request.method === 'GET') {
+              result = await backend.reviewedReturnAdmission('client', pathname.split('/').at(-1));
+            } else if (['status', 'activity', 'lock'].some(action => pathname === `/api/account/session/${action}`)) {
+              const action = pathname.split('/').at(-1);
+              if (request.method !== (action === 'status' ? 'GET' : 'POST')) { response.writeHead(405).end(); return; }
+              result = await backend.session(action, body);
+            } else if (requestedFile) {
+              if (request.method === 'POST' && body?.operation !== 'upload-requested-file') { response.writeHead(404).end(); return; }
+              result = await backend.requestedFiles(request.method, selectedRequest, body, taxFilingCaseId);
+              if (selectedRequest === unavailableRequestId) deniedClientReads.push(result.status);
+              else if (request.method === 'GET') clientReads.push({ status: result.status, data: result.value });
+              else clientUploads.push({ slotId: body.slotId, status: result.status, data: result.value });
+            } else { response.writeHead(404).end(); return; }
+            const headers = Array.isArray(result.headers)
+              ? Object.fromEntries(result.headers.map(({ name, value }) => [name, value]))
+              : result.headers;
+            response.writeHead(result.status, headers);
+            response.end(result.png ? Buffer.from(result.png.base64, 'base64') : JSON.stringify(result.value));
+          } catch (error) {
+            errors.push(String(error));
+            if (!response.headersSent) response.writeHead(503, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ code: 'WORKSPACE_UNAVAILABLE' }));
+          }
+        });
+        await mkdir(output, { recursive: true });
+        const root = await mkdtemp(path.join(output, 'staff-tablet-attachments-'));
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+        const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+        try {
+          await startWorkspaceHost({ fixtureFile: path.join(app, 'tests/browser/general-support-fixture.tsx'),
+            hostname: 'localhost', port, nativeAuth: true, bridge: { origin: bridgeOrigin, capability },
+            async prepare({ appDirectory }) {
+              const fixture = JSON.stringify(path.join(app, 'tests/browser/general-support-fixture'));
+              const rootLayout = path.join(appDirectory, 'layout.tsx');
+              await writeFile(rootLayout, (await readFile(rootLayout, 'utf8')).replace('<html lang="en"', `<html lang="${locale}"`));
+              const directory = path.join(appDirectory, locale, 'staff/work/intake', taxFilingCaseId);
+              await mkdir(directory, { recursive: true });
+              await writeFile(path.join(directory, 'page.tsx'), `import { GeneralSupportFixtureLayout } from ${fixture};
+import { StaffIntakeDocument } from '@/features/staff-workspace/intake-document';
+import { workspaceLabels } from '@/features/staff-workspace/labels';
+import { getAuthenticationMessages } from '@/features/authentication/messages';
+export default async function Page() { return <GeneralSupportFixtureLayout surface='staff' locale='${locale}'
+ origin={${JSON.stringify(origin)}} authenticationMessages={await getAuthenticationMessages('${locale}')}>
+ <StaffIntakeDocument submission={${JSON.stringify(submitted)}} locale='${locale}' labels={workspaceLabels.${locale}} />
+</GeneralSupportFixtureLayout>; }`);
+              const accountLayout = `import { GeneralSupportFixtureLayout } from ${fixture};
+import { getAuthenticationMessages } from '@/features/authentication/messages';`;
+              for (const language of new Set([locale, 'en'])) {
+                const dashboard = path.join(appDirectory, language, 'dashboard');
+                const requested = path.join(dashboard, 'tax-filing-cases', taxFilingCaseId, 'requested-files', '[requestId]');
+                await mkdir(requested, { recursive: true });
+                await writeFile(path.join(dashboard, 'layout.tsx'), `${accountLayout}
+import type { ReactNode } from 'react';
+export default async function Layout({ children }: { children: ReactNode }) { return <GeneralSupportFixtureLayout surface='account' locale='${language}'
+ origin={${JSON.stringify(origin)}} authenticationMessages={await getAuthenticationMessages('${language}')}>
+ {children}
+</GeneralSupportFixtureLayout>; }`);
+                await writeFile(path.join(dashboard, 'page.tsx'), `import { ClientDashboard } from '@/features/client-dashboard/dashboard';
+export default function Page() { return <ClientDashboard />; }`);
+                await writeFile(path.join(requested, 'page.tsx'), `import { IntakeRequestedFiles } from '@/features/client-account/intake-requested-files';
+export default async function Page({ params }: { params: Promise<{ requestId: string }> }) {
+ const { requestId } = await params;
+ return <IntakeRequestedFiles taxFilingCaseId={${JSON.stringify(taxFilingCaseId)}} requestId={requestId} />; }`);
+              }
+              const css = path.join(appDirectory, 'review.css');
+              const scan = ['staff-workspace', 'client-account', 'client-dashboard']
+                .map(feature => '\n@source ' + JSON.stringify(path.join(app, 'src/features', feature)) + ';').join('');
+              await writeFile(css, await readFile(css, 'utf8') + scan + '\n');
+              await mountStaffPreparationBridgeRoute(appDirectory, origin, bridgeOrigin, capability);
+            },
+            async onReady({ child }) {
+              let browser;
+              try {
+                browser = await Browser.launch();
+                const page = await browser.newPage({ width: 820, height: 1180 });
+                try {
+                  const url = `${origin}/${locale}/staff/work/intake/${taxFilingCaseId}?submissionId=${submissionId}`;
+                  async function visibleControl(selector, enabled = false, current = page) {
+                    return current.eval(async ({ selector, enabled }) => {
+                      const deadline = globalThis.performance.now() + 20_000;
+                      while (globalThis.performance.now() < deadline) {
+                        const control = globalThis.document.querySelector(selector);
+                        if (control?.getClientRects().length && (!enabled || !control.disabled)) {
+                          control.scrollIntoView({ block: 'center' });
+                          const box = control.getBoundingClientRect();
+                          return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                        }
+                        await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                      }
+                      throw new Error('The tablet did not show the expected control: ' + selector);
+                    }, { selector, enabled });
+                  }
+                  async function press(point, current = page) {
+                    await current.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+                    await current.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+                  }
+                  await page.goto(url, { settleMs: 0 });
+                  await press(await visibleControl('[data-staff-request-files]', true));
+                  await visibleControl('[data-staff-file-request-form] select', true);
+                  async function chooseTag(index, tag) {
+                    await page.eval(({ index, tag }) => {
+                      const select = globalThis.document.querySelectorAll('[data-staff-file-request-form] select')[index];
+                      select.value = tag;
+                      select.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+                    }, { index, tag });
+                  }
+                  await chooseTag(0, 'business-income');
+                  await press(await visibleControl('[data-staff-file-request-form] fieldset button[type="button"]', true));
+                  await page.eval(async () => {
+                    const deadline = globalThis.performance.now() + 5000;
+                    while (globalThis.performance.now() < deadline) {
+                      if (globalThis.document.querySelectorAll('[data-staff-file-request-form] select').length === 2) return;
+                      await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                    }
+                    throw new Error('Staff could not add the second requested-file slot.');
+                  });
+                  await chooseTag(1, 'business-expenses');
+                  const instruction = 'Upload the fictional December income and expense records.';
+                  await press(await visibleControl('[data-staff-file-request-input]', true));
+                  await page.send('Input.insertText', { text: ` ${instruction} ` });
+                  await visibleControl('[data-staff-file-request-preview]');
+                  const shown = await page.eval(() => {
+                    const preview = globalThis.document.querySelector('[data-staff-file-request-preview]');
+                    return { instruction: preview.querySelector('p')?.textContent,
+                      labels: [...preview.querySelectorAll('li strong')].map(node => node.textContent),
+                      formats: [...preview.querySelectorAll('li span')].map(node => node.textContent) };
+                  });
+                  const formats = staffCopy.intakeSubmissions.attachmentRequest.formats;
+                  assert.deepEqual(shown, { instruction,
+                    labels: [intakeCopy.Review.businessIncome, intakeCopy.Review.businessExpenses], formats: [formats, formats] });
+                  assert.equal(issued.length, 0, 'Reviewing the private request does not save it.');
+                  await press(await visibleControl('[data-staff-file-request-form] button[type="submit"]', true));
+                  await visibleControl('[data-staff-attachment-request="awaiting-files"]');
+                  assert.equal(await page.eval(() => globalThis.document.querySelector('[data-staff-file-request-instruction]')?.textContent), instruction);
+                  assert.equal(issued.length, 1);
+                  const [command] = issued, requestId = command.input.requestId;
+                  const types = ['application/pdf', 'image/jpeg', 'image/png'];
+                  const slots = ['business-income', 'business-expenses'].map(tag => ({ tag, allowedContentTypes: types }));
+                  assert.deepEqual(command.input, { ...scope, requestId, slots, instruction });
+                  assert.equal(command.status, 200);
+                  assert.deepEqual(command.data.request, { requestId, status: 'awaiting-files', requestedFileCount: 2, receivedFileCount: 0, instruction });
+                  const localFile = path.join(output, 'intensive-sprint-2026-12-05', 'joined-shorter-intake-16n929zl',
+                    'start-to-send-vosk6ng_', 'practice-files', '02-Uber-income-records.pdf');
+                  const sample = await readFile(localFile);
+                  const sha256 = createHash('sha256').update(sample).digest('hex');
+                  const href = `/${locale}/dashboard/tax-filing-cases/${taxFilingCaseId}/requested-files/${requestId}`;
+                  const englishHref = href.replace(`/${locale}/`, '/en/');
+                  // Compile this fixture route before the click. The Next development
+                  // host reloads open documents when it first compiles this route.
+                  // This shell request runs no Client code or protected file read.
+                  for (const route of new Set([href, englishHref])) {
+                    const compiled = await globalThis.fetch(origin + route, { signal: globalThis.AbortSignal.timeout(15_000) });
+                    assert.equal(compiled.status, 200);
+                    await compiled.body?.cancel();
+                  }
+                  assert.equal(clientReads.length, 0);
+                  const clientPage = await browser.newPage({ width: 390, height: 844, mobile: true });
+                  let english;
+                  try {
+                    await clientPage.send('Page.bringToFront');
+                    await clientPage.goto(`${origin}/${locale}/dashboard`, { settleMs: 0 });
+                    const dashboardLink = `.dashboard-case-actions a[href="${href}"]`;
+                    const requestLink = await visibleControl(dashboardLink, true, clientPage);
+                    assert.equal(await clientPage.eval(selector => globalThis.document.querySelector(selector)?.textContent.trim(), dashboardLink),
+                      dashboardCopy.caseView.fileRequest.upload);
+                    await press(requestLink, clientPage);
+                    const firstSlot = '[data-requested-file-slot][aria-labelledby="requested-file-1"]';
+                    const secondSlot = '[data-requested-file-slot][aria-labelledby="requested-file-2"]';
+                    const deadline = performance.now() + 20_000;
+                    const landings = new Set();
+                    while (performance.now() < deadline) {
+                      const landing = await clientPage.eval(selector => ({ path: globalThis.location.pathname,
+                        slots: Boolean(globalThis.document.querySelector(selector)?.getClientRects().length),
+                        page: Boolean(globalThis.document.querySelector('[data-intake-requested-files]')),
+                        alert: Boolean(globalThis.document.querySelector('[role="alert"]')) }), `${secondSlot} h2`).catch(error => {
+                        if (!/Inspected target navigated or closed|Cannot find context/.test(error.message)) throw error;
+                        return null;
+                      });
+                      if (landing?.path === href && landing.slots) break;
+                      if (landing) landings.add(JSON.stringify(landing));
+                      await delay(50);
+                    }
+                    assert.ok(clientReads.length, `Client request did not load after Dashboard selection: ${[...landings].join(', ')}`);
+                    const inspected = await clientPage.eval(() => ({ path: globalThis.location.pathname,
+                      heading: globalThis.document.querySelector('[data-intake-requested-files] h1')?.textContent.trim(),
+                      labels: [...globalThis.document.querySelectorAll('[data-requested-file-slot] h2')].map(node => node.textContent) }));
+                    assert.deepEqual(inspected, { path: href, heading: dashboardCopy.caseView.fileRequest.upload,
+                      labels: [intakeCopy.Review.businessIncome, intakeCopy.Review.businessExpenses] });
+                    const before = clientReads.at(-1);
+                    assert.equal(before.status, 200);
+                    assert.equal(before.data.instruction, instruction);
+                    assert.deepEqual(before.data.slots.map(({ tag, allowedContentTypes, receipt }) => ({ tag, allowedContentTypes, receipt })),
+                      slots.map(slot => ({ ...slot, receipt: null })));
+                    const button = `${firstSlot} .account-action-row button:first-of-type`;
+                    await clientPage.send('Page.setInterceptFileChooserDialog', { enabled: true });
+                    try {
+                      const opened = Promise.withResolvers();
+                      const stop = browser.on(clientPage.sessionId, 'Page.fileChooserOpened', opened.resolve);
+                      const timer = globalThis.setTimeout(() => opened.resolve(null), 6000);
+                      let chooser;
+                      try {
+                        await press(await visibleControl(button, true, clientPage), clientPage);
+                        chooser = await opened.promise;
+                      } finally { globalThis.clearTimeout(timer); stop(); }
+                      assert.ok(chooser?.backendNodeId, 'The first requested file opened the existing native input.');
+                      await clientPage.send('DOM.setFileInputFiles', { backendNodeId: chooser.backendNodeId, files: [localFile] });
+                    } finally { await clientPage.send('Page.setInterceptFileChooserDialog', { enabled: false }); }
+                    await clientPage.eval(async ({ selector, upload, name }) => {
+                      const deadline = globalThis.performance.now() + 10_000;
+                      while (globalThis.performance.now() < deadline) {
+                        const button = globalThis.document.querySelector(selector);
+                        if (button?.textContent.trim() === upload && button.closest('[data-requested-file-slot]').textContent.includes(name)) return;
+                        await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                      }
+                      throw new Error('The PDF was not selected in the first requested slot.');
+                    }, { selector: button, upload: intakeCopy.Documents.upload, name: path.basename(localFile) });
+                    assert.equal(clientUploads.length, 0, 'Selecting the PDF must wait for explicit Upload.');
+                    await press(await visibleControl(button, true, clientPage), clientPage);
+                    await visibleControl(`${firstSlot} [data-requested-file-receipt]`, false, clientPage);
+                    assert.equal(clientUploads.length, 1);
+                    const [upload] = clientUploads;
+                    assert.equal(upload.status, 200);
+                    assert.equal(upload.slotId, before.data.slots[0].slotId);
+                    assert.deepEqual({ caseId: upload.data.taxFilingCaseId, requestId: upload.data.requestId, sha256: upload.data.receipt.sha256 },
+                      { caseId: taxFilingCaseId, requestId, sha256 });
+                    const readsBeforeReload = clientReads.length;
+                    await clientPage.goto(origin + href, { settleMs: 0 });
+                    await visibleControl(`${firstSlot} [data-requested-file-receipt]`, false, clientPage);
+                    const chooseRemaining = `${secondSlot} .account-action-row button`;
+                    await visibleControl(chooseRemaining, true, clientPage);
+                    assert.equal(await clientPage.eval(selector => globalThis.document.querySelector(selector)?.textContent.trim(),
+                      chooseRemaining), intakeCopy.Documents.requestedFiles.choose);
+                    assert.ok(clientReads.length > readsBeforeReload);
+                    const after = clientReads.at(-1);
+                    assert.equal(after.status, 200);
+                    assert.equal(after.data.requestId, requestId);
+                    assert.equal(after.data.status, 'awaiting-files');
+                    assert.equal(after.data.receivedFileCount, 1);
+                    assert.equal(after.data.instruction, instruction);
+                    assert.deepEqual(after.data.slots[0].receipt, upload.data.receipt);
+                    assert.equal(after.data.slots[1].receipt, null);
+                    assert.equal(clientUploads.length, 1);
+                    await clientPage.goto(origin + href.replace(requestId, unavailableRequestId), { settleMs: 0 });
+                    const unavailable = '[data-intake-requested-files] [role="alert"]';
+                    await visibleControl(unavailable, false, clientPage);
+                    assert.ok(deniedClientReads.length && deniedClientReads.every(status => status === 403));
+                    assert.deepEqual(await clientPage.eval(selector => ({
+                      message: globalThis.document.querySelector(selector)?.textContent.trim(),
+                      slots: globalThis.document.querySelectorAll('[data-requested-file-slot]').length,
+                    }), unavailable), { message: intakeCopy.Documents.requestedFiles.unavailable, slots: 0 });
+                    if (locale === 'sw') {
+                      const englishCopy = catalogs.en.intake.Documents.requestedFiles;
+                      const englishDashboard = JSON.parse(await readFile(new URL('../../message-catalogs/dashboard/en.json', import.meta.url), 'utf8'));
+                      const earlierReads = clientReads.length, earlierDenials = deniedClientReads.length;
+                      await clientPage.goto(origin + englishHref, { settleMs: 0 });
+                      await visibleControl(`${firstSlot} [data-requested-file-receipt]`, false, clientPage);
+                      await visibleControl(chooseRemaining, true, clientPage);
+                      const wording = await clientPage.eval(selector => ({
+                        title: globalThis.document.querySelector('[data-intake-requested-files] h1')?.textContent.trim(),
+                        choose: globalThis.document.querySelector(selector)?.textContent.trim(),
+                      }), chooseRemaining);
+                      assert.deepEqual(wording, { title: englishDashboard.caseView.fileRequest.upload, choose: englishCopy.choose });
+                      assert.ok(clientReads.length > earlierReads);
+                      assert.deepEqual(clientReads.at(-1).data, after.data);
+                      await clientPage.goto(origin + englishHref.replace(requestId, unavailableRequestId), { settleMs: 0 });
+                      await visibleControl(unavailable, false, clientPage);
+                      const denied = await clientPage.eval(selector => ({
+                        message: globalThis.document.querySelector(selector)?.textContent.trim(),
+                        slots: globalThis.document.querySelectorAll('[data-requested-file-slot]').length,
+                      }), unavailable);
+                      assert.deepEqual(denied, { message: englishCopy.unavailable, slots: 0 });
+                      assert.ok(deniedClientReads.length > earlierDenials && deniedClientReads.every(status => status === 403));
+                      english = { ...wording, unavailable: denied.message, deniedRequestStatus: 403, sameReceipt: true };
+                    }
+                  } catch (error) {
+                    if (errors.length) t.diagnostic(`Fixture relay errors: ${errors.join('; ')}`);
+                    throw error;
+                  } finally { await clientPage.close(); }
+                  await page.send('Page.bringToFront');
+                  const { versionId, sha256: savedHash, sizeBytes } = clientUploads[0].data.receipt;
+                  assert.deepEqual([savedHash, sizeBytes], [sha256, sample.length]);
+                  assert.equal((await backend.processDocuments(versionId)).results[0].outcome, 'safe');
+                  const checked = await backend.requestedFiles('GET', requestId);
+                  assert.equal(checked.status, 200);
+                  assert.equal(checked.value.status, 'awaiting-files');
+                  const safety = checked.value.slots[0].safety;
+                  assert.equal(safety.versionId, versionId);
+                  assert.equal(safety.status, 'safe');
+                  assert.equal(safety.current, true);
+                  const preview = { ...scope, versionId, previewId: safety.preview.id, page: 1 };
+                  const beforeGrant = await backend.staffPreparation('listAttachments', scope);
+                  assert.equal(beforeGrant.status, 200);
+                  assert.equal(beforeGrant.value.data.request.instruction, instruction);
+                  assert.deepEqual(beforeGrant.value.data.attachments, [
+                    { versionId, tag: 'business-income', safety, canPreview: false },
+                  ]);
+                  const denied = await backend.staffPreparation('previewAttachment', preview);
+                  assert.equal(denied.status, 403);
+                  assert.equal(denied.png, undefined);
+                  const action = `[data-staff-submitted-preview-open="${versionId}"]`;
+                  await page.goto(url, { settleMs: 0 });
+                  await visibleControl(`[data-review-file-version="${versionId}"]`);
+                  assert.equal(await page.eval(selector => globalThis.document.querySelector(selector) !== null, action), false);
+                  assert.deepEqual(await backend.grantRequestedFilePreview(requestId, versionId), { versionId });
+                  await page.goto(url, { settleMs: 0 });
+                  const visible = await page.eval(async ({ id, versionId }) => {
+                    const document = globalThis.document, deadline = globalThis.performance.now() + 20_000;
+                    const action = `[data-staff-submitted-preview-open="${versionId}"]`;
+                    while (globalThis.performance.now() < deadline) {
+                      const button = document.querySelector(action);
+                      if (button?.getClientRects().length && !button.disabled) {
+                        button.scrollIntoView({ block: 'center' });
+                        return { width: globalThis.innerWidth, overflow: document.documentElement.scrollWidth > globalThis.innerWidth,
+                          sections: document.querySelectorAll('[data-review-section="files"]').length,
+                          receipt: document.querySelector(`[data-staff-intake-confirmation="${id}"]`) !== null,
+                          originalDownload: document.querySelectorAll('[data-staff-original-export-open]').length };
+                      }
+                      await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                    }
+                    throw new Error('The exact submitted attachment did not become available on the tablet.');
+                  }, { id: submissionId, versionId });
+                  assert.deepEqual(visible, { width: 820, overflow: false, sections: 1, receipt: true, originalDownload: 0 });
+                  const labels = await page.eval(selector => ({
+                    heading: globalThis.document.querySelector('[data-review-section="files"] h2')?.textContent.trim(),
+                    preview: globalThis.document.querySelector(selector)?.textContent.trim(),
+                  }), action);
+                  assert.deepEqual(labels, { heading: staffCopy.intakeSubmissions.attachments, preview: intakeCopy.Documents.Safety.preview });
+                  await page.screenshot({ path: path.join(root, 'attachments-820.png'), format: 'png' });
+                  const dialog = `[data-staff-submitted-preview="${versionId}"]`;
+                  async function openAttachment() {
+                    const point = await visibleControl(action, true);
+                    const previous = served.length, started = performance.now();
+                    await press(point);
+                    const imageUrl = await page.eval(async selector => {
+                      const deadline = globalThis.performance.now() + 20_000;
+                      while (globalThis.performance.now() < deadline) {
+                        const image = globalThis.document.querySelector(selector + ' img');
+                        if (image?.getClientRects().length && image.complete && image.naturalWidth > 0) return image.src;
+                        await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                      }
+                      throw new Error('The tablet did not paint the exact checked image.');
+                    }, dialog);
+                    const milliseconds = performance.now() - started;
+                    assert.match(imageUrl, /^blob:/);
+                    const sha256 = await page.eval(async url => {
+                      const png = await (await globalThis.fetch(url)).arrayBuffer();
+                      return Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', png)),
+                        byte => byte.toString(16).padStart(2, '0')).join('');
+                    }, imageUrl);
+                    const responses = served.slice(previous);
+                    assert.deepEqual(responses, [{ versionId, previewId: preview.previewId, page: 1, sha256 }]);
+                    return { milliseconds, sha256, responses: responses.length };
+                  }
+                  async function closeAttachment() {
+                    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+                    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+                    await page.eval(async ({ dialog, action }) => {
+                      const document = globalThis.document, deadline = globalThis.performance.now() + 5000;
+                      while (globalThis.performance.now() < deadline) {
+                        if (!document.querySelector(dialog) && document.activeElement?.matches(action)) return;
+                        await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                      }
+                      throw new Error('Closing the checked attachment did not return focus to its action.');
+                    }, { dialog, action });
+                  }
+                  const initial = await openAttachment();
+                  await page.screenshot({ path: path.join(root, 'checked-page-820.png'), format: 'png' });
+                  await closeAttachment();
+                  const retained = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId });
+                  assert.equal(retained.status, 200);
+                  assert.deepEqual(retained.value.data.submission, submitted, 'The requested upload preserves the original Send receipt and files.');
+                  assert.deepEqual(await backend.revokeStaffFacts('session'), { changed: 'session', mechanism: 'native-sign-in-lock' });
+                  const locked = await backend.staffPreparation('previewAttachment', preview);
+                  assert.equal(locked.status, 403);
+                  assert.equal(locked.value.code, 'SESSION_LOCKED');
+                  assert.equal(locked.png, undefined);
+                  assert.deepEqual(errors, []);
+                  await writeFile(path.join(root, 'result.json'), JSON.stringify({ locale, labels, layout: visible, submissionId, requestId, versionId,
+                    client: { dashboardHref: href, uploadedThroughNativePicker: true, sameReceiptAfterReload: true,
+                      requestSlots: slots.map(slot => slot.tag), remainingSlots: 1, title: dashboardCopy.caseView.fileRequest.upload,
+                      choose: intakeCopy.Documents.requestedFiles.choose, unavailable: intakeCopy.Documents.requestedFiles.unavailable,
+                      deniedRequestStatus: deniedClientReads[0], english },
+                    savedOriginalUnchanged: true, uploadedSha256: savedHash, uploadedSizeBytes: sizeBytes,
+                    initial, timing: 'One click to visible decoded image in the loaded worksheet. Hash verification follows the clock.',
+                    ungrantedPreview: { status: denied.status, returnedBytes: false },
+                    lockedPreview: { status: locked.status, code: locked.value.code, returnedBytes: false } }, null, 2) + '\n');
+                } finally { await page.close(); }
+              } finally { await browser?.close(); child.kill('SIGTERM'); }
+            },
+          });
+        } finally { await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); }); }
+        t.diagnostic('Checked attachment tablet result: ' + root);
+      });
+
+      test('original export appears only on a granted exact file for a current Admin and conceals stale options', async () => {
+        const exportFixture = (role, respond) => worksheetDocumentFixture({ role, respond });
+        for (const [role, respond] of [
+          ['staff', () => assert.fail('Ordinary Staff cannot request original options.')],
+          ['admin', () => ({ taxFilingCaseId: caseId, viewer, files: [] })],
+          ['admin', () => { throw new WorkspaceRequestError('FORBIDDEN', 403); }],
+        ]) {
+          const f = exportFixture(role, respond);
+          try {
+            assert.doesNotMatch(f.render(), /data-staff-original-export-open/);
+            await setImmediate();
+            assert.doesNotMatch(f.render(), /data-staff-original-export-open/);
+            assert.equal(f.reads.length, role === 'staff' ? 0 : 1);
+          } finally { f.unmount(); }
+        }
+        const f = exportFixture();
+        try {
+          assert.doesNotMatch(f.render(), /data-staff-original-export-open/);
+          await setImmediate();
+          const granted = f.render();
+          assert.equal(f.reads.length, 1, 'One readiness read serves the saved file list.');
+          assert.equal(granted.split(`data-staff-original-export-open="${versionId}"`).length - 1, 1);
+          assert.doesNotMatch(granted, /download=|href="(?:https?:|blob:)/);
+          f.state.epoch++;
+          assert.doesNotMatch(f.render(), /data-staff-original-export-open/);
+        } finally { f.unmount(); }
+        let settle;
+        const delayed = exportFixture('admin', () => new Promise(resolve => { settle = resolve; }));
+        try {
+          delayed.render(); await setImmediate();
+          delayed.session.phase = 'locked'; delayed.state.phase = 'concealed';
+          settle({ taxFilingCaseId: caseId, viewer, files: [{ versionId, purposes: ['tax-preparation'] }] });
+          await setImmediate();
+          assert.doesNotMatch(delayed.render(), /data-staff-original-export-open/);
+        } finally { delayed.unmount(); }
       });
 
       test('saved submission reads conceal another viewer, stale admission and hidden-tab responses', async () => {
@@ -1302,7 +2612,13 @@ async function runStaffPageChecks() {
           assert.ok(!markup.includes('data-staff-intake-snapshot')); assert.equal(f.denials, 0);
           assert.ok(!markup.includes(`/staff/work/conversations/${caseId}`));
           assert.equal(f.rechecks, status === 401 ? 1 : 0);
-          if (status === 403) assert.ok(markup.includes(catalogs.en.staff.intakeSubmissions.denied));
+          if (status === 403) {
+            assert.ok(markup.includes(catalogs.en.staff.intakeSubmissions.denied));
+            const filing = f.render({ caseId, submissionId, preparedReturnEnabled: true, manualFilingEnabled: true });
+            assert.ok(filing.includes(`data-manual-filing-entry="${caseId}:${submissionId}"`));
+            assert.doesNotMatch(filing, /data-prepared-entry|data-staff-intake-snapshot/);
+            assert.equal(f.requests.length, 1, 'Filing does not retry or relax the denied worksheet read.');
+          }
           f.unmount();
         }
       });
@@ -1318,17 +2634,16 @@ async function runStaffPageChecks() {
           assert.equal(ready.work, submissions.length > 0);
           assert.equal(f.requests.length, 1, 'The Work entry and navigation reuse one protected list read.');
           assert.equal(f.permissionRequests.length, 1, 'Current Admin admission reads its protected permission list.');
-          if (submissions.length) assert.ok(ready.markup.includes(`data-intake-submission="${submissionId}"`));
-          assert.ok(ready.markup.includes('data-staff-intake-refresh'), 'An empty admitted list still offers Refresh.');
+          assert.deepEqual(ready.rows.map(item => item.id), submissions.map(item => item.id));
           available = [row];
           let reads = 1;
           for (const pathname of ['/staff/work', '/staff/work/intake']) {
             f.route.pathname = pathname; f.renderSharedList();
             const pending = f.renderSharedList();
-            assert.equal(pending.work, false); assert.ok(!pending.markup.includes('data-intake-submission='));
+            assert.equal(pending.work, false); assert.equal(pending.rows, null);
             await setImmediate();
             const entered = f.renderSharedList();
-            assert.equal(entered.work, true); assert.ok(entered.markup.includes(`data-intake-submission="${submissionId}"`));
+            assert.equal(entered.work, true); assert.equal(entered.rows[0].id, submissionId);
             assert.equal(f.requests.length, ++reads, 'Entering Work or the queue refreshes one shared list after another client sends.');
             assert.equal(f.permissionRequests.length, reads);
           }
@@ -1353,9 +2668,23 @@ async function runStaffPageChecks() {
           assert.equal(f.permissionRequests.length, reads, 'Explicit submission Refresh keeps its existing scope.');
           f.state.phase = 'concealed';
           const concealed = f.renderSharedList();
-          assert.equal(concealed.work, false); assert.ok(!concealed.markup.includes('data-staff-intake-preview'));
+          assert.equal(concealed.work, false); assert.equal(concealed.rows, null);
           f.unmount();
         }
+        const ordinary = fixture({ role: 'admin', enabled: false, ordinaryEnabled: true,
+          response: () => ({ ...list(), submissions: [{ ...row, mode: 'ordinary' }] }) });
+        try {
+          assert.equal(ordinary.renderSharedList().work, false);
+          await setImmediate();
+          const ready = ordinary.renderSharedList();
+          assert.equal(ready.work, true);
+          assert.deepEqual(ready.rows.map(item => item.id), [submissionId]);
+          assert.equal(ordinary.requests.length, 1);
+          assert.deepEqual(ordinary.permissionRequests, [], 'Ordinary access does not read rehearsal spouse permissions.');
+          const queue = ordinary.render({});
+          assert.ok(queue.includes(submissionId));
+          assert.ok(!queue.includes(catalogs.en.staff.intakeSubmissions.notice));
+        } finally { ordinary.unmount(); }
       });
 
       test('spouse permission responses and exact record receipts remain bounded and case-specific', async () => {
@@ -1422,16 +2751,24 @@ async function runStaffPageChecks() {
     describe('Preparation', async () => {
       const compile = async path => ts.transpileModule(await readFile(new URL(`../../src/${path}`, import.meta.url), 'utf8'),
         { fileName: path, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-      const [source, identifiersSource, pageSource, continuationSource, sessionSource, viewSource] = await Promise.all([
+      const [source, identifiersSource, pageSource, continuationSource, sessionSource, viewSource, factsSource, factsViewSource,
+        intakeContractsSource, preparedReturnSource, practiceFilingSource, returnEvidenceSource] = await Promise.all([
         compile('features/staff-workspace/preparation-client.ts'), compile('lib/route-identifiers.ts'),
         compile('app/[locale]/(staff)/staff/work/preparation/page.tsx'),
         compile('features/authentication/continuation.ts'),
         compile('features/staff-session/http-client.ts'),
         compile('features/staff-workspace/preparation.tsx'),
+        compile('features/staff-workspace/preparation-facts-client.ts'),
+        compile('features/staff-workspace/preparation-facts.tsx'),
+        compile('features/client-account/intake-contracts.ts'),
+        compile('features/staff-workspace/prepared-return.tsx'),
+        compile('features/staff-workspace/practice-filing.tsx'),
+        compile('features/staff-workspace/return-evidence.tsx'),
       ]);
-      const identifiers = { exports: {} }, sessionHttp = { exports: {} };
+      const identifiers = { exports: {} }, sessionHttp = { exports: {} }, intakeContracts = { exports: {} };
       new Function('exports', identifiersSource)(identifiers.exports);
       new Function('exports', sessionSource)(sessionHttp.exports);
+      new Function('exports', intakeContractsSource)(intakeContracts.exports);
       const caseId = '0597cd38-1dd8-4b10-a345-a17068691da1', rowId = '18399bb4-e9b7-427c-8891-000000000001';
       const viewer = { userId: 'synthetic-staff', sessionId: 'original-session' };
       const queue = { viewer, available: [{ caseId, taxYear: 2026, level: 'junior' }], mine: [], approvals: [], operations: [], assigned: [] };
@@ -1440,21 +2777,314 @@ async function runStaffPageChecks() {
       const assignment = { caseId, taxYear: 2026, assignmentId: rowId, responsiblePreparer: assignee, contributors: [],
         canJoin: true, canTakeOver: true, canReassign: true, pendingTransfer: null };
       const assignedQueue = { ...queue, available: [], assigned: [assignment] };
+
+      test('prepared return preserves unknown and zero, and filing accepts only the exact admitted case and receipts', async context => {
+        const jsx = requireApp('react/jsx-runtime');
+        const { renderToStaticMarkup } = requireApp('react-dom/server');
+        const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+        const state = { phase: 'active', reauthenticationKey: null, epoch: 1,
+          admission: { viewer, membership: { revision: 1 }, sessionPolicy: { signInId: 'test-return-sign-in' } } };
+        let returnResponse;
+        const returnRequests = [];
+        const deps = {
+          'react/jsx-runtime': jsx, react: requireApp('react'), zod: requireApp('zod'),
+          '@/components/controls/button': { Button: ({ children }) => jsx.jsx('button', { children }) },
+          '@/components/controls/dialog': {},
+          '@/components/controls/native-select': { NativeSelect: ({ id, value, children, onChange }) => jsx.jsx('select', { id, value, children, onChange }) },
+          '@/components/controls/text-field': { TextField: ({ label, value }) => jsx.jsxs('label', { children: [label, jsx.jsx('input', { readOnly: true, value })] }) },
+          '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+          '@/features/client-account/residence-states': { residenceStates: [['CA', 'California']] },
+          '@/features/client-identity/practice-signing': { fictionalSigningEnabled: false },
+          '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value,
+            shortCaseReference: value => `${value.slice(0, 8)}…${value.slice(-4)}` },
+          './context': { useWorkspace: () => ({ state, labels, locale: 'en', controller: { getSnapshot: () => state } }) },
+          './http-client': { WorkspaceRequestError, createWorkspaceClient(endpoint) {
+            assert.equal(endpoint, '/api/tax-filing-cases/reviewed-return');
+            return { async request(operation, input, signal, locale) {
+              returnRequests.push({ operation, input, signal, locale }); return returnResponse;
+            } };
+          } },
+        };
+        function loadModule(source) {
+          const exports = {};
+          new Function('exports', 'require', source)(exports, name => {
+            assert.ok(Object.hasOwn(deps, name), name); return deps[name];
+          });
+          return exports;
+        }
+        const returnEvidence = deps['./return-evidence'] = loadModule(returnEvidenceSource);
+        const { WorkspacePreparedReturn, WorkspacePreparedReturnEntry, parsePreparedReturnAmount, createPreparedReturnClient } =
+          loadModule(preparedReturnSource);
+        assert.equal(parsePreparedReturnAmount(''), null);
+        assert.equal(parsePreparedReturnAmount('0'), 0);
+        assert.equal(parsePreparedReturnAmount('12.34'), 1234);
+        for (const text of ['-1', '1.999', '1e2', '99999999999999.99']) assert.equal(parsePreparedReturnAmount(text), undefined);
+
+        const returnCopy = { artifactId: '5126583d-eabc-457e-a239-000000000001', artifactVersionId: '5126583d-eabc-457e-a239-000000000002', sha256: 'f'.repeat(64),
+          sizeBytes: 100, contentType: 'application/pdf' };
+        const version = { taxFilingCaseId: caseId, taxYear: 2026, returnVersionId: '5126583d-eabc-457e-a239-000000000003', returnRevision: 4,
+          source: { sourceSubmissionId: '5126583d-eabc-457e-a239-000000000004', sourceReviewToken: 'b'.repeat(64), sourceDocumentVersionIds: [rowId] },
+          returnCopy, form8879: null, results: [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 100_000 },
+            { jurisdiction: 'state', stateCode: 'CA', outcome: 'unknown', amountCents: null }], agreedPreparationFeeCents: null };
+        const lastEvent = { eventId: '5126583d-eabc-457e-a239-000000000005', requestId: rowId, taxFilingCaseId: caseId, returnVersionId: version.returnVersionId,
+          reviewRevision: 5, action: 'submit-review', phase: 'in-review', actorKind: 'staff', actorUserId: 'actor-id-must-not-render',
+          reason: null, recordedAt: '2026-12-07T12:00:00.000Z' };
+        const review = { taxFilingCaseId: caseId, taxYear: 2026, caseRevision: 7, sourceSubmissionId: version.source.sourceSubmissionId,
+          sourceMatchesCurrent: true,
+          requiredStateCodes: ['CA'], record: { taxFilingCaseId: caseId, taxYear: 2026, reviewRevision: 5,
+            phase: 'in-review', version, approval: null, lastEvent },
+          allowedActions: ['approve', 'request-changes'], artifacts: [{ kind: 'return-copy', artifact: returnCopy }] };
+        const scope = { userId: viewer.userId, sessionId: viewer.sessionId, membershipRevision: 1, signInId: 'test-return-sign-in', epoch: 1 };
+        const render = (overrides = {}) => renderToStaticMarkup(jsx.jsx(WorkspacePreparedReturn, { review, scope,
+          reviewerName: 'Practice reviewer', feedback: null, onAction: () => assert.fail('Rendering does not send an action.'), ...overrides }));
+        const current = render();
+        for (const value of [version.returnVersionId, returnCopy.artifactVersionId, review.sourceSubmissionId,
+          'Practice reviewer', 'California', 'Unknown', labels.preparedReturn.feeUnrecorded, '$1,000.00',
+          labels.preparedReturn.approve]) assert.ok(current.includes(value), value);
+        assert.ok(!current.includes('$0.00'), 'The unknown state result and fee must not render as zero.');
+        const recordedZero = render({ review: { ...review, record: { ...review.record, version: { ...version, agreedPreparationFeeCents: 0,
+          results: [version.results[0], { jurisdiction: 'state', stateCode: 'CA', outcome: 'even', amountCents: 0 }] } } } });
+        assert.ok(recordedZero.includes('$0.00'));
+        assert.ok(recordedZero.includes('$1,000.00'));
+        assert.ok(!recordedZero.includes(labels.preparedReturn.feeUnrecorded));
+        assert.ok(!current.includes(lastEvent.actorUserId));
+        assert.ok(!render({ review: { ...review, allowedActions: [] } }).includes(labels.preparedReturn.approve));
+        assert.ok(!render({ review: { ...review, sourceSubmissionId: 'different-saved-submission' } }).includes(labels.preparedReturn.approve));
+        const changedPages = render({ review: { ...review, sourceMatchesCurrent: false } });
+        assert.ok(changedPages.includes(labels.preparedReturn.earlierSource));
+        assert.ok(!changedPages.includes(labels.preparedReturn.approve));
+        const clientCorrection = { ...lastEvent, reviewRevision: 7, action: 'request-changes', phase: 'changes-requested',
+          actorKind: 'client', actorUserId: 'synthetic-client', reason: 'Please check the state result.', recordedAt: '2026-12-07T13:00:00.000Z' };
+        const correctionReview = { ...review, allowedActions: ['record'], record: { ...review.record,
+          reviewRevision: clientCorrection.reviewRevision, phase: clientCorrection.phase, lastEvent: clientCorrection } };
+        const correction = render({ review: correctionReview });
+        for (const value of [labels.preparedReturn.stages['changes-requested'], labels.preparedReturn.decisionDate,
+          clientCorrection.reason, clientCorrection.recordedAt, version.returnVersionId, labels.preparedReturn.saveFigures]) {
+          assert.ok(correction.includes(value), value);
+        }
+        assert.ok(!correction.includes(labels.preparedReturn.approve), 'The requested correction needs a fresh review.');
+        const draft = render({ review: { ...review, record: null, requiredStateCodes: [], allowedActions: ['record'] } });
+        assert.ok(draft.includes(labels.preparedReturn.saveFigures));
+        assert.ok(draft.includes(`title="${returnCopy.artifactVersionId}"`));
+        assert.ok(draft.includes(`${returnCopy.artifactVersionId.slice(0, 8)}…${returnCopy.artifactVersionId.slice(-4)}`));
+        assert.ok(!draft.includes(labels.preparedReturn.authorizationForm));
+        assert.ok(!draft.includes('California'));
+        assert.ok(!draft.includes(labels.preparedReturn.approve));
+        assert.equal(render({ scope: { ...scope, sessionId: 'other-session' } }), '');
+        assert.equal(render({ feedback: 'denied' }), '');
+        state.reauthenticationKey = 1;
+        assert.equal(render(), '');
+
+        const client = createPreparedReturnClient(), abort = signal();
+        const selected = { caseId, submissionId: review.sourceSubmissionId };
+        const renderEntry = () => renderToStaticMarkup(jsx.jsx(WorkspacePreparedReturnEntry, selected));
+        assert.equal(renderEntry(), '');
+        state.reauthenticationKey = null;
+        assert.ok(renderEntry().includes(labels.preparedReturn.title));
+        assert.deepEqual(returnRequests, [], 'Opening the saved submission does not fetch the return.');
+        state.admission.sessionPolicy.signInId = null;
+        assert.equal(renderEntry(), '');
+        returnResponse = review;
+        assert.deepEqual(await client.read(selected, scope, abort, 'sw'), review);
+        assert.deepEqual(returnRequests[0], { operation: 'staffRead', input: { taxFilingCaseId: caseId,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }, signal: abort, locale: 'sw' });
+        await assert.rejects(client.read({ ...selected, submissionId: rowId }, scope, abort, 'en'), error => error.status === 409);
+        await assert.rejects(client.read({ ...selected, caseId: rowId }, scope, abort, 'en'), error => error.status === 502);
+        const command = { taxFilingCaseId: caseId, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId,
+          expectedCaseRevision: 7, expectedReviewRevision: 5, expectedReturnVersionId: version.returnVersionId, requestId: rowId,
+          action: 'approve' };
+        const receipt = { ...lastEvent, action: 'approve', phase: 'approved', reviewRevision: 6, actorUserId: viewer.userId };
+        returnResponse = { receipt: { ...receipt, requestId: caseId }, matchesCurrent: true };
+        await assert.rejects(client.write(command, abort, 'en'), error => error.status === 502);
+        returnResponse = { receipt, matchesCurrent: true };
+        assert.deepEqual(await client.write(command, abort, 'en'), receipt);
+        assert.deepEqual(returnRequests.at(-1), returnRequests.at(-2), 'An uncertain action can use the exact same request.');
+
+        const filing = loadModule(practiceFilingSource).createPracticeFilingClient();
+        const filingViewer = { taxFilingCaseId: caseId, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const jurisdiction = { kind: 'state', stateCode: 'CA' };
+        const releaseGrant = '5126583d-eabc-457e-a239-000000000006', reconcileGrant = '5126583d-eabc-457e-a239-000000000007';
+        const previousAttemptId = '5126583d-eabc-457e-a239-000000000008', attemptId = '5126583d-eabc-457e-a239-000000000009';
+        const releaseOption = { jurisdiction, returnVersionId: version.returnVersionId, reviewRevision: 6,
+          artifactVersionId: returnCopy.artifactVersionId, artifactSha256: returnCopy.sha256, previousAttemptId };
+        const history = { taxFilingCaseId: caseId, revision: 7, jurisdictions: [], permissions: ['release'], grantIds: { release: releaseGrant },
+          entries: [], beforeRevision: null, releaseOptions: [releaseOption], observationOptions: [] };
+        const readOnlyHistory = { ...history, permissions: [], grantIds: {}, releaseOptions: [], jurisdictions: [
+          { jurisdiction: { kind: 'federal' }, status: 'ACCEPTED', nextAction: 'staff-follow-up' },
+          { jurisdiction, status: 'REJECTED_RETRYABLE', nextAction: 'staff-correction' },
+          { jurisdiction: { kind: 'state', stateCode: 'NY' }, status: 'SUBMITTED', nextAction: 'await-acknowledgment' },
+        ] };
+        state.admission.sessionPolicy.signInId = scope.signInId;
+        const react = deps.react;
+        let firstState = true;
+        deps.react = { ...react, useState(initial) {
+          const value = firstState ? readOnlyHistory : initial;
+          firstState = false;
+          return react.useState(value);
+        } };
+        try {
+          const { WorkspacePracticeFilingEntry } = loadModule(practiceFilingSource);
+          const entry = jsx.jsx(WorkspacePracticeFilingEntry, selected);
+          const markup = renderToStaticMarkup(entry);
+          const { statuses, nextActions, noActions } = labels.practiceFiling;
+          const federalRow = markup.split('data-filing-jurisdiction="federal"')[1].split('</dd>')[0];
+          assert.ok(federalRow.includes(statuses.ACCEPTED) && federalRow.includes(nextActions['staff-follow-up']));
+          for (const action of ['staff-correction', 'await-acknowledgment']) assert.ok(markup.includes(nextActions[action]));
+          assert.ok(markup.includes(noActions));
+          assert.doesNotMatch(markup, /<form/);
+          state.reauthenticationKey = 1;
+          assert.equal(renderToStaticMarkup(entry), '');
+        } finally {
+          state.reauthenticationKey = null;
+          deps.react = react;
+        }
+        const invalidFiling = error => error instanceof WorkspaceRequestError && error.code === 'WORKSPACE_UNAVAILABLE' && error.status === 502;
+        for (const malformed of [{ ...history, taxFilingCaseId: rowId }, { ...history, grantIds: { release: 'not-a-grant' } }]) {
+          returnResponse = malformed;
+          await assert.rejects(filing.read(filingViewer, abort, 'sw'), invalidFiling);
+        }
+        returnResponse = history;
+        assert.deepEqual(await filing.read(filingViewer, abort, 'sw'), history);
+        assert.deepEqual(returnRequests.at(-1), { operation: 'filingStaffRead', input: { ...filingViewer, beforeRevision: null },
+          signal: abort, locale: 'sw' });
+
+        const { artifactSha256, ...releaseBinding } = releaseOption;
+        const release = { ...filingViewer, ...releaseBinding, action: 'release', requestId: rowId,
+          expectedRevision: history.revision, expectedGrantId: history.grantIds.release };
+        const started = { ...releaseBinding, taxFilingCaseId: caseId, actorUserId: viewer.userId, action: 'release', requestId: rowId,
+          eventId: attemptId, attemptId, attemptNumber: 2, revision: 8, status: 'SUBMITTED', reportedStatus: null, artifactSha256,
+          reason: null, evidenceReference: null, practiceDueAt: null, occurredAt: lastEvent.recordedAt, recordedAt: lastEvent.recordedAt,
+          nextAction: 'await-acknowledgment' };
+        for (const mismatch of [{ actorUserId: 'other-staff' }, { requestId: caseId }, { revision: 7 },
+          { jurisdiction: { kind: 'federal' } }, { artifactVersionId: caseId }, { previousAttemptId: null }]) {
+          returnResponse = { ...started, ...mismatch };
+          await assert.rejects(filing.write(release, abort, 'en'), invalidFiling);
+        }
+        returnResponse = started;
+        assert.deepEqual(await filing.write(release, abort, 'en'), started);
+        assert.deepEqual(returnRequests.at(-1), { operation: 'filingStaffWrite', input: release, signal: abort, locale: 'en' });
+
+        const observe = { ...filingViewer, jurisdiction, attemptId, action: 'observe', expectedGrantId: reconcileGrant,
+          expectedRevision: started.revision, requestId: lastEvent.eventId, evidenceReference: '5126583d-eabc-457e-a239-00000000000a',
+          occurredAt: started.occurredAt, outcome: 'REJECTED_RETRYABLE', reason: 'Practice correction required',
+          practiceDueAt: '2026-12-10T12:00:00.000Z' };
+        const rejection = { ...started, eventId: '5126583d-eabc-457e-a239-00000000000b', requestId: observe.requestId,
+          action: 'observe', revision: 9, status: observe.outcome, reason: observe.reason, evidenceReference: observe.evidenceReference,
+          practiceDueAt: observe.practiceDueAt, nextAction: 'staff-correction' };
+        returnResponse = { ...rejection, attemptId: previousAttemptId };
+        await assert.rejects(filing.write(observe, abort, 'en'), invalidFiling);
+        returnResponse = rejection;
+        assert.deepEqual(await filing.write(observe, abort, 'en'), rejection);
+        assert.deepEqual(returnRequests.at(-1), { operation: 'filingStaffWrite', input: observe, signal: abort, locale: 'en' });
+        assert.deepEqual(returnRequests.at(-1), returnRequests.at(-2), 'An uncertain outcome keeps the same evidence and request.');
+
+        await context.test('manual filing and fee require separate, exact approval reads and a matched evidence receipt', async () => {
+          const { StaffReturnEvidenceView, WorkspaceManualFilingEntry, createStaffReturnEvidenceClient } = returnEvidence;
+          const client = createStaffReturnEvidenceClient();
+          const approval = { ...filingViewer, returnVersionId: version.returnVersionId, reviewRevision: 6 };
+          const entrySelection = { ...filingViewer, submissionId: version.source.sourceSubmissionId };
+          const entry = { viewer, taxFilingCaseId: caseId, submissionId: entrySelection.submissionId,
+            returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision, jurisdictions: ['federal', 'CA'] };
+          const invalid = error => error instanceof WorkspaceRequestError && error.status === 502;
+          const disclosure = jsx.jsx(WorkspaceManualFilingEntry, { caseId, submissionId: entrySelection.submissionId });
+          const beforeDisclosure = returnRequests.length;
+          assert.ok(renderToStaticMarkup(disclosure).includes(labels.returnEvidence.filing));
+          state.reauthenticationKey = 1;
+          try { assert.equal(renderToStaticMarkup(disclosure), ''); }
+          finally { state.reauthenticationKey = null; }
+          assert.equal(returnRequests.length, beforeDisclosure, 'The filing disclosure does not read before a current viewer opens it.');
+          for (const mismatch of [{ taxFilingCaseId: rowId }, { submissionId: rowId }, { viewer: { ...viewer, sessionId: 'other-session' } },
+            { jurisdictions: [] }, { jurisdictions: ['CA', 'CA'] }, { results: [] }]) {
+            returnResponse = { ...entry, ...mismatch };
+            await assert.rejects(client.readFilingEntry(entrySelection, abort, 'en'), invalid);
+          }
+          returnResponse = entry;
+          assert.deepEqual(await client.readFilingEntry(entrySelection, abort, 'en'), entry);
+          assert.deepEqual(returnRequests.at(-1), { operation: 'manualFilingStaffEntry', input: entrySelection, signal: abort, locale: 'en' });
+          const selection = { ...approval, jurisdiction: 'CA' };
+          const evidence = { evidenceId: observe.evidenceReference, attemptId, previousAttemptId: null,
+            returnVersionId: returnCopy.artifactVersionId, reviewRevision: 5 };
+          const ack = { ...evidence, action: 'record-acknowledgment', expectedGrantId: reconcileGrant, outcome: 'ACCEPTED' };
+          const correction = { ...evidence, action: 'record-transmission', expectedGrantId: releaseGrant, outcome: 'SUBMITTED' };
+          const filingRead = { viewer, taxFilingCaseId: caseId, returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision,
+            jurisdiction: 'CA', lane: 'rehearsal', revision: 9, history: [], offers: [ack, correction],
+            grants: [{ id: reconcileGrant, scope: 'reconcile' }, { id: releaseGrant, scope: 'release' }] };
+          for (const mismatch of [{ taxFilingCaseId: rowId }, { viewer: { ...viewer, sessionId: 'other-session' } },
+            { reviewRevision: 5 }, { jurisdiction: 'federal' }, { providerReference: 'private' },
+            { offers: [{ ...ack, expectedGrantId: releaseGrant }] }, { offers: [{ ...correction, attemptId: null }] }]) {
+            returnResponse = { ...filingRead, ...mismatch };
+            await assert.rejects(client.readFiling(selection, abort, 'en'), invalid);
+          }
+          returnResponse = filingRead;
+          const admitted = await client.readFiling(selection, abort, 'en');
+          assert.deepEqual(returnRequests.at(-1), { operation: 'manualFilingStaffRead', input: selection, signal: abort, locale: 'en' });
+          const pending = { filing: admitted, offer: admitted.offers[0], requestId: rowId };
+          const count = returnRequests.length;
+          await assert.rejects(client.record(approval, { ...pending, offer: { ...ack } }, abort, 'en'), invalid);
+          await assert.rejects(client.record({ ...approval, reviewRevision: 7 }, pending, abort, 'en'), invalid);
+          assert.equal(returnRequests.length, count);
+          const saved = { eventId: rejection.eventId, taxFilingCaseId: caseId, jurisdiction: 'CA', lane: 'rehearsal',
+            revision: 10, requestId: rowId, action: ack.action, outcome: ack.outcome, evidenceId: ack.evidenceId,
+            packageEvidenceId: releaseGrant, attemptId, attemptNumber: 2, previousAttemptId,
+            returnVersionId: ack.returnVersionId, reviewRevision: ack.reviewRevision, recordedAt: lastEvent.recordedAt };
+          for (const mismatch of [{ lane: 'office' }, { requestId: caseId }, { attemptId: caseId },
+            { returnVersionId: approval.returnVersionId }, { outcome: 'REJECTED_FINAL' }]) {
+            returnResponse = { ...saved, ...mismatch };
+            await assert.rejects(client.record(approval, pending, abort, 'en'), invalid);
+          }
+          returnResponse = saved;
+          assert.deepEqual(await client.record(approval, pending, abort, 'en'), saved);
+          assert.deepEqual(returnRequests.at(-1), { operation: 'manualFilingStaffWrite', signal: abort, locale: 'en', input: {
+            ...filingViewer, jurisdiction: 'CA', expectedRevision: admitted.revision, requestId: rowId, action: ack.action,
+            evidenceId: ack.evidenceId, expectedGrantId: reconcileGrant, attemptId, previousAttemptId: null } });
+          assert.deepEqual(returnRequests.at(-2), returnRequests.at(-1), 'A retry uses the same action and evidence.');
+
+          const fee = { viewer, taxFilingCaseId: caseId, returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision,
+            lane: 'rehearsal', invoice: { amountCents: 15000, status: 'settled', currency: 'USD', issuedAt: lastEvent.recordedAt } };
+          returnResponse = { ...fee, returnVersionId: ack.returnVersionId };
+          await assert.rejects(client.readFee(approval, abort, 'sw'), invalid);
+          returnResponse = fee;
+          const admittedFee = await client.readFee(approval, abort, 'sw');
+          assert.deepEqual(returnRequests.at(-1), { operation: 'preparationFeeStaffRead', input: approval, signal: abort, locale: 'sw' });
+          returnResponse = { ...fee, invoice: null };
+          assert.equal((await client.readFee(approval, abort, 'en')).invoice, null);
+
+          const copy = labels.returnEvidence;
+          const renderEvidence = (kind, data) => renderToStaticMarkup(jsx.jsx(StaffReturnEvidenceView, { result: { kind, data },
+            copy, disabled: false, locale: 'en', onRecord: () => assert.fail('Rendering cannot write evidence.') }));
+          const offered = renderEvidence('filing', admitted);
+          assert.match(offered, /<form/);
+          assert.ok(offered.includes(copy.actions['record-acknowledgment']));
+          assert.ok(offered.includes(copy.practiceOutcomes.ACCEPTED));
+          const readOnly = renderEvidence('filing', { ...admitted, revision: 10, history: [saved], offers: [] });
+          assert.doesNotMatch(readOnly, /<form/);
+          assert.ok(readOnly.includes(copy.approval.replace('{revision}', String(saved.reviewRevision))));
+          for (const privateField of [ack.evidenceId, reconcileGrant, viewer.sessionId, saved.packageEvidenceId,
+            copy.filingOutcomes.ACCEPTED]) assert.ok(!readOnly.includes(privateField) && !offered.includes(privateField));
+          const invoice = renderEvidence('fee', admittedFee);
+          assert.ok(invoice.includes('$150.00') && invoice.includes(copy.practiceInvoiceStatuses.settled));
+          assert.ok(!invoice.includes(copy.invoiceStatuses.settled));
+          assert.doesNotMatch(invoice, /<form|<button/);
+        });
+      });
+
       class WorkspaceRequestError extends Error {
         constructor(code, status) { super(code); this.code = code; this.status = status; }
       }
-      function fixture(respond) {
+      function fixture(respond, factsSelection = null, hook = 'facts', role = 'staff') {
         const document = { hidden: false }, effects = [], slots = [], calls = [];
         let cursor = 0, cleanups = [], rechecks = 0, denials = 0;
         const session = { phase: 'ready' };
         const snapshot = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
-          viewer, membership: { revision: 1 }, sessionPolicy: { signInId: 'staff-sign-in' },
+          viewer, membership: { revision: 1, role }, sessionPolicy: { signInId: 'staff-sign-in' },
         } };
         const controller = { getSnapshot: () => snapshot, session: { getSnapshot: () => session },
           recheckSession() { rechecks++; snapshot.phase = 'concealed'; }, denied() { denials++; snapshot.phase = 'unavailable'; } };
         const dependencies = {
           '@/lib/route-identifiers': identifiers.exports,
           '../staff-session/http-client': sessionHttp.exports,
+          '../client-account/intake-contracts': intakeContracts.exports,
+          '@/features/client-account/intake-contracts': intakeContracts.exports,
           './context': { useWorkspace: () => ({ controller, state: snapshot, locale: 'sw' }) },
           './http-client': { WorkspaceRequestError, createWorkspaceClient(endpoint) {
             assert.equal(endpoint, '/api/staff-workspace/preparation');
@@ -1465,6 +3095,7 @@ async function runStaffPageChecks() {
             } };
           } },
           react: {
+            useCallback: callback => callback,
             useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
             useState(value) {
               const i = cursor++;
@@ -1479,29 +3110,1100 @@ async function runStaffPageChecks() {
             },
           },
         };
+        const factsPort = { mode: 'synthetic-rehearsal',
+          readAdmission(input, signal, locale) { calls.push({ operation: 'readFactsAdmission', input, signal, locale }); return respond('readFactsAdmission', input); },
+          admit(input, signal, locale) { calls.push({ operation: 'admitFacts', input, signal, locale }); return respond('admitFacts', input); },
+          read(input, signal, locale) { calls.push({ operation: 'readFacts', input, signal, locale }); return respond('readFacts', input); },
+          record(input, signal, locale) { calls.push({ operation: 'recordFacts', input, signal, locale }); return respond('recordFacts', input); },
+          requestReplacement(input, signal, locale) { calls.push({ operation: 'requestReplacement', input, signal, locale }); return respond('requestReplacement', input); },
+          preview(input, signal, locale) { calls.push({ operation: 'previewDocument', input, signal, locale }); return respond('previewDocument', input); },
+        };
         const loaded = { exports: {} };
-        new Function('exports', 'require', 'document', source)(loaded.exports, name => {
+        new Function('exports', 'require', 'document', factsSelection ? factsSource : source)(loaded.exports, name => {
           assert.ok(Object.hasOwn(dependencies, name), name);
           return dependencies[name];
         }, document);
         return { calls, snapshot, document, session, get rechecks() { return rechecks; }, get denials() { return denials; },
-          render() { cursor = 0; const value = loaded.exports.usePreparation(); effects.splice(0).forEach(run => run()); return value; },
+          render() {
+            cursor = 0;
+            const value = factsSelection
+              ? hook === 'admission' ? loaded.exports.usePreparationFactsAdmission(factsSelection, factsPort)
+                : hook === 'completeness' ? loaded.exports.useOrdinaryPreparationCompleteness(factsSelection)
+                : loaded.exports.usePreparationFacts(factsSelection, factsPort)
+              : loaded.exports.usePreparation();
+            effects.splice(0).forEach(run => run());
+            return value;
+          },
           unmount() { cleanups.forEach(cleanup => cleanup?.()); cleanups = []; slots.length = 0; } };
       }
 
-      test('the preparation page requires the same local fixture gate as its navigation', () => {
+      const factSelection = { taxFilingCaseId: caseId, submissionId: rowId, sourceId: '19399bb4-e9b7-427c-8891-000000000002',
+        documentVersionId: '19399bb4-e9b7-427c-8891-000000000001' };
+      const factReadings = { box1: { state: 'amount', value: '42000.00' }, box2: { state: 'printed-zero' }, box10: { state: 'blank' } };
+      function factsData(overrides = {}) {
+        const document = { versionId: factSelection.documentVersionId, receipt: { documentId: '19399bb4-e9b7-427c-8891-000000000003',
+          versionId: factSelection.documentVersionId, sizeBytes: 16, sha256: 'b'.repeat(64), state: 'received' },
+          kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole', caption: null,
+          contentType: 'application/pdf', source: { type: 'employer', id: factSelection.sourceId, record: 'w2' } };
+        return { mode: 'synthetic-rehearsal', viewer, authorityToken: 'e'.repeat(64), revision: 0, review: null,
+          source: { token: 'a'.repeat(64), binding: { mode: 'synthetic-rehearsal', ...factSelection,
+            person: 'primary', formNumber: 1, taxYear: 2026, document,
+            proposals: { clientSupplied: { box1: null }, simulatedExtraction: null } } },
+          capabilities: { canCheck: true, canCorrect: false, canApprove: false },
+          safety: { versionId: document.versionId, documentId: document.receipt.documentId, sha256: document.receipt.sha256,
+            sizeBytes: document.receipt.sizeBytes, current: true, status: 'safe', reason: null, checkedAt: '2026-11-25T10:00:00.000Z',
+            preview: { id: '19399bb4-e9b7-427c-8891-000000000004', pageCount: 2, contentType: 'image/png' } }, ...overrides };
+      }
+      function checkedFactsData(readings = factReadings, adminVerified = false) {
+        const data = factsData({ revision: 1, capabilities: { canCheck: true, canCorrect: true, canApprove: true,
+          ...(adminVerified ? { canApproveObservedBox10: true } : {}) } });
+        data.review = { id: rowId, action: 'check', revision: 1, sourceToken: data.source.token,
+          current: true, approved: false, observations: { clientSupplied: { box1: null }, simulatedExtraction: null,
+            checked: structuredClone(readings), corrected: null, correctionReason: null, unresolvedConflicts: [] },
+          correctionReason: null, actorUserId: viewer.userId, occurredAt: '2026-11-25T10:00:00.000Z' };
+        return data;
+      }
+      function multipartFactsData() {
+        const data = factsData(), first = data.source.binding.document, second = structuredClone(first);
+        second.part = 'page-2'; second.versionId = '29399bb4-e9b7-427c-8891-000000000002';
+        second.receipt = { ...second.receipt, versionId: second.versionId, documentId: '29399bb4-e9b7-427c-8891-000000000003' };
+        const safety = { ...data.safety, versionId: second.versionId, documentId: second.receipt.documentId,
+          preview: { id: '29399bb4-e9b7-427c-8891-000000000004', pageCount: 2, contentType: 'image/png' } };
+        data.source.binding.pages = [{ document: first, safety: data.safety }, { document: second, safety }];
+        return data;
+      }
+      function factReceipt(input) {
+        return { mode: 'synthetic-rehearsal', viewer, taxFilingCaseId: caseId, requestId: input.requestId,
+          reviewId: rowId, revision: input.expectedReviewRevision + 1, action: input.action,
+          sourceToken: input.expectedSourceToken, recordedAt: '2026-11-25T10:00:00.000Z' };
+      }
+
+      function admissionData(overrides = {}) {
+        return { mode: 'synthetic-rehearsal', viewer, ...factSelection, status: 'ready-to-admit', canAdmit: true,
+          expectedReviewToken: 'a'.repeat(64), sourceToken: 'b'.repeat(64), assignmentId: null, ...overrides };
+      }
+      function admissionReceipt(input) {
+        return { mode: 'synthetic-rehearsal', viewer, taxFilingCaseId: caseId, submissionId: rowId,
+          requestId: input.requestId, assignmentId: '29399bb4-e9b7-427c-8891-000000000001',
+          admittedAt: '2026-11-25T10:00:00.000Z', workflowState: 'PREP_IN_PROGRESS' };
+      }
+
+      test('ordinary completeness keeps the exact saved case revision after a confirmed retry', async () => {
+        const caseRevision = 4, reviewToken = 'a'.repeat(64);
+        const assignmentId = '29399bb4-e9b7-427c-8891-000000000001';
+        let writes = 0;
+        const view = fixture(async (operation, input) => {
+          if (operation === 'readFactsAdmission') return { mode: 'ordinary', viewer, ...factSelection,
+            assignmentId, caseRevision, reviewToken, canAdmit: false, status: 'human-review-required' };
+          assert.equal(operation, 'confirmCompleteness');
+          return { mode: 'ordinary', viewer, taxFilingCaseId: caseId, submissionId: rowId, assignmentId,
+            requestId: ++writes === 1 ? caseId : input.requestId, confirmedAt: '2026-12-15T11:00:00.000Z',
+            canAdmit: false, status: 'human-review-complete' };
+        }, factSelection, 'completeness');
+        try {
+          view.render(); await setImmediate();
+          assert.equal(view.render().state.review.caseRevision, caseRevision);
+          await view.render().confirm();
+          assert.equal(view.render().state.uncertain, true);
+          assert.equal(view.render().state.review.caseRevision, caseRevision);
+          await view.render().confirm();
+          assert.deepEqual(view.render().state, { phase: 'ready', review: { assignmentId, reviewToken,
+            caseRevision: caseRevision + 1, status: 'human-review-complete' } });
+          assert.deepEqual(view.calls.map(call => call.operation), ['readFactsAdmission', 'confirmCompleteness', 'confirmCompleteness']);
+          const command = view.calls[1].input;
+          assert.deepEqual(command, { ...factSelection, assignmentId, expectedCaseRevision: caseRevision,
+            expectedReviewToken: reviewToken, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId,
+            confirmed: true, requestId: command.requestId });
+          assert.deepEqual(view.calls[2].input, command);
+        } finally { view.unmount(); }
+      });
+
+      test('preparation admission requires its exact confirmed receipt across hiding, denial and source changes', async () => {
+        let complete, firstBody, writes = 0, current = admissionData();
+        const f = fixture((operation, input) => {
+          if (operation === 'readFactsAdmission') return current;
+          assert.equal(operation, 'admitFacts'); writes++;
+          if (writes === 1) { firstBody = structuredClone(input); return new Promise(done => { complete = done; }); }
+          if (writes === 2) throw new WorkspaceRequestError('FORBIDDEN', 403);
+          return admissionReceipt(input);
+        }, factSelection, 'admission');
+        f.render(); await setImmediate();
+        assert.equal(f.render().state.data.canAdmit, true);
+        assert.deepEqual(f.calls.map(call => call.operation), ['readFactsAdmission'], 'A readiness read cannot begin preparation.');
+        const pending = f.render().start();
+        assert.equal(f.render().state.pending, true);
+        assert.deepEqual(firstBody, { ...factSelection, expectedViewerUserId: viewer.userId,
+          expectedViewerSessionId: viewer.sessionId, requestId: firstBody.requestId,
+          expectedReviewToken: 'a'.repeat(64), expectedSourceToken: 'b'.repeat(64), confirmed: true });
+        assert.match(firstBody.requestId, /^[0-9a-f-]{36}$/i);
+        f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++; f.unmount();
+        complete(admissionReceipt(firstBody)); assert.equal(await pending, undefined, 'Concealed UI discards the late acknowledgment.');
+        current = admissionData({ status: 'admitted', canAdmit: false, assignmentId: admissionReceipt(firstBody).assignmentId });
+        f.document.hidden = false; f.snapshot.phase = 'active';
+        f.render(); await setImmediate();
+        assert.equal(f.render().state.data.status, 'admitted');
+        assert.equal(f.render().state.feedback, 'uncertain', 'An admitted status is not this command receipt.');
+        assert.equal(await f.render().start(), undefined);
+        assert.equal(await f.render().retryAction(), undefined);
+        assert.equal(f.render().state.phase, 'denied');
+        f.render().retry(); f.render(); await setImmediate();
+        assert.equal(f.render().state.feedback, 'uncertain', 'Permission restoration cannot acknowledge an earlier uncertain command.');
+        assert.equal(await f.render().retryAction(), 'admitted');
+        assert.equal(f.render().state.feedback, 'admitted');
+        assert.equal(f.render().state.data.assignmentId, admissionReceipt(firstBody).assignmentId);
+        assert.deepEqual(f.calls.filter(call => call.operation === 'admitFacts').map(call => call.input), [firstBody, firstBody, firstBody]);
+        assert.equal(f.calls.filter(call => call.operation === 'readFactsAdmission').length, 3, 'The exact receipt opens facts without an extra status read.');
+        f.unmount();
+
+        let reads = 0;
+        const changed = fixture(operation => {
+          if (operation === 'readFactsAdmission' && ++reads === 1) return admissionData();
+          throw new WorkspaceRequestError(operation === 'admitFacts' ? 'WORKSPACE_CHANGED' : 'FORBIDDEN', operation === 'admitFacts' ? 409 : 403);
+        }, factSelection, 'admission');
+        changed.render(); await setImmediate();
+        changed.session.phase = 'locked'; assert.equal(await changed.render().start(), undefined);
+        assert.equal(changed.calls.length, 1, 'A locked native session cannot issue admission.');
+        changed.session.phase = 'ready';
+        assert.equal(await changed.render().start(), 'changed'); changed.render(); await setImmediate();
+        assert.equal(changed.render().state.phase, 'denied'); assert.equal(await changed.render().retryAction(), undefined);
+        assert.equal(changed.calls.filter(call => call.operation === 'admitFacts').length, 1);
+        changed.unmount();
+      });
+
+      function loadFactsClient(requests, respond = operation => ({ operation })) {
+        const dependencies = {
+          react: requireApp('react'), '@/lib/route-identifiers': identifiers.exports,
+          '../staff-session/http-client': sessionHttp.exports,
+          '../client-account/intake-contracts': intakeContracts.exports,
+          '@/features/client-account/intake-contracts': intakeContracts.exports,
+          './context': { useWorkspace() { throw new Error('Port construction does not resolve a viewer.'); } },
+          './http-client': { WorkspaceRequestError, createWorkspaceClient(endpoint) {
+            assert.equal(endpoint, '/api/staff-workspace/preparation');
+            return { async request(operation, input, signal, locale) {
+              requests.push({ operation, input, signal, locale }); return respond(operation);
+            } };
+          } },
+        };
+        const loaded = { exports: {} };
+        new Function('exports', 'require', factsSource)(loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name];
+        });
+        return loaded.exports;
+      }
+      const loadFactsHttpPort = requests => loadFactsClient(requests).createPreparationFactsHttpPort;
+
+      test('original export options bind the current case and viewer and refuse malformed or denied authority', async () => {
+        const requests = [], requestSignal = signal();
+        const options = { taxFilingCaseId: caseId, viewer: { ...viewer },
+          files: [{ versionId: factSelection.documentVersionId, purposes: ['tax-preparation'] }] };
+        let response = options;
+        const { createOriginalDocumentExportHttpPort } = loadFactsClient(requests, () => response);
+        const port = createOriginalDocumentExportHttpPort(caseId, viewer);
+        const malformed = error => error instanceof WorkspaceRequestError && error.status === 502;
+        for (const change of [
+          { taxFilingCaseId: rowId }, { viewer: { ...viewer, userId: 'other-staff' } },
+          { viewer: { ...viewer, sessionId: 'another-session' } }, { files: null },
+          { files: [{ versionId: 'not-a-version', purposes: ['tax-preparation'] }] },
+          { files: [{ versionId: factSelection.documentVersionId, purposes: [true] }] },
+        ]) {
+          response = { ...options, ...change };
+          await assert.rejects(port.read(requestSignal, 'sw'), malformed);
+        }
+        response = options;
+        assert.deepEqual(await port.read(requestSignal, 'sw'), options);
+        assert.deepEqual(requests.at(-1), { operation: 'readOriginalExportOptions', input: { taxFilingCaseId: caseId,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }, signal: requestSignal, locale: 'sw' });
+        response = { ...options, files: [] };
+        assert.deepEqual(await port.read(requestSignal, 'sw'), response, 'No granted versions is a valid empty result.');
+        const denial = new WorkspaceRequestError('FORBIDDEN', 403);
+        const denied = loadFactsClient([], () => { throw denial; }).createOriginalDocumentExportHttpPort(caseId, viewer);
+        await assert.rejects(denied.read(requestSignal, 'en'), error => error === denial);
+      });
+
+      test('original downloads require fresh bound options and release only the exact private attachment bytes', async () => {
+        const bytes = new globalThis.TextEncoder().encode('%PDF-1.7\nFictional original document\n%%EOF\n');
+        const file = { kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole', caption: null,
+          source: { type: 'employer', record: 'w2', id: factSelection.sourceId }, contentType: 'application/pdf',
+          versionId: factSelection.documentVersionId, receipt: { state: 'received', documentId: rowId,
+            versionId: factSelection.documentVersionId, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') } };
+        const purpose = 'tax-preparation', options = { taxFilingCaseId: caseId, viewer,
+          files: [{ versionId: file.versionId, purposes: [purpose] }] };
+        const { createOriginalDocumentExportHttpPort } = loadFactsClient([], () => options);
+        const port = createOriginalDocumentExportHttpPort(caseId, viewer), requestSignal = signal();
+        const invalidInput = error => error instanceof WorkspaceRequestError && error.status === 400;
+        const invalidResponse = error => error instanceof WorkspaceRequestError && error.status === 502;
+        const saved = globalThis.fetch, calls = [];
+        const headers = { 'content-type': file.contentType, 'content-length': String(bytes.length),
+          'x-jambo-finance-export-length': String(bytes.length),
+          'content-disposition': 'attachment; filename="original-document.pdf"',
+          'x-jambo-finance-export-id': '19399bb4-e9b7-427c-8891-000000000005', 'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin',
+          'content-security-policy': "default-src 'none'; sandbox", vary: 'Cookie, Origin, Sec-Fetch-Site' };
+        try {
+          globalThis.fetch = async (endpoint, input) => {
+            calls.push({ endpoint, input }); return new Response(bytes, { headers });
+          };
+          await assert.rejects(port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en'), invalidInput);
+          await port.read(requestSignal, 'en');
+          for (const [selected, requestedPurpose, reason] of [
+            [{ ...file, versionId: rowId, receipt: { ...file.receipt, versionId: rowId } }, purpose, 'Compare the saved form.'],
+            [file, 'ungranted-purpose', 'Compare the saved form.'], [file, purpose, '   '], [file, purpose, 'x'.repeat(1025)],
+          ]) await assert.rejects(port.download(selected, requestedPurpose, reason, requestSignal, 'en'), invalidInput);
+          assert.equal(calls.length, 0);
+          const result = await port.download(file, purpose, '  Compare the saved form.\r\nKeep its version.  ', requestSignal, 'sw');
+          assert.equal(result.blob.type, file.contentType);
+          assert.deepEqual(new Uint8Array(await result.blob.arrayBuffer()), bytes);
+          assert.equal(result.fileName, `original-${file.versionId}.pdf`);
+          assert.equal(calls.length, 1);
+          const [{ endpoint, input }] = calls;
+          assert.equal(endpoint, '/api/staff-workspace/preparation');
+          assert.equal(input.credentials, 'same-origin'); assert.equal(input.cache, 'no-store'); assert.equal(input.redirect, 'error');
+          assert.equal(input.headers.accept, file.contentType); assert.equal(input.headers['x-jambo-finance-locale'], 'sw');
+          assert.deepEqual(JSON.parse(input.body), { operation: 'exportOriginal', input: { taxFilingCaseId: caseId,
+            expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId, versionId: file.versionId,
+            purpose, reason: 'Compare the saved form.\nKeep its version.' } });
+          const noLength = new Headers(headers); noLength.delete('content-length');
+          globalThis.fetch = async () => new Response(bytes, { headers: noLength });
+          assert.equal((await port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en')).blob.size, bytes.length);
+          for (const changed of [{ 'content-type': 'image/svg+xml' }, { 'content-length': String(bytes.length + 1) },
+            { 'x-jambo-finance-export-length': String(bytes.length + 1) },
+            { 'x-jambo-finance-export-id': 'not-a-receipt' }, { 'content-disposition': 'inline' },
+            { 'cache-control': 'public, max-age=600' }, { 'cross-origin-resource-policy': 'cross-origin' }, { vary: 'Origin' }]) {
+            globalThis.fetch = async () => new Response(bytes, { headers: { ...headers, ...changed } });
+            await assert.rejects(port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en'), invalidResponse);
+          }
+          for (const wrongBytes of [bytes.slice(1), new Uint8Array(bytes.length)]) {
+            globalThis.fetch = async () => new Response(wrongBytes, { headers });
+            await assert.rejects(port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en'), invalidResponse);
+          }
+          let deniedCalls = 0;
+          globalThis.fetch = async () => { deniedCalls++; return Response.json({ code: 'STEP_UP_REQUIRED' }, { status: 403 }); };
+          await assert.rejects(port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en'),
+            error => error instanceof WorkspaceRequestError && error.status === 403 && error.code === 'STEP_UP_REQUIRED');
+          await assert.rejects(port.download(file, purpose, 'Compare the saved form.', requestSignal, 'en'), invalidInput);
+          assert.equal(deniedCalls, 1, 'A verification refusal cannot automatically retry or retain readiness.');
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('normal W-2 HTTP requests retain the selected source and current viewer on the native endpoint', async () => {
+        const requests = [], port = loadFactsHttpPort(requests)(factSelection, viewer), abort = new AbortController();
+        const common = { ...factSelection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const command = { ...common, action: 'check', readings: factReadings, requestId: rowId,
+          expectedSourceToken: 'a'.repeat(64), expectedReviewRevision: 0 };
+        assert.deepEqual(await port.read(common, abort.signal, 'sw'), { operation: 'readFacts' });
+        assert.deepEqual(await port.record(command, abort.signal, 'sw'), { operation: 'recordFacts' });
+        const admission = { ...common, requestId: rowId, expectedReviewToken: 'a'.repeat(64), expectedSourceToken: 'b'.repeat(64), confirmed: true };
+        assert.deepEqual(await port.readAdmission(common, abort.signal, 'sw'), { operation: 'readFactsAdmission' });
+        assert.deepEqual(await port.admit(admission, abort.signal, 'sw'), { operation: 'admitFacts' });
+        assert.deepEqual(requests, [
+          { operation: 'readFacts', input: common, signal: abort.signal, locale: 'sw' },
+          { operation: 'recordFacts', input: command, signal: abort.signal, locale: 'sw' },
+          { operation: 'readFactsAdmission', input: common, signal: abort.signal, locale: 'sw' },
+          { operation: 'admitFacts', input: admission, signal: abort.signal, locale: 'sw' },
+        ]);
+        assert.throws(() => port.admit({ ...admission, confirmed: false }, abort.signal, 'sw'), error => error.status === 400);
+        const secondVersionId = '29399bb4-e9b7-427c-8891-000000000002';
+        const laterSelection = { ...factSelection, formNumber: 2, pageVersionIds: [factSelection.documentVersionId, secondVersionId] };
+        const laterPort = loadFactsHttpPort(requests)(laterSelection, viewer);
+        const laterCommon = { ...common, formNumber: 2 };
+        await laterPort.read(laterCommon, abort.signal, 'sw');
+        await laterPort.record({ ...command, formNumber: 2 }, abort.signal, 'sw');
+        await laterPort.readAdmission(laterCommon, abort.signal, 'sw');
+        await laterPort.admit({ ...admission, formNumber: 2 }, abort.signal, 'sw');
+        assert.deepEqual(requests.slice(-4).map(({ operation, input }) => ({ operation, input })), [
+          { operation: 'readFacts', input: laterCommon },
+          { operation: 'recordFacts', input: { ...command, formNumber: 2 } },
+          { operation: 'readFactsAdmission', input: laterCommon },
+          { operation: 'admitFacts', input: { ...admission, formNumber: 2 } },
+        ], 'Later forms carry their exact number; page grouping metadata stays local.');
+        const replacement = { ...laterCommon, pageDocumentVersionId: secondVersionId,
+          expectedSourceToken: 'a'.repeat(64), requestId: rowId, instruction: 'Show the full second page.' };
+        assert.deepEqual(await laterPort.requestReplacement(replacement, abort.signal, 'sw'), { operation: 'requestReplacement' });
+        assert.deepEqual(requests.at(-1), { operation: 'requestReplacement', input: replacement, signal: abort.signal, locale: 'sw' });
+        for (const change of [{ pageDocumentVersionId: rowId }, { expectedSourceToken: 'wrong' },
+          { instruction: 'é'.repeat(513) }, { expectedViewerSessionId: 'other-session' }]) {
+          assert.throws(() => laterPort.requestReplacement({ ...replacement, ...change }, abort.signal, 'sw'), error => error.status === 400);
+        }
+        const firstFormPort = loadFactsHttpPort(requests)({ ...factSelection, formNumber: 1, pageVersionIds: [factSelection.documentVersionId] }, viewer);
+        await firstFormPort.read(common, abort.signal, 'sw');
+        assert.deepEqual(requests.at(-1).input, common, 'Explicit form 1 preserves the legacy wire.');
+        const saved = globalThis.fetch, png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+        const headers = { 'content-type': 'image/png', 'content-length': String(png.length),
+          'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+          'cross-origin-resource-policy': 'same-origin', 'content-security-policy': "default-src 'none'; sandbox",
+          vary: 'Cookie, Origin, Sec-Fetch-Site' };
+        try {
+          let calls = 0;
+          globalThis.fetch = async (endpoint, init) => {
+            calls++;
+            assert.equal(endpoint, '/api/staff-workspace/preparation');
+            assert.equal(init.method, 'POST'); assert.equal(init.credentials, 'same-origin');
+            assert.equal(init.cache, 'no-store'); assert.equal(init.redirect, 'error');
+            assert.equal(init.headers.accept, 'image/png'); assert.equal(init.headers['content-type'], 'application/json');
+            assert.equal(init.headers['x-jambo-finance-locale'], 'sw'); assert.ok(init.signal instanceof globalThis.AbortSignal);
+            assert.deepEqual(JSON.parse(init.body), { operation: 'previewDocument',
+              input: { ...common, previewId: '19399bb4-e9b7-427c-8891-000000000004', page: 1 } });
+            return new Response(png, { headers });
+          };
+          const blob = await port.preview({ caseId, versionId: factSelection.documentVersionId,
+            previewId: '19399bb4-e9b7-427c-8891-000000000004', page: 1 }, abort.signal, 'sw');
+          assert.equal(blob.type, 'image/png'); assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), png);
+          assert.equal(calls, 1);
+          await assert.rejects(port.preview({ caseId: rowId, versionId: factSelection.documentVersionId,
+            previewId: '19399bb4-e9b7-427c-8891-000000000004', page: 1 }, abort.signal, 'sw'), error => error instanceof WorkspaceRequestError);
+          await assert.rejects(port.preview({ caseId, versionId: 'another-source-version',
+            previewId: '19399bb4-e9b7-427c-8891-000000000004', page: 1 }, abort.signal, 'sw'), error => error instanceof WorkspaceRequestError);
+          assert.equal(calls, 1, 'The adapter cannot silently retarget a protected page.');
+          globalThis.fetch = async (_endpoint, init) => {
+            assert.deepEqual(JSON.parse(init.body), { operation: 'previewDocument', input: { ...laterCommon,
+              pageDocumentVersionId: secondVersionId, previewId: '29399bb4-e9b7-427c-8891-000000000004', page: 2 } });
+            return new Response(png, { headers });
+          };
+          assert.equal((await laterPort.preview({ caseId, versionId: factSelection.documentVersionId,
+            pageDocumentVersionId: secondVersionId, previewId: '29399bb4-e9b7-427c-8891-000000000004', page: 2 }, abort.signal, 'sw')).type, 'image/png');
+          await assert.rejects(laterPort.preview({ caseId, versionId: factSelection.documentVersionId,
+            pageDocumentVersionId: rowId, previewId: '29399bb4-e9b7-427c-8891-000000000004', page: 1 }, abort.signal, 'sw'),
+          error => error instanceof WorkspaceRequestError && error.status === 400);
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('normal W-2 PNG release enforces privacy headers, exact bounded length and signature', async () => {
+        const port = loadFactsHttpPort([])(factSelection, viewer), saved = globalThis.fetch;
+        const input = { caseId, versionId: factSelection.documentVersionId, previewId: '19399bb4-e9b7-427c-8891-000000000004', page: 1 };
+        const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+        const headers = { 'content-type': 'image/png', 'content-length': String(png.length),
+          'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+          'cross-origin-resource-policy': 'same-origin', 'content-security-policy': "default-src 'none'; sandbox",
+          vary: 'Cookie, Origin, Sec-Fetch-Site' };
+        try {
+          const streamed = new Headers(headers);
+          streamed.delete('content-length');
+          streamed.set('x-jambo-finance-preview-length', String(png.length));
+          globalThis.fetch = async () => new Response(png, { headers: streamed });
+          assert.deepEqual(new Uint8Array(await (await port.preview(input, signal(), 'en')).arrayBuffer()), png);
+          for (const change of [
+            { 'content-type': 'image/svg+xml' }, { 'cache-control': 'public, max-age=600' },
+            { 'cross-origin-resource-policy': 'cross-origin' }, { 'x-content-type-options': '' },
+            { vary: 'Origin' },
+            { 'content-security-policy': "default-src 'self'" },
+            { 'content-length': String(png.length + 1) }, { 'content-length': String(4 * 1024 * 1024 + 1) },
+            { 'x-jambo-finance-preview-length': String(png.length + 1) },
+          ]) {
+            globalThis.fetch = async () => new Response(png, { headers: { ...headers, ...change } });
+            await assert.rejects(port.preview(input, signal(), 'en'), error => error instanceof WorkspaceRequestError && error.status === 502);
+          }
+          globalThis.fetch = async () => new Response(new Uint8Array(png.length), { headers });
+          await assert.rejects(port.preview(input, signal(), 'en'), error => error instanceof WorkspaceRequestError && error.status === 502);
+          globalThis.fetch = async () => Response.json({ code: 'PREPARATION_SOURCE_CHANGED' }, { status: 409 });
+          await assert.rejects(port.preview(input, signal(), 'en'), error => error instanceof WorkspaceRequestError
+            && error.status === 409 && error.code === 'WORKSPACE_CHANGED');
+          globalThis.fetch = async () => Response.json({ code: 'FORBIDDEN' }, { status: 403 });
+          await assert.rejects(port.preview(input, signal(), 'en'), error => error instanceof WorkspaceRequestError && error.status === 403);
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('submitted 1099 preview binds the Staff session and saved file and returns only checked pages', async () => {
+        const selection = { taxFilingCaseId: caseId, submissionId: rowId,
+          sourceId: '19399bb4-e9b7-427c-8891-000000000001', documentVersionId: '19399bb4-e9b7-427c-8891-000000000002' };
+        const file = { kind: 'support', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
+          versionId: selection.documentVersionId, contentType: 'application/pdf', caption: 'Fictional 1099',
+          receipt: { documentId: '19399bb4-e9b7-427c-8891-000000000003', versionId: selection.documentVersionId,
+            sizeBytes: 211, sha256: '1'.repeat(64), state: 'received' },
+          source: { type: 'form1099', record: '1099', id: selection.sourceId } };
+        const { state: receiptState, ...document } = file.receipt;
+        assert.equal(receiptState, 'received');
+        const previewId = '19399bb4-e9b7-427c-8891-000000000004';
+        const admitted = { ...selection, viewer, authorityToken: 'b'.repeat(64), safety: { ...document,
+          current: true, status: 'safe', reason: null, checkedAt: '2026-12-08T12:00:00.000Z',
+          preview: { id: previewId, pageCount: 2, contentType: 'image/png' } } };
+        let response = admitted;
+        const requests = [], { createSubmitted1099PreviewHttpPort } = loadFactsClient(requests, () => response);
+        const port = createSubmitted1099PreviewHttpPort(selection, viewer, file), requestSignal = signal();
+        const bound = { ...selection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const invalidPreview = error => error instanceof WorkspaceRequestError && error.status === 502;
+        for (const mismatch of [{ sourceId: caseId }, { viewer: { ...viewer, sessionId: 'other-session' } },
+          { safety: { ...admitted.safety, sha256: '2'.repeat(64) } },
+          { safety: { ...admitted.safety, preview: { ...admitted.safety.preview, contentType: 'application/pdf' } } }]) {
+          response = { ...admitted, ...mismatch };
+          await assert.rejects(port.read(requestSignal, 'sw'), invalidPreview);
+        }
+        response = admitted;
+        const data = await port.read(requestSignal, 'sw');
+        assert.deepEqual(requests.at(-1), { operation: 'readSubmitted1099', input: bound, signal: requestSignal, locale: 'sw' });
+        const saved = globalThis.fetch, png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+        const headers = { 'content-type': 'image/png', 'x-jambo-finance-preview-length': String(png.length),
+          'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+          'cross-origin-resource-policy': 'same-origin', 'content-security-policy': "default-src 'none'; sandbox",
+          vary: 'Cookie, Origin, Sec-Fetch-Site' };
+        try {
+          let calls = 0;
+          globalThis.fetch = async (endpoint, init) => {
+            calls++;
+            assert.equal(endpoint, '/api/staff-workspace/preparation');
+            assert.equal(init.credentials, 'same-origin');
+            assert.equal(init.headers.accept, 'image/png');
+            assert.deepEqual(JSON.parse(init.body), { operation: 'previewSubmitted1099', input: { ...bound, previewId, page: 2 } });
+            return new Response(png, { headers });
+          };
+          const invalidInput = error => error instanceof WorkspaceRequestError && error.status === 400;
+          await assert.rejects(port.preview({ ...data }, 2, requestSignal, 'en'), invalidInput);
+          await assert.rejects(port.preview(data, 3, requestSignal, 'en'), invalidInput);
+          assert.equal(calls, 0);
+          const blob = await port.preview(data, 2, requestSignal, 'en');
+          assert.equal(blob.type, 'image/png');
+          assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), png);
+          assert.equal(calls, 1);
+          globalThis.fetch = async () => new Response(png, { headers: { ...headers, 'content-type': 'application/pdf' } });
+          await assert.rejects(port.preview(data, 2, requestSignal, 'en'), invalidPreview);
+          globalThis.fetch = async () => Response.json({ code: 'FORBIDDEN' }, { status: 403 });
+          await assert.rejects(port.preview(data, 2, requestSignal, 'en'), error => error.status === 403);
+          await assert.rejects(port.preview(data, 2, requestSignal, 'en'), invalidInput);
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('submitted attachments bind checked pages to the exact saved file and Staff session', async () => {
+        const { safety, source } = factsData();
+        const income = { ...source.binding.document, kind: 'support', source: { type: 'business', id: factSelection.sourceId, record: 'income' } };
+        const expenseVersion = '39399bb4-e9b7-427c-8891-000000000001';
+        const requestVersion = '39399bb4-e9b7-427c-8891-000000000002';
+        const expense = { ...income, versionId: expenseVersion, source: { ...income.source, record: 'expenses' },
+          receipt: { ...income.receipt, versionId: expenseVersion, documentId: 'd'.repeat(64) } };
+        const selection = { taxFilingCaseId: caseId, submissionId: rowId };
+        const binding = { ...selection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const rows = [
+          { versionId: income.versionId, tag: 'business-income', safety, canPreview: true },
+          { versionId: expenseVersion, tag: 'business-expenses', canPreview: false,
+            safety: { ...safety, versionId: expenseVersion, documentId: expense.receipt.documentId } },
+          { versionId: requestVersion, tag: 'supporting-document', canPreview: false,
+            safety: { ...safety, versionId: requestVersion, documentId: 'e'.repeat(64) } },
+        ];
+        const request = { requestId: '39399bb4-e9b7-427c-8891-000000000005', status: 'awaiting-files',
+          requestedFileCount: 2, receivedFileCount: 1 };
+        const admitted = { ...selection, viewer, attachments: rows, request };
+        let response = admitted;
+        const calls = [], { createSubmittedAttachmentsHttpPort } = loadFactsClient(calls, () => response);
+        const port = createSubmittedAttachmentsHttpPort(selection, viewer, [income, expense]), requestSignal = signal();
+        const invalidPreview = error => error instanceof WorkspaceRequestError && error.status === 502;
+        for (const mismatch of [
+          { taxFilingCaseId: requestVersion }, { submissionId: requestVersion }, { viewer: { ...viewer, sessionId: 'foreign-session' } },
+          { attachments: [...rows, rows[0]] }, { attachments: [{ ...rows[0], tag: 'business-expenses' }] },
+          { attachments: [{ ...rows[0], safety: { ...safety, sha256: '9'.repeat(64) } }] },
+          { attachments: [{ ...rows[1], safety: { ...rows[1].safety, documentId: 'f'.repeat(64) } }] },
+          { attachments: [{ ...rows[2], safety: { ...rows[2].safety, documentId: 'invalid document ID' } }] },
+          { attachments: [{ ...rows[2], canPreview: true, safety: { ...rows[2].safety,
+            status: 'processing', checkedAt: null, preview: null } }] },
+          { request: { ...request, receivedFileCount: 3 } }, { storageKey: 'private/original.pdf' },
+        ]) {
+          response = { ...admitted, ...mismatch };
+          await assert.rejects(port.read(requestSignal, 'sw'), invalidPreview);
+        }
+        const processing = { ...rows[2], safety: { ...rows[2].safety, status: 'processing', checkedAt: null, preview: null } };
+        response = { ...admitted, attachments: [...rows.slice(0, 2), processing] };
+        assert.deepEqual((await port.read(requestSignal, 'sw')).attachments[2], processing);
+        response = admitted;
+        const data = await port.read(requestSignal, 'sw');
+        assert.deepEqual(calls.at(-1), { operation: 'listAttachments', input: binding, signal: requestSignal, locale: 'sw' });
+        assert.deepEqual(data, { attachments: rows, request, canRequestFiles: false });
+        const fetch = globalThis.fetch, png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+        const headers = { 'content-type': 'image/png', 'x-jambo-finance-preview-length': String(png.length),
+          'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+          'cross-origin-resource-policy': 'same-origin', 'content-security-policy': "default-src 'none'; sandbox",
+          vary: 'Cookie, Origin, Sec-Fetch-Site' };
+        try {
+          let previews = 0, previewResponse = () => new Response(png, { headers });
+          globalThis.fetch = async (endpoint, init) => {
+            previews++;
+            assert.equal(endpoint, '/api/staff-workspace/preparation');
+            assert.equal(init.credentials, 'same-origin');
+            assert.equal(init.headers.accept, 'image/png');
+            assert.deepEqual(JSON.parse(init.body), { operation: 'previewAttachment', input: {
+              ...binding, versionId: income.versionId, previewId: safety.preview.id, page: 2,
+            } });
+            return previewResponse();
+          };
+          const [allowed, checkedWithoutPermission, receivedRequest] = data.attachments;
+          const invalidInput = error => error instanceof WorkspaceRequestError && error.status === 400;
+          for (const target of [{ ...allowed }, checkedWithoutPermission, receivedRequest]) {
+            await assert.rejects(port.preview(target, 2, requestSignal, 'en'), invalidInput);
+          }
+          await assert.rejects(port.preview(allowed, 3, requestSignal, 'en'), invalidInput);
+          assert.equal(previews, 0);
+          const blob = await port.preview(allowed, 2, requestSignal, 'en');
+          assert.equal(blob.type, 'image/png');
+          assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), png);
+          previewResponse = () => new Response(new Uint8Array(png.length), { headers });
+          await assert.rejects(port.preview(allowed, 2, requestSignal, 'en'), invalidPreview);
+          previewResponse = () => Response.json({ code: 'FORBIDDEN' }, { status: 403 });
+          await assert.rejects(port.preview(allowed, 2, requestSignal, 'en'), error => error.status === 403);
+          assert.equal(previews, 3);
+        } finally { globalThis.fetch = fetch; }
+      });
+
+      test('file requests require an exact option and retry the same native slots before acceptance', async () => {
+        const selection = { taxFilingCaseId: caseId, submissionId: rowId };
+        const requestId = '49399bb4-e9b7-427c-8891-000000000001';
+        const tags = ['business-income', 'business-expenses', 'supporting-document'];
+        const instruction = 'Upload the fictional December records.';
+        const admitted = { ...selection, viewer, attachments: [], canRequestFiles: true };
+        const accepted = { ...selection, viewer, request: { requestId, status: 'awaiting-files', requestedFileCount: 3,
+          receivedFileCount: 0, instruction } };
+        let list = admitted, confirmation = accepted, uncertain = true;
+        const calls = [], { createSubmittedAttachmentsHttpPort } = loadFactsClient(calls, operation => {
+          if (operation === 'listAttachments') return list;
+          assert.equal(operation, 'requestFiles');
+          if (uncertain) { uncertain = false; throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503); }
+          return confirmation;
+        });
+        const port = createSubmittedAttachmentsHttpPort(selection, viewer, []), requestSignal = signal();
+        const send = () => port.requestFiles(requestId, tags, requestSignal, 'en', instruction);
+        const invalid = error => error instanceof WorkspaceRequestError && error.status === 502;
+        const notOffered = error => error instanceof WorkspaceRequestError && error.status === 400;
+        await assert.rejects(send(), notOffered);
+        for (const wrong of [{ submissionId: caseId }, { canRequestFiles: false }, { request: accepted.request }]) {
+          list = { ...admitted, ...wrong };
+          await assert.rejects(port.read(requestSignal, 'en'), invalid);
+          await assert.rejects(send(), notOffered);
+        }
+        list = admitted;
+        assert.deepEqual(await port.read(requestSignal, 'en'), { attachments: [], request: null, canRequestFiles: true });
+        await assert.rejects(port.requestFiles(requestId, ['unsupported'], requestSignal, 'en'), notOffered);
+        for (const invalidInstruction of ['', ' Line ', 'Line\nBreak', '\u2028Line', 'e\u200Df', 'é'.repeat(121), '\uD800']) {
+          await assert.rejects(port.requestFiles(requestId, tags, requestSignal, 'en', invalidInstruction), notOffered);
+        }
+        assert.equal(calls.filter(call => call.operation === 'requestFiles').length, 0);
+        await assert.rejects(send(), error => error instanceof WorkspaceRequestError && error.status === 503);
+        confirmation = { ...accepted, request: { ...accepted.request, requestId: caseId } };
+        await assert.rejects(send(), invalid);
+        confirmation = { ...accepted, request: { ...accepted.request, instruction: 'A different saved request.' } };
+        await assert.rejects(send(), invalid);
+        confirmation = accepted;
+        assert.deepEqual(await send(), accepted.request);
+        await assert.rejects(send(), notOffered);
+        const exact = { ...selection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId,
+          requestId, slots: tags.map(tag => ({ tag, allowedContentTypes: ['application/pdf', 'image/jpeg', 'image/png'] })), instruction };
+        assert.deepEqual(calls.filter(call => call.operation === 'requestFiles'),
+          Array.from({ length: 4 }, () => ({ operation: 'requestFiles', input: exact, signal: requestSignal, locale: 'en' })));
+        list = { ...selection, viewer, attachments: [], request: accepted.request };
+        assert.deepEqual((await port.read(requestSignal, 'en')).request, accepted.request);
+        list = { ...list, request: { ...accepted.request, instruction: 'Wrong\nline' } };
+        await assert.rejects(port.read(requestSignal, 'en'), invalid);
+      });
+
+      test('notice issues bind the current saved receipt and accept only compact failure statuses', async () => {
+        const selection = { taxFilingCaseId: caseId, submissionId: rowId };
+        const issues = [{ kind: 'review-ready', status: 'failed' }, { kind: 'replacement-needed', status: 'needs-review' },
+          { kind: 'filing-update', status: 'failed' }];
+        const admitted = { ...selection, viewer, noticeIssues: issues };
+        let response = admitted;
+        const calls = [], { createSubmittedAttachmentsHttpPort } = loadFactsClient(calls, () => response);
+        const port = createSubmittedAttachmentsHttpPort(selection, viewer, []), requestSignal = signal();
+        assert.deepEqual(await port.readNoticeIssues(requestSignal, 'sw'), issues);
+        assert.deepEqual(calls.at(-1), { operation: 'readNoticeIssues', input: { ...selection,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }, signal: requestSignal, locale: 'sw' });
+        for (const mismatch of [
+          { taxFilingCaseId: rowId }, { submissionId: caseId }, { viewer: { ...viewer, userId: 'another-staff' } },
+          { noticeIssues: [issues[0], { ...issues[0], status: 'needs-review' }] },
+          { noticeIssues: [{ kind: 'unrelated', status: 'failed' }] },
+          { noticeIssues: [{ ...issues[0], status: 'sent' }] },
+          { noticeIssues: [{ ...issues[0], recipient: 'test@example.invalid' }] },
+          { noticeIssues: [], errors: [] },
+        ]) {
+          response = { ...admitted, ...mismatch };
+          await assert.rejects(port.readNoticeIssues(requestSignal, 'sw'), error => error instanceof WorkspaceRequestError && error.status === 502);
+        }
+        response = { ...admitted, noticeIssues: [] };
+        assert.deepEqual(await port.readNoticeIssues(requestSignal, 'en'), []);
+      });
+
+      test('W-2 checking preserves the exact manual observation and command through an uncertain retry', async () => {
+        let writes = 0;
+        const f = fixture(async (operation, input) => operation === 'readFacts' ? factsData()
+          : ++writes === 1 ? Promise.reject(new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503)) : factReceipt(input), factSelection);
+        f.render(); await setImmediate();
+        const readings = structuredClone(factReadings);
+        assert.equal(await f.render().perform({ action: 'check', readings }), 'uncertain');
+        readings.box1.value = '99999.00';
+        assert.equal(f.render().state.feedback, 'uncertain');
+        assert.equal(await f.render().perform({ action: 'check', readings }), undefined);
+        assert.equal(await f.render().retryAction(), 'updated');
+        const inputs = f.calls.filter(call => call.operation === 'recordFacts').map(call => call.input);
+        assert.equal(inputs.length, 2);
+        assert.deepEqual(inputs[0], inputs[1]);
+        assert.deepEqual(inputs[0], { ...factSelection, action: 'check', readings: factReadings,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId,
+          requestId: inputs[0].requestId, expectedSourceToken: 'a'.repeat(64), expectedReviewRevision: 0 });
+        assert.equal(f.calls[0].locale, 'sw');
+        await setImmediate();
+        assert.equal(f.render().state.feedback, 'updated');
+        f.unmount();
+      });
+
+      test('checked W-2 replacement retries the exact page and accepts only the saved Case receipt', async () => {
+        for (const useWhole of [true, false]) {
+          const data = useWhole ? factsData() : multipartFactsData();
+          const entries = data.source.binding.pages ?? [{ document: data.source.binding.document, safety: data.safety }];
+          for (const entry of entries) entry.safety.preview.pageCount = 1;
+          const page = useWhole ? 1 : 2, target = entries[page - 1].document;
+          data.capabilities.canRequestReplacement = true;
+          const selection = { ...factSelection, pageVersionIds: entries.map(entry => entry.document.versionId) };
+          let sent = 0, release, committed = false;
+          const f = fixture(async (operation, input) => {
+            if (operation === 'readFacts') {
+              if (committed) throw new WorkspaceRequestError('FORBIDDEN', 403);
+              return data;
+            }
+            assert.equal(operation, 'requestReplacement');
+            sent++;
+            const receipt = { replacementRequestId: rowId, taxFilingCaseId: caseId, submissionId: factSelection.submissionId,
+              sourceId: factSelection.sourceId, formNumber: 1, part: target.part, pageDocumentVersionId: input.pageDocumentVersionId,
+              requestedAt: '2026-12-07T12:00:00.000Z', status: 'requested', workflowState: 'CLIENT_ACTION_REQUIRED' };
+            if (sent === 1) return { ...receipt, part: 'page-9' };
+            if (useWhole) return receipt;
+            return new Promise(resolve => { release = () => { committed = true; resolve(receipt); }; });
+          }, selection);
+          f.render(); await setImmediate();
+          assert.equal(f.render().replacementTarget(page)?.versionId, target.versionId);
+          assert.equal(f.render().replacementTarget(entries.length + 1), undefined);
+          f.session.phase = 'locked';
+          await f.render().requestPageReplacement(page, ' Show the full page. ');
+          assert.equal(sent, 0);
+          f.session.phase = 'ready';
+          await f.render().requestPageReplacement(page, 'Show the full page.');
+          assert.equal(f.render().replacement?.phase, 'uncertain');
+          await f.render().requestPageReplacement(page, 'A second request must not start.');
+          assert.equal(sent, 1);
+          f.unmount();
+          f.render(); await setImmediate();
+          assert.equal(f.render().replacement?.phase, 'uncertain');
+          const retried = f.render().retryReplacement();
+          if (!useWhole) {
+            f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++;
+            release();
+          }
+          await retried;
+          assert.equal(f.render().replacement?.phase, useWhole ? 'requested' : undefined);
+          const writes = f.calls.filter(call => call.operation === 'requestReplacement');
+          assert.equal(writes.length, 2);
+          assert.deepEqual(writes[1].input, writes[0].input);
+          assert.equal(writes[0].input.pageDocumentVersionId, target.versionId);
+          assert.equal(writes[0].input.instruction, 'Show the full page.');
+          assert.equal(writes[0].input.expectedViewerSessionId, viewer.sessionId);
+          f.unmount();
+          if (committed) {
+            f.document.hidden = false; f.snapshot.phase = 'active';
+            f.render(); await setImmediate();
+            assert.equal(f.render().state.phase, 'denied');
+            assert.equal(f.render().replacement, null, 'A denied fresh read cannot expose the old attempt.');
+            await f.render().retryReplacement();
+            assert.equal(sent, 2);
+            f.unmount();
+          }
+        }
+      });
+
+      test('W-2 actions use current per-form capabilities and a source conflict requires a fresh read', async () => {
+        let read = factsData(), writes = 0;
+        const f = fixture(async operation => {
+          if (operation === 'readFacts') return read;
+          writes++;
+          read = factsData({ source: { ...factsData().source, token: 'c'.repeat(64) },
+            capabilities: { canCheck: false, canCorrect: false, canApprove: false } });
+          throw new WorkspaceRequestError('WORKSPACE_CHANGED', 409);
+        }, factSelection);
+        f.render(); await setImmediate();
+        assert.equal(await f.render().perform({ action: 'correct', readings: factReadings, reason: 'Source rechecked.' }), undefined);
+        assert.equal(await f.render().perform({ action: 'approve' }), undefined);
+        assert.equal(writes, 0);
+        assert.equal(await f.render().perform({ action: 'check', readings: factReadings }), 'conflict');
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.equal(f.render().state.feedback, 'conflict');
+        assert.equal(f.render().state.data.source.token, 'c'.repeat(64));
+        assert.equal(await f.render().retryAction(), undefined);
+        assert.equal(await f.render().perform({ action: 'check', readings: factReadings }), undefined);
+        assert.equal(writes, 1);
+        f.unmount();
+        const box10Amount = { ...factReadings, box10: { state: 'amount', value: '350.08' } };
+        const admin = fixture(async (operation, input) => operation === 'readFacts' ? checkedFactsData(box10Amount, true)
+          : factReceipt(input), factSelection, 'facts', 'admin');
+        admin.render(); await setImmediate();
+        assert.equal(await admin.render().perform({ action: 'approve' }), 'updated',
+          'An admitted Admin with the existing form grant may approve the checked 350.08 amount.');
+        assert.equal(admin.calls.at(-1).input.action, 'approve');
+        assert.ok(!Object.hasOwn(admin.calls.at(-1).input, 'readings'), 'Approval pins the existing review instead of editing tax values.');
+        admin.unmount();
+        const staff = fixture(async operation => { assert.equal(operation, 'readFacts'); return checkedFactsData(box10Amount, true); },
+          factSelection, 'facts', 'staff');
+        staff.render(); await setImmediate();
+        assert.equal(await staff.render().perform({ action: 'approve' }), undefined,
+          'The Staff role, including senior preparers, cannot use Admin-only Box 10 approval.');
+        assert.equal(staff.calls.length, 1); staff.unmount();
+        const printedZero = fixture(async (operation, input) => operation === 'readFacts'
+          ? checkedFactsData({ ...factReadings, box10: { state: 'printed-zero' } }, true) : factReceipt(input), factSelection, 'facts', 'admin');
+        printedZero.render(); await setImmediate();
+        assert.equal(await printedZero.render().perform({ action: 'approve' }), 'updated', 'An explicitly verified printed zero is distinct from an invalid amount.');
+        printedZero.unmount();
+        for (const change of [
+          data => { delete data.capabilities.canApproveObservedBox10; },
+          data => { data.capabilities.canApproveObservedBox10 = 'true'; },
+          data => { data.capabilities.canApprove = false; },
+          data => { data.review.actorUserId = rowId; },
+          data => { data.review.observations.checked.box10 = { state: 'unknown' }; },
+          data => { data.review.observations.checked.box10 = { state: 'unreadable' }; },
+          data => { data.review.observations.checked.box10 = { state: 'amount', value: '0.00' }; },
+          data => { data.review.observations.unresolvedConflicts = ['box10']; },
+        ]) {
+          const data = checkedFactsData(box10Amount, true); change(data);
+          const denied = fixture(async operation => { assert.equal(operation, 'readFacts'); return data; }, factSelection, 'facts', 'admin');
+          denied.render(); await setImmediate();
+          assert.equal(await denied.render().perform({ action: 'approve' }), undefined);
+          assert.equal(denied.calls.length, 1, 'Admin status does not approve an invalid or unresolved Box 10 reading.');
+          denied.unmount();
+        }
+      });
+
+      test('W-2 reads bind exact source versions and discard private results after concealment or changed admission', async () => {
+        for (const change of ['hidden', 'session', 'selection']) {
+          let resolve;
+          const selection = { ...factSelection };
+          const f = fixture(() => new Promise(done => { resolve = done; }), selection);
+          f.render(); await setImmediate();
+          assert.deepEqual(f.calls[0].input, { ...factSelection,
+            expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId });
+          if (change === 'hidden') { f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++; }
+          if (change === 'session') f.snapshot.admission = { ...f.snapshot.admission,
+            viewer: { ...viewer, sessionId: 'fresh-session' } };
+          if (change === 'selection') selection.documentVersionId = '19399bb4-e9b7-427c-8891-000000000002';
+          f.render();
+          resolve(factsData()); await setImmediate();
+          assert.equal(f.render().state.data, null);
+          f.unmount();
+        }
+      });
+
+      test('W-2 preview requires matching safety evidence, releases only the selected PNG page and drops late bytes', async () => {
+        for (const status of [undefined, 'pending', 'processing', 'blocked', 'failed']) {
+          const safety = status === undefined ? undefined : { ...factsData().safety, status, preview: null,
+            ...(status === 'pending' || status === 'processing' ? { checkedAt: null }
+              : { reason: status === 'blocked' ? 'malware' : 'unavailable' }) };
+          const f = fixture(async operation => { assert.equal(operation, 'readFacts');
+            return factsData({ safety }); }, factSelection);
+          f.render(); await setImmediate();
+          assert.equal(f.render().state.phase, 'ready', 'Valid processing status stays visible without enabling preview or review.');
+          assert.equal(await f.render().preview(1, signal()), undefined);
+          assert.equal(await f.render().perform({ action: 'check', readings: factReadings }), undefined);
+          assert.equal(f.calls.length, 1);
+          f.unmount();
+        }
+        let complete;
+        const safe = { ...factsData().safety, status: 'safe', checkedAt: '2026-11-25T10:00:00.000Z',
+          preview: { id: '19399bb4-e9b7-427c-8891-000000000004', pageCount: 2, contentType: 'image/png' } };
+        for (const current of [undefined, false]) {
+          const read = factsData({ revision: 1, safety: { ...safe, current },
+            capabilities: { canCheck: true, canCorrect: true, canApprove: true },
+            review: { id: rowId, action: 'check', revision: 1, sourceToken: 'a'.repeat(64), current: true, approved: false,
+              observations: { clientSupplied: { box1: null }, simulatedExtraction: null, checked: factReadings,
+                corrected: null, correctionReason: null, unresolvedConflicts: [] }, correctionReason: null,
+              actorUserId: viewer.userId, occurredAt: '2026-11-25T10:00:00.000Z' } });
+          const denied = fixture(async operation => { assert.equal(operation, 'readFacts'); return read; }, factSelection);
+          denied.render(); await setImmediate();
+          assert.equal(await denied.render().preview(1, signal()), undefined);
+          assert.equal(await denied.render().perform({ action: 'approve' }), undefined);
+          assert.equal(denied.calls.length, 1, 'Missing or stale safety authority cannot release PNG bytes or approve.');
+          denied.unmount();
+        }
+        const f = fixture(operation => operation === 'readFacts' ? factsData({ safety: safe })
+          : new Promise(done => { complete = done; }), factSelection);
+        f.render(); await setImmediate();
+        assert.equal(await f.render().preview(0, signal()), undefined);
+        assert.equal(await f.render().preview(3, signal()), undefined);
+        const preview = f.render().preview(2, signal());
+        assert.deepEqual(f.calls.at(-1).input, { caseId, versionId: factSelection.documentVersionId,
+          previewId: safe.preview.id, page: 2 });
+        f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++; f.unmount();
+        complete(new globalThis.Blob(['synthetic page'], { type: 'image/png' }));
+        assert.equal(await preview, undefined);
+        const mismatch = fixture(async () => factsData({ safety: { ...safe, sha256: 'd'.repeat(64) } }), factSelection);
+        mismatch.render(); await setImmediate();
+        assert.equal(mismatch.render().state.phase, 'error');
+        assert.equal(mismatch.render().state.data, null);
+        assert.equal(await mismatch.render().preview(1, signal()), undefined);
+        mismatch.unmount();
+        const multipart = multipartFactsData(), pages = multipart.source.binding.pages;
+        const versions = pages.map(({ document }) => document.versionId);
+        const selected = { ...factSelection, formNumber: 1, pageVersionIds: versions };
+        const previewPages = loadFactsClient([]).preparationPreviewPages;
+        assert.deepEqual(previewPages(multipart), [
+          { documentVersionId: versions[0], previewId: pages[0].safety.preview.id, page: 1 },
+          { documentVersionId: versions[0], previewId: pages[0].safety.preview.id, page: 2 },
+          { documentVersionId: versions[1], previewId: pages[1].safety.preview.id, page: 1 },
+          { documentVersionId: versions[1], previewId: pages[1].safety.preview.id, page: 2 },
+        ], 'Uploaded pages keep source order and each PDF keeps its own local page number.');
+        const multi = fixture(async (operation, input) => operation === 'readFacts' ? multipart
+          : operation === 'previewDocument' ? new globalThis.Blob(['synthetic PNG'], { type: 'image/png' }) : factReceipt(input), selected);
+        multi.render(); await setImmediate();
+        assert.equal((await multi.render().preview(3, signal())).type, 'image/png');
+        assert.deepEqual(multi.calls.at(-1).input, { caseId, versionId: versions[0], pageDocumentVersionId: versions[1],
+          previewId: pages[1].safety.preview.id, page: 1 });
+        assert.equal((await multi.render().preview(4, signal())).type, 'image/png');
+        assert.equal(multi.calls.at(-1).input.page, 2);
+        assert.equal(await multi.render().preview(5, signal()), undefined);
+        assert.equal(await multi.render().perform({ action: 'check', readings: factReadings }), 'updated');
+        multi.unmount();
+        for (const change of [
+          value => { value.source.binding.pages[1] = structuredClone(value.source.binding.pages[0]); },
+          value => { value.source.binding.pages[1].document.source.id = rowId; },
+          value => { value.source.binding.pages[1].document.formNumber = 2; },
+          value => { value.source.binding.safety = { ...value.safety, preview: { ...value.safety.preview, id: rowId } }; },
+          value => { value.source.binding.pages[1].safety.sha256 = 'f'.repeat(64); },
+          value => { value.source.binding.pages[1].safety.current = false; },
+          value => { value.source.binding.pages[1].safety = { ...value.source.binding.pages[1].safety,
+            status: 'blocked', reason: 'malware', preview: null }; },
+          value => { value.source.binding.pages[1].safety = undefined; },
+        ]) {
+          const unavailable = multipartFactsData(); change(unavailable);
+          assert.deepEqual(previewPages(unavailable), [], 'No selected upload may be skipped or borrowed to make a preview.');
+          const denied = fixture(async operation => { assert.equal(operation, 'readFacts'); return unavailable; }, selected);
+          denied.render(); await setImmediate();
+          assert.equal(await denied.render().preview(1, signal()), undefined);
+          assert.equal(await denied.render().perform({ action: 'check', readings: factReadings }), undefined);
+          assert.equal(denied.calls.length, 1, 'Any malformed, stale or blocked upload withholds the entire review action.');
+          denied.unmount();
+        }
+        const formTwo = multipartFactsData(); formTwo.source.binding.formNumber = 2;
+        formTwo.source.binding.pages.forEach(({ document }) => { document.formNumber = 2; });
+        const later = fixture(async () => formTwo, { ...selected, formNumber: 2 });
+        later.render(); await setImmediate();
+        assert.equal(later.render().state.phase, 'ready');
+        assert.deepEqual(later.calls[0].input, { ...factSelection, formNumber: 2,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId });
+        later.unmount();
+        const wrongSelection = fixture(async () => multipart, { ...selected, pageVersionIds: [...versions].reverse() });
+        wrongSelection.render(); await setImmediate();
+        assert.equal(wrongSelection.render().state.data, null, "The chooser's exact local page order must match the current read.");
+        wrongSelection.unmount();
+      });
+
+      async function factsViewFixture(locale, data = factsData(), admissionMode = false, role = 'staff') {
+        const labels = JSON.parse(await readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'));
+        const intake = JSON.parse(await readFile(new URL(`../../message-catalogs/account/intake/${locale}.json`, import.meta.url), 'utf8'));
+        const jsx = requireApp('react/jsx-runtime'), { renderToStaticMarkup } = requireApp('react-dom/server');
+        const slots = [], effects = [], cleanups = [], calls = [], urls = [];
+        let cursor = 0, tree, dialogTree;
+        const state = { phase: 'active', epoch: 1, reauthenticationKey: null,
+          admission: { viewer, membership: { revision: 1, role }, sessionPolicy: { signInId: 'staff-sign-in' } } };
+        const review = { state: { phase: 'ready', data, pending: admissionMode ? false : null, feedback: null },
+          perform: async action => { calls.push(action); return 'updated'; }, retryAction: async () => {}, retry: () => {},
+          start: async () => { calls.push({ operation: 'admitFacts' }); },
+          preview: async () => new globalThis.Blob(['synthetic PNG'], { type: 'image/png' }) };
+        const element = props => jsx.jsx('div', { children: props.children });
+        const dependencies = { 'react/jsx-runtime': jsx, 'lucide-react': requireApp('lucide-react'),
+          react: { useId: () => 'synthetic-fact-control', useEffectEvent: callback => callback, useMemo: callback => callback(),
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value,
+              next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }]; },
+            useEffect(run, deps) { const i = cursor++;
+              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); }); },
+          },
+          '@/components/controls/button': { Button: props => jsx.jsx('button', Object.fromEntries(Object.entries(props).filter(([key]) => key !== 'variant'))) },
+          '@/components/controls/native-select': { NativeSelect: props => jsx.jsx('select', Object.fromEntries(Object.entries(props).filter(([key]) => key !== 'containerClassName'))) },
+          '@/components/controls/dialog': { Dialog: element, DialogContent: element, DialogDescription: 'p', DialogTitle: 'h3' },
+          '@/components/feedback/skeleton': { Skeleton: 'span' },
+          '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+          '@/localization/navigation': { Link: 'a' },
+          '@/features/client-account/labels': { intakeLabels: { [locale]: intake } },
+          '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year' }, sw: { taxYear: 'Mwaka wa tax' } } },
+          './context': { useWorkspace: () => ({ labels, locale, state }) },
+          '@/features/client-account/intake-contracts': intakeContracts.exports,
+          './preparation-client': { usePreparation() { throw new Error('Admission cannot open the pickup queue.'); } },
+          './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
+          './preparation-facts': { PreparationFactsReview: props => jsx.jsx('div', { 'data-admitted-facts': props.selection.documentVersionId }) },
+          './preparation-facts-client': { usePreparationFacts: () => review, usePreparationFactsAdmission: () => review,
+            preparationPreviewPages: loadFactsClient([]).preparationPreviewPages,
+            isPreparationReviewApprovable: loadFactsClient([]).isPreparationReviewApprovable,
+            createPreparationFactsHttpPort: () => ({ mode: 'synthetic-rehearsal' }) },
+        };
+        const loaded = { exports: {} }, urlApi = { createObjectURL() { urls.push('created'); return 'blob:synthetic-preview'; },
+          revokeObjectURL(value) { urls.push(value); } };
+        const body = {}, document = { hidden: false, body, activeElement: body };
+        new Function('exports', 'require', 'URL', 'document', admissionMode ? viewSource : factsViewSource)(loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name];
+        }, urlApi, document);
+        function find(node, predicate) {
+          if (!node || typeof node !== 'object') return null;
+          if (predicate(node)) return node;
+          for (const child of [node.props?.children].flat(Infinity)) { const found = find(child, predicate); if (found) return found; }
+          return null;
+        }
+        return { labels, review, state, calls, urls,
+          render() { cursor = 0;
+            if (admissionMode) {
+              const wrapper = loaded.exports.WorkspacePreparationFacts({ selection: factSelection });
+              tree = wrapper ? wrapper.type(wrapper.props) : null;
+            } else tree = loaded.exports.PreparationFactsReview({ selection: factSelection, port: {} });
+            const dialog = find(tree, node => typeof node.type === 'function'
+              && node.type.name === (admissionMode ? 'StartPreparingConfirmation' : 'ReviewDialog'));
+            dialogTree = dialog ? dialog.type(dialog.props) : null;
+            const markup = renderToStaticMarkup(dialogTree ?? tree); effects.splice(0).forEach(run => run()); return markup; },
+          action: action => find(tree, node => node.props?.['data-fact-action'] === action),
+          start: () => find(tree, node => Object.hasOwn(node.props ?? {}, 'data-start-preparing')),
+          confirm: () => find(dialogTree, node => Object.hasOwn(node.props ?? {}, 'data-confirm-start-preparing')),
+          button: label => find(tree, node => node.props?.children === label && typeof node.props?.onClick === 'function'),
+          field(field) { const node = find(dialogTree, node => node.props?.field === field); return node ? node.type(node.props) : null; },
+          select(field) { return find(this.field(field), node => node.type === dependencies['@/components/controls/native-select'].NativeSelect); },
+          form: () => find(dialogTree, node => node.type === 'form'),
+          unmount() { cleanups.forEach(cleanup => cleanup?.()); },
+        };
+      }
+
+      test('Start preparing uses the shared explicit confirmation and conceals stale or unconfirmed admission', async () => {
+        for (const locale of ['en', 'sw']) {
+          const f = await factsViewFixture(locale, admissionData(), true), copy = f.labels.preparationFacts;
+          assert.ok(f.render().includes(copy.startPreparing)); assert.equal(f.calls.length, 0);
+          f.start().props.onClick({ currentTarget: { synthetic: true } });
+          assert.ok(f.render().includes(copy.startPreparingTitle)); assert.ok(f.confirm());
+          assert.equal(f.calls.length, 0, 'Opening confirmation cannot start preparation.');
+          f.form().props.onSubmit({ preventDefault() {} }); await setImmediate();
+          assert.deepEqual(f.calls, [{ operation: 'admitFacts' }]);
+          f.review.state.data.sourceToken = 'c'.repeat(64);
+          assert.ok(!f.render().includes(copy.startPreparingTitle), 'A different exact source invalidates the open confirmation.');
+          f.start().props.onClick({ currentTarget: { synthetic: true } }); f.render();
+          f.state.epoch++; assert.ok(!f.render().includes(copy.startPreparingTitle), 'A fresh admission epoch cannot revive an old decision.');
+          f.review.state.data = admissionData({ status: 'admitted', canAdmit: false,
+            assignmentId: '29399bb4-e9b7-427c-8891-000000000001' });
+          f.review.state.feedback = 'uncertain';
+          const uncertain = f.render();
+          assert.ok(uncertain.includes(copy.preparationAdmissionUncertain)); assert.ok(!uncertain.includes('data-admitted-facts'));
+          assert.equal(f.start(), null, 'An admitted status cannot offer another preparation start.');
+          f.review.state = { phase: 'denied', data: null, pending: false, feedback: null };
+          assert.ok(f.render().includes(copy.denied)); assert.equal(f.start(), null);
+          f.review.state = { phase: 'ready', data: admissionData({ status: 'admitted', canAdmit: false,
+            assignmentId: '29399bb4-e9b7-427c-8891-000000000001' }), pending: false, feedback: null };
+          f.review.state.feedback = 'admitted';
+          assert.ok(f.render().includes(`data-admitted-facts="${factSelection.documentVersionId}"`));
+          f.state.phase = 'concealed'; assert.equal(f.render(), '');
+          f.unmount();
+        }
+      });
+
+      test('W-2 comparison keeps optional client values separate in English and Swahili and exposes only allowed actions', async () => {
+        for (const locale of ['en', 'sw']) {
+          const f = await factsViewFixture(locale), copy = f.labels.preparationFacts;
+          const markup = f.render();
+          assert.ok(markup.includes(copy.rehearsal));
+          assert.ok(markup.includes(copy.extractionUnavailable));
+          assert.ok(markup.includes(copy.notProvided));
+          for (const field of ['box1', 'box2', 'box10']) assert.ok(markup.includes(`data-fact-comparison="${field}"`));
+          assert.equal(f.action('check').props.disabled, false);
+          assert.equal(f.action('correct').props.disabled, true);
+          assert.equal(f.action('approve').props.disabled, true);
+          f.action('check').props.onClick({ currentTarget: {} }); f.render();
+          for (const field of ['box1', 'box2', 'box10']) {
+            const select = f.select(field);
+            assert.equal(select.props.value, 'unknown', 'An absent client value must not become zero or blank.');
+            assert.deepEqual(select.props.children.map(option => option.props.value), ['unknown', 'amount', 'printed-zero', 'blank', 'unreadable']);
+          }
+          for (const [field, observation] of [['box1', 'blank'], ['box2', 'printed-zero'], ['box10', 'unreadable']]) {
+            f.select(field).props.onChange({ target: { value: observation } }); f.render();
+          }
+          await f.form().props.onSubmit({ preventDefault() {} });
+          assert.deepEqual(f.calls, [{ action: 'check', readings: {
+            box1: { state: 'blank' }, box2: { state: 'printed-zero' }, box10: { state: 'unreadable' },
+          } }]);
+          const reviewed = checkedFactsData({ ...factReadings, box1: { state: 'unknown' } });
+          reviewed.safety.preview.pageCount = 1;
+          f.review.state.data = reviewed; f.render();
+          assert.equal(f.action('approve').props.disabled, true, 'Current permission and safety cannot approve an unknown reading.');
+          reviewed.review.observations.checked = factReadings;
+          reviewed.review.observations.unresolvedConflicts = ['box1']; f.render();
+          assert.equal(f.action('approve').props.disabled, true, 'A conflicting reading requires resolution before approval.');
+          reviewed.review.observations.unresolvedConflicts = []; f.render();
+          assert.equal(f.action('approve').props.disabled, false);
+          f.action('approve').props.onClick({ currentTarget: {} }); f.render();
+          assert.ok(f.form(), 'The current resolved review opens its confirmation.');
+          reviewed.authorityToken = 'f'.repeat(64); f.render();
+          assert.equal(f.form(), null, 'Changed form authority removes the old decision.');
+          f.action('approve').props.onClick({ currentTarget: {} }); f.render();
+          assert.ok(f.form());
+          f.state.epoch++; f.render();
+          assert.equal(f.form(), null, 'A new Workspace admission epoch removes the old decision.');
+          f.unmount();
+          const amount = checkedFactsData({ ...factReadings, box10: { state: 'amount', value: '350.08' } }, true);
+          const admin = await factsViewFixture(locale, amount, false, 'admin'); admin.render();
+          assert.equal(admin.action('approve').props.disabled, false, 'The exact checked Box 10 amount is available to the admitted Admin.');
+          admin.action('approve').props.onClick({ currentTarget: {} });
+          assert.ok(admin.render().includes(admin.labels.preparationFacts.approveBox10Help),
+            'Box 10 approval requires the explicit localized source confirmation.');
+          delete amount.capabilities.canApproveObservedBox10;
+          admin.render();
+          assert.equal(admin.action('approve').props.disabled, true, 'Loss of the server verification capability disables approval.');
+          assert.equal(admin.form(), null, 'Loss of the capability removes the open confirmation.');
+          amount.capabilities.canApproveObservedBox10 = true;
+          amount.review.observations.checked.box10 = { state: 'printed-zero' }; admin.render();
+          assert.equal(admin.action('approve').props.disabled, false, 'A verified printed zero is a readable Box 10 value.');
+          const staff = await factsViewFixture(locale, amount, false, 'staff'); staff.render();
+          assert.equal(staff.action('approve').props.disabled, true, 'Staff preparation eligibility does not supply the Admin exception.');
+          staff.unmount();
+          for (const state of ['unknown', 'unreadable']) {
+            amount.review.observations.checked.box10 = { state }; admin.render();
+            assert.equal(admin.action('approve').props.disabled, true);
+          }
+          amount.review.observations.checked.box10 = { state: 'amount', value: '350.08' };
+          amount.review.observations.unresolvedConflicts = ['box10']; admin.render();
+          assert.equal(admin.action('approve').props.disabled, true);
+          amount.review.observations.unresolvedConflicts = [];
+          amount.review.observations.checked.box10 = { state: 'blank' }; admin.render();
+          assert.equal(admin.action('approve').props.disabled, false, 'The existing blank Box 10 policy stays available.');
+          admin.unmount();
+        }
+      });
+
+      test('a protected W-2 preview revokes its temporary page on unmount and concealment removes the comparison', async () => {
+        const data = factsData();
+        data.safety = { ...data.safety, status: 'safe', checkedAt: '2026-11-25T10:00:00.000Z',
+          preview: { id: '19399bb4-e9b7-427c-8891-000000000004', pageCount: 1, contentType: 'image/png' } };
+        const f = await factsViewFixture('en', data);
+        f.render();
+        f.button(f.labels.preparationFacts.viewSource).props.onClick({ currentTarget: {} });
+        f.render(); await setImmediate();
+        const markup = f.render();
+        assert.ok(markup.includes('blob:synthetic-preview'));
+        assert.match(markup, /aria-label="View at actual size"/);
+        assert.doesNotMatch(markup, /aria-label="(?:Previous|Next) page"|\bdownload(?:=|\s|>)/);
+        assert.deepEqual(f.urls, ['created']);
+        f.state.phase = 'concealed';
+        assert.equal(f.render(), '');
+        f.unmount();
+        assert.deepEqual(f.urls, ['created', 'blob:synthetic-preview']);
+      });
+
+      test('the preparation page accepts the local fixture or configured ordinary release and rejects disabled preparation', () => {
         const loaded = { exports: {} }, blocked = new Error('No route');
         const feature = () => null;
-        let enabled = false;
+        const origin = 'https://jambo-finance.example.test', releaseChecks = [];
+        let enabled = false, ordinaryEnabled = false;
         const deps = { 'react/jsx-runtime': requireApp('react/jsx-runtime'),
           'next/navigation': { notFound() { throw blocked; } },
+          '@/configuration/authentication-access': { getAuthenticationOrigin: () => origin },
           '@/server/tax-filing-cases/preparation-pilot': { isLocalPreparationPilotEnabled: () => enabled },
+          '@/server/tax-filing-cases/ordinary-intake-review-runtime': { isOrdinaryPreparationPickupConfigured(value) {
+            releaseChecks.push(value); assert.equal(value, origin); return ordinaryEnabled;
+          } },
           '@/features/staff-workspace/preparation': { WorkspacePreparationPage: feature },
         };
         new Function('exports', 'require', pageSource)(loaded.exports, name => deps[name]);
         assert.throws(() => loaded.exports.default(), blocked);
+        assert.deepEqual(releaseChecks, [origin]);
         enabled = true;
         assert.equal(loaded.exports.default().type, feature);
+        assert.deepEqual(releaseChecks, [origin]);
+        enabled = false; ordinaryEnabled = true;
+        assert.equal(loaded.exports.default().type, feature);
+        assert.deepEqual(releaseChecks, [origin, origin]);
+        ordinaryEnabled = false;
+        assert.throws(() => loaded.exports.default(), blocked);
       });
 
       test('Staff sign-in accepts the exact preparation return path and rejects arbitrary descendants', () => {
@@ -1515,27 +4217,86 @@ async function runStaffPageChecks() {
         assert.equal(exports.authenticationContinuationForPathname(`${pathname}?next=/staff`), null);
       });
 
-      async function renderPreparation(role, data) {
-        const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+      async function renderPreparation(role, data, { feedback = null, locale = 'en' } = {}) {
+        let factsRenders = 0;
+        const labels = JSON.parse(await readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'));
         const react = requireApp('react'), jsx = requireApp('react/jsx-runtime');
         const { renderToStaticMarkup } = requireApp('react-dom/server');
         const dependencies = {
-          react, 'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
+          react, 'react/jsx-runtime': jsx,
+          '@/components/controls/button': { Button: ({ asChild, ...props }) => asChild ? props.children : jsx.jsx('button', props) },
+          '@/components/controls/dialog': { Dialog: 'div', DialogContent: 'div', DialogDescription: 'p', DialogTitle: 'h3' },
           '@/components/feedback/skeleton': { Skeleton: 'span' },
           '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
           '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
-          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year' } } },
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { [locale]: { taxYear: 'Tax year' } } },
+          '@/localization/navigation': { Link: ({ href, children }) => jsx.jsx('a', { href: '/' + locale + href, children }) },
+          '@/features/client-account/intake-contracts': intakeContracts.exports,
           './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
-          './context': { useWorkspace: () => ({ labels, locale: 'en', state: { admission: { membership: { role } } } }) },
-          './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback: null, data } }) },
+          './preparation-facts': { PreparationFactsReview() { factsRenders++; return null; } },
+          './preparation-facts-client': { createPreparationFactsHttpPort() { throw new Error('The pickup queue does not select a saved W-2.'); } },
+          './context': { useWorkspace: () => ({ labels, locale, state: { admission: { membership: { role } } } }) },
+          './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback, data } }) },
         };
         const { exports } = { exports: {} };
         new Function('exports', 'require', viewSource)(exports, name => {
           assert.ok(Object.hasOwn(dependencies, name), name);
           return dependencies[name];
         });
-        return { labels, markup: renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {})) };
+        const markup = renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {}));
+        assert.equal(factsRenders, 0, 'Ordinary preparation never activates the injected synthetic facts consumer.');
+        return { labels, markup, exports };
       }
+
+      test('normal W-2 entry selects only exact unambiguous submitted pages grouped by employer and form', async () => {
+        const { exports } = await renderPreparation('staff', queue);
+        const document = factsData().source.binding.document;
+        const requirement = { kind: 'w2', sourceId: factSelection.sourceId, versionIds: [document.versionId] };
+        const submission = { confirmation: { id: rowId, taxFilingCaseId: caseId, revision: 4, reviewToken: 'a'.repeat(64) },
+          review: { taxFilingCaseId: caseId, taxYear: 2026, revision: 4, reviewToken: 'a'.repeat(64), files: [document], requirements: [requirement] } };
+        const before = JSON.stringify(submission), selected = { ...factSelection, formNumber: 1, pageVersionIds: [document.versionId] };
+        assert.deepEqual(exports.preparationFactsSources(submission), [{ caption: null, selection: selected }]);
+        for (const change of [
+          value => { value.confirmation.taxFilingCaseId = rowId; },
+          value => { value.confirmation.revision++; },
+          value => { value.review.files[0].part = 'page-1'; },
+          value => { value.review.files[0].owner = 'spouse'; },
+          value => { value.review.files[0].formNumber = 0; },
+          value => { value.review.files[0].source.personId = rowId; },
+          value => { value.review.files[0].receipt.versionId = rowId; },
+          value => { value.review.files.push(structuredClone(document)); },
+          value => { value.review.requirements[0].kind = 'support'; },
+          value => { value.review.requirements[0].sourceId = rowId; },
+          value => { value.review.requirements[0].versionIds.push(rowId); },
+          value => { value.review.requirements[0].versionIds.push(document.versionId); },
+          value => { value.review.requirements.push(structuredClone(requirement)); },
+        ]) {
+          const invalid = structuredClone(submission); change(invalid);
+          assert.deepEqual(exports.preparationFactsSources(invalid), [], 'No first/latest/version, employer or person guess is allowed.');
+        }
+        const otherVersion = structuredClone(document);
+        otherVersion.versionId = rowId; otherVersion.receipt.versionId = rowId;
+        const unselectedRetake = structuredClone(submission); unselectedRetake.review.files.push(otherVersion);
+        assert.deepEqual(exports.preparationFactsSources(unselectedRetake), [{ caption: null, selection: selected }],
+          'Only requirement version IDs select pages; an unlisted retake cannot replace the saved source.');
+        const secondPage = structuredClone(document), addedForm = structuredClone(document);
+        secondPage.part = 'page-2'; secondPage.versionId = '29399bb4-e9b7-427c-8891-000000000002';
+        secondPage.receipt = { ...secondPage.receipt, versionId: secondPage.versionId, documentId: '29399bb4-e9b7-427c-8891-000000000003' };
+        addedForm.formNumber = 2; addedForm.versionId = '39399bb4-e9b7-427c-8891-000000000002';
+        addedForm.receipt = { ...addedForm.receipt, versionId: addedForm.versionId, documentId: '39399bb4-e9b7-427c-8891-000000000003' };
+        const multipart = structuredClone(submission);
+        multipart.review.files = [addedForm, secondPage, document];
+        multipart.review.requirements[0].versionIds = [secondPage.versionId, addedForm.versionId, document.versionId];
+        assert.deepEqual(exports.preparationFactsSources(multipart), [
+          { caption: null, selection: { ...selected, pageVersionIds: [document.versionId, secondPage.versionId] } },
+          { caption: null, selection: { ...factSelection, documentVersionId: addedForm.versionId, formNumber: 2, pageVersionIds: [addedForm.versionId] } },
+        ], 'Receipt or requirement order cannot mix two forms or invert their pages.');
+        multipart.review.files[1].part = 'whole';
+        assert.deepEqual(exports.preparationFactsSources(multipart), [
+          { caption: null, selection: { ...factSelection, documentVersionId: addedForm.versionId, formNumber: 2, pageVersionIds: [addedForm.versionId] } },
+        ], 'An ambiguous page slot hides that form without hiding another exact form.');
+        assert.equal(JSON.stringify(submission), before, 'Entry selection cannot modify immutable submission facts.');
+      });
 
       test('preparation renders one review row with only its permitted approval and backup actions', async () => {
         const row = { id: rowId, caseId, taxYear: 2026, requesterName: 'Synthetic Junior', state: 'pending',
@@ -1573,7 +4334,26 @@ async function runStaffPageChecks() {
           assert.equal(markup.includes(labels.preparation.responsiblePreparer), role === 'admin');
           assert.equal(markup.includes(assignee.fullName), role === 'admin');
           assert.equal(markup.includes(contributor.fullName), role === 'admin');
+          assert.equal(markup.split('href="/en/staff/work"').length - 1, 1);
         }
+        for (const locale of ['en', 'sw']) {
+          const feedback = { id: rowId, caseId };
+          const { labels, markup } = await renderPreparation('staff', { ...queue, available: [], mine }, { feedback, locale });
+          assert.ok(markup.includes(labels.preparation.assignedToYou));
+          assert.ok(markup.includes(`href="/${locale}/staff/work">${labels.nav.work}</a>`));
+          const intakeSubmissionId = factSelection.submissionId;
+          const ordinaryMine = [{ ...mine[0], intakeSubmissionId }];
+          const { markup: ordinary } = await renderPreparation('staff', { ...queue, available: [], mine: ordinaryMine }, { feedback, locale });
+          assert.ok(ordinary.includes(`href="/${locale}/staff/work/intake/${caseId}?submissionId=${intakeSubmissionId}">${labels.nav.work}</a>`));
+          assert.doesNotMatch(ordinary, /href="\/(?:en|sw)\/staff\/work"/);
+        }
+        for (const state of ['pending', 'transferred']) {
+          const { markup } = await renderPreparation('staff', { ...queue, available: [],
+            mine: [{ ...mine[0], state }] }, { feedback: { id: rowId, caseId } });
+          assert.doesNotMatch(markup, /href="\/en\/staff\/work"/);
+        }
+        const { markup } = await renderPreparation('admin', assignedQueue);
+        assert.doesNotMatch(markup, /href="\/en\/staff\/work"/, 'Another preparer’s assignment cannot show a personal Work link.');
       });
 
       test('preparation discards old queue data on tab return even for the same account', async () => {
@@ -1824,6 +4604,1129 @@ async function runStaffPageChecks() {
         assert.equal(f.render().state.data.assigned[0].responsiblePreparer.userId, junior.userId);
         f.unmount();
       });
+
+      test('renders authorized return evidence', {
+        skip: process.env.JAMBO_STAFF_RETURN_EVIDENCE_BROWSER !== '1',
+        timeout: process.env.JAMBO_STAFF_NATIVE_FILING_MANIFEST ? 240_000 : 120_000,
+      }, async (t) => {
+        const manifestPath = process.env.JAMBO_STAFF_NATIVE_FILING_MANIFEST;
+        if (manifestPath) {
+          const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+          const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+          const sessionLabels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-session/en.json', import.meta.url), 'utf8'));
+          const copy = labels.returnEvidence;
+          let manifest;
+          try { manifest = JSON.parse(await readFile(manifestPath, 'utf8')); }
+          catch { assert.fail('The private filing manifest could not be read.'); }
+          const { origin, caseId, submissionId, returnVersionId, reviewRevision, originalFederalEventId,
+            previousCaliforniaAttemptId, actors } = manifest ?? {};
+          assert.ok(typeof origin === 'string' && /^http:\/\/localhost:\d{4,5}$/.test(origin),
+            'Use the exact localhost origin of the disposable filing app.');
+          const local = new URL(origin);
+          assert.ok(local.origin === origin && Number(local.port) >= 1024 && local.port !== '3000',
+            'Use a separate disposable port for the native filing check.');
+          const isUuid = value => typeof value === 'string'
+            && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
+          assert.ok([caseId, submissionId, returnVersionId, originalFederalEventId, previousCaliforniaAttemptId].every(isUuid)
+            && Number.isSafeInteger(reviewRevision) && reviewRevision > 0, 'The manifest needs the exact saved case, approval and attempts.');
+          const identities = ['release', 'reconcile'].map(role => {
+            const actor = actors?.[role];
+            assert.ok(actor && [actor.userId, actor.sessionId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 256),
+              'The manifest needs both separately admitted filing actors.');
+            const pairs = typeof actor.cookie === 'string' ? actor.cookie.split(';').map(pair => pair.trim())
+              .filter(pair => /^(?:__Secure-)?better-auth\.session_token=[\x21-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/.test(pair)) : [];
+            assert.ok(pairs.length === 1, 'Each fictional actor needs one valid Better Auth session cookie.');
+            const separator = pairs[0].indexOf('=');
+            return { viewer: { userId: actor.userId, sessionId: actor.sessionId },
+              name: pairs[0].slice(0, separator), value: pairs[0].slice(separator + 1) };
+          });
+          assert.ok(identities[0].viewer.userId !== identities[1].viewer.userId
+            && identities[0].viewer.sessionId !== identities[1].viewer.sessionId
+            && identities[0].value !== identities[1].value, 'The two actions require separate fictional sign-ins.');
+
+          const endpoint = '/api/tax-filing-cases/reviewed-return';
+          const filing = '#staff-manual-filing', result = filing + ' [data-staff-return-evidence-view="filing"]';
+          const jurisdiction = filing + ' select[id$="-jurisdiction"]';
+          const url = `${origin}/en/staff/work/intake/${caseId}?submissionId=${submissionId}`;
+          const approval = { taxFilingCaseId: caseId, returnVersionId, reviewRevision };
+          const attemptText = (status, number) => [copy.practiceOutcomes[status], copy.attempt.replace('{number}', String(number))];
+          const observations = [];
+
+          async function withActor(identity, act) {
+            const browser = await Browser.launch();
+            try {
+              const page = await browser.newPage({ width: 820, height: 1050 });
+              const rows = [], requests = new Map();
+              const viewer = { expectedViewerUserId: identity.viewer.userId, expectedViewerSessionId: identity.viewer.sessionId };
+              await page.send('Network.enable', { maxPostDataSize: 8_192 });
+              let installed;
+              try {
+                installed = await page.send('Network.setCookie', { url: origin, name: identity.name, value: identity.value,
+                  httpOnly: true, secure: identity.name.startsWith('__Secure-'), path: '/', sameSite: 'Lax' });
+              } catch { assert.fail('The disposable browser could not install its fictional session.'); }
+              assert.ok(installed?.success, 'The disposable browser could not install its fictional session.');
+              browser.on(page.sessionId, 'Network.requestWillBeSent', ({ requestId, request }) => {
+                if (request.url !== origin + endpoint || request.method !== 'POST') return;
+                const { operation, input } = JSON.parse(request.postData ?? '{}');
+                if (!['manualFilingStaffEntry', 'manualFilingStaffRead', 'manualFilingStaffWrite'].includes(operation)) return;
+                const row = { operation, input };
+                rows.push(row); requests.set(requestId, row);
+              });
+              browser.on(page.sessionId, 'Network.responseReceived', ({ requestId, response }) => {
+                const row = requests.get(requestId);
+                if (row) row.status = response.status;
+              });
+              browser.on(page.sessionId, 'Network.loadingFinished', ({ requestId }) => {
+                const row = requests.get(requestId);
+                if (!row) return;
+                requests.delete(requestId);
+                void page.send('Network.getResponseBody', { requestId }).then(({ body, base64Encoded }) => {
+                  if (base64Encoded) row.failed = true;
+                  else row.response = JSON.parse(body);
+                }).catch(() => { row.failed = true; });
+              });
+              async function waitFor(check, description) {
+                const until = globalThis.performance.now() + 25_000;
+                while (globalThis.performance.now() < until) {
+                  if (await check()) return;
+                  await delay(50);
+                }
+                assert.fail('The signed-in Staff page did not show ' + description + '.');
+              }
+              async function responseSince(start, operation) {
+                let row;
+                await waitFor(() => {
+                  row = rows.slice(start).find(item => item.operation === operation && (item.response || item.failed));
+                  return row;
+                }, operation);
+                assert.equal(row.status, 200, operation);
+                assert.ok(row.response?.data, operation + ' should return its protected response.');
+                return { ...row, data: row.response.data };
+              }
+              async function click(text, selector = filing) {
+                const point = await page.eval(async ({ text, selector }) => {
+                  const until = globalThis.performance.now() + 20_000;
+                  while (globalThis.performance.now() < until) {
+                    const button = Array.from(globalThis.document.querySelectorAll(selector + ' button')).find(item =>
+                      item.textContent.trim() === text && !item.matches(':disabled') && item.getClientRects().length);
+                    if (button) {
+                      button.scrollIntoView({ block: 'center', behavior: 'instant' });
+                      const box = button.getBoundingClientRect();
+                      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                    }
+                    await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                  }
+                  throw new Error('Missing enabled button: ' + text);
+                }, { text, selector });
+                await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+                await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+              }
+              async function choose(selector, value, text) {
+                const chosen = await page.eval(({ selector, value, text }) => {
+                  const select = globalThis.document.querySelector(selector);
+                  const option = select && Array.from(select.options).find(item => item.value === value && !item.disabled
+                    && (!text || text.every(word => item.textContent.includes(word))));
+                  if (!option || select.matches(':disabled')) return false;
+                  select.value = value;
+                  select.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+                  return true;
+                }, { selector, value, text });
+                assert.ok(chosen, 'The expected server choice must be enabled in the Staff selector.');
+              }
+              const hasText = (selector, text) => page.eval(({ selector, text }) =>
+                Array.from(globalThis.document.querySelectorAll(selector)).some(node => node.getClientRects().length
+                  && text.every(word => node.textContent.includes(word))), { selector, text });
+              const visibleAttempt = (status, number) => waitFor(() => hasText(result + ' li', attemptText(status, number)),
+                attemptText(status, number).join(' '));
+              await page.goto(url, { settleMs: 0 });
+              await page.send('Page.bringToFront');
+              const openedAt = rows.length;
+              await click(copy.filing);
+              const entry = await responseSince(openedAt, 'manualFilingStaffEntry');
+              assert.deepEqual(entry.input, { taxFilingCaseId: caseId, submissionId, ...viewer });
+              assert.deepEqual(entry.data, { ...approval, submissionId, viewer: identity.viewer, jurisdictions: ['federal', 'CA'] });
+              await waitFor(() => page.eval(selector => Boolean(globalThis.document.querySelector(selector)), jurisdiction), 'the jurisdiction selector');
+
+              function assertFiling(row, code) {
+                assert.deepEqual(row.input, { ...approval, ...viewer, jurisdiction: code });
+                const { viewer: seenViewer, lane, taxFilingCaseId: seenCase, jurisdiction: seenJurisdiction,
+                  returnVersionId: seenVersion, reviewRevision: seenRevision } = row.data;
+                assert.deepEqual({ seenViewer, lane, seenCase, seenJurisdiction, seenVersion, seenRevision },
+                  { seenViewer: identity.viewer, lane: 'rehearsal', seenCase: caseId, seenJurisdiction: code,
+                    seenVersion: returnVersionId, seenRevision: reviewRevision });
+              }
+              async function readFiling(code) {
+                await choose(jurisdiction, code);
+                const start = rows.length, beganAt = globalThis.performance.now();
+                await click(copy.filing);
+                const read = await responseSince(start, 'manualFilingStaffRead');
+                assertFiling(read, code);
+                await waitFor(() => hasText(result, [copy.practice]), 'the fictional filing evidence');
+                observations.push(`${code} ${Math.round(globalThis.performance.now() - beganAt)} ms`);
+                return read.data;
+              }
+              async function recordFiling(read, action, outcome, expectedAttempt, previousAttempt) {
+                const index = read.offers.findIndex(item => item.action === action && item.outcome === outcome);
+                assert.ok(index >= 0, 'The exact registered filing evidence must be offered by the server.');
+                const offer = read.offers[index];
+                assert.equal(offer.attemptId, expectedAttempt);
+                assert.equal(offer.previousAttemptId, previousAttempt);
+                assert.equal(offer.returnVersionId, returnVersionId);
+                assert.equal(offer.reviewRevision, reviewRevision);
+                await choose(result + ' select', String(index), [copy.actions[action], copy.practiceOutcomes[outcome]]);
+                const start = rows.length;
+                await click(copy.record);
+                const saved = await responseSince(start, 'manualFilingStaffWrite');
+                const { requestId, ...command } = saved.input;
+                assert.ok(isUuid(requestId));
+                assert.deepEqual(command, { taxFilingCaseId: caseId, ...viewer, jurisdiction: 'CA', expectedRevision: read.revision,
+                  action, evidenceId: offer.evidenceId, expectedGrantId: offer.expectedGrantId, attemptId: expectedAttempt,
+                  previousAttemptId: previousAttempt });
+                assert.equal(saved.data.requestId, requestId);
+                assert.equal(saved.data.attemptNumber, 2);
+                assert.equal(saved.data.previousAttemptId, previousCaliforniaAttemptId);
+                const refreshed = await responseSince(start, 'manualFilingStaffRead');
+                assertFiling(refreshed, 'CA');
+                assert.deepEqual(refreshed.data.history.find(row => row.eventId === saved.data.eventId), saved.data);
+                await waitFor(() => hasText(filing + ' [role="status"]', [copy.feedback.saved]), 'the confirmed filing save');
+                await visibleAttempt(outcome, 2);
+                return { receipt: saved.data, history: refreshed.data.history };
+              }
+              async function lock() {
+                await click(sessionLabels.lockNow, 'body');
+                await waitFor(() => hasText('.staff-session-panel h2', [sessionLabels.lockedTitle]), 'the confirmed lock');
+                await waitFor(() => page.eval(selector => !globalThis.document.querySelector(selector), filing), 'concealment after Lock');
+                const blocked = await page.eval(async ({ endpoint, input }) => {
+                  const response = await globalThis.fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                    headers: { 'content-type': 'application/json', 'x-jambo-finance-locale': 'en' },
+                    body: JSON.stringify({ operation: 'manualFilingStaffRead', input }) });
+                  const body = await response.json().catch(() => null);
+                  return { status: response.status, hasData: Boolean(body?.data) };
+                }, { endpoint, input: { ...approval, ...viewer, jurisdiction: 'federal' } });
+                assert.ok([401, 403].includes(blocked.status));
+                assert.equal(blocked.hasData, false);
+                return blocked.status;
+              }
+              return await act({ readFiling, recordFiling, visibleAttempt, lock });
+            } finally { await browser.close(); }
+          }
+
+          function priorCalifornia(history) {
+            return history.find(row => row.attemptId === previousCaliforniaAttemptId
+              && row.attemptNumber === 1 && row.outcome === 'REJECTED_RETRYABLE');
+          }
+          const before = await withActor(identities[0], async ({ readFiling, recordFiling, visibleAttempt }) => {
+            const federal = (await readFiling('federal')).history.find(row => row.eventId === originalFederalEventId);
+            assert.equal(federal?.outcome, 'ACCEPTED');
+            await visibleAttempt('ACCEPTED', federal.attemptNumber);
+            const california = await readFiling('CA');
+            const rejected = priorCalifornia(california.history);
+            assert.ok(rejected, 'The original California rejection must remain present.');
+            await visibleAttempt('REJECTED_RETRYABLE', 1);
+            const { receipt } = await recordFiling(california, 'record-transmission', 'SUBMITTED', null, previousCaliforniaAttemptId);
+            assert.ok(isUuid(receipt.attemptId) && receipt.attemptId !== previousCaliforniaAttemptId);
+            return { federal, rejected, retryAttemptId: receipt.attemptId };
+          });
+          const denial = await withActor(identities[1], async ({ readFiling, recordFiling, visibleAttempt, lock }) => {
+            const california = await readFiling('CA');
+            await visibleAttempt('SUBMITTED', 2);
+            const { receipt, history } = await recordFiling(california, 'record-acknowledgment', 'ACCEPTED', before.retryAttemptId, null);
+            assert.equal(receipt.attemptId, before.retryAttemptId);
+            assert.deepEqual(priorCalifornia(history), before.rejected);
+            await visibleAttempt('REJECTED_RETRYABLE', 1);
+            const federal = (await readFiling('federal')).history.find(row => row.eventId === originalFederalEventId);
+            assert.deepEqual(federal, before.federal);
+            await visibleAttempt('ACCEPTED', federal.attemptNumber);
+            return lock();
+          });
+          t.diagnostic(`Local fictional filing check: California attempts 1 and 2 retained, original federal acceptance unchanged, Lock refused a direct read (${denial}). 820 CSS pixels; individual browser reads: ${observations.join(', ')}.`);
+          return;
+        }
+        const [{ createServer }, { mkdir, writeFile }, { Browser }, { startWorkspaceHost }] = await Promise.all([
+          import('node:http'), import('node:fs/promises'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+        ]);
+        const app = fileURLToPath(new URL('../../', import.meta.url));
+        const fixture = path.join(app, 'tests/browser/general-support-fixture.tsx');
+        const labels = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace/en.json'), 'utf8'));
+        const sessionLabels = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-session/en.json'), 'utf8'));
+        const copy = labels.returnEvidence;
+        const taxFilingCaseId = randomUUID(), submissionId = randomUUID(), returnVersionId = randomUUID();
+        const viewer = { userId: 'fictional-preparer', sessionId: 'fictional-native-session' };
+        const nativeViewer = { expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const approval = { returnVersionId, reviewRevision: 6 };
+        const scope = { taxFilingCaseId, ...nativeViewer };
+        const recordedAt = '2026-12-10T12:00:00.000Z';
+        const returnCopy = { artifactId: randomUUID(), artifactVersionId: randomUUID(), sha256: 'f'.repeat(64),
+          sizeBytes: 100, contentType: 'application/pdf' };
+        const version = { taxFilingCaseId, taxYear: 2026, returnVersionId, returnRevision: 4,
+          source: { sourceSubmissionId: submissionId, sourceReviewToken: 'b'.repeat(64), sourceDocumentVersionIds: [randomUUID()] },
+          returnCopy, form8879: null, results: [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 100_000 }],
+          agreedPreparationFeeCents: 15_000 };
+        const event = { ...approval, eventId: randomUUID(), requestId: randomUUID(), taxFilingCaseId, action: 'approve',
+          phase: 'approved', actorKind: 'staff', actorUserId: 'fictional-approver', reason: null, recordedAt };
+        const review = { taxFilingCaseId, taxYear: 2026, caseRevision: 7, sourceSubmissionId: submissionId, sourceMatchesCurrent: true,
+          requiredStateCodes: [], allowedActions: [], artifacts: [], record: { taxFilingCaseId, taxYear: 2026,
+            reviewRevision: approval.reviewRevision, phase: 'approved', version, approval: event, lastEvent: event } };
+        const signInId = randomUUID(), sessionRevision = randomUUID(), capability = randomUUID() + randomUUID();
+        const allowReadBack = Promise.withResolvers();
+        const idleExpiresAt = new Date(Date.now() + 900_000).toISOString();
+        let locked = false, saved = null, readBackStarted = false, feeReads = 0;
+        const calls = [], errors = [];
+        const bridge = createServer(async (request, response) => {
+          function reply(status, payload) { response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(payload)); }
+          if (request.headers['x-jambo-local-capability'] !== capability) { reply(403, {}); return; }
+          try {
+            let raw = '';
+            for await (const part of request) { raw += part; assert.ok(raw.length < 8192); }
+            const body = raw ? JSON.parse(raw) : {};
+            if (request.url?.startsWith('/api/staff-workspace/session/')) {
+              if (request.url.endsWith('/lock')) { assert.deepEqual(body, { signInId }); locked = true; }
+              else if (request.url.endsWith('/activity')) assert.deepEqual(body, { signInId, revision: sessionRevision });
+              reply(200, sessionPolicy()); return;
+            }
+            if (request.url === '/api/staff-workspace' && body.operation === 'entry') {
+              const policy = sessionPolicy();
+              reply(200, { data: { sessionPolicy: policy, admission: locked ? null : {
+                viewer: { ...viewer, fullName: 'Fictional Preparer', email: 'preparer@example.invalid' },
+                membership: { role: 'staff', state: 'active', revision: 1 }, sessionPolicy: policy,
+                capabilities: { caseConversations: false, manageCaseConversations: false, generalSupport: false, manageGeneralSupport: false },
+              } } }); return;
+            }
+            if (request.url !== '/api/tax-filing-cases/reviewed-return') { reply(404, {}); return; }
+            const { operation, input } = body;
+            calls.push(operation);
+            assert.ok(!locked);
+            if (operation === 'staffRead') {
+              assert.deepEqual(input, scope); reply(200, { data: review });
+            } else if (operation === 'manualFilingStaffRead') {
+              assert.deepEqual(input, { ...scope, ...approval, jurisdiction: filing.jurisdiction });
+              if (saved) { readBackStarted = true; await allowReadBack.promise; }
+              reply(200, { data: { ...filing, revision: saved?.revision ?? 0, history: saved ? [saved] : [], offers: saved ? [] : [offer] } });
+            } else if (operation === 'manualFilingStaffWrite') {
+              const { requestId, ...command } = input;
+              assert.match(requestId, /^[a-f0-9-]{36}$/);
+              assert.equal(saved, null);
+              const { action, evidenceId, expectedGrantId, attemptId, previousAttemptId, outcome } = offer;
+              assert.deepEqual(command, { ...scope, jurisdiction: filing.jurisdiction, expectedRevision: 0,
+                action, evidenceId, expectedGrantId, attemptId, previousAttemptId });
+              saved = { ...approval, taxFilingCaseId, jurisdiction: filing.jurisdiction, lane: filing.lane, revision: 1,
+                action, outcome, evidenceId, attemptId, previousAttemptId, attemptNumber: null, requestId,
+                eventId: randomUUID(), packageEvidenceId: randomUUID(), recordedAt };
+              reply(200, { data: saved });
+            } else if (operation === 'preparationFeeStaffRead') {
+              assert.deepEqual(input, { ...scope, ...approval });
+              if (++feeReads === 1) reply(200, { data: { ...approval, taxFilingCaseId, viewer, lane: filing.lane,
+                invoice: { amountCents: 15_000, currency: 'USD', status: 'settled', issuedAt: recordedAt } } });
+              else reply(403, { code: 'REVIEWED_RETURN_FORBIDDEN' });
+            } else assert.fail('Unexpected reviewed return operation: ' + operation);
+          } catch (error) { errors.push(error); reply(500, {}); }
+        });
+        function sessionPolicy() {
+          return { state: locked ? 'locked' : 'active', policy: 'staff', reason: locked ? 'SESSION_LOCKED' : null,
+            signInId, revision: sessionRevision, serverNow: new Date().toISOString(), idleExpiresAt,
+            warningAt: new Date(Date.parse(idleExpiresAt) - 120_000).toISOString(), absoluteExpiresAt: idleExpiresAt };
+        }
+        const offer = { ...approval, action: 'confirm-check', outcome: null, evidenceId: randomUUID(),
+          expectedGrantId: randomUUID(), attemptId: null, previousAttemptId: null };
+        const filing = { ...approval, taxFilingCaseId, viewer, jurisdiction: 'federal', lane: 'rehearsal',
+          grants: [{ id: offer.expectedGrantId, scope: 'check' }] };
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+        try {
+          await startWorkspaceHost({ fixtureFile: fixture, nativeAuth: true,
+            bridge: { origin: `http://127.0.0.1:${bridge.address().port}`, capability },
+            async prepare({ appDirectory, publicOrigin }) {
+              const directory = path.join(appDirectory, 'en/staff/work/preparation');
+              await mkdir(directory, { recursive: true });
+              await writeFile(path.join(directory, 'page.tsx'), `
+import { GeneralSupportFixtureLayout } from ${JSON.stringify(fixture)};
+import { getAuthenticationMessages } from '@/features/authentication/messages';
+import { WorkspacePreparedReturnEntry } from '@/features/staff-workspace/prepared-return';
+export default async function Page() {
+  return <GeneralSupportFixtureLayout surface='staff' locale='en' origin=${JSON.stringify(publicOrigin)}
+    authenticationMessages={await getAuthenticationMessages('en')}>
+    <WorkspacePreparedReturnEntry caseId=${JSON.stringify(taxFilingCaseId)} submissionId=${JSON.stringify(submissionId)} />
+  </GeneralSupportFixtureLayout>;
+}
+`);
+            },
+            async onReady({ child, publicOrigin }) {
+              let browser;
+              try {
+                browser = await Browser.launch();
+                const page = await browser.newPage({ width: 820, height: 1050 });
+                await page.goto(publicOrigin + '/en/staff/work/preparation', { settleMs: 0 });
+                const filingView = '[data-staff-return-evidence-view="filing"]', feeView = '[data-staff-return-evidence-view="fee"]';
+                const hasText = (selector, text) => page.eval(({ selector, text }) =>
+                  globalThis.document.querySelector(selector)?.textContent.includes(text) ?? false, { selector, text });
+                async function waitFor(check, description) {
+                  for (let attempt = 0; attempt < 300; attempt++) {
+                    if (errors.length) throw errors[0];
+                    if (await check()) return;
+                    await delay(50);
+                  }
+                  assert.fail('Staff did not show the expected state: ' + description);
+                }
+                const hasButton = (text, enabled = true) => page.eval(({ text, enabled }) =>
+                  Array.from(globalThis.document.querySelectorAll('button')).some(button => button.textContent.trim() === text
+                    && (!enabled || !button.disabled) && button.getClientRects().length), { text, enabled });
+                async function click(text) {
+                  await waitFor(() => hasButton(text), text);
+                  await page.eval(text => Array.from(globalThis.document.querySelectorAll('button')).find(button =>
+                    button.textContent.trim() === text && !button.disabled && button.getClientRects().length).click(), text);
+                }
+                await click(labels.preparedReturn.title);
+                const filingStarted = globalThis.performance.now();
+                await click(copy.filing);
+                await waitFor(() => hasText(filingView, copy.actions['confirm-check']), 'offered check');
+                const filingMs = Math.round(globalThis.performance.now() - filingStarted);
+                assert.ok(await hasText(filingView, copy.practice));
+                assert.ok(!await hasText(filingView, copy.checkRecorded));
+                await page.eval(selector => {
+                  const select = globalThis.document.querySelector(selector + ' select');
+                  select.value = '0';
+                  select.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+                }, filingView);
+                await click(copy.record);
+                await waitFor(() => readBackStarted, 'receipt followed by refresh');
+                assert.ok(!await hasText(filingView, copy.checkRecorded));
+                assert.ok(!await hasText('#staff-content', copy.feedback.saved));
+                allowReadBack.resolve();
+                await waitFor(() => hasText(filingView, copy.checkRecorded), 'saved check after refresh');
+                assert.ok(await hasText('#staff-content', copy.feedback.saved));
+                for (const id of [saved.evidenceId, saved.eventId, saved.packageEvidenceId, saved.requestId, offer.expectedGrantId]) {
+                  assert.ok(!await hasText(filingView, id), 'The browser view must not print private evidence IDs.');
+                }
+                const feeStarted = globalThis.performance.now();
+                await click(copy.fee);
+                await waitFor(() => hasText(feeView, copy.practiceInvoiceStatuses.settled), 'separate practice fee');
+                const feeMs = Math.round(globalThis.performance.now() - feeStarted);
+                assert.ok(await hasText(feeView, '$150.00'));
+                assert.ok(!await hasText(feeView, copy.invoiceStatuses.settled));
+                assert.equal(await page.eval(selector => globalThis.document.querySelectorAll(selector + ' :is(form, button)').length,
+                  feeView), 0);
+                await click(copy.fee);
+                await waitFor(async () => feeReads === 2 && !await hasButton(copy.fee, false), 'denied fee refresh');
+                assert.equal(await page.eval(selector => globalThis.document.querySelector(selector) === null, feeView), true);
+                await click(sessionLabels.lockNow);
+                await waitFor(async () => locked && !await hasText('#staff-content', copy.title), 'locked workspace');
+                assert.deepEqual(calls, ['staffRead', 'manualFilingStaffRead', 'manualFilingStaffWrite',
+                  'manualFilingStaffRead', 'preparationFeeStaffRead', 'preparationFeeStaffRead']);
+                assert.deepEqual(errors, []);
+                t.diagnostic(`Isolated fictional reads at 820 CSS pixels, one sample each: filing ${filingMs} ms, fee ${feeMs} ms.`);
+              } finally { await browser?.close(); child.kill('SIGTERM'); }
+            },
+          });
+        } finally {
+          allowReadBack.resolve();
+          await new Promise((resolve, reject) => {
+            bridge.close(error => error ? reject(error) : resolve()); bridge.closeAllConnections();
+          });
+        }
+      });
+
+      test('real Staff reviewed facts use native admission, exact safe PNGs and current grants in rendered EN/SW profiles', {
+        skip: process.env.JAMBO_STAFF_FACTS_BROWSER !== '1', timeout: 600_000,
+      }, async (t) => {
+        assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+        assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+        const profile = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+        assert.ok(profile && path.isAbsolute(profile), 'An explicit trusted server processor profile is required.');
+        const { mkdir, mkdtemp, writeFile } = await import('node:fs/promises');
+        const { createServer } = await import('node:http');
+        const { createServer: portMarker } = await import('node:net');
+        const { performance } = await import('node:perf_hooks');
+        const { Buffer } = await import('node:buffer');
+        const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+        const { startWorkspaceHost } = await import('./workspace-host.mjs');
+        const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+        const app = fileURLToPath(new URL('../../', import.meta.url));
+        const output = path.join(app, '../../docs/output/.tmp');
+        await mkdir(output, { recursive: true });
+        const root = await mkdtemp(path.join(output, 'staff-real-facts-browser-'));
+        const marker = portMarker();
+        await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+        const port = marker.address().port;
+        await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+        const origin = `http://localhost:${port}`;
+        let backend, browser, bridge, host, originalAudience = 'staff';
+        const active = new Set(), requests = [], timings = [], failures = [];
+        const capability = randomUUID() + randomUUID();
+        const evidence = { status: 'preparing', profiles: [], timings, requests, failures,
+          scope: 'Disposable real handlers/processing and rendered component; no retained data or physical-device claim.' };
+        async function persist() { await writeFile(path.join(root, 'result.json'), JSON.stringify(evidence, null, 2) + '\n'); }
+        try {
+          backend = await startNativeGuidedIntakeBackend({ publicOrigin: origin, questionsOnly: true,
+            realDocuments: true, staffFacts: true, originalDocumentExport: true, processorProfilePath: profile });
+          const prepared = await backend.prepareStaffFacts();
+          const { selection, viewer } = prepared;
+          assert.deepEqual(Object.keys(selection).sort(), ['documentVersionId', 'sourceId', 'submissionId', 'taxFilingCaseId']);
+          assert.ok(viewer.userId && viewer.sessionId);
+          const expectedViewer = { expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+          evidence.selection = selection;
+          const original = await backend.prepareOriginalDocumentExport();
+          assert.deepEqual(original.selection, selection);
+          const savedPackage = await backend.staffIntakeSubmission({ taxFilingCaseId: selection.taxFilingCaseId,
+            submissionId: selection.submissionId });
+          assert.equal(savedPackage.status, 200);
+          const originalInput = audience => ({ taxFilingCaseId: selection.taxFilingCaseId,
+            expectedViewerUserId: original.actors[audience].userId, expectedViewerSessionId: original.actors[audience].sessionId });
+          for (const audience of ['staff', 'adminWithoutGrant']) {
+            const denied = await backend.staffPreparation('exportOriginal', { ...originalInput(audience),
+              versionId: original.original.versionId, purpose: original.original.purpose,
+              reason: 'Compare the exact fictional original.' }, audience);
+            assert.equal(denied.status, 403); assert.equal(denied.pdf, undefined);
+          }
+          assert.deepEqual(await backend.originalDocumentExportEvidence(), {
+            storageReads: 0, grantRevoked: false, revokedDuringRead: false, authorizations: [],
+          });
+          // This capability stays in the temporary server route. Native handlers
+          // resolve their own separate Staff cookie; this viewer is not admission.
+          bridge = createServer((request, response) => {
+            const work = (async () => {
+              if (request.headers['x-jambo-local-capability'] !== capability) { response.writeHead(403).end(); return; }
+              const parts = []; let bytes = 0;
+              for await (const part of request) { bytes += part.length; assert.ok(bytes <= 131_072); parts.push(part); }
+              const body = parts.length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {};
+              const pathname = new URL(request.url, origin).pathname;
+              let result, operation;
+              const founderCookie = originalAudience === 'founder' ? request.headers.cookie ?? '' : undefined;
+              if (pathname.startsWith('/api/auth/') || pathname === '/api/onboarding/status') {
+                assert.equal(originalAudience, 'founder');
+                operation = pathname;
+                result = await backend.originalExportBrowserAuthRequest({ pathname, method: request.method,
+                  headers: [['host', new URL(origin).host], ...Object.entries(request.headers)
+                    .filter(([name, value]) => ['content-type', 'content-encoding', 'cookie', 'origin', 'sec-fetch-site',
+                      'accept', 'user-agent', 'x-jambo-finance-locale'].includes(name) && typeof value === 'string')],
+                  ...(parts.length ? { body: Buffer.concat(parts).toString('utf8') } : {}) });
+              } else if (pathname === '/api/staff-workspace') {
+                operation = body.operation;
+                assert.ok(['entry', 'admission'].includes(operation));
+                result = await backend.staffWorkspace(operation, body.input, originalAudience, founderCookie);
+              } else if (['status', 'activity', 'lock'].some(action => pathname === '/api/staff-workspace/session/' + action)) {
+                operation = pathname.split('/').at(-1);
+                result = await backend.staffWorkspace(operation, parts.length ? body : undefined, originalAudience, founderCookie);
+              } else if (pathname === '/api/staff-facts') {
+                operation = body.operation;
+                assert.ok(['readFacts', 'recordFacts', 'previewDocument'].includes(operation));
+                result = await backend.staffPreparation(operation, body.input);
+              } else if (pathname === '/api/staff-workspace/preparation') {
+                operation = body.operation;
+                if (operation === 'readNoticeIssues' || operation === 'listAttachments' && originalAudience !== 'staff') {
+                  // This export fixture has no notice grant, and its Admin actors do not have the Staff assignment.
+                  result = { status: 403, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-store' },
+                    value: { code: 'FORBIDDEN' } };
+                } else {
+                  assert.ok(['readOriginalExportOptions', 'exportOriginal', 'listAttachments'].includes(operation));
+                  result = await backend.staffPreparation(operation, body.input, originalAudience, founderCookie);
+                }
+              } else { response.writeHead(404).end(); return; }
+              requests.push({ operation, status: result.status,
+                ...(operation === 'readOriginalExportOptions' && Array.isArray(result.value?.data?.files)
+                  ? { permittedFiles: result.value.data.files.length } : {}),
+                ...(typeof result.value?.code === 'string' ? { code: result.value.code } : {}), ...(result.png ? { png: {
+                sha256: result.png.sha256, sizeBytes: result.png.sizeBytes } } : {}),
+                ...(result.pdf ? { pdf: { sha256: result.pdf.sha256, sizeBytes: result.pdf.sizeBytes,
+                  exportId: result.headers['x-jambo-finance-export-id'] } } : {}) });
+              response.writeHead(result.status, Array.isArray(result.headers)
+                ? result.headers.flatMap(({ name, value }) => [name, value]) : result.headers);
+              response.end(result.png ? Buffer.from(result.png.base64, 'base64')
+                : result.pdf ? Buffer.from(result.pdf.base64, 'base64') : JSON.stringify(result.value));
+            })().catch(error => {
+              failures.push({ stage: 'native-bridge', error: String(error).slice(0, 400) });
+              if (!response.headersSent) response.writeHead(503, { 'content-type': 'application/json' });
+              response.end(JSON.stringify({ code: 'WORKSPACE_UNAVAILABLE' }));
+            });
+            active.add(work); void work.finally(() => active.delete(work));
+          });
+          await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+          const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+          async function prepare({ temporaryDirectory, appDirectory }) {
+            const fixture = path.join(temporaryDirectory, 'staff-facts-fixture.tsx');
+            const component = String.raw`'use client';
+import { useEffect, useMemo, useState } from 'react';
+import { GeneralSupportFixtureLayout } from __LAYOUT__;
+import { NextIntlClientProvider } from 'next-intl';
+import { AuthenticationFlowProvider } from '@/features/authentication/flow-provider';
+import { AuthenticationContent } from '@/features/authentication/authentication-flow';
+import { PreparationFactsReview } from '@/features/staff-workspace/preparation-facts';
+import { StaffIntakeDocument } from '@/features/staff-workspace/intake-document';
+import { workspaceLabels } from '@/features/staff-workspace/labels';
+import { WorkspaceRequestError } from '@/features/staff-workspace/http-client';
+import type { PreparationFactsPort } from '@/features/staff-workspace/preparation-facts-client';
+import type { AuthenticationMessages } from '@/features/authentication/messages';
+import type { Locale } from '@/localization/routing';
+const selection = __SELECTION__;
+const expected = __EXPECTED__;
+const savedSubmission = __SUBMISSION__;
+export function OriginalExportFixture({ locale, origin, messages }: { locale: Locale; origin: string; messages: AuthenticationMessages }) {
+  return <GeneralSupportFixtureLayout surface='staff' locale={locale} origin={origin} authenticationMessages={messages}>
+    <StaffIntakeDocument submission={savedSubmission} locale={locale} labels={workspaceLabels[locale]} />
+  </GeneralSupportFixtureLayout>;
+}
+export function OriginalExportSignInFixture({ locale, origin, messages }: { locale: Locale; origin: string; messages: AuthenticationMessages }) {
+  return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen='sign-in' completeExistingSession
+    onComplete={status => {
+      if (status.state === 'authenticated' && status.setupComplete && status.session.factorMethod !== 'recovery-code') {
+        window.location.assign('/' + locale + '/staff/work/intake/' + selection.taxFilingCaseId + '?submissionId=' + selection.submissionId);
+      }
+    }}>
+    <NextIntlClientProvider locale={locale} messages={{ Common: messages.common }} timeZone='UTC'>
+      <AuthenticationContent locale={locale} messages={messages} />
+    </NextIntlClientProvider>
+  </AuthenticationFlowProvider>;
+}
+export default function StaffFactsFixture({ locale, origin, messages }: { locale: Locale; origin: string; messages: AuthenticationMessages }) {
+  const [generation, reload] = useState(0), [mounted, mount] = useState(true);
+  useEffect(() => { globalThis.document.documentElement.lang = locale; }, [locale]);
+  const port = useMemo<PreparationFactsPort>(() => {
+    async function request(operation: string, input: unknown, signal: AbortSignal, locale: Locale) {
+      const response = await fetch('/api/staff-facts', { method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        signal, headers: { 'content-type': 'application/json', 'x-jambo-finance-locale': locale }, body: JSON.stringify({ operation, input }) });
+      if (!response.ok) { const value = await response.json(); globalThis.window.dispatchEvent(new globalThis.CustomEvent('staff-facts-failure', { detail: { operation, status: response.status, code: value.code } })); throw new WorkspaceRequestError(value.code ?? 'WORKSPACE_UNAVAILABLE', response.status); }
+      if (operation === 'previewDocument') {
+        const bytes = await response.arrayBuffer();
+        const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), n => n.toString(16).padStart(2, '0')).join('');
+        globalThis.window.dispatchEvent(new globalThis.CustomEvent('staff-facts-preview', { detail: { sha256, sizeBytes: bytes.byteLength,
+          contentType: response.headers.get('content-type'), cache: response.headers.get('cache-control'),
+          nosniff: response.headers.get('x-content-type-options'), csp: response.headers.get('content-security-policy') } }));
+        return new Blob([bytes], { type: response.headers.get('content-type') ?? '' });
+      }
+      const value = await response.json();
+      globalThis.window.dispatchEvent(new globalThis.CustomEvent('staff-facts-response', { detail: { operation, data: value.data } }));
+      return value.data;
+    }
+    return { mode: 'synthetic-rehearsal', read: (input, signal, locale) => request('readFacts', input, signal, locale),
+      record: (input, signal, locale) => request('recordFacts', input, signal, locale),
+      preview: async (input, signal, locale) => {
+        if (input.caseId !== selection.taxFilingCaseId || input.versionId !== selection.documentVersionId) throw new WorkspaceRequestError('WORKSPACE_CHANGED', 403);
+        return await request('previewDocument', { ...selection, ...expected, previewId: input.previewId, page: input.page }, signal, locale) as Blob;
+      } };
+  }, []);
+  return <GeneralSupportFixtureLayout surface='staff' locale={locale} origin={origin} authenticationMessages={messages}>
+    <div aria-label='Test fixture controls'><button data-facts-fixture-reload onClick={() => { mount(true); reload(value => value + 1); }}>Reload facts</button>
+      <button data-facts-fixture-unmount onClick={() => mount(false)}>Unmount facts</button></div>
+    {mounted && <PreparationFactsReview key={generation} selection={selection} port={port} />}
+  </GeneralSupportFixtureLayout>;
+}`.replace('__LAYOUT__', JSON.stringify(path.join(app, 'tests/browser/general-support-fixture')))
+              .replace('__SELECTION__', JSON.stringify(selection)).replace('__EXPECTED__', JSON.stringify(expectedViewer))
+              .replace('__SUBMISSION__', JSON.stringify(savedPackage.value.data.submission));
+            await writeFile(fixture, component);
+            const css = path.join(appDirectory, 'review.css');
+            await writeFile(css, await readFile(css, 'utf8') + '\n@source ' + JSON.stringify(path.join(app, 'src/features/staff-workspace')) + ';\n');
+            const page = path.join(appDirectory, '[locale]/staff/work/preparation');
+            await mkdir(page, { recursive: true });
+            await writeFile(path.join(page, 'page.tsx'), `import Fixture from ${JSON.stringify(fixture)};
+import { getAuthenticationMessages } from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
+export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}) { const {locale}=await params;
+return <Fixture locale={locale} origin=${JSON.stringify(origin)} messages={await getAuthenticationMessages(locale)} />; }`);
+            const exportPage = path.join(appDirectory, '[locale]/staff/work/intake', selection.taxFilingCaseId);
+            await mkdir(exportPage, { recursive: true });
+            await writeFile(path.join(exportPage, 'page.tsx'), `import {OriginalExportFixture} from ${JSON.stringify(fixture)};
+import { getAuthenticationMessages } from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
+export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}) { const {locale}=await params;
+return <OriginalExportFixture locale={locale} origin=${JSON.stringify(origin)} messages={await getAuthenticationMessages(locale)} />; }`);
+            const signInPage = path.join(appDirectory, '[locale]/sign-in');
+            await mkdir(signInPage, { recursive: true });
+            await writeFile(path.join(signInPage, 'page.tsx'), `import {OriginalExportSignInFixture} from ${JSON.stringify(fixture)};
+import { getAuthenticationMessages } from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
+export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}) { const {locale}=await params;
+return <OriginalExportSignInFixture locale={locale} origin=${JSON.stringify(origin)} messages={await getAuthenticationMessages(locale)} />; }`);
+            const route = path.join(appDirectory, 'api/staff-facts');
+            await mkdir(route, { recursive: true });
+            await writeFile(path.join(route, 'route.ts'), `export const dynamic='force-dynamic';
+export async function POST(request:Request) {
+ const origin=${JSON.stringify(origin)};
+ if(request.headers.get('host')!==new URL(origin).host || request.headers.get('origin')!==origin) return new Response(null,{status:403});
+ const upstream=await fetch(${JSON.stringify(bridgeOrigin + '/api/staff-facts')},{method:'POST',redirect:'error',cache:'no-store',
+ headers:{'content-type':'application/json','x-jambo-local-capability':${JSON.stringify(capability)}},body:await request.text()});
+ const headers=new Headers();for(const name of ['content-type','cache-control','x-content-type-options','content-security-policy','content-disposition','cross-origin-resource-policy']) {
+ const value=upstream.headers.get(name);if(value!==null)headers.set(name,value);}
+ return new Response(upstream.body,{status:upstream.status,headers}); }`);
+            await mountStaffPreparationBridgeRoute(appDirectory, origin, bridgeOrigin, capability);
+          }
+          await startWorkspaceHost({ fixtureFile: path.join(app, 'tests/browser/general-support-fixture.tsx'),
+            hostname: 'localhost', port, nativeAuth: true, bridge: { origin: bridgeOrigin, capability }, prepare,
+            onReady: async ({ child, temporaryDirectory }) => {
+              host = { pid: child.pid, temporaryDirectory };
+              try {
+                browser = await Browser.launch();
+                const profiles = [{ locale: 'en', width: 1440, height: 900, dark: false }, { locale: 'sw', width: 1440, height: 900, dark: true },
+                  { locale: 'en', width: 390, height: 699, dark: true }, { locale: 'sw', width: 390, height: 699, dark: false }];
+                let sourceToken, approved, finalControls;
+                for (const [index, cell] of profiles.entries()) {
+                  const page = await browser.newPage({ width: cell.width, height: cell.height, mobile: cell.width < 500 });
+                  const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace', cell.locale + '.json'), 'utf8')).preparationFacts;
+                  const cellResult = { ...cell, rows: [], status: 'preparing' }; evidence.profiles.push(cellResult);
+                  try {
+                    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `globalThis.window.__staffFacts={responses:[],previews:[],failures:[],urls:[]};
+addEventListener('staff-facts-failure',e=>globalThis.window.__staffFacts.failures.push(e.detail));addEventListener('staff-facts-response',e=>globalThis.window.__staffFacts.responses.push(e.detail));addEventListener('staff-facts-preview',e=>globalThis.window.__staffFacts.previews.push(e.detail));
+globalThis.localStorage.setItem('jambo-finance-theme', '${cell.dark ? 'dark' : 'light'}');
+const create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL);URL.createObjectURL=b=>{const u=create(b);globalThis.window.__staffFacts.urls.push(u);return u};URL.revokeObjectURL=u=>{globalThis.window.__staffFacts.urls=globalThis.window.__staffFacts.urls.filter(v=>v!==u);return revoke(u)};` });
+                    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: cell.dark ? 'dark' : 'light' }] });
+                    await page.goto(`${origin}/${cell.locale}/staff/work/preparation`, { settleMs: 0 });
+                    async function waitFor(kind, minimum = 0) {
+                      return page.eval(async ({ kind, minimum, version }) => {
+                        const deadline = performance.now() + 20_000;
+                        while (performance.now() < deadline) {
+                          const visible = e => !!e && !!e.getClientRects().length;
+                          const detail = globalThis.document.querySelector('[data-preparation-facts="' + version + '"]');
+                          const proof = globalThis.window.__staffFacts;
+                          const reads = proof.responses.filter(row => row.operation === 'readFacts');
+                          const image = globalThis.document.querySelector('[data-preparation-preview="' + version + '"] img');
+                          if (kind === 'read' && visible(detail) && reads.length > minimum) return reads.at(-1).data;
+                          if (kind === 'preview' && visible(image) && image.complete && image.naturalWidth > 0 && proof.previews.length > minimum) return proof.previews.at(-1);
+                          if ((kind === 'closed' || kind === 'closed-focused')
+                            && ![...globalThis.document.querySelectorAll('[role="dialog"]')].some(visible) && proof.urls.length === 0
+                            && (kind !== 'closed-focused' || (globalThis.window.__staffFactsOpener?.isConnected
+                              && visible(globalThis.window.__staffFactsOpener)
+                              && globalThis.document.activeElement === globalThis.window.__staffFactsOpener))) return true;
+                          if (kind === 'unmounted' && !detail && proof.urls.length === 0) return true;
+                          await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                        }
+                        throw new Error('Rendered Staff facts endpoint timed out: ' + kind);
+                      }, { kind, minimum, version: selection.documentVersionId });
+                    }
+                    async function click(selector, label) {
+                      const point = await page.eval(({ selector, label }) => {
+                        const node = [...globalThis.document.querySelectorAll(selector)].find(e => e.getClientRects().length && (!label || e.textContent.trim() === label));
+                        if (!node || node.disabled) throw new Error('Visible enabled control missing: ' + selector);
+                        node.scrollIntoView({ block: 'center' }); const box = node.getBoundingClientRect();
+                        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                      }, { selector, label });
+                      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+                      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+                    }
+                    async function fill(field, state, value) {
+                      await page.eval(({ field, state }) => {
+                        const select = globalThis.document.querySelector('[data-fact-review-dialog] [data-fact-field="' + field + '"] select');
+                        select.value = state; select.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+                      }, { field, state });
+                      if (value !== undefined) await page.eval(({ field, value }) => {
+                        const input = globalThis.document.querySelector('[data-fact-review-dialog] [data-fact-field="' + field + '"] input');
+                        Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value').set.call(input, value);
+                        input.dispatchEvent(new globalThis.Event('input', { bubbles: true }));
+                      }, { field, value });
+                    }
+                    let current = await waitFor('read');
+                    assert.deepEqual(await page.eval(() => ({ locale: globalThis.document.documentElement.lang, theme: globalThis.document.documentElement.getAttribute('data-theme'), overflow: globalThis.document.documentElement.scrollWidth > globalThis.innerWidth })), { locale: cell.locale, theme: cell.dark ? 'dark' : 'light', overflow: false });
+                    assert.equal(current.source.binding.document.versionId, selection.documentVersionId);
+                    assert.equal(current.source.binding.proposals.clientSupplied.box1, null);
+                    assert.equal(current.source.binding.proposals.simulatedExtraction, null);
+                    assert.equal(current.safety.status, 'safe'); assert.equal(current.safety.current, true);
+                    if (sourceToken) assert.equal(current.source.token, sourceToken); else sourceToken = current.source.token;
+                    if (index === 0) {
+                      const activityCount = requests.filter(item => item.operation === 'activity').length;
+                      await page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: cell.width / 2, y: cell.height / 2, deltaX: 0, deltaY: 80 });
+                      const deadline = performance.now() + 15_000;
+                      while (requests.filter(item => item.operation === 'activity').length === activityCount && performance.now() < deadline) {
+                        await delay(25);
+                      }
+                      const activity = requests.filter(item => item.operation === 'activity').slice(activityCount);
+                      assert.deepEqual(activity.map(item => item.status), [200]);
+                      assert.ok(await page.eval(() => !!globalThis.document.querySelector('[data-preparation-facts]')?.getClientRects().length));
+                      cellResult.wheelRenewal = 'confirmed by the native activity handler before timing';
+                      for (const action of ['check', 'correct', 'approve']) {
+                        const before = await page.eval(() => globalThis.window.__staffFacts.responses.filter(row => row.operation === 'readFacts').length);
+                        await click('[data-fact-action="' + action + '"]');
+                        if (action !== 'approve') {
+                          await fill('box1', 'amount', '30000.00');
+                          await fill('box2', action === 'check' ? 'unknown' : 'amount', action === 'correct' ? '1650.00' : undefined);
+                          await fill('box10', 'blank');
+                          if (action === 'correct') await page.eval(() => {
+                            const input = globalThis.document.querySelector('[data-fact-review-dialog="correct"] textarea');
+                            Object.getOwnPropertyDescriptor(globalThis.HTMLTextAreaElement.prototype, 'value').set.call(input, 'Checked the synthetic source withholding amount.');
+                            input.dispatchEvent(new globalThis.Event('input', { bubbles: true }));
+                          });
+                        }
+                        await click('[data-fact-review-dialog] button[type="submit"]');
+                        current = await waitFor('read', before);
+                        assert.equal(current.review.action, action); assert.equal(current.review.current, true);
+                        if (action === 'check') assert.equal(await page.eval(() => globalThis.document.querySelector('[data-fact-action="approve"]').disabled), true);
+                      }
+                      approved = current.review;
+                      assert.equal(approved.approved, true);
+                      assert.equal(approved.observations.checked.box2.state, 'unknown');
+                      assert.deepEqual(approved.observations.corrected.box2, { state: 'amount', value: '1650.00' });
+                    } else assert.deepEqual(current.review, approved);
+                    for (const operation of ['read', 'preview']) for (let sample = 1; sample <= 20; sample++) {
+                      const row = { ...cell, operation, sample, status: 'started' }; timings.push(row); cellResult.rows.push(row);
+                      try {
+                        // A new component mount requests the same exact source using
+                        // native authority; viewport/theme setup is outside warm rows.
+                        let count = await page.eval(() => globalThis.window.__staffFacts.responses.filter(item => item.operation === 'readFacts').length);
+                        const start = performance.now();
+                        await click('[data-facts-fixture-reload]');
+                        current = await waitFor('read', count);
+                        assert.equal(current.source.token, sourceToken); assert.equal(current.review.id, approved.id);
+                        if (operation === 'preview') {
+                          count = await page.eval(() => globalThis.window.__staffFacts.previews.length);
+                          await page.eval(label => { globalThis.window.__staffFactsOpener = [...globalThis.document.querySelectorAll('[data-preparation-facts] button')].find(e => e.getClientRects().length && e.textContent.trim() === label); }, copy.viewSource);
+                          await click('[data-preparation-facts] button', copy.viewSource);
+                          const png = await waitFor('preview', count);
+                          assert.equal(png.contentType, 'image/png'); assert.match(png.cache, /private/); assert.match(png.cache, /no-store/); assert.equal(png.nosniff, 'nosniff');
+                          assert.ok(png.csp); assert.ok(png.sizeBytes > 0);
+                          const served = requests.filter(item => item.operation === 'previewDocument' && item.status === 200).at(-1);
+                          assert.equal(png.sha256, served.png.sha256); assert.equal(png.sizeBytes, served.png.sizeBytes);
+                        }
+                        row.ms = performance.now() - start; row.status = 'ready';
+                        if (operation === 'preview' && sample === 1) await page.screenshot({ path: path.join(root, `${cell.locale}-${cell.width}-${cell.dark ? 'dark' : 'light'}.png`), format: 'png' });
+                        if (operation === 'preview' && cell.width < 500) {
+                          await click('[role="dialog"] button', copy.close); await waitFor('closed-focused');
+                          assert.equal(await page.eval(() => globalThis.document.activeElement === globalThis.window.__staffFactsOpener), true);
+                        }
+                      } catch (error) { row.status = 'failed'; row.error = String(error).slice(0, 400); throw error; }
+                    }
+                    await click('[data-facts-fixture-unmount]'); await waitFor('unmounted');
+                    if (index === profiles.length - 1) finalControls = { page, click, waitFor, copy };
+                    cellResult.status = 'ready'; cellResult.consoleErrors = [...page.consoleErrors];
+                    assert.deepEqual(cellResult.consoleErrors, []);
+                  } finally { if (index !== profiles.length - 1 || !finalControls) await page.close(); }
+                }
+                // Revocation is after every timing row; a new request must not
+                // receive PNG bytes. Previously returned bytes cannot be recalled.
+                assert.equal(typeof backend.revokeStaffFacts, 'function');
+                await backend.revokeStaffFacts('preview');
+                const latest = requests.filter(item => item.operation === 'previewDocument' && item.status === 200).length;
+                const deniedPage = finalControls.page;
+                const readCount = await deniedPage.eval(() => globalThis.window.__staffFacts.responses.filter(item => item.operation === 'readFacts').length);
+                await finalControls.click('[data-facts-fixture-reload]');
+                await finalControls.waitFor('read', readCount);
+                await finalControls.click('[data-preparation-facts] button', finalControls.copy.viewSource);
+                async function deniedRendered(operation, conceal) {
+                  return deniedPage.eval(async ({ operation, conceal }) => {
+                    const end = performance.now() + 15_000;
+                    while (performance.now() < end) {
+                      const failures = globalThis.window.__staffFacts.failures;
+                      if (failures.some(item => item.operation === operation && item.status === 403)
+                        && (!conceal || !globalThis.document.querySelector('[data-preparation-facts]'))) return true;
+                      await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                    }
+                    throw new Error('Current grant revocation did not deny the rendered request: ' + operation);
+                  }, { operation, conceal });
+                }
+                await deniedRendered('previewDocument', false);
+                if (await deniedPage.eval(() => [...globalThis.document.querySelectorAll('[role="dialog"]')].some(node => node.getClientRects().length))) {
+                  await finalControls.click('[role="dialog"] button', finalControls.copy.close); await finalControls.waitFor('closed');
+                }
+                assert.equal(requests.filter(item => item.operation === 'previewDocument' && item.status === 200).length, latest);
+                await backend.revokeStaffFacts('form');
+                await finalControls.click('[data-facts-fixture-reload]');
+                await deniedRendered('readFacts', true);
+                await finalControls.click('[data-facts-fixture-unmount]');
+                await finalControls.waitFor('unmounted');
+                await deniedPage.close();
+                async function waitForOriginal(page, kind, locale = 'en') {
+                  const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace', locale + '.json'), 'utf8')).originalExport;
+                  return page.eval(async ({ kind, versionId, submissionId, failed, verificationRequired }) => {
+                    const end = performance.now() + 20_000;
+                    while (performance.now() < end) {
+                      const document = globalThis.document;
+                      const saved = document.querySelector('[data-staff-intake-confirmation="' + submissionId + '"]');
+                      const control = document.querySelector('[data-staff-original-export-open="' + versionId + '"]');
+                      const ready = node => !!node && !!node.getClientRects().length;
+                      if (kind === 'worksheet' && ready(saved)) return true;
+                      if (kind === 'option' && ready(control)) return true;
+                      if (kind === 'confirmation' && ready(document.querySelector('[data-staff-original-export-confirm]'))) return true;
+                      if (kind === 'verify' && [...document.querySelectorAll('[role="alert"]')]
+                        .some(node => ready(node) && node.textContent.trim() === verificationRequired)) return true;
+                      if (kind === 'closed' && ![...document.querySelectorAll('[role="dialog"]')].some(ready)) return true;
+                      if (kind === 'denied' && [...document.querySelectorAll('[role="alert"]')].some(node => ready(node) && node.textContent.trim() === failed)) return true;
+                      await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                    }
+                    throw new Error('Original export did not reach ' + kind);
+                  }, { kind, versionId: original.original.versionId, submissionId: selection.submissionId,
+                    failed: copy.failed, verificationRequired: copy.verificationRequired });
+                }
+                const exportPath = `${origin}/en/staff/work/intake/${selection.taxFilingCaseId}?submissionId=${selection.submissionId}`;
+                const ordinary = await browser.newPage({ width: 1280, height: 900 });
+                try {
+                  const beforeOptions = requests.filter(row => row.operation === 'readOriginalExportOptions').length;
+                  await ordinary.goto(exportPath, { settleMs: 0 });
+                  await waitForOriginal(ordinary, 'worksheet');
+                  assert.equal(await ordinary.eval(() => globalThis.document.querySelectorAll('[data-staff-original-export-open]').length), 0);
+                  assert.equal(requests.filter(row => row.operation === 'readOriginalExportOptions').length, beforeOptions,
+                    'The ordinary Staff worksheet keeps its checked-preview path without asking for original access.');
+                } finally { await ordinary.close(); }
+                originalAudience = 'adminWithoutGrant';
+                const ungranted = await browser.newPage({ width: 1280, height: 900 });
+                try {
+                  const beforeOptions = requests.filter(row => row.operation === 'readOriginalExportOptions').length;
+                  await ungranted.goto(exportPath, { settleMs: 0 });
+                  await waitForOriginal(ungranted, 'worksheet');
+                  const end = Date.now() + 15_000;
+                  while (requests.filter(row => row.operation === 'readOriginalExportOptions').length === beforeOptions && Date.now() < end) await delay(25);
+                  assert.equal(requests.filter(row => row.operation === 'readOriginalExportOptions').length, beforeOptions + 1);
+                  assert.equal(await ungranted.eval(() => globalThis.document.querySelectorAll('[data-staff-original-export-open]').length), 0);
+                } finally { await ungranted.close(); }
+                originalAudience = 'founder';
+                const founder = await browser.newPage({ width: 1280, height: 900 });
+                try {
+                  const credentials = await backend.originalExportBrowserCredentials();
+                  async function waitForNativeField(name) {
+                    await founder.eval(async name => {
+                      const deadline = performance.now() + 20_000;
+                      while (performance.now() < deadline) {
+                        const field = globalThis.document.querySelector('input[name="' + name + '"]');
+                        if (field && !field.disabled && field.getClientRects().length) return;
+                        await new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                      }
+                      throw new Error('Native sign-in did not reach its expected field.');
+                    }, name);
+                  }
+                  async function typeNative(name, value) {
+                    await waitForNativeField(name);
+                    await founder.eval(name => {
+                      const input = globalThis.document.querySelector('input[name="' + name + '"]');
+                      input.focus(); input.select();
+                    }, name);
+                    await founder.send('Input.insertText', { text: value });
+                  }
+                  async function submitNative(name) {
+                    await founder.eval(name => {
+                      const form = globalThis.document.querySelector('input[name="' + name + '"]')?.closest('form');
+                      const submit = form?.querySelector('button[type="submit"]');
+                      if (!submit || submit.disabled) throw new Error('Native sign-in must offer its current submit action.');
+                      submit.click();
+                    }, name);
+                  }
+                  async function passwordToChallenge() {
+                    await typeNative('email', credentials.email);
+                    await typeNative('currentPassword', credentials.password);
+                    await submitNative('currentPassword');
+                    await waitForNativeField('signInCode');
+                  }
+                  async function confirmAuthenticator() {
+                    const { code } = await backend.originalExportBrowserTotp();
+                    await typeNative('signInCode', code);
+                    await submitNative('signInCode');
+                  }
+                  async function browserCookie() {
+                    const { cookies } = await founder.send('Network.getCookies', { urls: [origin] });
+                    return cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; ');
+                  }
+                  const exportRequests = () => requests.filter(row => row.operation === 'exportOriginal');
+                  async function beginReauthentication(locale = 'en') {
+                    await waitForOriginal(founder, 'verify', locale);
+                    const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace', locale + '.json'), 'utf8')).originalExport;
+                    await founder.eval(label => {
+                      const button = [...globalThis.document.querySelectorAll('[role="dialog"] button')]
+                        .find(node => node.getClientRects().length && node.textContent.trim() === label);
+                      if (!button) throw new Error('Stale verification must offer explicit native sign-in.');
+                      button.click();
+                    }, copy.signInAgain);
+                    await passwordToChallenge();
+                  }
+                  await founder.goto(`${origin}/en/sign-in`, { settleMs: 0 });
+                  await passwordToChallenge();
+                  const navigated = Promise.withResolvers();
+                  const stopNavigation = browser.on(founder.sessionId, 'Page.frameNavigated', ({ frame }) => {
+                    if (frame.url === exportPath) navigated.resolve(true);
+                  });
+                  const navigationDeadline = globalThis.setTimeout(() => navigated.resolve(false), 20_000);
+                  try {
+                    await confirmAuthenticator();
+                    assert.equal(await navigated.promise, true, 'The native sign-in must open the exact saved worksheet.');
+                  } finally {
+                    globalThis.clearTimeout(navigationDeadline);
+                    stopNavigation();
+                  }
+                  await waitForOriginal(founder, 'option');
+                  assert.equal(await founder.eval(() => globalThis.window.location.href), exportPath);
+                  await backend.ageOriginalExportBrowserProof(await browserCookie());
+                  await founder.eval(version => globalThis.document.querySelector('[data-staff-original-export-open="' + version + '"]').click(), original.original.versionId);
+                  await waitForOriginal(founder, 'confirmation');
+                  assert.equal(await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').disabled), true);
+                  const reason = 'Compare the exact fictional original for preparation.';
+                  async function enterReason() {
+                    await founder.eval(reason => {
+                      const field = globalThis.document.querySelector('[role="dialog"] textarea');
+                      if (!field?.required) throw new Error('The original export reason is required.');
+                      Object.getOwnPropertyDescriptor(globalThis.HTMLTextAreaElement.prototype, 'value').set.call(field, reason);
+                      field.dispatchEvent(new globalThis.Event('input', { bubbles: true }));
+                    }, reason);
+                    assert.equal(await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').disabled), false);
+                  }
+                  await enterReason();
+                  await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').click());
+                  await waitForOriginal(founder, 'verify');
+                  const stale = exportRequests().at(-1);
+                  assert.equal(stale.status, 403); assert.equal(stale.code, 'STEP_UP_REQUIRED');
+                  assert.equal(stale.pdf, undefined);
+                  const beforeFreshSignIn = await backend.originalDocumentExportEvidence();
+                  assert.equal(beforeFreshSignIn.storageReads, 0);
+                  assert.deepEqual(beforeFreshSignIn.authorizations, []);
+                  const attemptedBeforeFreshSignIn = exportRequests().length;
+                  await beginReauthentication();
+                  await confirmAuthenticator();
+                  await waitForOriginal(founder, 'confirmation');
+                  assert.equal(await founder.eval(() => globalThis.window.location.href), exportPath);
+                  assert.equal(await founder.eval(({ versionId, submissionId }) => {
+                    const dialog = [...globalThis.document.querySelectorAll('[role="dialog"]')].find(node => node.getClientRects().length);
+                    return !!globalThis.document.querySelector('[data-staff-intake-confirmation="' + submissionId + '"]')
+                      && !!dialog && dialog.textContent.includes(versionId)
+                      && dialog.querySelector('textarea')?.value === ''
+                      && dialog.querySelector('[data-staff-original-export-confirm]')?.disabled === true;
+                  }, { versionId: original.original.versionId, submissionId: selection.submissionId }), true);
+                  assert.equal(exportRequests().length, attemptedBeforeFreshSignIn,
+                    'Fresh sign-in reopens the exact confirmation without requesting any original bytes.');
+                  await enterReason();
+                  const downloadDirectory = path.join(temporaryDirectory, 'original-export-download');
+                  await mkdir(downloadDirectory, { recursive: true });
+                  const { targetInfo } = await founder.send('Target.getTargetInfo');
+                  const downloadContext = targetInfo.browserContextId ? { browserContextId: targetInfo.browserContextId } : {};
+                  await browser.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', ...downloadContext,
+                    downloadPath: downloadDirectory, eventsEnabled: true });
+                  const download = Promise.withResolvers();
+                  let guid;
+                  const stopStart = browser.on(null, 'Browser.downloadWillBegin', event => { if (event.url.startsWith('blob:' + origin + '/')) guid = event.guid; });
+                  const stopProgress = browser.on(null, 'Browser.downloadProgress', event => {
+                    if (event.guid === guid && ['completed', 'canceled'].includes(event.state)) download.resolve(event);
+                  });
+                  const deadline = globalThis.setTimeout(() => download.resolve(null), 15_000);
+                  let confirmToDownloadMs;
+                  try {
+                    const started = performance.now();
+                    await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').click());
+                    const done = await download.promise;
+                    assert.equal(done?.state, 'completed');
+                    confirmToDownloadMs = performance.now() - started;
+                    const bytes = await readFile(path.join(downloadDirectory, done.guid));
+                    assert.equal(bytes.length, original.original.sizeBytes);
+                    assert.equal(createHash('sha256').update(bytes).digest('hex'), original.original.sha256);
+                  } finally {
+                    globalThis.clearTimeout(deadline); stopStart(); stopProgress();
+                    await browser.send('Browser.setDownloadBehavior', { behavior: 'default', ...downloadContext });
+                  }
+                  const beforeWithdrawal = await backend.originalDocumentExportEvidence();
+                  assert.equal(beforeWithdrawal.storageReads, 1); assert.equal(beforeWithdrawal.authorizations.length, 1);
+                  const [authorization] = beforeWithdrawal.authorizations;
+                  const served = requests.filter(row => row.operation === 'exportOriginal' && row.status === 200).at(-1);
+                  assert.equal(served.pdf.exportId, authorization.id);
+                  assert.deepEqual({ versionId: authorization.versionId, userId: authorization.userId,
+                    purpose: authorization.purpose, reason: authorization.reason, sha256: authorization.sha256 }, {
+                    versionId: original.original.versionId, userId: original.actors.founder.userId,
+                    purpose: original.original.purpose, reason, sha256: original.original.sha256,
+                  });
+                  const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace/en.json'), 'utf8'));
+                  await founder.eval(close => {
+                    const control = [...globalThis.document.querySelectorAll('[role="dialog"] button')]
+                      .find(node => node.textContent.trim() === close);
+                    if (!control) throw new Error('The completed export must offer its catalogued Close action.');
+                    control.click();
+                  }, copy.preparationFacts.close);
+                  await waitForOriginal(founder, 'closed');
+                  await founder.send('Emulation.setDeviceMetricsOverride', {
+                    width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+                  });
+                  const withdrawnPath = exportPath.replace('/en/', '/sw/');
+                  await founder.goto(withdrawnPath, { settleMs: 0 });
+                  await waitForOriginal(founder, 'option', 'sw');
+                  await backend.ageOriginalExportBrowserProof(await browserCookie());
+                  await founder.eval(version => globalThis.document.querySelector('[data-staff-original-export-open="' + version + '"]').click(), original.original.versionId);
+                  await waitForOriginal(founder, 'confirmation', 'sw');
+                  await enterReason();
+                  await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').click());
+                  await beginReauthentication('sw');
+                  assert.equal(await founder.eval(() => globalThis.window.location.href), withdrawnPath);
+                  const beforePendingWithdrawal = await backend.originalDocumentExportEvidence();
+                  const beforeDeniedReturn = exportRequests().length;
+                  const optionsBeforeDeniedReturn = requests.filter(row => row.operation === 'readOriginalExportOptions').length;
+                  assert.deepEqual(await backend.withdrawOriginalExportGrant(), { revoked: true });
+                  await confirmAuthenticator();
+                  await waitForOriginal(founder, 'worksheet', 'sw');
+                  const waitForOptions = Date.now() + 20_000;
+                  while (requests.filter(row => row.operation === 'readOriginalExportOptions').length <= optionsBeforeDeniedReturn
+                    && Date.now() < waitForOptions) await delay(25);
+                  assert.ok(requests.filter(row => row.operation === 'readOriginalExportOptions').length > optionsBeforeDeniedReturn,
+                    'Fresh admission must load current original-download permissions after sign-in.');
+                  assert.equal(requests.filter(row => row.operation === 'readOriginalExportOptions').at(-1).permittedFiles, 0);
+                  assert.equal(await founder.eval(() => globalThis.window.location.href), withdrawnPath);
+                  assert.equal(await founder.eval(version => !!globalThis.document.querySelector('[data-staff-original-export-open="' + version + '"]')
+                    || !!globalThis.document.querySelector('[data-staff-original-export-confirm]'), original.original.versionId), false,
+                  'A grant withdrawn during sign-in cannot reopen the original-download confirmation.');
+                  assert.equal(exportRequests().length, beforeDeniedReturn,
+                    'Returning after withdrawal must not automatically request original bytes.');
+                  const deniedReturn = await backend.originalDocumentExportEvidence();
+                  assert.equal(deniedReturn.grantRevoked, true);
+                  assert.equal(deniedReturn.storageReads, beforePendingWithdrawal.storageReads);
+                  assert.deepEqual(deniedReturn.authorizations, beforePendingWithdrawal.authorizations);
+                  const currentCookie = await browserCookie();
+                  const freshAdmission = await backend.staffWorkspace('admission', {}, 'founder', currentCookie);
+                  assert.equal(freshAdmission.status, 200);
+                  const currentViewer = freshAdmission.value.data.viewer;
+                  assert.equal(currentViewer.userId, original.actors.founder.userId);
+                  assert.notEqual(currentViewer.sessionId, original.actors.founder.sessionId);
+                  const directDenied = await backend.staffPreparation('exportOriginal', {
+                    taxFilingCaseId: selection.taxFilingCaseId, versionId: original.original.versionId,
+                    purpose: original.original.purpose, reason,
+                    expectedViewerUserId: currentViewer.userId, expectedViewerSessionId: currentViewer.sessionId,
+                  }, 'founder', currentCookie);
+                  assert.equal(directDenied.status, 403);
+                  assert.equal(directDenied.pdf, undefined);
+                  assert.deepEqual(await backend.originalDocumentExportEvidence(), deniedReturn,
+                    'Fresh sign-in cannot authorize a direct download after its exact grant was removed.');
+
+                  assert.deepEqual(await backend.restoreOriginalExportGrant(), { restored: true });
+                  await founder.send('Emulation.setDeviceMetricsOverride', {
+                    width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+                  });
+                  await founder.goto(exportPath, { settleMs: 0 });
+                  await waitForOriginal(founder, 'option');
+                  await backend.armOriginalDocumentExportRevocation();
+                  await founder.eval(version => globalThis.document.querySelector('[data-staff-original-export-open="' + version + '"]').click(), original.original.versionId);
+                  await waitForOriginal(founder, 'confirmation'); await enterReason();
+                  await founder.eval(() => globalThis.document.querySelector('[data-staff-original-export-confirm]').click());
+                  await waitForOriginal(founder, 'denied');
+                  const denied = requests.filter(row => row.operation === 'exportOriginal').at(-1);
+                  assert.equal(denied.status, 403); assert.equal(denied.pdf, undefined);
+                  const withdrawn = await backend.originalDocumentExportEvidence();
+                  assert.equal(withdrawn.storageReads, 2); assert.equal(withdrawn.grantRevoked, true);
+                  assert.equal(withdrawn.revokedDuringRead, true);
+                  assert.deepEqual(withdrawn.authorizations, beforeWithdrawal.authorizations,
+                    'Withdrawal during storage cannot release bytes or append an authorization.');
+                  evidence.originalExport = { scope: 'Native password and authenticator sign-in on English desktop and Swahili mobile; one exact disposable download. No percentile or physical device measurement.',
+                    ordinaryStaffPreviewCoveredByExistingProfiles: true, ordinaryStaffNoOptionsRead: true, ungrantedAdminNoAction: true,
+                    directStaffAndUngrantAdminDenied: true, downloadedVersionId: original.original.versionId,
+                    sizeBytes: original.original.sizeBytes, sha256: original.original.sha256,
+                    authorizationId: authorization.id, servedExportId: served.pdf.exportId, confirmToDownloadMs,
+                    staleProofRejectedBeforeStorage: true, freshSignInReturnedToExactConfirmation: true,
+                    exactReturnUrl: exportPath, freshSignInDidNotAutoExport: true,
+                    withdrawnDuringSignIn: { locale: 'sw', viewport: { width: 390, height: 844 }, url: withdrawnPath,
+                      confirmationNotOpened: true, directExportDenied: true, noStorageOrAuthorization: true },
+                    inFlightWithdrawalDeniedWithoutBytes: true, storageReads: withdrawn.storageReads };
+                } finally { await founder.close(); originalAudience = 'staff'; }
+                for (const cell of evidence.profiles) for (const operation of ['read', 'preview']) {
+                  const rows = cell.rows.filter(row => row.operation === operation); assert.equal(rows.length, 20);
+                  const ordered = rows.map(row => row.ms).sort((a, b) => a - b);
+                  cell[operation] = { samples: rows.length, failures: rows.filter(row => row.status !== 'ready').length,
+                    p50Ms: (ordered[9] + ordered[10]) / 2, p95Ms: ordered[18], maxMs: ordered[19], targetMet: ordered[18] < 2000 };
+                }
+                evidence.status = 'complete'; evidence.correctness = 'passed';
+                evidence.performanceTargetMet = evidence.profiles.every(cell => cell.read.targetMet && cell.preview.targetMet);
+                evidence.timingMethod = 'Full host clock starts before remount/read native input; preview rows include that same fresh source read plus exact PNG display. Profile setup and correctness actions precede warm rows; every issued row retained, no retry.';
+                evidence.review = { id: approved.id, revision: approved.revision, sourceToken };
+                evidence.cleanup = { objectUrlsClearedPerProfile: true, previewRevoked: true, formRevoked: true };
+                await persist();
+              } finally { await browser?.close(); browser = null; child.kill('SIGTERM'); }
+            } });
+          await assert.rejects(access(host.temporaryDirectory), { code: 'ENOENT' });
+          assert.equal(timings.length, 160);
+        } catch (error) {
+          evidence.status = 'failed'; failures.push({ stage: 'rendered-acceptance', error: String(error).slice(0, 500) });
+          await persist(); throw error;
+        } finally {
+          await browser?.close();
+          await Promise.allSettled(active);
+          if (bridge) await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); });
+          await backend?.close();
+          await persist();
+          // Unique screenshots, timings and failures stay in the owning temporary
+          // proof directory; the existing host removes only its own app directory.
+          t.diagnostic('Rendered real-handler Staff proof: ' + root);
+        }
+      });
+
     });
 
     describe('Case email', async () => {
@@ -2225,6 +6128,7 @@ async function runStaffPageChecks() {
         const toasts = [];
         const dependencies = {
           'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
+          '@/components/controls/native-select': { NativeSelect: props => jsx.jsx('select', Object.fromEntries(Object.entries(props).filter(([key]) => key !== 'containerClassName'))) },
           '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
           '@/localization/navigation': { Link: 'a' },
           './context': { useWorkspace: () => ({ controller: {}, labels, locale,
@@ -2346,7 +6250,7 @@ async function runStaffPageChecks() {
         '@/localization/navigation': { Link: component }, './member-preparation-access': { MemberPreparationAccess },
       };
       const SlideshowControls = () => null;
-      const WorkspaceBackdrop = ({ active, children }) => children(active ? jsxRuntime.jsx(SlideshowControls, {}) : null);
+      const WorkspaceBackdrop = ({ active, showPhotos, children }) => children(active && showPhotos ? jsxRuntime.jsx(SlideshowControls, {}) : null);
       const skeletonDependencies = { 'react/jsx-runtime': jsxRuntime, '@/components/feedback/skeleton': { Skeleton } };
       const skeleton = loadFeature(skeletonSource, skeletonDependencies);
       const formSkeleton = loadFeature(formSource, skeletonDependencies);
@@ -2392,6 +6296,7 @@ async function runStaffPageChecks() {
           admission: phase === 'active' ? admission : null };
         const session = { phase: sessionPhase, sessionRequired };
         const controller = { conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
+          clearOriginalDownloadReturn() {},
           refresh() { events.push('check-access'); },
           async resumeAfterReauthentication() { events.push('fresh-workspace-admission'); return resumeResult; },
           session: { invalidate() { events.push('early-invalidate'); }, subscribe() { return () => {}; },
@@ -2600,6 +6505,7 @@ async function runStaffPageChecks() {
           const calls = [];
           const { useLocaleChange: createLocaleChangeFixture } = loadFeature(selectorSource, {
             'react/jsx-runtime': jsxRuntime,
+            '@/components/controls/native-select': { NativeSelect: component },
             'next-intl': { hasLocale: (locales, value) => locales.includes(value) },
             '@/localization/navigation': { usePathname: () => pathname,
               useRouter: () => ({ replace: (...args) => calls.push(args) }) },
@@ -2633,11 +6539,15 @@ async function runStaffPageChecks() {
           assert.ok(pending, pathname);
           const placeholder = pending.type(pending.props);
           if (pathname === '/staff') {
-            assert.equal(placeholder.type, overviewSurface.WorkspaceOverviewSurface);
-            const surface = placeholder.type(placeholder.props);
+            assert.equal(placeholder.type, overviewSurface.WorkspaceOverviewSkeleton);
+            const skeleton = placeholder.type(placeholder.props);
+            const surface = skeleton.type(skeleton.props);
             assert.equal(surface.props.className, 'workspace-overview');
             assert.equal(surface.props['aria-busy'], true);
             assert.ok(find(surface, element => element.props?.className === 'workspace-summary-strip'));
+          } else if (pathname === '/staff/work') {
+            assert.ok(find(placeholder, element => element.props?.className === 'workspace-work-queues'));
+            assert.ok(find(placeholder, element => 'data-staff-workspace-pending' in (element.props ?? {})));
           } else if (pathname === '/staff/account') {
             assert.equal(placeholder.type, accountSkeleton.WorkspaceAccountSkeleton);
             const surface = placeholder.type(placeholder.props);
@@ -2679,6 +6589,11 @@ async function runStaffPageChecks() {
           assert.equal(find(pending, element => element.type === 'nav'
             && element.props.className === 'workspace-nav workspace-nav-top'), null, pathname);
         }
+        const intake = fixture({ pathname: '/staff/work/intake/a1111111-1111-4111-8111-111111111111', role: 'admin' }).render();
+        assert.equal(find(intake, element => element.type === WorkspaceBackdrop)?.props.showPhotos, false);
+        assert.ok(find(intake, element => element.props?.['data-staff-intake-detail'] === true));
+        assert.equal(find(intake, element => element.type === SlideshowControls), null);
+        assert.ok(find(intake, element => element.type === StaffSessionPanel));
       });
 
       test('Work is a direct link for an existing queue or an admitted intake-only preparer', () => {
@@ -2719,7 +6634,8 @@ async function runStaffPageChecks() {
           assert.equal(surface.props.className, 'workspace-overview');
           const heading = find(surface, child => child.props?.id === surface.props['aria-labelledby']);
           assert.equal(heading?.props.children, labels.nav.overview);
-          const summary = find(surface, child => child.props?.className === 'workspace-summary-strip');
+          const header = find(surface, child => child.props?.className === 'workspace-overview-heading');
+          const summary = find(header, child => child.props?.className === 'workspace-summary-strip');
           if (summaryCount) {
             const links = [summary?.props.children].flat(Infinity).flatMap(function children(child) {
               if (child?.props?.className === 'workspace-summary-item') return [child];
@@ -2727,16 +6643,16 @@ async function runStaffPageChecks() {
             });
             assert.equal(links.length, summaryCount);
           } else assert.equal(summary, null);
-          for (const [className, label] of [['workspace-ledger', labels.overview.nextActions],
+          for (const [className, label] of [['workspace-overview-primary', labels.overview.nextActions],
             ['workspace-overview-account', labels.account.title]]) {
-            const section = find(surface, child => child.props?.className === className);
+            const section = find(surface, child => child.props?.className?.split(' ').includes(className));
             assert.ok(find(section, child => child.type === 'h2' && child.props.children === label));
           }
         };
 
-        for (const [role, caseConversations, generalSupport, count] of [
+        for (const [role, caseConversations, generalSupport, count, intakeWork = false] of [
           ['admin', true, true, 3], ['staff', true, true, 1], ['staff', true, false, 1],
-          ['staff', false, true, 0], ['staff', false, false, 0],
+          ['staff', false, true, 0], ['staff', false, false, 0], ['staff', false, false, 0, true],
         ]) {
           const admin = role === 'admin';
           const viewer = { fullName: 'Synthetic Staff', userId: 'current-user', sessionId: 'current-session' };
@@ -2752,17 +6668,23 @@ async function runStaffPageChecks() {
           };
           const { WorkspaceOverviewPage } = loadFeature(overviewSource, {
             ...skeletonDependencies,
+            'lucide-react': { ArrowRight: component },
             react: { useState: value => [value, () => {}], useEffect(run) { run(); } },
             '@/localization/navigation': { Link: component },
             '@/components/controls/button': { Button },
             '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
             './http-client': {},
             './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
+            './intake-submissions': { useIntakeSubmissionsWorkAccess: () => intakeWork },
             './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview },
             './support-notices': { StaffSupportNotices, StaffCaseNotices },
           });
           const overview = WorkspaceOverviewPage();
           assertSurface(overview, count);
+          const primary = find(overview.props.actions, node => node.type === Button && node.props.asChild);
+          assert.equal(Boolean(primary), caseConversations || generalSupport || intakeWork);
+          if (primary) assert.equal(primary.props.children.props.href, '/staff/work');
+          assert.equal(Boolean(find(overview.props.account, node => node.props?.href === '/staff/administration/removal-requests')), admin);
           const summary = JSON.stringify(overview.props.summary);
           assert.equal(summary?.includes('—'), false, 'The admitted screen starts with the bundled counts.');
           if (caseConversations) assert.ok(find(overview.props.summary, node => node.type === 'strong' && node.props.children === 1));
@@ -2772,8 +6694,8 @@ async function runStaffPageChecks() {
             assert.equal(queue.props.showLoadingSkeleton, false);
             assert.equal(queue.props.queue, admin ? 'needsApproval' : 'myWork');
           }
-          assert.equal(Boolean(find(overview.props.actions, node => node.type === StaffSupportNotices)), generalSupport);
-          assert.equal(Boolean(find(overview.props.actions, node => node.type === StaffCaseNotices)), caseConversations);
+          assert.equal(Boolean(find(overview.props.updates, node => node.type === StaffSupportNotices)), generalSupport);
+          assert.equal(Boolean(find(overview.props.updates, node => node.type === StaffCaseNotices)), caseConversations);
         }
       });
 
@@ -2789,16 +6711,20 @@ async function runStaffPageChecks() {
           const controller = { getSnapshot: () => state, recheckSession() { events.push('recheck'); },
             denied() { events.push('denied'); } };
           const dependencies = {
-            ...skeletonDependencies, react: { useEffect(run) { effects.push(run); }, useState: value => [value, () => {}] },
+            ...skeletonDependencies, 'lucide-react': { ArrowRight: component },
+            react: { useId: () => 'notice-list', useEffect(run) { effects.push(run); }, useState: value => [value, () => {}] },
             '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+            '@/components/controls/native-select': { NativeSelect: component },
             '@/features/general-support/http-client': { GeneralSupportRequestError, createGeneralSupportClient: () => ({
               async request() { throw Object.assign(new GeneralSupportRequestError(), { statusCode }); },
             }) },
             '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
             '@/features/tax-filing-cases/case-reference': {}, '@/features/tax-filing-cases/conversation-labels': {},
+            '@/features/tax-filing-cases/list-client': {},
             '@/features/tax-filing-cases/list-labels': {}, '@/localization/navigation': { Link: component },
             './http-client': noticeHttp,
-            './intake-submissions': { IntakeSubmissionsWorkPreview: component, IntakeSpousePermissionsWorkPreview: component },
+            './intake-submissions': { useIntakeWorkQueues: component },
+            './intake-submissions-client': {},
             './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
           };
           const work = loadFeature(workSource, dependencies);
@@ -2817,6 +6743,94 @@ async function runStaffPageChecks() {
           await setImmediate();
           assert.deepEqual(events, [expected]);
         }
+      });
+
+      test('Work labels each queue item, deduplicates support requests and opens the exact selected record', () => {
+        const id = '4d234567-1234-4123-8123-123456789abc';
+        const submissionId = '7d234567-1234-4123-8123-123456789abc';
+        const viewer = { userId: 'work-staff', sessionId: 'work-session' };
+        const state = { phase: 'active', reauthenticationKey: null, epoch: 4, admission: {
+          viewer, membership: { role: 'admin', revision: 1 },
+          capabilities: { generalSupport: true, manageGeneralSupport: true, caseConversations: true },
+        } };
+        const ticket = { id, subject: 'Account settings help', updatedAt: '2026-11-30T10:00:00Z', status: 'open' };
+        const rows = { phase: 'ready', viewerUserId: viewer.userId, scope: 'staff', rows: [{ id, taxYear: 2026, workflowState: 'DRAFT' }] };
+        const retries = [];
+        const submissions = { allowed: true, result: { phase: 'ready', data: { submissions: [
+          { id: submissionId, taxFilingCaseId: id, taxYear: 2026, revision: 24, sentAt: '2026-11-30T10:00:00Z' },
+        ] } }, retry() { retries.push('submissions'); } };
+        const permissions = { allowed: true, result: { phase: 'ready', data: { requests: [
+          { taxFilingCaseId: id, spouseName: 'Example spouse', intakeRevision: 24 },
+        ] } }, retry() { retries.push('permissions'); } };
+        const slots = new Map();
+        let cursor = 0;
+        const work = loadFeature(workSource, {
+          ...skeletonDependencies,
+          react: {
+            useState(initial) {
+              const index = cursor++;
+              if (!slots.has(index)) slots.set(index, index === 1 || index === 3
+                ? { ...viewer, epoch: 4, attempt: 0, admin: true, rows: [ticket], queue: index === 1 ? 'needsApproval' : 'active' }
+                : initial);
+              return [slots.get(index), value => slots.set(index, value)];
+            },
+            useRef: () => ({ current: null }),
+            useSyncExternalStore: (_subscribe, read) => read(),
+            useEffect() {},
+          },
+          '@/components/controls/button': { Button },
+          '@/components/controls/native-select': { NativeSelect: component },
+          '@/components/formatting/timestamp': { Timestamp: component },
+          '@/features/general-support/http-client': {},
+          '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+          '@/features/tax-filing-cases/case-reference': { CaseReference: component },
+          '@/features/tax-filing-cases/conversation-labels': { conversationLabels: { en: { workflowStates: { DRAFT: 'Draft' } } } },
+          '@/features/tax-filing-cases/list-client': {},
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year', open: 'Open conversation' } } },
+          '@/localization/navigation': { Link: component },
+          './intake-submissions': { useIntakeWorkQueues: () => ({ submissions, permissions }) },
+          './intake-submissions-client': {}, './http-client': noticeHttp,
+          './context': { useWorkspace: () => ({ state, locale: 'en', labels,
+            controller: { conversations: { subscribe() {}, getSnapshot: () => rows } } }) },
+        });
+        const render = () => { cursor = 0; return work.WorkspaceWorkPage(); };
+        const item = (tree, key) => find(tree, node => node.props?.['data-work-item'] === key);
+        const action = tree => find(find(tree, node => node.props?.id === 'staff-work-detail'), node => node.type === component && node.props.href);
+        let tree = render();
+        assert.equal(find(tree, node => node.props?.className === 'workspace-work-items').props.children.length, 4);
+        for (const [key, label] of [[`support:${id}`, supportLabels.title], [`case:${id}`, labels.work.caseSupport],
+          [`intake:${submissionId}`, labels.work.intakeSubmissions], [`permission:${id}`, labels.intakeSpousePermissions.title]]) {
+          const row = item(tree, key);
+          assert.equal(row.type, 'button');
+          assert.ok(find(row, node => node.props?.className === 'workspace-work-type' && node.props.children === label));
+        }
+        assert.equal(action(tree), null, 'The preview waits for a deliberate selection.');
+        item(tree, `support:${id}`).props.onClick();
+        assert.equal(action(render()).props.href, `/staff/work/general-support/${id}?queue=needsApproval`);
+        assert.ok(find(tree, node => node.type === component && node.props.href === '/staff/work/general-support?queue=needsApproval'),
+          'The full priority queue is reachable beyond the current preview.');
+        item(tree, `intake:${submissionId}`).props.onClick();
+        tree = render();
+        assert.equal(item(tree, `intake:${submissionId}`).props['aria-pressed'], true);
+        assert.equal(action(tree).props.href, `/staff/work/intake/${id}?submissionId=${submissionId}`);
+        submissions.allowed = false;
+        tree = render();
+        assert.equal(item(tree, `intake:${submissionId}`), null);
+        assert.equal(action(tree), null, 'A disappearing item must not switch the selected action.');
+        submissions.allowed = true;
+        submissions.result = permissions.result = { phase: 'error', data: null };
+        tree = render();
+        for (const type of [labels.work.intakeSubmissions, labels.intakeSpousePermissions.title]) {
+          const failure = find(tree, node => node.props?.role === 'alert' && find(node, child => child.props?.children === type));
+          assert.ok(failure, 'A failed Intake resource stays visible even with other ready queues.');
+          const section = find(tree, node => node.props?.className === 'workspace-work-feedback'
+            && find(node, child => child.props?.role === 'alert' && find(child, label => label.props?.children === type)));
+          const retry = find(section, node => node.type === Button && node.props.children === labels.common.retry);
+          retry.props.onClick();
+        }
+        assert.deepEqual(retries, ['submissions', 'permissions']);
+        state.phase = 'concealed';
+        assert.equal(render(), null);
       });
 
       function noticeFixture({ locale = 'en', caseConversations = true, generalSupport = true, respond } = {}) {
@@ -2839,7 +6853,9 @@ async function runStaffPageChecks() {
         }
         const noticeModules = loadFeature(supportNoticesSource, {
           'react/jsx-runtime': jsxRuntime,
+          'lucide-react': { ArrowRight: component },
           react: {
+            useId: () => 'notice-list',
             useState(value) {
               const i = active.cursor++, owner = active;
               owner.slots[i] ??= { value: typeof value === 'function' ? value() : value };
@@ -2856,6 +6872,7 @@ async function runStaffPageChecks() {
           '@/features/general-support/http-client': { GeneralSupportRequestError,
             createGeneralSupportClient: () => ({ request: (...args) => request('general', ...args) }) },
           '@/features/tax-filing-cases/case-reference': { CaseReference: component },
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { open: 'Open conversation' }, sw: { open: 'Fungua mazungumzo' } } },
           '@/localization/navigation': { Link: component },
           './context': { useWorkspace: () => ({ state, controller, labels: copy, locale }) }, './http-client': noticeHttp,
         });
@@ -2902,9 +6919,11 @@ async function runStaffPageChecks() {
           assert.equal(tree.props['aria-busy'], false);
           assert.ok(find(tree, node => node.type === 'h3' && node.props.children === f.copy.caseNotices.title));
           for (const kind of ['assigned', 'client-reply']) {
+            const title = find(tree, node => node.type === 'strong' && JSON.stringify(node.props.children).includes(f.copy.caseNotices[kind]));
+            assert.ok(title, `${locale} has the ${kind} notice as plain text`);
             const link = find(tree, node => node.type === component && node.props.href
-              && JSON.stringify(node.props.children).includes(f.copy.caseNotices[kind]));
-            assert.ok(link, `${locale} has the ${kind} label`);
+              && node.props['aria-labelledby']?.endsWith(title.props.id));
+            assert.ok(link, `${locale} has a separate conversation action`);
             assert.equal(typeof link.props.href === 'string' ? link.props.href : link.props.href.pathname,
               `/staff/work/conversations/${caseRecordId}`);
           }
@@ -3036,12 +7055,14 @@ async function runStaffPageChecks() {
         };
         const { WorkspaceOverviewPage } = loadFeature(overviewSource, {
           ...skeletonDependencies,
+          'lucide-react': { ArrowRight: component },
           react: { useState: value => [value, () => events.push('render-error')], useEffect(run) { run(); } },
           '@/localization/navigation': { Link: component },
           '@/components/controls/button': { Button },
           '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
           './http-client': { WorkspaceRequestError },
           './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
+          './intake-submissions': { useIntakeSubmissionsWorkAccess: () => false },
           './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview: component },
           './support-notices': { StaffSupportNotices: component, StaffCaseNotices: component },
         });
@@ -3144,12 +7165,15 @@ async function runStaffPageChecks() {
           './data': { useWorkspaceList: () => records }, './mutation-dialog': {}, './password-reset-dialog': {},
         });
         const app = AdminMembersPage({ preparationEnabled: true });
-        assert.ok(find(app, node => node.props?.href === '/staff/administration/invitations'));
-        const directory = find(app, node => node.type?.name === 'MembersDirectory');
+        const page = app.type(app.props);
+        assert.ok(find(page, node => node.props?.href === '/staff/administration/invitations'));
+        assert.ok(find(page, node => node.props?.href === '/staff/administration/members' && node.props['aria-current'] === 'page'));
+        assert.ok(find(page, node => node.props?.href === '/staff/administration/removal-requests'));
+        const directory = find(page, node => node.props?.records === records && node.props.title === labels.members.roster);
         const render = () => directory.type(directory.props);
         const details = () => find(render(), node => node.type === MemberPreparationAccess);
         assert.equal(details(), null, 'Phone starts on the staff list and defers the selected member read.');
-        const button = find(render(), node => node.props?.['data-staff-directory-member'] === member.userId);
+        const button = find(render(), node => node.props?.['data-staff-directory-record'] === member.userId);
         button.props.onClick();
         assert.deepEqual(details()?.props.member, member);
         assert.ok(find(render(), node => node.type === Button && node.props?.children === labels.passwordReset.action));
@@ -3157,7 +7181,9 @@ async function runStaffPageChecks() {
         assert.equal(details(), null);
         wide = true;
         assert.deepEqual(details()?.props.member, member);
-        assert.equal(find(AdminMembersPage({}), node => node.type?.name === 'MembersDirectory'), null);
+        const generalDirectory = find(AdminMembersPage({}), node => node.props?.records === records && node.props.title === labels.members.roster);
+        assert.ok(find(generalDirectory.type(generalDirectory.props), node => node.props?.['data-staff-directory-detail'] === member.userId));
+        assert.equal(find(generalDirectory.type(generalDirectory.props), node => node.type === MemberPreparationAccess), null);
         state.admission.membership.role = 'staff';
         assert.equal(AdminMembersPage({ preparationEnabled: true }), null);
       });
@@ -3193,6 +7219,7 @@ async function runStaffPageChecks() {
           ...memberDirectoryDependencies,
           'react/jsx-runtime': jsxRuntime, react: {
             useId: () => 'id', useRef: value => ({ current: value }), useState: value => [value, () => {}],
+            useEffect() {}, useSyncExternalStore: () => true,
           },
           '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
           '@/lib/route-identifiers': routeIdentifiers,
@@ -3205,15 +7232,15 @@ async function runStaffPageChecks() {
         assert.equal(section.props['aria-busy'], true);
         assert.ok(find(section, element => element.type === 'h1' && element.props.children === labels.invitations.title));
         assert.ok(find(section, element => element.type === Button && element.props.children === labels.invitations.inviteStaff));
-        const rows = find(section, element => element.type === skeleton.StaffInvitationRowsSkeleton);
+        const directory = find(section, element => element.props?.records === records && element.props.title === labels.administrationDirectory.invitations);
+        const roster = directory.type(directory.props);
+        const rows = find(roster, element => element.type === skeleton.StaffInvitationRowsSkeleton);
         assert.ok(rows);
-        const table = rows.type(rows.props);
-        assert.equal(table.type(table.props).props['data-staff-invitations-pending'], 'records');
-        const controls = find(section, element => element.type?.name === 'ListControls');
+        assert.equal(rows.type(rows.props).props['data-staff-invitations-pending'], 'records');
+        const controls = find(roster, element => element.type?.name === 'ListControls');
         assert.equal(find(controls.type(controls.props), element => element.props?.role === 'status'), null);
         records.loading = false;
-        const settled = StaffInvitationsPage();
-        assert.equal(find(settled.type(settled.props), element => element.type === skeleton.StaffInvitationRowsSkeleton), null);
+        assert.equal(find(directory.type(directory.props), element => element.type === skeleton.StaffInvitationRowsSkeleton), null);
       });
 
       test('Staff invitation receipts distinguish submitted delivery, saved delivery problems and replay', () => {
@@ -3234,7 +7261,7 @@ async function runStaffPageChecks() {
           const { StaffInvitationsPage } = loadFeature(administrationSource, {
             ...memberDirectoryDependencies,
             'react/jsx-runtime': jsxRuntime, react: {
-              useId: () => 'id', useRef: value => ({ current: value }), useState(value) {
+              useId: () => 'id', useRef: value => ({ current: value }), useEffect() {}, useSyncExternalStore: () => true, useState(value) {
                 const slot = slots[index] ??= { value };
                 index++;
                 return [slot.value, next => { slot.value = next; }];
@@ -3248,8 +7275,8 @@ async function runStaffPageChecks() {
           });
           function render() { index = 0; const page = StaffInvitationsPage(); return page.type(page.props); }
           const opener = {};
-          const table = find(render(), child => child.type === skeleton.StaffInvitationTable);
-          const resend = find(table, child => child.type === Button && child.props.children === labels.invitations.resend);
+          const directory = find(render(), child => child.props?.records === records && child.props.title === labels.administrationDirectory.invitations);
+          const resend = find(directory.type(directory.props), child => child.type === Button && child.props.children === labels.invitations.resend);
           assert.ok(resend);
           resend.props.onClick({ currentTarget: opener });
           const dialog = find(render(), child => child.type === MutationDialog);
@@ -3310,6 +7337,111 @@ async function runStaffPageChecks() {
         }
       });
 
+      test('Staff invitation entry opens native Auth only for usable links and retries a failed lookup in both languages', async () => {
+        const routeFile = new URL('../../src/app/[locale]/(staff-invitation)/staff-invitation/page.tsx', import.meta.url);
+        const routeSource = ts.transpileModule(await readFile(routeFile, 'utf8'), {
+          fileName: 'page.tsx', compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX },
+        }).outputText;
+        const invitationSource = await compileFeature('staff-workspace/invitation.tsx');
+        const token = 'i'.repeat(43), calls = [];
+        const origin = 'https://staff.example.invalid', messages = {}, email = 'invited-staff@example.invalid';
+        const AuthenticationFlowProvider = () => null;
+        const refreshes = [];
+        const { StaffInvitation } = loadFeature(invitationSource, {
+          ...skeletonDependencies, react: {
+            useCallback: callback => callback, useEffect() {}, useRef: value => ({ current: value }),
+            useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+            useTransition: () => [false, callback => callback()],
+          },
+          'next-intl': { NextIntlClientProvider: component }, '@/components/controls/button': { Button },
+          '@/localization/navigation': { useRouter: () => ({ refresh: () => refreshes.push('refresh') }) },
+          '@/features/authentication/flow-provider': { AuthenticationFlowProvider },
+          '@/features/authentication/authentication-flow': { AuthenticationContent: component },
+          '@/features/authentication/flow-context': {},
+          '@/features/authentication/reauthentication-state': { hasRecoveryCodeSession: () => false },
+          '@/features/authentication/session-change': {},
+          './http-client': { createWorkspaceClient: () => ({ request: async () => { throw new Error('Unexpected acceptance'); } }) },
+        });
+        for (const [locale, catalog] of [['en', labels], ['sw', labelsSw]]) {
+          let choice, failure = false;
+          const route = loadFeature(routeSource, {
+            'react/jsx-runtime': jsxRuntime,
+            'next-intl/server': { getTranslations: async () => key => key },
+            '@/features/authentication/page-origin': { requireOnboardingOrigin: async () => origin },
+            '@/features/authentication/messages': { getAuthenticationMessages: async () => messages },
+            '@/features/authentication/header': { AuthenticationHeader: component },
+            '@/features/authentication/layout': { AuthenticationLayout: component },
+            '@/features/staff-workspace/invitation': { StaffInvitation },
+            '@/features/staff-workspace/page-settings': { workspacePageSettings: async params => ({
+              locale: (await params).locale, labels: catalog, navigationLabels: {},
+            }) },
+            '@/server/staff-workspace/services': { async readStaffInvitationStart(value) {
+              calls.push(value); if (failure) throw new Error('private database error'); return choice;
+            } },
+            '@/features/authentication/screens.css': {}, '@/features/staff-workspace/workspace.css': {},
+          });
+          async function open(query) {
+            const page = await route.default({ params: Promise.resolve({ locale }), searchParams: Promise.resolve(query) });
+            return find(page, element => element.type === StaffInvitation).props;
+          }
+          function status(props, message) {
+            assert.equal(props.token, null);
+            assert.equal(props.emailDefault, undefined);
+            const section = StaffInvitation(props);
+            assert.equal(section.type, 'section');
+            const heading = find(section, element => element.type === 'h1');
+            assert.equal(heading.props.children, catalog.acceptance.title);
+            const notice = find(section, element => element !== section && typeof element.type === 'function');
+            const content = notice.type(notice.props);
+            assert.equal(find(content, element => element.props?.role === 'alert').props.children, message);
+            return content;
+          }
+          for (const initialScreen of ['registration', 'sign-in']) {
+            choice = { state: 'pending', screen: initialScreen, email };
+            const invitation = await open({ token });
+            assert.equal(invitation.initialScreen, initialScreen);
+            assert.equal(invitation.emailDefault, email);
+            assert.equal(invitation.token, token);
+            const flow = StaffInvitation(invitation), provider = flow.type(flow.props);
+            assert.equal(provider.type, AuthenticationFlowProvider);
+            assert.equal(provider.props.initialScreen, initialScreen);
+            assert.equal(provider.props.verificationReturnPath, `/${locale}/staff-invitation?token=${token}&onboarding=sign-in`);
+            assert.equal(calls.at(-1), token);
+          }
+          choice = { state: 'accepted' };
+          const accepted = await open({ token });
+          assert.equal(accepted.token, token);
+          assert.equal(accepted.emailDefault, undefined);
+          const acceptedFlow = StaffInvitation(accepted), acceptedProvider = acceptedFlow.type(acceptedFlow.props);
+          assert.equal(acceptedProvider.type, AuthenticationFlowProvider);
+          assert.equal(acceptedProvider.props.initialScreen, 'sign-in');
+          assert.equal(acceptedProvider.props.verificationReturnPath, `/${locale}/staff-invitation?token=${token}&onboarding=sign-in`);
+          choice = { state: 'unavailable' };
+          const unavailable = status(await open({ token }), catalog.errors.INVITATION_INVALID);
+          assert.ok(find(unavailable, element => element.type === 'p' && element.props.children === catalog.acceptance.expiredHint));
+          assert.equal(find(unavailable, element => element.type === Button), null);
+          failure = true;
+          const failed = await open({ token });
+          assert.equal(failed.entryCheckFailed, true);
+          const failedNotice = status(failed, catalog.acceptance.checkFailed);
+          const retry = find(failedNotice, element => element.type === Button && element.props.children === catalog.common.retry);
+          assert.ok(retry);
+          const priorRefreshes = refreshes.length;
+          retry.props.onClick();
+          assert.equal(refreshes.length, priorRefreshes + 1);
+          failure = false;
+          choice = { state: 'pending', screen: 'sign-in', email };
+          assert.equal((await open({ token })).token, token, 'The same link can open after the lookup recovers.');
+          const inspected = calls.length;
+          for (const query of [{}, { token: 'invalid' }, { token: [token, token] }]) {
+            status(await open(query), catalog.errors.INVITATION_INVALID);
+          }
+          assert.equal(calls.length, inspected, 'Malformed links cannot inspect any account.');
+          const fallback = StaffInvitation({ token, locale, origin, labels: catalog, messages });
+          assert.equal(fallback.type(fallback.props).props.initialScreen, 'sign-in', 'Existing hosts may omit the opening form.');
+        }
+      });
+
       test('Staff invitation preserves native recovery guidance and skips invitation reads for a recovery-code sign-in', async () => {
         const [invitationSource, recoverySource] = await Promise.all([
           compileFeature('staff-workspace/invitation.tsx'), compileFeature('authentication/reauthentication-state.ts'),
@@ -3339,18 +7471,21 @@ async function runStaffPageChecks() {
             '@/features/authentication/session-change': {},
             './http-client': { createWorkspaceClient: () => ({ request: async operation => { requests.push(operation); } }) },
           }, { document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} } });
-          const flow = StaffInvitation({ locale, labels: catalog, messages: {}, token: 'fixture-token' });
+          const flow = StaffInvitation({ locale, labels: catalog, messages: {}, token: 'fixture-token', emailDefault: 'invited-staff@example.invalid' });
           const provider = flow.type(flow.props);
           for (const effect of effects) effect();
           await setImmediate();
           assert.deepEqual(requests, []);
           const screen = provider.props.children;
           const restricted = screen.type({ ...screen.props, view: 'setup-required' });
-          assert.ok(find(restricted, element => element.type === AuthenticationContent && element.props.locale === locale));
+          const restrictedContent = find(restricted, element => element.type === AuthenticationContent && element.props.locale === locale);
+          assert.ok(restrictedContent);
+          assert.equal(restrictedContent.props.emailDefault, 'invited-staff@example.invalid');
           assert.equal(find(restricted, element => element.props?.children === catalog.acceptance.completeSetup), null);
           native.status = { state: 'signed-out' };
           const signedOut = screen.type(screen.props);
           assert.ok(find(signedOut, element => element.props?.children === catalog.acceptance.signIn));
+          assert.equal(find(signedOut, element => element.type === AuthenticationContent).props.emailDefault, 'invited-staff@example.invalid');
 
           currentStatus = { ...status, session: { ...status.session, factorMethod: 'totp' } };
           effects.length = 0;
@@ -5065,6 +9200,9 @@ async function runStaffPageChecks() {
         new Function('module', 'exports', 'require', compiled)(entry, entry.exports, name => {
           if (name === 'react') return appRequire(name);
           if (name === 'react/jsx-runtime') return jsx;
+          if (name === '@/components/controls/native-select') {
+            return { NativeSelect: props => jsx.jsx('select', Object.fromEntries(Object.entries(props).filter(([key]) => key !== 'containerClassName'))) };
+          }
           assert.equal(name, '@/components/controls/button'); return { Button: component };
         });
         const { renderToStaticMarkup } = appRequire('react-dom/server');
@@ -6444,6 +10582,60 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(result.error.body.code, 'TAX_FILING_CASE_ACCESS_CHANGED');
         assert.deepEqual(await api.summary(staff.headers), staffSummary(0));
       });
+      await t.test('invitation entry chooses only the live token recipient without creating access', async () => {
+        const existing = await person(), freshEmail = `new-staff-${randomUUID()}@example.invalid`;
+        const fresh = await invite({ email: freshEmail }), known = await invite(existing);
+        const readStart = token => runtime.readStaffInvitationStart(token);
+        const unavailable = { state: 'unavailable' };
+        const before = (await db.query(`SELECT
+          (SELECT count(*) FROM "user") AS users,
+          (SELECT count(*) FROM staff_workspace_membership) AS members,
+          (SELECT count(*) FROM staff_access) AS access,
+          (SELECT count(*) FROM staff_workspace_event) AS events`)).rows[0];
+        const observed = runtime.observe(() => readStart(fresh.delivery.token));
+        assert.deepEqual(await observed.done, { ok: true, value: { state: 'pending', screen: 'registration', email: freshEmail } });
+        assert.equal(observed.queries.length, 1, 'The opening choice is one read, not another native admission.');
+        assert.match(observed.queries[0].sql, /^select\b/i);
+        assert.deepEqual(await readStart(known.delivery.token), { state: 'pending', screen: 'sign-in', email: existing.email });
+        assert.deepEqual((await db.query(`SELECT
+          (SELECT count(*) FROM "user") AS users,
+          (SELECT count(*) FROM staff_workspace_membership) AS members,
+          (SELECT count(*) FROM staff_access) AS access,
+          (SELECT count(*) FROM staff_workspace_event) AS events`)).rows[0], before);
+        for (const token of ['', 'x'.repeat(42), 'x'.repeat(44), ' '.repeat(43)]) {
+          const invalid = runtime.observe(() => readStart(token));
+          assert.deepEqual(await invalid.done, { ok: true, value: unavailable });
+          assert.deepEqual(invalid.queries, []);
+        }
+        assert.deepEqual(await readStart('x'.repeat(43)), unavailable);
+        const createdAfterInvite = await person();
+        await db.query('UPDATE "user" SET email=$2 WHERE id=$1', [createdAfterInvite.userId, freshEmail]);
+        assert.deepEqual(await readStart(fresh.delivery.token), { state: 'pending', screen: 'sign-in', email: freshEmail },
+          'The current account is resolved, not a saved invitation-time flag.');
+
+        const lifecycleEmail = `invite-entry-${randomUUID()}@example.invalid`;
+        const lifecycle = await invite({ email: lifecycleEmail });
+        assert.deepEqual(await readStart(lifecycle.delivery.token), { state: 'pending', screen: 'registration', email: lifecycleEmail });
+        const resent = await api.resendInvitation(adminA.headers, { invitationId: lifecycle.invitation.id,
+          expectedRevision: 1, requestId: randomUUID() });
+        assert.deepEqual(await readStart(lifecycle.delivery.token), unavailable);
+        assert.deepEqual(await readStart(resent.delivery.token), { state: 'pending', screen: 'registration', email: lifecycleEmail });
+        await db.query("UPDATE staff_workspace_invitation SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [lifecycle.invitation.id]);
+        assert.deepEqual(await readStart(resent.delivery.token), unavailable);
+        await db.query("UPDATE staff_workspace_invitation SET expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1", [lifecycle.invitation.id]);
+        await api.cancelInvitation(adminA.headers, { invitationId: lifecycle.invitation.id, expectedRevision: 2, requestId: randomUUID() });
+        assert.deepEqual(await readStart(resent.delivery.token), unavailable);
+
+        const inviter = await person({ role: 'admin', founder: true });
+        const revokedEmail = `revoked-inviter-${randomUUID()}@example.invalid`;
+        const revoked = await api.invite(inviter.headers, { email: revokedEmail, requestId: randomUUID() });
+        assert.deepEqual(await readStart(revoked.delivery.token), { state: 'pending', screen: 'registration', email: revokedEmail });
+        await db.query("UPDATE staff_workspace_membership SET state='revoked',revision=revision+1 WHERE user_id=$1", [inviter.userId]);
+        assert.deepEqual(await readStart(revoked.delivery.token), unavailable);
+        await denied(() => api.invitationStatus(new Headers(), { token: fresh.delivery.token }), 'UNAUTHORIZED');
+        await denied(() => accept(wrongRecipient, known), 'INVITATION_RECIPIENT_MISMATCH');
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM staff_workspace_membership WHERE user_id=$1', [existing.userId])).rows[0].n, 0);
+      });
       await t.test('invitation stores only hash; exact create replay has no recoverable delivery token', async () => {
         const input = { email: recipient.email, requestId: randomUUID(), canHandleCaseConversations: true };
         const issue = await api.invite(adminA.headers, input);
@@ -7112,7 +11304,13 @@ async function runStaffWorkspaceDatabaseChecks() {
       });
 
       await t.test('actual invitation/resend/cancel/accept/revoke services use only rendered rights', async () => {
+        const newEmail = `new-invite-${randomUUID()}@example.invalid`;
+        const newRecipient = await services.invite(adminA.headers, { email: newEmail, requestId: randomUUID() });
+        assert.deepEqual(await runtime.readStaffInvitationStart(newRecipient.delivery.token),
+          { state: 'pending', screen: 'registration', email: newEmail });
         const first = await services.invite(adminA.headers, { email: unused.email, requestId: randomUUID() });
+        assert.deepEqual(await runtime.readStaffInvitationStart(first.delivery.token),
+          { state: 'pending', screen: 'sign-in', email: unused.email });
         const resent = await services.resendInvitation(adminA.headers, {
           invitationId: first.invitation.id, expectedRevision: 1, requestId: randomUUID() });
         assert.equal(resent.invitation.revision, 2);
@@ -7127,12 +11325,16 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(accepted.role, 'staff');
         assert.deepEqual(await services.acceptInvitation(recipient.headers, intent), { ...accepted, replayed: true });
         assert.deepEqual(await services.invitationStatus(recipient.headers, statusInput), { state: 'accepted', viewer });
+        assert.deepEqual(await runtime.readStaffInvitationStart(issue.delivery.token), { state: 'accepted' },
+          'An accepted link can open sign-in but reveals no invite address.');
         assert.equal((await services.admission(recipient.headers)).capabilities.caseConversations, true);
         assert.deepEqual((await owner.query('SELECT role,state FROM staff_workspace_membership WHERE user_id=$1', [recipient.userId])).rows[0],
           { role: 'staff', state: 'active' });
         await services.revokeStaff(adminA.headers, {
           targetUserId: recipient.userId, expectedRevision: 1, requestId: randomUUID(), reason: 'Synthetic revocation' });
         assert.deepEqual(await services.invitationStatus(recipient.headers, statusInput), { state: 'unavailable', viewer });
+        assert.deepEqual(await runtime.readStaffInvitationStart(issue.delivery.token), { state: 'unavailable' });
+        await assert.rejects(services.admission(recipient.headers), error => error.body?.code === 'WORKSPACE_REQUIRED');
         const again = await services.invite(adminA.headers, { email: recipient.email, requestId: randomUUID() });
         await services.acceptInvitation(recipient.headers, { token: again.delivery.token, requestId: randomUUID() });
         assert.deepEqual((await owner.query('SELECT can_handle_support,can_manage_support FROM staff_access WHERE user_id=$1', [recipient.userId])).rows[0],
@@ -7191,6 +11393,8 @@ async function runStaffWorkspaceHttpChecks() {
     const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
     const paths = { workspace: '/api/staff-workspace', status: '/api/staff-workspace/session/status',
       activity: '/api/staff-workspace/session/activity', lock: '/api/staff-workspace/session/lock' };
+    const intakePath = '/api/staff/intake-submissions';
+    const preparationPath = '/api/staff-workspace/preparation';
     const signInId = 'a1111111-1111-4111-8111-111111111111';
     const revision = 'b2222222-2222-4222-8222-222222222222';
     const token = 'synthetic-private-invitation-token'.padEnd(43, 'x');
@@ -7210,7 +11414,10 @@ async function runStaffWorkspaceHttpChecks() {
     };
     const filenames = ['src/configuration/authentication-access.ts', 'src/server/staff-workspace/transport.ts',
       'src/server/staff-workspace/http-handler.ts', 'src/server/staff-session/http-handler.ts',
-      'src/server/authentication/session-policy-handler.ts',
+      'src/server/authentication/session-policy-handler.ts', 'src/server/tax-filing-cases/request.ts', `src/app${intakePath}/route.ts`,
+      'src/server/tax-filing-cases/preparation-handler.ts', `src/app${preparationPath}/route.ts`,
+      ...['document-model', 'preparation-facts', 'preparation-quote', 'preparation-quote-model']
+        .map(name => `src/server/tax-filing-cases/${name}.ts`),
       ...Object.values(paths).map(value => `src/app${value}/route.ts`)];
     const sources = Object.fromEntries(await Promise.all(filenames.map(async name => [name,
       ts.transpileModule(await readFile(path.join(app, name), 'utf8'), { compilerOptions: {
@@ -7223,6 +11430,20 @@ async function runStaffWorkspaceHttpChecks() {
         loaded, loaded.exports, { env: environment }, require);
       return loaded.exports;
     }
+    function loadPreparationHandler(environment, facts = {}, quotes = {}) {
+      const body = evaluate('src/server/tax-filing-cases/request.ts', environment, () => ({}));
+      return evaluate('src/server/tax-filing-cases/preparation-handler.ts', environment, name => {
+        if (name === 'server-only') return {};
+        if (name === 'node:crypto') return requireApp(name);
+        if (name === 'better-auth/api') return { isAPIError };
+        if (name === './request') return body;
+        if (name === './preparation-pickup') return { preparationOperations: ['pickup'] };
+        if (name === './preparation-facts') return facts;
+        if (name === './preparation-quote') return quotes;
+        if (['../../features/client-account/intake-contracts', './intake-guided', './document-model', './intake-mock-runtime'].includes(name)) return {};
+        assert.fail(`Unexpected Staff preparation dependency ${name}`);
+      });
+    }
 
     // Actual route entries, public configuration, transport and HTTP facades run.
     // Native session, domain services and email delivery are in-memory substitutes;
@@ -7232,7 +11453,7 @@ async function runStaffWorkspaceHttpChecks() {
       for (const name of ['DATABASE_URL', 'BETTER_AUTH_SECRET', 'AWS_PROFILE', 'AWS_REGION']) {
         Object.defineProperty(configuration, name, { get() { return assert.fail(`${name} is not a transport admission input`); } });
       }
-      const state = { imports: [], delivered: [], calls: [], emails: [], sessionOptions: [] };
+      const state = { imports: [], delivered: [], calls: [], emails: [], sessionOptions: [], traceOperations: [], intakePolicyOrigins: [] };
       const call = name => async (headers, input) => {
         state.calls.push({ name, cookie: headers.get('cookie'), input });
         if (options.serviceError) throw options.serviceError;
@@ -7279,6 +11500,10 @@ async function runStaffWorkspaceHttpChecks() {
         if (name === '@/configuration/authentication-access') return boundary;
         state.imports.push(name);
         if (options.importError) throw options.importError;
+        if (name === '../authentication/database-trace') return { traceAuthRequest(operation, work) {
+          state.traceOperations.push(operation);
+          return work();
+        } };
         if (name === './invitation-email') return { async deliverStaffInvitation(delivery, locale, origin) {
           state.emails.push({ delivery, locale, origin });
           if (options.deliveryError) throw options.deliveryError;
@@ -7307,7 +11532,31 @@ async function runStaffWorkspaceHttpChecks() {
           assert.equal(dependency, '@/server/staff-workspace/transport'); return transport;
         }),
       ]));
-      return { entries, state };
+      return { entries, state, intake(policy) {
+        const body = evaluate('src/server/tax-filing-cases/request.ts', configuration, name => {
+          assert.equal(name, 'server-only'); return {};
+        });
+        const services = Object.fromEntries(['listStaffIntakeSubmissions', 'listStaffIntakeSubmissionsPage', 'readStaffIntakeSubmission']
+          .map(name => [name, async (headers, input, policy) => {
+            state.calls.push({ name, cookie: headers.get('cookie'), input, policy });
+            if (options.serviceError) throw options.serviceError;
+            return { saved: name };
+          }]));
+        return evaluate(`src/app${intakePath}/route.ts`, configuration, name => {
+          if (name === 'better-auth/api') return { isAPIError };
+          if (name === '@/configuration/authentication-access') return boundary;
+          if (name === '@/server/authentication/session-policy-handler') return sessionTransport;
+          if (name === '@/server/tax-filing-cases/intake-submissions') return services;
+          if (name === '@/server/tax-filing-cases/request') return body;
+          if (name === '@/server/tax-filing-cases/staff-intake-submission-policy') return { getStaffIntakeSubmissionPolicy(origin) {
+            state.intakePolicyOrigins.push(origin); return policy;
+          } };
+          if (name === '@/server/authentication/database-trace') return { traceAuthRequest(operation, work) {
+            state.traceOperations.push(operation); return work();
+          } };
+          assert.fail(`Unexpected Staff Intake dependency ${name}`);
+        });
+      } };
     }
     function request(profile = 'local', surface = 'workspace', options = {}) {
       const p = profiles[profile], method = options.method ?? (surface === 'status' ? 'GET' : 'POST');
@@ -7338,6 +11587,7 @@ async function runStaffWorkspaceHttpChecks() {
           assert.deepEqual(f.state.calls, [{ name: operation, cookie: 'synthetic-native-cookie=opaque', input }]);
           assert.equal(f.state.delivered[0].url, profiles[profile].origin + paths.workspace);
           assert.equal(f.entries.workspace.runtime, 'nodejs'); assert.equal(f.entries.workspace.dynamic, 'force-dynamic');
+          assert.deepEqual(f.state.traceOperations, profile === 'deployed' ? [] : ['staff_workspace']);
           assert.ok(!f.state.imports.includes('./invitation-email'));
           privateResponse(response);
         }
@@ -7367,6 +11617,7 @@ async function runStaffWorkspaceHttpChecks() {
           assert.equal(f.state.sessionOptions.length, 1);
           assert.equal(f.state.delivered[0].url, profiles[profile].origin + paths[surface]);
           assert.equal(f.entries[surface].runtime, 'nodejs'); assert.equal(f.entries[surface].dynamic, 'force-dynamic');
+          assert.deepEqual(f.state.traceOperations, profile !== 'deployed' && surface === 'activity' ? ['staff_activity'] : []);
           privateResponse(response);
         }
       });
@@ -7415,6 +11666,437 @@ async function runStaffWorkspaceHttpChecks() {
         assert.deepEqual(f.state.imports, []);
       }
     });
+    test('Staff Intake forwards only the trusted release policy to the existing assigned submission reader', async () => {
+      const ordinary = { mockCaseIds: [], ordinaryScopeKeys: ['fictional-tx-office'] };
+      const rehearsal = { mockCaseIds: [signInId], replacementReceipts: true };
+      const selected = { taxFilingCaseId: signInId, submissionId: revision };
+      const call = (profile, operation, input, overrides = {}) => request(profile, 'workspace', {
+        pathname: intakePath, body: { operation, input }, ...overrides,
+      });
+      for (const [profile, policy] of [['deployed', ordinary], ['local', rehearsal]]) {
+        const f = fixture(profile), route = f.intake(policy);
+        for (const [operation, input, name] of [['list', {}, 'listStaffIntakeSubmissions'], ['listPage', { limit: 10 },
+          'listStaffIntakeSubmissionsPage'], ['read', selected, 'readStaffIntakeSubmission']]) {
+          const response = await route.POST(call(profile, operation, input));
+          assert.equal(response.status, 200);
+          assert.deepEqual(await response.json(), { data: { saved: name } });
+          assert.deepEqual(f.state.calls.at(-1), { name, cookie: 'synthetic-native-cookie=opaque', input, policy });
+          assert.equal(f.state.intakePolicyOrigins.at(-1), profiles[profile].origin);
+          privateResponse(response);
+        }
+        assert.deepEqual(f.state.traceOperations, profile === 'local' ? ['staff_intake'] : []);
+      }
+      const unconfigured = fixture('deployed'), closed = unconfigured.intake();
+      const disabled = call('deployed', 'read', selected);
+      assert.equal((await closed.POST(disabled)).status, 403);
+      assert.equal(disabled.bodyUsed, false);
+      assert.deepEqual(unconfigured.state.calls, []);
+      const configured = fixture('deployed'), route = configured.intake(ordinary);
+      const foreign = call('deployed', 'read', selected, { headers: { origin: 'https://foreign.invalid' } });
+      assert.equal((await route.POST(foreign)).status, 403);
+      assert.equal(foreign.bodyUsed, false);
+      assert.deepEqual(configured.state.intakePolicyOrigins, []);
+      const spoofed = call('deployed', 'read', selected, { body: { operation: 'read', input: selected, policy: ordinary } });
+      assert.equal((await route.POST(spoofed)).status, 400);
+      assert.deepEqual(configured.state.calls, []);
+      const denied = fixture('deployed', { serviceError: new APIError('FORBIDDEN', { code: 'PRIVATE_ASSIGNMENT' }) });
+      const refusal = await denied.intake(ordinary).POST(call('deployed', 'read', selected));
+      assert.equal(refusal.status, 403);
+      assert.deepEqual(await refusal.json(), { code: 'FORBIDDEN' });
+      privateResponse(refusal);
+    });
+
+    test('ordinary preparation forwards an assigned eligibility read and keeps Start and document requests closed', async () => {
+      const pathname = '/api/staff-workspace/preparation';
+      const { origin, environment } = profiles.local;
+      const viewer = { userId: 'fictional-staff', sessionId: signInId };
+      const input = { taxFilingCaseId: revision, submissionId: signInId, sourceId: 'fictional-employer', documentVersionId: revision,
+        expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+      const eligibility = { mode: 'ordinary', viewer, taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId,
+        sourceId: input.sourceId, documentVersionId: input.documentVersionId, assignmentId: revision,
+        canAdmit: false, status: 'human-review-required' };
+      const calls = [];
+      const ordinaryPickup = { currentCaseAuthority() { assert.fail('The domain reader owns authority checks'); } };
+      const { createPreparationRequestHandler } = loadPreparationHandler(environment, {
+        async readOrdinaryPreparationEligibility(headers, value, policy) {
+          calls.push({ value, policy, cookie: headers.get('cookie') });
+          if (value.submissionId !== input.submissionId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+          return eligibility;
+        },
+      });
+      const handle = createPreparationRequestHandler({ origin, ordinaryPickup,
+        getIntakeRuntime() { assert.fail('Ordinary eligibility must not open rehearsal Intake'); } });
+      const post = (operation, value = input) => handle(request('local', 'workspace', { pathname, body: { operation, input: value } }));
+      const response = await post('readFactsAdmission');
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { data: eligibility });
+      privateResponse(response);
+      const refused = await post('readFactsAdmission', { ...input, submissionId: revision });
+      assert.equal(refused.status, 403);
+      assert.deepEqual(await refused.json(), { code: 'FORBIDDEN' });
+      for (const operation of ['admitFacts', 'recordFacts', 'requestFiles', 'requestReplacement']) {
+        const closed = await post(operation);
+        assert.equal(closed.status, 403);
+        assert.deepEqual(await closed.json(), { code: 'FORBIDDEN' });
+      }
+      assert.deepEqual(calls, [input, { ...input, submissionId: revision }]
+        .map(value => ({ value, policy: ordinaryPickup, cookie: 'synthetic-native-cookie=opaque' })));
+    });
+
+    test('ordinary Start readiness requires the current accepted offer and checked requested files', async t => {
+      const { origin, environment } = profiles.local;
+      const drizzle = requireApp('drizzle-orm'), { sql } = drizzle;
+      const viewer = { userId: 'fictional-senior', sessionId: signInId };
+      const selection = { taxFilingCaseId: revision, submissionId: signInId, sourceId: 'fictional-employer', documentVersionId: revision,
+        expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+      const assignmentId = randomUUID(), completenessRequestId = randomUUID(), termsId = randomUUID();
+      const founderUserId = 'fictional-founder', payerUserId = 'fictional-payer', approvalId = randomUUID();
+      const termsText = 'Fictional preparation terms.';
+      const termsSha256 = createHash('sha256').update(termsText).digest('hex');
+      const quote = { quoteId: randomUUID(), revision: 1, amountCents: 15000, currency: 'USD', termsId, termsSha256 };
+      const proposal = { ...quote, termsText, id: quote.quoteId, kind: 'proposal', caseId: revision, submissionId: signInId,
+        assignmentId, completenessRequestId, proposerUserId: viewer.userId, payerUserId, payerAccessRevision: 1, authorityRevision: 1 };
+      const approval = { id: randomUUID(), actorUserId: founderUserId, authorityRevision: 1 };
+      const acceptance = { previousId: approval.id, actorUserId: payerUserId, authorityRevision: 1 };
+      const filing = { revision: 4, workflowState: 'STAFF_REVIEW' };
+      const scope = { caseId: revision, submissionId: signInId, assignmentId, completenessRequestId,
+        assignedSeniorUserId: viewer.userId, seniorMembershipRevision: 1, payerUserId, payerAccessRevision: 1 };
+      const requestId = randomUUID(), requestedVersion = randomUUID(), locks = [];
+      const original = { versionId: revision, owner: 'primary', uploadedBy: 'primary', formNumber: 1, source: { id: selection.sourceId } };
+      const review = { reviewToken: 'a'.repeat(64), files: [original], gates: [],
+        requirements: [{ kind: 'w2', status: 'complete', sourceId: selection.sourceId, versionIds: [revision] }] };
+      const ordinary = { approvalId, currentCaseAuthority: () => sql`true` };
+      const policy = { caseId: revision, ordinary, founderUserId, terms: { termsId, termsText, termsSha256 } };
+      let receipt, quoteRows = [], slots = [], checked = false, originalChecked = true, matchingRequest = true, founderCurrent = true;
+      let actorViewer = viewer, role = 'staff', handoff = { submissionId: signInId }, quoteScope = scope, quoteConfigured = true;
+      let quoteIndex = 0, completedReads = 0;
+      const names = ['taxFilingCaseFileRequest', 'taxFilingCaseFileRequestSlot', 'preparationAction', 'preparationFactReviewGrant',
+        'preparationQuoteEvent', 'taxFilingCase', 'taxFilingCaseClientAccess', 'taxFilingCaseIntakeReviewGrant',
+        'workspaceMembership', 'auditEvent', 'preparationCase', 'preparationPickup', 'ordinaryIntakeStaffHandoff'];
+      const tables = Object.fromEntries(names.map(name => [name, { name }]));
+      const transaction = {
+        select() {
+          let source;
+          return { from(table) { source = table; return this; }, where() { return this; }, leftJoin() { return this; },
+            innerJoin() { return this; }, orderBy() { return this; }, limit() {
+              if (source === tables.taxFilingCaseFileRequest) return slots;
+              if (source === tables.preparationAction) return receipt ? [receipt] : [];
+              if (source === tables.preparationFactReviewGrant) return [{ id: 'form-grant', canRecord: true }];
+              if (source === tables.preparationQuoteEvent) return quoteRows[quoteIndex] ? [quoteRows[quoteIndex++]] : [];
+              if (source === tables.taxFilingCase) return quoteScope ? [quoteScope] : [];
+              if (source === tables.ordinaryIntakeStaffHandoff) return handoff ? [handoff] : [];
+              return assert.fail('Unexpected preparation read');
+            } };
+        },
+        async execute() { return { rows: [{ admitted: founderCurrent }] }; },
+      };
+      const modules = {
+        'server-only': {}, 'node:crypto': requireApp('node:crypto'), 'better-auth/api': { APIError },
+        'drizzle-orm': { ...drizzle, getTableColumns: () => ({}), getTableName: table => table.name },
+        'drizzle-orm/node-postgres': {}, '../../database/authentication.ts': {}, '../../database/audit-events': tables,
+        '../../database/tax-filing-cases.ts': tables, '../../database/tax-filing-cases': tables, '../../database/staff-workspace': tables,
+        '../../database/tax-filing-case-file-requests': tables, '../../database/tax-filing-case-preparation-quote': tables,
+        '../../database/tax-filing-case-intake-submissions': tables, '../../database/tax-filing-case-preparation': tables,
+        '../../database/tax-filing-case-ordinary-intake-authority': tables,
+        '../../configuration/authentication-access': { getAuthenticationOrigin: () => origin },
+        '../../features/client-account/intake-review-model': {}, '../authentication/current-session': {},
+        '../authentication/account-session-policy': {}, '../authentication/session-access': {},
+        '../staff-session/founder-evidence': { retainedFounderEvidencePredicate: () => sql`true` },
+        './intake': {}, './intake-versions': {},
+        './intake-submissions': { readPreparationIntakeSubmissionInTransaction: async () => ({ submission: { review }, reviewGrantId: 'intake-grant' }) },
+        './preparation-pickup': { currentSeniorPreparationQualification: () => sql`true`, preparationFactEligibilityPredicate: () => sql`true`,
+          assertPreparationFactAssignment: async () => ({ assignmentId }),
+          readGuardedPreparationFactEnrollment: async () => ({ kind: 'enrolled-senior', membershipRevision: 1, workerId: viewer.userId }) },
+        './document-safety': { documentSafetyPredicate: () => sql`true`, documentPreviewGrantPredicate: () => sql`true`,
+          readDocumentPreviewGrants: async () => [{ id: 'preview-grant' }],
+          readDocumentSafety: async (_transaction, _caseId, files) => files.map(({ versionId }) => ({ versionId,
+            current: true, status: (versionId === revision ? originalChecked : checked) ? 'safe' : 'pending',
+            preview: { id: 'checked-preview' } })) },
+        './private-file-requests': { getOrdinaryPrivateFileRequestPolicy: async () => ({ approvalId }),
+          readRequestedAttachmentsInTransaction: async () => matchingRequest ? { current: sql`true`, request: { requestId,
+            status: slots[0].versionId ? 'files-received' : 'awaiting-files', requestedFileCount: slots.length },
+          attachments: slots.flatMap(slot => slot.versionId ? [{ document: { versionId: slot.versionId } }] : []) } : null },
+        '../staff-workspace/access': { async withWorkspaceActor(_headers, options, work) {
+          if (options.expectedViewer?.userId !== actorViewer.userId || options.expectedViewer.sessionId !== actorViewer.sessionId) {
+            throw new APIError('CONFLICT', { code: 'WORKSPACE_CHANGED' });
+          }
+          if (options.admin && role !== 'admin') throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+          const value = await work({ transaction, binding: actorViewer, membership: { role, revision: 1 } });
+          assert.ok(await options.completionCheck()); completedReads++;
+          return value;
+        } },
+      };
+      const intake = { guidedIntakeMaximumBytes: 100_000, orderedGuidedW2FormFiles: files => files };
+      modules['../../features/client-account/intake-contracts'] = intake;
+      modules['../../features/client-account/intake-contracts.ts'] = intake;
+      const load = name => evaluate(`src/server/tax-filing-cases/${name}.ts`, environment, dependency => {
+        assert.ok(Object.hasOwn(modules, dependency), dependency);
+        return modules[dependency];
+      });
+      const model = modules['./document-model'] = load('document-model');
+      modules['./intake-guided'] = model;
+      modules['./transactions'] = { ...model, accountId: value => value, revision: value => value,
+        inputObject(value, keys) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)
+            || Object.keys(value).some(key => !keys.includes(key))) model.invalidInput();
+          return value;
+        },
+        async lockTaxFilingCase(_transaction, caseId, write) { assert.equal(caseId, revision); locks.push(write); return filing; } };
+      const facts = modules['./preparation-facts'] = load('preparation-facts');
+      modules['./preparation-quote-model'] = load('preparation-quote-model');
+      const quotes = load('preparation-quote');
+      const handle = loadPreparationHandler(environment, facts, quotes).createPreparationRequestHandler({ origin, ordinaryPickup: ordinary,
+        preparationQuote: caseId => caseId === revision && quoteConfigured ? policy : undefined });
+      async function read(status = 200) {
+        quoteIndex = 0;
+        const response = await handle(request('local', 'workspace', { pathname: preparationPath,
+          body: { operation: 'readFactsAdmission', input: selection } }));
+        assert.equal(response.status, status);
+        privateResponse(response);
+        return (await response.json()).data;
+      }
+
+      const before = await read();
+      assert.deepEqual(before.startReadiness, { canStart: false });
+      assert.equal(before.status, 'human-review-required');
+      receipt = { actorSessionId: 'earlier-fictional-session', requestId: completenessRequestId };
+      receipt.payloadHash = model.digest({ input: { ...selection, expectedViewerSessionId: receipt.actorSessionId },
+        requestId: completenessRequestId, expectedAssignmentId: assignmentId, expectedCaseRevision: 4,
+        expectedReviewToken: before.reviewToken, confirmed: true });
+      filing.workflowState = 'READY_FOR_MANUAL_PREP'; filing.revision++;
+      for (const history of [[], [proposal], [proposal, approval], [{ ...proposal, termsId: randomUUID() }, approval, acceptance]]) {
+        quoteRows = history;
+        assert.deepEqual((await read()).startReadiness, { canStart: false });
+      }
+      quoteRows = [proposal, approval, acceptance];
+      assert.deepEqual((await read()).startReadiness, { canStart: true, quote });
+      slots = [{ requestId, versionId: null }];
+      assert.deepEqual((await read()).startReadiness, { canStart: false });
+      const start = await handle(request('local', 'workspace', { pathname: preparationPath,
+        body: { operation: 'startPreparing', input: { ...selection, assignmentId, expectedCaseRevision: filing.revision,
+          expectedReviewToken: before.reviewToken, confirmed: true, requestId: randomUUID(), quote } } }));
+      assert.equal(start.status, 403);
+      assert.equal(locks.pop(), true);
+      slots = [{ requestId, versionId: requestedVersion }];
+      assert.deepEqual((await read()).startReadiness, { canStart: false });
+      checked = true;
+      assert.deepEqual((await read()).startReadiness, { canStart: true, quote });
+      matchingRequest = false;
+      await read(403);
+      matchingRequest = true; founderCurrent = false;
+      await read(403);
+      founderCurrent = true; originalChecked = false;
+      await read(403);
+      originalChecked = true; receipt.payloadHash = '0'.repeat(64);
+      await read(409);
+      assert.equal(completedReads, 9);
+      assert.ok(locks.every(write => write === false));
+      assert.deepEqual(filing, { revision: 5, workflowState: 'READY_FOR_MANUAL_PREP' });
+
+      await t.test('only the named founder can find the pending proposal for the exact saved case', async () => {
+        const founder = { userId: founderUserId, sessionId: randomUUID() };
+        async function find(status = 200, overrides = {}) {
+          quoteIndex = 0;
+          const response = await handle(request('local', 'workspace', { pathname: preparationPath,
+            body: { operation: 'findFounderPreparationQuote', input: { taxFilingCaseId: revision,
+              expectedViewerUserId: actorViewer.userId, expectedViewerSessionId: actorViewer.sessionId, ...overrides } } }));
+          assert.equal(response.status, status);
+          privateResponse(response);
+          const result = await response.json();
+          if (status !== 200) assert.deepEqual(Object.keys(result), ['code']);
+          return result.data;
+        }
+        const beforeFinder = locks.length;
+        await find(403);
+        role = 'admin'; actorViewer = { ...founder, userId: 'unrelated-admin' };
+        await find(403);
+        actorViewer = founder;
+        await find(409, { expectedViewerSessionId: randomUUID() });
+        await find(400, { submissionId: signInId });
+        await find(403, { taxFilingCaseId: randomUUID() });
+        quoteConfigured = false; await find(403); quoteConfigured = true;
+        assert.equal(locks.length, beforeFinder);
+
+        quoteRows = [proposal];
+        assert.deepEqual(await find(), { viewer: founder, taxFilingCaseId: revision,
+          pending: { submissionId: signInId, quoteId: quote.quoteId, quoteRevision: quote.revision } });
+        for (const history of [[], [proposal, approval], [proposal, { ...approval, authorityRevision: 2 }],
+          [{ ...proposal, termsId: randomUUID(), revision: 2 }, proposal], [{ ...proposal, submissionId: randomUUID() }]]) {
+          quoteRows = history;
+          assert.deepEqual(await find(), { viewer: founder, taxFilingCaseId: revision, pending: null });
+        }
+        handoff = null; await find(403); handoff = { submissionId: signInId };
+        quoteScope = null; await find(403); quoteScope = scope;
+        founderCurrent = false; await find(403);
+        assert.ok(locks.slice(beforeFinder).every(write => write === false));
+      });
+    });
+
+    test('local joint replacement uses only the admitted Staff route and the selected saved parent', async () => {
+      const origin = 'http://localhost:43891';
+      const env = { ...profiles.local.environment, BETTER_AUTH_URL: origin };
+      const boundary = evaluate('src/configuration/authentication-access.ts', env, () => ({ isIP }));
+      const transport = evaluate('src/server/staff-workspace/transport.ts', env, name => {
+        if (name === 'server-only') return {};
+        assert.equal(name, '@/configuration/authentication-access'); return boundary;
+      });
+      const input = { taxFilingCaseId: revision, submissionId: signInId, expectedViewerUserId: 'fictional-staff',
+        expectedViewerSessionId: signInId, sourceId: revision, documentVersionId: revision, pageDocumentVersionId: revision,
+        expectedSourceToken: 'a'.repeat(64), requestId: 'e3333333-3333-4333-8333-333333333333',
+        instruction: 'Replace the primary filer’s W-2.' };
+      const receipt = { replacementRequestId: input.requestId };
+      const ordinaryPickup = {};
+      const selected = { ordinaryPickup, async getOrdinaryPreviewStorage() { assert.fail('A request must not read the image'); } };
+      let lookupResult;
+      const lookups = [], commands = [];
+      const handler = loadPreparationHandler(env, {
+        async requestOrdinaryPreparationReplacement(headers, value, pickup, jointReplacement, notice) {
+          assert.equal(pickup, ordinaryPickup);
+          assert.equal(jointReplacement, selected);
+          assert.equal(notice, undefined);
+          commands.push({ value, cookie: headers.get('cookie') });
+          if (value.submissionId !== input.submissionId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+          return receipt;
+        },
+      });
+      const route = evaluate(`src/app${preparationPath}/route.ts`, env, name => {
+        if (name === '@/configuration/authentication-access') return boundary;
+        if (name === '@/server/staff-workspace/transport') return transport;
+        if (name === '@/server/tax-filing-cases/preparation-pilot') return { isLocalPreparationPilotEnabled: () =>
+          env.JAMBO_LOCAL_JOINT_W2_REPLACEMENT !== undefined };
+        if (name === '@/server/authentication/database-trace') return { traceAuthRequest(_operation, work) { return work(); } };
+        if (name === '@/server/tax-filing-cases/intake-document-runtime') return {
+          async getLocalJointReplacementRuntime(admittedOrigin) {
+            lookups.push(admittedOrigin);
+            return lookupResult;
+          },
+        };
+        if (name === '@/server/tax-filing-cases/preparation-handler') return handler;
+        assert.fail(`Unexpected local replacement dependency ${name}`);
+      });
+      const post = (operation, value = input, requestOrigin = origin) => route.POST(request('local', 'workspace', {
+        url: origin + preparationPath, headers: { host: new URL(origin).host, origin: requestOrigin },
+        body: { operation, input: value },
+      }));
+      assert.equal((await post('requestReplacement')).status, 404);
+      env.JAMBO_LOCAL_JOINT_W2_REPLACEMENT = 'configured-for-fixture';
+      assert.equal((await post('requestReplacement', input, 'https://foreign.invalid')).status, 404);
+      assert.deepEqual(lookups, []);
+      assert.equal((await post('requestReplacement')).status, 404);
+      assert.deepEqual(lookups, [origin]);
+      lookupResult = selected;
+      const response = await post('requestReplacement');
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { data: receipt });
+      privateResponse(response);
+      const wrong = { ...input, submissionId: revision };
+      assert.equal((await post('requestReplacement', wrong)).status, 403);
+      for (const operation of ['startPreparing', 'recordFacts', 'requestFiles', 'exportOriginal']) {
+        assert.equal((await post(operation)).status, 403);
+      }
+      assert.deepEqual(commands, [input, wrong].map(value => ({ value, cookie: 'synthetic-native-cookie=opaque' })));
+    });
+
+    test('ordinary Staff file requests keep admitted reads when creation is off', async () => {
+      const { origin, environment } = profiles.deployed;
+      const env = { ...environment, JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: signInId };
+      const boundary = evaluate('src/configuration/authentication-access.ts', env, () => ({ isIP }));
+      const transport = evaluate('src/server/staff-workspace/transport.ts', env, name => {
+        if (name === 'server-only') return {};
+        assert.equal(name, '@/configuration/authentication-access'); return boundary;
+      });
+      const input = { taxFilingCaseId: revision, submissionId: signInId, requestId: 'e3333333-3333-4333-8333-333333333333',
+        expectedViewerUserId: 'fictional-staff', expectedViewerSessionId: signInId,
+        slots: [{ tag: 'supporting-document', allowedContentTypes: ['application/pdf'] }] };
+      const receipt = { request: { requestId: input.requestId, status: 'awaiting-files', requestedFileCount: 1, receivedFileCount: 0 } };
+      const calls = [];
+      const readCalls = [], transaction = {};
+      const scope = { taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId,
+        staffUserId: input.expectedViewerUserId, staffMembershipRevision: 1, assignmentId: 'c4444444-4444-4444-8444-444444444444' };
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII=', 'base64');
+      const derivative = { id: 'synthetic-checked-image', sizeBytes: png.length, sha256: createHash('sha256').update(png).digest('hex') };
+      let policy, pickup, accessCurrent = true;
+      const handler = loadPreparationHandler(env, {
+        async listPreparationAttachments(_headers, value, authority) {
+          const requested = await authority.readRequestedAttachments(transaction, scope);
+          assert.equal(value.submissionId, scope.submissionId);
+          return { attachments: [], request: requested.request };
+        },
+        async readPreparationAttachmentPreviewMetadata(_headers, value, authority) {
+          assert.equal(value.submissionId, scope.submissionId);
+          if (!await authority.readRequestedAttachments(transaction, scope)) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+          return { derivative, sourceToken: 'source', authorityToken: 'authority' };
+        },
+      });
+      const route = evaluate(`src/app${preparationPath}/route.ts`, env, name => {
+        if (name === '@/configuration/authentication-access') return boundary;
+        if (name === '@/server/staff-workspace/transport') return transport;
+        if (name === '@/server/tax-filing-cases/preparation-pilot') return {};
+        if (name === '@/server/tax-filing-cases/preparation-handler') return handler;
+        if (name === '@/server/tax-filing-cases/ordinary-intake-review-runtime') return {
+          async getOrdinaryPreparationPickupPolicy(admittedOrigin) { assert.equal(admittedOrigin, origin); return pickup; },
+        };
+        if (name === '@/server/tax-filing-cases/private-file-requests') return {
+          async getOrdinaryPrivateFileRequestPolicy(admittedOrigin) {
+            assert.equal(admittedOrigin, origin);
+            return policy;
+          },
+          async requestPrivateCaseFiles(headers, value, authority) {
+            calls.push({ input: value, policy: authority, cookie: headers.get('cookie') });
+            if (value.submissionId !== input.submissionId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+            return receipt;
+          },
+          async readRequestedAttachmentsInTransaction(connection, savedScope, authority) {
+            readCalls.push({ connection, scope: savedScope, authority });
+            return accessCurrent ? { ...receipt, attachments: [] } : null;
+          },
+        };
+        if (name === '@/server/tax-filing-cases/intake-document-runtime') return { async getOrdinaryIntakePreviewStorage() {
+          return { async readDerivative(id) {
+            assert.equal(id, derivative.id);
+            accessCurrent = false;
+            return { receipt: derivative, bytes: Buffer.from(png) };
+          } };
+        } };
+        assert.fail(`Unexpected Staff preparation route dependency ${name}`);
+      });
+      const post = (operation, value = input) => route.POST(request('deployed', 'workspace', {
+        pathname: preparationPath, body: { operation, input: value },
+      }));
+      assert.equal((await post('requestFiles')).status, 404);
+      pickup = {};
+      policy = { canCreate: true };
+      assert.equal((await post('requestFiles')).status, 403);
+      env.JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED = 'false';
+      assert.equal((await post('requestFiles')).status, 403);
+      env.JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED = 'true';
+      policy = { canCreate: false };
+      assert.equal((await post('requestFiles')).status, 403);
+      assert.deepEqual(calls, []);
+      policy = { canCreate: true };
+      const saved = await post('requestFiles');
+      assert.equal(saved.status, 200);
+      assert.deepEqual(await saved.json(), { data: receipt });
+      privateResponse(saved);
+      const wrongReceipt = { ...input, submissionId: revision };
+      const denied = await post('requestFiles', wrongReceipt);
+      assert.equal(denied.status, 403);
+      assert.deepEqual(await denied.json(), { code: 'FORBIDDEN' });
+      assert.equal((await post('requestReplacement')).status, 403);
+      assert.deepEqual(calls, [input, wrongReceipt].map(value => ({ input: value, policy, cookie: 'synthetic-native-cookie=opaque' })));
+
+      env.JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED = 'false';
+      policy = { canCreate: false };
+      const list = await post('listAttachments');
+      assert.equal(list.status, 200);
+      assert.deepEqual(await list.json(), { data: { ...receipt, attachments: [] } });
+      const revoked = await post('previewAttachment');
+      assert.equal(revoked.status, 403);
+      assert.deepEqual(await revoked.json(), { code: 'FORBIDDEN' });
+      assert.deepEqual(readCalls, [1, 2, 3].map(() => ({ connection: transaction, scope, authority: policy })));
+      assert.equal(calls.length, 2);
+    });
+
     test('normalization preserves cookies, locale, JSON and linked abort without changing caller URL', async () => {
       for (const profile of ['ngrok', 'deployed']) {
         const f = fixture(profile), abort = new AbortController(), input = request(profile, 'workspace', {

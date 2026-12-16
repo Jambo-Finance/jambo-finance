@@ -31,11 +31,12 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
     { href: '/dashboard', label: labels.dashboard },
     { href: '/account', label: labels.account },
     { href: '/account/support', label: labels.help },
-    { href: '/about', label: labels.about },
-    { href: '/blog', label: labels.blog },
+    { href: '/about', label: labels.about, secondary: true },
+    { href: '/blog', label: labels.blog, secondary: true },
   ];
   const navigation = <nav className='client-account-navigation' aria-label={labels.label}>
-    {links.map(({ href, label }) => <Link key={href} href={href} prefetch={false}
+    {links.map(({ href, label, secondary }) => <Link key={href} href={href} prefetch={false}
+      data-client-navigation-secondary={secondary || undefined}
       aria-current={pathname === href ? 'page' : section === href ? 'location' : undefined}
       onNavigate={event => {
         const confirm = href === '/dashboard' ? beforeDashboardNavigate ?? beforeNavigate : beforeNavigate;

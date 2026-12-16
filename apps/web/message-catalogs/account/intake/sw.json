@@ -202,6 +202,23 @@
     "dependentDisabilityHint": "Chagua Sina uhakika kama unahitaji msaada. Timu ya tax itaangalia kinachomhusu.",
     "dependentSupportHint": "Jumuisha makazi, chakula, mavazi, elimu na matibabu.",
     "dependentReview": "Timu ya tax itaangalia ni nani unayeweza kumtaja kama mtegemezi.",
+    "householdConfirmation": {
+      "heading": "Kagua taarifa za kaya yako kwa mwaka {year}",
+      "provisional": "Jibu kulingana na unachojua leo.",
+      "prompt": "Je, mojawapo ya hali hizi inamhusu mtu kwenye orodha hii?",
+      "claim": "Mtu mwingine anaweza kumtaja kama mtegemezi katika ritani yake ya tax.",
+      "custody": "Kuna makubaliano ya malezi au fomu iliyosainiwa kuhusu nani anayeweza kumtaja kama mtegemezi.",
+      "jointReturn": "Anapanga kuwasilisha ritani ya tax pamoja na mwenzi wake.",
+      "none": "Hakuna hata moja",
+      "applies": "Angalau moja inahusika",
+      "chooseIssue": "Chagua mtu na hali inayomhusu.",
+      "otherClaimant": "Mtu mwingine kumtaja kama mtegemezi",
+      "custodyRelease": "Makubaliano ya malezi au ruhusa",
+      "jointFiling": "Ritani ya pamoja",
+      "custodyQuestion": "Je, kuna makubaliano kuhusu malezi yake, au hati iliyotiwa saini ili mzazi mwingine aweze kumtaja kama mtegemezi?",
+      "remaining": "Orodhesha tu yanayohusika au yale ambayo huna uhakika nayo. Mengine yataandikwa kuwa Hapana.",
+      "reviewAgain": "Kagua orodha, kisha thibitisha tena."
+    },
     "dependentsUnsure": "Timu ya tax itakusaidia kuangalia kama unaweza kumtaja mtu yeyote kama mtegemezi.",
     "forms1099Hint": "Jumuisha fomu kutoka kazini, benki, programu za malipo, pensheni au mafao ya serikali.",
     "form1099TypeHint": "Angalia namba ya fomu karibu na sehemu ya juu. Chagua Sina uhakika kama huitambui.",
@@ -345,7 +362,8 @@
     "completedChecks": "Ukaguzi uliokamilika: {count}",
     "dependentCount": "Wategemezi: {count}",
     "checksHelp": "Kwa nini siwezi kutuma bado?",
-    "waitingFileChecks": "Faili zako zimepokelewa. Ukaguzi wake bado haujakamilika."
+    "waitingFileChecks": "Faili zako zimepokelewa. Ukaguzi wake bado haujakamilika.",
+    "filesNeedAttention": "Rudi kwenye nyaraka uone faili zinazohitaji kushughulikiwa."
   },
   "Questions": {
     "case": "Maswali yako ya tax",
@@ -640,6 +658,13 @@
     "formSender": "Kutoka kwa {name}",
     "uploadFile": "Pakia faili",
     "uploadFileHint": "Ukichagua faili, litapakiwa kwenye rasimu yako.",
+    "requestedFiles": {
+      "choose": "Chagua faili",
+      "chooseHelp": "Chagua faili kwa kipengee kilichoombwa, kisha bonyeza “Tuma faili”.",
+      "receiptHelp": "Fungua kiungo hiki tena ili kuona uthibitisho wa kupokea faili. Chagua “Angalia hali ya ukaguzi” ili kuona taarifa za sasa.",
+      "linkDescription": "Fungua jalada lako usome ombi hilo na hatua zinazofuata.",
+      "unavailable": "Kiungo hiki cha kupakia faili hakipatikani."
+    },
     "uploadingFile": "Faili linapakiwa…",
     "uploadUnconfirmed": "Hatukuweza kuthibitisha kama faili limepakiwa. Jaribu tena bila kuchagua faili upya."
   },

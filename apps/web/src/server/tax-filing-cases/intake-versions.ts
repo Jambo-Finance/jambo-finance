@@ -155,6 +155,23 @@ export function createIntakeVersionSnapshot(intake: IntakeRecord, rule: RuleRow,
     taxSlayerMappingVersion: mapping ? freezeMapping(mapping) : null })) as IntakeVersionSnapshot;
 }
 
+export function assertApprovedIntakeRule(row: RuleRow | undefined, intake: IntakeRecord): asserts row is RuleRow {
+  if (!row || row.taxYear !== 2026 || row.reviewStatus !== 'approved' || row.questionnaireVersion !== 3
+    || !Number.isSafeInteger(row.version) || row.version < 1 || !shortText(row.key) || !shortText(row.reviewReference)
+    || [row.key, row.reviewReference].some(value => /^(?:mock|local-rehearsal|guided-local)(?:[.:-]|$)/i.test(value))
+    || row.checklistVersion !== 'guided-office-v3' || canonicalGuidedJson(row.states) !== '["TX"]'
+    || canonicalGuidedJson(row.filingStatuses) !== '["marriedFilingJointly"]'
+    || intake.answers.residenceState !== 'TX' || intake.answers.filingStatus !== 'marriedFilingJointly'
+    || guidedQuestionnaireVersion(intake.answers.guided) !== 3
+    || canonicalGuidedJson(row.definition) !== canonicalGuidedJson(createLocalIntakeRuleDefinition(3))) changed();
+}
+
+export function createOrdinaryIntakeVersionSnapshot(intake: IntakeRecord, rule: RuleRow) {
+  assertApprovedIntakeRule(rule, intake);
+  const { taxFilingCaseId, taxYear, revision, updatedAt, answers, documentReceipts = [] } = intake;
+  return createIntakeVersionSnapshot({ taxFilingCaseId, taxYear, revision, updatedAt, answers, documentReceipts }, rule, null);
+}
+
 /** Called under the owning intake/case locks; the caller records its existing
  * native command and audit in this same transaction. */
 export async function saveIntakeRuleSelection(transaction: TaxFilingCaseTransaction, input: {
@@ -173,19 +190,44 @@ export async function saveIntakeRuleSelection(transaction: TaxFilingCaseTransact
   }).returning();
   return selected;
 }
+
+/** Called only by the ordinary Review command after its checked-file and
+ * release proof. It holds the owning Case and Intake write locks. */
+export async function adoptApprovedIntakeRuleSelection(transaction: TaxFilingCaseTransaction, input: {
+  intake: IntakeRecord; rule: RuleRow; previous: SelectionRow | undefined;
+  actorUserId: string; actorSessionId: string; requestId: string;
+}) {
+  const { intake, rule, previous, actorUserId, actorSessionId, requestId } = input;
+  const snapshot = createOrdinaryIntakeVersionSnapshot(intake, rule);
+  if (previous) {
+    if (previous.taxFilingCaseId !== intake.taxFilingCaseId || previous.actorUserId !== actorUserId
+      || previous.answerRevision > intake.revision || previous.sequence >= 2_147_483_647
+      || previous.ruleSetVersionId !== rule.id || previous.taxSlayerMappingVersionId !== null) changed();
+    const adopted = projectApprovedIntakeRuleSelection(previous);
+    if (canonicalGuidedJson(adopted.snapshot.ruleSetVersion) !== canonicalGuidedJson(snapshot.ruleSetVersion)) changed();
+  }
+  const [adopted] = await transaction.insert(taxFilingCaseIntakeRuleSelection).values({
+    id: randomUUID(), taxFilingCaseId: intake.taxFilingCaseId, sequence: (previous?.sequence ?? 0) + 1,
+    previousSelectionId: previous?.id ?? null, ruleSetVersionId: rule.id, taxSlayerMappingVersionId: null,
+    actorUserId, actorSessionId, requestId, answerRevision: intake.revision, snapshot,
+  }).returning();
+  return adopted;
+}
 export type IntakeVersionSnapshot = Readonly<{
   intake: IntakeRecord;
   ruleSetVersion: ReturnType<typeof freezeRule>;
   taxSlayerMappingVersion: ReturnType<typeof freezeMapping> | null;
 }>;
-export type IntakeRuleSelection = Readonly<{
+type RuleSelection<Mode extends 'local-rehearsal' | 'ordinary'> = Readonly<{
   id: string; taxFilingCaseId: string; sequence: number; previousSelectionId: string | null;
   ruleSetVersionId: string; taxSlayerMappingVersionId: string | null; answerRevision: number;
-  snapshot: IntakeVersionSnapshot; createdAt: string; mode: 'local-rehearsal';
+  snapshot: IntakeVersionSnapshot; createdAt: string; mode: Mode;
 }>;
+export type IntakeRuleSelection = RuleSelection<'local-rehearsal'>;
+export type ApprovedIntakeRuleSelection = RuleSelection<'ordinary'>;
 export type IntakeVersionsResult = Readonly<{ viewerUserId: string; intake: IntakeRecord; selection: IntakeRuleSelection | null }>;
 
-export function projectIntakeRuleSelection(row: SelectionRow): IntakeRuleSelection {
+function projectRuleSelection<Mode extends 'local-rehearsal' | 'ordinary'>(row: SelectionRow, mode: Mode): RuleSelection<Mode> {
   const snapshot = JSON.parse(canonicalGuidedJson(row.snapshot)) as IntakeVersionSnapshot;
   const intake = snapshot?.intake;
   const intakeKeys = ['taxFilingCaseId', 'taxYear', 'revision', 'updatedAt', 'answers', 'documentReceipts'];
@@ -213,12 +255,25 @@ export function projectIntakeRuleSelection(row: SelectionRow): IntakeRuleSelecti
     // Frozen policy is validated on its own; reading history never replaces it
     // with a later catalog definition or a differently approved mapping.
     const frozenRule = { ...rule, createdAt: row.createdAt } as RuleRow;
-    assertLocalIntakeRule(frozenRule, intake);
-    if (mapping) assertLocalTaxSlayerMapping({ ...mapping, createdAt: row.createdAt } as MappingRow, frozenRule);
+    if (mode === 'ordinary') {
+      if (mapping !== null || row.taxSlayerMappingVersionId !== null || intake.questionnaireMode !== undefined) unavailable();
+      assertApprovedIntakeRule(frozenRule, intake);
+    } else {
+      assertLocalIntakeRule(frozenRule, intake);
+      if (mapping) assertLocalTaxSlayerMapping({ ...mapping, createdAt: row.createdAt } as MappingRow, frozenRule);
+    }
   } catch { unavailable(); }
   return { id: row.id, taxFilingCaseId: row.taxFilingCaseId, sequence: row.sequence, previousSelectionId: row.previousSelectionId,
     ruleSetVersionId: row.ruleSetVersionId, taxSlayerMappingVersionId: row.taxSlayerMappingVersionId,
-    answerRevision: row.answerRevision, snapshot, createdAt: row.createdAt.toISOString(), mode: 'local-rehearsal' };
+    answerRevision: row.answerRevision, snapshot, createdAt: row.createdAt.toISOString(), mode };
+}
+
+export function projectIntakeRuleSelection(row: SelectionRow): IntakeRuleSelection {
+  return projectRuleSelection(row, 'local-rehearsal');
+}
+
+export function projectApprovedIntakeRuleSelection(row: SelectionRow): ApprovedIntakeRuleSelection {
+  return projectRuleSelection(row, 'ordinary');
 }
 
 /** The caller holds the current case/intake write locks. A compatible opening

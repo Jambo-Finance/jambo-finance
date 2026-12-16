@@ -10,6 +10,25 @@ export const intakeFilingStatuses: readonly FilingStatus[] = ['single', 'married
 
 type GuidedChoice = 'yes' | 'no' | 'unsure';
 
+export const householdConfirmationTopics = ['otherClaimant', 'custodyOrRelease', 'jointReturn'] as const;
+export type HouseholdConfirmationTopic = (typeof householdConfirmationTopics)[number];
+export type HouseholdConfirmationInput = Readonly<{
+  scopePersonIds: readonly string[];
+  answers: readonly Readonly<{ personId: string } & Partial<Record<HouseholdConfirmationTopic, GuidedChoice>>>[];
+}>;
+export type GuidedHouseholdConfirmationAnswer = Readonly<{
+  answer: GuidedChoice;
+  scopeRevision: number;
+  actorUserId: string;
+  confirmedAtUtc: string;
+}>;
+export type GuidedHouseholdConfirmation = Readonly<{
+  taxYear: 2026;
+  questionVersion: 1;
+  /** Client-reported facts. An empty list means an earlier confirmation needs renewal. */
+  people: readonly Readonly<{ personId: string } & Partial<Record<HouseholdConfirmationTopic, GuidedHouseholdConfirmationAnswer>>>[];
+}>;
+
 /** Null means the client chose to provide the name on this employer's W-2. */
 export type GuidedEmployer = Readonly<{ id: string; name: string | null }>;
 export type GuidedForm1099 = Readonly<{
@@ -34,6 +53,7 @@ export type GuidedDependent = Readonly<{
   filerSupport?: GuidedChoice;
   jointReturn?: GuidedChoice;
   otherClaimant?: GuidedChoice;
+  custodyOrRelease?: GuidedChoice;
 }>;
 export type GuidedBusiness = Readonly<{
   id: string;
@@ -80,6 +100,7 @@ export type GuidedIntakeAnswers = GuidedIncomeAnswers & Readonly<{
   hasDependents?: GuidedChoice;
   /** Retained draft people stay hidden when No or Not sure is selected. */
   dependents?: readonly GuidedDependent[];
+  householdConfirmation?: GuidedHouseholdConfirmation;
   qualifyingPerson?: 'child' | 'parent' | 'other' | 'none' | 'unsure';
   homeCosts?: GuidedChoice;
   joint?: GuidedJointAnswers;
@@ -220,6 +241,12 @@ export type IntakeDocumentSafety = Readonly<{
 
 export type IntakeRecord = Omit<IntakeDraftSummary, 'answeredCount'> & {
   answers: IntakeAnswers;
+  /** Current editing admission for the checked-file controls. Document requests still verify access. */
+  checkedDocumentsEnabled?: true;
+  /** Presentation hint from the selected draft's server-owned Review policy. */
+  ordinaryReviewEnabled?: true;
+  /** Current local practice admission. Never stored with answers or an earlier receipt. */
+  householdConfirmationEnabled?: true;
   /** Trusted retained references. Questions-only saves never manufacture or replace them. */
   documentReceipts?: readonly GuidedDocumentReceipt[];
 };
@@ -276,7 +303,7 @@ export type IntakeReviewRequirement = Readonly<{
   kind: 'w2' | 'business-income' | 'business-expenses' | 'form1099';
   sourceId: string;
   source?: GuidedDocumentSource;
-  status: 'missing' | 'received' | 'checking' | 'complete';
+  status: 'missing' | 'received' | 'checking' | 'blocked' | 'complete';
   versionIds: readonly string[];
 }>;
 export type IntakeReviewQuestion = Readonly<{ id: string; code: string; sourceId?: string }>;
@@ -291,8 +318,8 @@ export type IntakeReviewConfirmation = Readonly<{
   revision: number;
   reviewToken: string;
   sentAt: string;
-  mode: 'local-rehearsal';
-  caseStatus: 'DRAFT';
+  mode: 'local-rehearsal' | 'ordinary';
+  caseStatus: 'DRAFT' | 'READY_FOR_STAFF';
 }>;
 /** Public references only. The server freezes the full approved/mock definitions separately. */
 export type IntakeReviewVersionSelection = Readonly<{
@@ -312,7 +339,7 @@ export type IntakeReview = Readonly<{
   revision: number;
   answers: IntakeAnswers;
   reviewToken: string;
-  checklistVersion: 'guided-local-v1' | 'guided-local-v2' | 'guided-local-v3';
+  checklistVersion: 'guided-local-v1' | 'guided-local-v2' | 'guided-local-v3' | 'guided-office-v3';
   files: readonly GuidedDocumentReceipt[];
   /** Selected packages bind the entire saved draft without sharing its other file receipts. */
   draftFilesHash?: string;
@@ -334,13 +361,30 @@ export type IntakeReviewSendInput = IntakeReviewReadInput & Readonly<{
 }>;
 export type IntakeReviewSendResult = Readonly<{ viewerUserId: string; confirmation: IntakeReviewConfirmation }>;
 
+/** A page response is not another ordinary draft Send. The original receipt
+ * type and its DRAFT-only client decoder remain unchanged. */
+export type IntakePageReplacementConfirmation = Readonly<Omit<IntakeReviewConfirmation, 'caseStatus'> & {
+  caseStatus: 'PREP_IN_PROGRESS';
+}>;
+export type IntakePageReplacementStatus = Readonly<{
+  viewerUserId: string; taxFilingCaseId: string; replacementRequestId: string; submissionId: string;
+  sourceId: string; formNumber: number; part: GuidedDocumentPart; pageDocumentVersionId: string; documentId: string;
+  instruction: string; requestedAt: string; status: 'requested' | 'received' | 'sent';
+  replacementFile: GuidedDocumentReceipt | null; safety: IntakeDocumentSafety | null;
+  confirmation: IntakePageReplacementConfirmation | null;
+}>;
+export type IntakePageReplacementSendResult = Readonly<{
+  viewerUserId: string; replacementRequestId: string; confirmation: IntakePageReplacementConfirmation;
+}>;
+export type StaffIntakeSubmissionConfirmation = IntakeReviewConfirmation | IntakePageReplacementConfirmation;
+
 export type StaffIntakeSubmissionSummary = Readonly<{
   id: string;
   taxFilingCaseId: string;
   taxYear: 2026;
   revision: number;
   sentAt: string;
-  mode: 'local-rehearsal';
+  mode: IntakeReviewConfirmation['mode'];
   ruleSetVersionId: string;
   taxSlayerMappingVersionId: string | null;
 }>;
@@ -350,7 +394,7 @@ export type StaffIntakeSubmissionList = Readonly<{
 }>;
 export type StaffIntakeSubmissionDetail = Readonly<{
   viewer: Readonly<{ userId: string; sessionId: string }>;
-  submission: Readonly<{ confirmation: IntakeReviewConfirmation; review: IntakeReview }>;
+  submission: Readonly<{ confirmation: StaffIntakeSubmissionConfirmation; review: IntakeReview }>;
 }>;
 
 /** Types describe input only. Native identity and authority are always server-derived. */
@@ -379,6 +423,36 @@ const guidedIdentifier = (value: unknown): value is string =>
   typeof value === 'string' && guidedUuid.test(value);
 
 const guidedChoices = new Set(['yes', 'no', 'unsure']);
+const householdConfirmationPersonKeys = new Set<string>(['personId', ...householdConfirmationTopics]);
+
+function householdConfirmationPeople(value: unknown, validAnswer: (answer: unknown) => boolean): value is { personId: string }[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= 99
+    && value.every(person => guidedRecord(person) && guidedIdentifier(person.personId)
+      && Object.keys(person).length > 1 && Object.entries(person).every(([key, answer]) =>
+        householdConfirmationPersonKeys.has(key) && (key === 'personId' || validAnswer(answer))))
+    && new Set(value.map(person => person.personId.toLowerCase())).size === value.length;
+}
+
+export function isHouseholdConfirmationInput(value: unknown): value is HouseholdConfirmationInput {
+  if (!guidedRecord(value) || Object.keys(value).length !== 2) return false;
+  const { scopePersonIds } = value;
+  if (!Array.isArray(scopePersonIds) || scopePersonIds.length < 1 || scopePersonIds.length > 99
+    || !scopePersonIds.every(guidedIdentifier)) return false;
+  const scope = new Set(scopePersonIds.map(id => id.toLowerCase()));
+  return scope.size === scopePersonIds.length
+    && householdConfirmationPeople(value.answers, answer => guidedChoices.has(answer as string))
+    && value.answers.every(person => scopePersonIds.includes(person.personId));
+}
+
+function guidedHouseholdConfirmation(value: unknown): boolean {
+  return guidedRecord(value) && Object.keys(value).length === 3 && value.taxYear === 2026 && value.questionVersion === 1
+    && Array.isArray(value.people) && (value.people.length === 0
+    || householdConfirmationPeople(value.people, stamp => guidedRecord(stamp) && Object.keys(stamp).length === 4
+      && guidedChoices.has(stamp.answer as string) && Number.isSafeInteger(stamp.scopeRevision) && Number(stamp.scopeRevision) > 0
+      && typeof stamp.actorUserId === 'string' && stamp.actorUserId.length > 0
+      && typeof stamp.confirmedAtUtc === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(stamp.confirmedAtUtc)
+      && Number.isFinite(Date.parse(stamp.confirmedAtUtc)) && new Date(stamp.confirmedAtUtc).toISOString() === stamp.confirmedAtUtc));
+}
 const qualifyingPeople = new Set(['child', 'parent', 'other', 'none', 'unsure']);
 const businessPayments = new Set(['cash', 'card-app', 'check-bank', 'mixed', 'unsure']);
 const form1099Types = new Set(['1099-nec', '1099-misc', '1099-k', '1099-int', '1099-div', '1099-r', '1099-g', 'ssa-1099', 'other', 'unsure']);
@@ -412,7 +486,7 @@ function guidedDependents(value: unknown): boolean {
         const calendar = new Date(`${answer}T00:00:00Z`);
         return Number.isFinite(calendar.getTime()) && calendar.toISOString().slice(0, 10) === answer;
       }
-      return ['fullTimeStudent', 'disabled', 'selfSupport', 'filerSupport', 'jointReturn', 'otherClaimant'].includes(key)
+      return ['fullTimeStudent', 'disabled', 'selfSupport', 'filerSupport', ...householdConfirmationTopics].includes(key)
         && guidedChoices.has(answer as string);
     }));
   return valid && new Set(value.map(row => row.id)).size === value.length;
@@ -463,6 +537,7 @@ export function isGuidedIntakeAnswers(value: unknown): value is GuidedIntakeAnsw
     if (key === 'questionnaireVersion') return answer === 1 || answer === 2 || answer === 3;
     if (key === 'joint') return version === 3 && guidedJoint(answer);
     if (key === 'dependents') return guidedDependents(answer);
+    if (key === 'householdConfirmation') return guidedHouseholdConfirmation(answer);
     if (key === 'qualifyingPerson') return qualifyingPeople.has(answer as string);
     if (key === 'hasDependents' || key === 'homeCosts') return guidedChoices.has(answer as string);
     return guidedIncomeEntry(key, answer, version);
@@ -503,7 +578,8 @@ export function isGuidedDocumentReceipts(value: unknown): value is readonly Guid
 }
 
 /** Validates the public projection only; the server owns trusted processor proof. */
-export function isIntakeDocumentSafety(value: unknown, files: readonly GuidedDocumentReceipt[]): value is readonly IntakeDocumentSafety[] {
+export function isIntakeDocumentSafety(value: unknown,
+  files: readonly Pick<GuidedDocumentReceipt, 'versionId' | 'receipt'>[]): value is readonly IntakeDocumentSafety[] {
   if (!Array.isArray(value) || value.length > files.length) return false;
   const keys = ['versionId', 'documentId', 'sha256', 'sizeBytes', 'status', 'reason', 'checkedAt', 'preview'];
   const receipts = new Map(files.map(file => [file.versionId, file.receipt]));
@@ -562,7 +638,7 @@ const guidedExact = (value: unknown, keys: string[]): value is Record<string, un
 /** Structural facts from the trusted local checklist resolver, shared with its client. */
 export function isGuidedIntakeReviewFacts(value: unknown, files: readonly GuidedDocumentReceipt[]): value is GuidedIntakeReviewFacts {
   if (!guidedExact(value, ['checklistVersion', 'requirements', 'questions', 'gates'])
-    || !['guided-local-v1', 'guided-local-v2', 'guided-local-v3'].includes(value.checklistVersion as string)) return false;
+    || !['guided-local-v1', 'guided-local-v2', 'guided-local-v3', 'guided-office-v3'].includes(value.checklistVersion as string)) return false;
   const versions = new Set(files.map(file => file.versionId));
   if (!Array.isArray(value.requirements) || value.requirements.length > 200
     || !value.requirements.every(item => {
@@ -571,9 +647,9 @@ export function isGuidedIntakeReviewFacts(value: unknown, files: readonly Guided
       if (!guidedExact(required, ['id', 'kind', 'sourceId', 'status', 'versionIds'])
         || !guidedReviewText(item.id) || !guidedReviewText(item.sourceId)
         || !['w2', 'business-income', 'business-expenses', 'form1099'].includes(item.kind as string)
-        || !['missing', 'received', 'checking', 'complete'].includes(item.status as string)
+        || !['missing', 'received', 'checking', 'blocked', 'complete'].includes(item.status as string)
         || !Array.isArray(item.versionIds) || item.versionIds.length > guidedIntakeMaximumReceipts
-        || item.status === 'complete' && item.versionIds.length === 0
+        || (item.status === 'complete' || item.status === 'blocked') && item.versionIds.length === 0
         || !item.versionIds.every(id => guidedIdentifier(id) && versions.has(id))
         || new Set(item.versionIds).size !== item.versionIds.length) return false;
       if (!Object.hasOwn(item, 'source')) return true;

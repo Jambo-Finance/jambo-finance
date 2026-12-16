@@ -2,6 +2,7 @@
 
 import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
+import { NativeSelect } from '@/components/controls/native-select';
 import { Dialog, DialogContent, DialogDescription, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
 import type { WorkspaceLabels } from './labels';
@@ -130,7 +131,7 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
         </dl>
         {reassign && <div className='workspace-field'>
           <label htmlFor={selectId}>{copy.preparer}</label>
-          <select id={selectId} className='workspace-select' ref={select} value={targetUserId} required data-preparation-transfer-target=''
+          <NativeSelect id={selectId} className='workspace-select' containerClassName='w-full' ref={select} value={targetUserId} required data-preparation-transfer-target=''
             disabled={frozen || !candidates?.length} onChange={event => setTargetUserId(event.target.value)}>
             <option value='' disabled>{copy.choosePreparer}</option>
             {options?.map(({ userId, name, suffix, reference, level }) => {
@@ -138,7 +139,7 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
               return <option key={userId} value={userId}>{name}{nameCounts.get(name) !== 1 ? ` · ${identifier}` : ''}
                 {` · ${level === 'junior' ? copy.juniorPreparerLevel : copy.seniorPreparerLevel}`}</option>;
             })}
-          </select>
+          </NativeSelect>
           {candidateFailure ? <>
             <p role='alert'>{copy.preparersUnavailable}</p>
             <Button variant='secondary' onClick={retryCandidates}>{labels.common.retry}</Button>

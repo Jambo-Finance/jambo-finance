@@ -5,7 +5,15 @@ import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),
+  globalIgnores([
+    ".next/**", "out/**", "build/**", "dist/document-worker/**", "next-env.d.ts",
+    // Keep the distributed Scanic bundle intact. The worker code is linted below.
+    "public/document-capture/assets/scanic/1.7.1/scanic.js",
+  ]),
+  {
+    files: ["public/document-capture/enhance-worker.js"],
+    languageOptions: { globals: { self: "readonly" } },
+  },
   {
     files: ["**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}"],
     extends: [

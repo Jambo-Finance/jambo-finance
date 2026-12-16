@@ -3,26 +3,31 @@
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
-  printf 'Usage: bash %s WEB_IMAGE NGINX_IMAGE\n' "$0" >&2
+  printf 'Usage: bash %s WEB_IMAGE NGINX_IMAGE|--web-only|--registration-only\n' "$0" >&2
   exit 2
 fi
 
 web_image=$1
 nginx_image=$2
 
-for command in docker curl openssl node; do
-  command -v "$command" >/dev/null
-done
+command -v docker >/dev/null
 
 # Prove the one-shot preflight and its dependencies survive standalone packaging.
 # No private settings are supplied; the container cannot make network requests.
 docker run --rm --interactive --pull never --platform linux/amd64 \
   --network none --read-only --cap-drop ALL \
+  --tmpfs /run/jambo-finance-case-notice:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=1m \
   --security-opt no-new-privileges:true --entrypoint node \
-  "$web_image" --input-type=module - <<'NODE'
+  "$web_image" --input-type=module - "$nginx_image" <<'NODE'
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { lstat } from 'node:fs/promises';
+import { request } from 'node:http';
 import { createRequire } from 'node:module';
+import { createConnection } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 const { validateRuntime } = await import('/app/apps/web/check-runtime.mjs');
 assert.equal(validateRuntime({}).ok, false);
 const require = createRequire('/app/apps/web/server.js');
@@ -42,10 +47,143 @@ const settings = {
   ZEPTOMAIL_REPLY_TO_ADDRESS: 'reply@example.com',
 };
 assert.equal(validateRuntime(settings).ok, true);
-delete settings.ZEPTOMAIL_SEND_TOKEN;
-assert.ok(validateRuntime(settings).errors.includes('ZEPTOMAIL_SEND_TOKEN_INVALID'));
+assert.ok(validateRuntime({ ...settings, ZEPTOMAIL_SEND_TOKEN: undefined }).errors.includes('ZEPTOMAIL_SEND_TOKEN_INVALID'));
 console.log('Runtime checker and PostgreSQL dependency loaded offline. ZeptoMail settings checked.');
+
+const socketPath = '/run/jambo-finance-case-notice/reader.sock';
+const customerTarget = JSON.stringify({
+  authOrigin: settings.BETTER_AUTH_URL, databaseHost: 'ep-fixture-pooler.us-east-1.aws.neon.tech',
+  databaseName: 'neondb', databasePort: 5432, databaseRole: 'jambo_web',
+});
+const selected = { ...settings, JAMBO_CUSTOMER_RELEASE_TARGET: customerTarget };
+assert.equal(validateRuntime(settings).checks.customerReleaseTarget, undefined);
+assert.equal(validateRuntime(selected).checks.customerReleaseTarget, true);
+// A different branch can have the same role, database name and public origin.
+const differentBranch = { ...selected, DATABASE_URL: settings.DATABASE_URL.replace('ep-fixture-', 'ep-other-') };
+assert.equal(validateRuntime(differentBranch).checks.customerReleaseTarget, false);
+const port = 41371;
+async function stop(child, exited) {
+  child.kill();
+  if (await Promise.race([exited.then(() => false), delay(2_000, true, { ref: false })])) {
+    child.kill('SIGKILL');
+    await exited;
+  }
+}
+async function checkSignup(env, expectedCode) {
+  const child = spawn(process.execPath, ['/app/apps/web/server.js'], {
+    stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, ...env, PORT: String(port) },
+  });
+  const exited = once(child, 'exit');
+  try {
+    // No bound host port, database or mail transport. Exercise the packaged handler.
+    let ready = false;
+    for (let attempt = 0; attempt < 100 && !ready; attempt++) {
+      assert.equal(child.exitCode, null, 'Packaged Web exited before Auth was reachable.');
+      const probe = createConnection({ host: '127.0.0.1', port });
+      ready = await once(probe, 'connect').then(() => true, () => false);
+      probe.destroy();
+      if (!ready) await delay(100);
+    }
+    assert.ok(ready, 'Packaged Auth did not start.');
+    const host = new URL(settings.BETTER_AUTH_URL).host;
+    const response = await new Promise((resolve, reject) => {
+      const signup = request({
+        host: '127.0.0.1', port, path: '/api/auth/sign-up/email', method: 'POST',
+        signal: AbortSignal.timeout(8_000),
+        headers: {
+          host, origin: settings.BETTER_AUTH_URL, 'content-type': 'application/json',
+          'x-forwarded-host': host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
+          'x-forwarded-for': '192.0.2.5', 'x-real-ip': '192.0.2.5', 'sec-fetch-site': 'same-origin',
+        },
+      }, resolve);
+      signup.once('error', reject);
+      signup.end('{}');
+    });
+    assert.equal(response.statusCode, 503);
+    assert.equal(response.headers['cache-control'], 'private, no-store');
+    let body = '';
+    for await (const part of response) body += part;
+    assert.equal(response.headers['set-cookie'], undefined);
+    assert.deepEqual(JSON.parse(body), { code: expectedCode });
+  } finally {
+    await stop(child, exited);
+  }
+}
+if (process.argv[2] === '--registration-only') {
+  const held = { ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'false' };
+  const open = { ...selected, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' };
+  const mismatch = { ...differentBranch, JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' };
+  for (const [env, state, code] of [
+    [selected, 'held', 'CUSTOMER_REGISTRATION_HELD'],
+    [held, 'held', 'CUSTOMER_REGISTRATION_HELD'],
+    [mismatch, 'invalid', 'CUSTOMER_RELEASE_UNAVAILABLE'],
+    [open, 'open', 'AUTHENTICATION_UNAVAILABLE'],
+    [held, 'held', 'CUSTOMER_REGISTRATION_HELD'],
+  ]) {
+    const { ok, checks } = validateRuntime(env);
+    assert.equal(ok, state !== 'invalid');
+    assert.equal(checks.customerRegistrationHeld, state === 'held' ? true : undefined);
+    assert.equal(checks.customerRegistrationOpen, state === 'open' ? true : undefined);
+    // Only the HTTP child lacks a secret. Only an open gate should reach Auth setup.
+    await checkSignup({ ...env, BETTER_AUTH_SECRET: '' }, code);
+    console.log(`Packaged signup ${state}: ${code} (no account or email).`);
+  }
+  process.exit(0);
+}
+await checkSignup(differentBranch, 'CUSTOMER_RELEASE_UNAVAILABLE');
+console.log('Packaged Auth refused a different database branch before signup.');
+const web = spawn(process.execPath, ['/app/apps/web/server.js'], {
+  stdio: ['ignore', 'ignore', 'inherit'],
+  env: {
+    ...process.env, ...selected, PORT: String(port),
+    JAMBO_REVIEWED_RETURN_DEPLOYMENT: JSON.stringify({
+      scopes: [{ scopeKey: 'fixture-federal-only', taxYear: 2026, requiredStateCodes: [] }],
+      storage: {
+        bucket: 'fixture-reviewed-return-custody', expectedBucketOwner: '123456789012', region: 'us-east-2',
+        kmsKeyArn: 'arn:aws:kms:us-east-2:123456789012:key/01234567-89ab-cdef-0123-456789abcdef',
+      },
+    }),
+    CASE_NOTICE_READER_SOCKET_PATH: socketPath,
+  },
+});
+const exited = once(web, 'exit');
+try {
+  let socketFile;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    assert.equal(web.exitCode, null, 'Packaged Web exited before the notice reader started.');
+    socketFile = await lstat(socketPath).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (socketFile?.isSocket() && (socketFile.mode & 0o777) === 0o600) break;
+    await delay(100);
+  }
+  assert.ok(socketFile?.isSocket(), 'Packaged Web did not create its notice socket.');
+  assert.equal(socketFile.uid, process.getuid());
+  assert.equal(socketFile.mode & 0o777, 0o600);
+  const client = createConnection({ path: socketPath, signal: AbortSignal.timeout(3_000) });
+  client.once('connect', () => client.write('{"kind":"container-smoke"}\n'));
+  let reply = '';
+  try {
+    for await (const part of client) {
+      reply += part.toString('utf8');
+      assert.ok(reply.length <= 32, 'Unexpected response from the private notice socket.');
+    }
+  } finally {
+    client.destroy();
+  }
+  assert.equal(reply, '{"ok":false}\n');
+  console.log('Packaged Web started its private notice reader and refused an unsupported request.');
+} finally {
+  await stop(web, exited);
+}
 NODE
+
+if [[ $nginx_image == --web-only || $nginx_image == --registration-only ]]; then exit 0; fi
+
+for command in curl openssl node; do
+  command -v "$command" >/dev/null
+done
 
 temporary_directory=$(mktemp -d)
 test_name="jambo-finance-ci-$$-$RANDOM"

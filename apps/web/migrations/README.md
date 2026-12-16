@@ -31,6 +31,90 @@ See [database test setup and limits](../tests/database/README.md). These tests
 run with disposable PostgreSQL. A pass proves the tested upgrade and rights
 under the fixture's conditions.
 
+## Practice flow migrations
+
+`0028` registers exact page request and response history. `0029` registers
+reviewed returns and their grants. `0030` supplies the Identity tables required
+by the practice signer records in `0031`. `0032` adds four review-ready bindings
+to existing mail delivery rows. `0033` adds the practice filing grants, exact
+jurisdiction artifacts and append-only filing event history. `0034` adds
+spouse-only Intake invitations and append-only command receipts. `0035` binds
+each replacement-needed notice to its exact saved page request. `0036` admits
+filing updates tied to one saved event and its exact Client grant. `0037` adds
+exact document-original export grants and append-only authorization records.
+`0038` records the custody decision for each exact uploaded version. The
+defaults deny export until the custody operator records an eligible decision.
+`0039` registers private file requests and their ordered slots. Slot links
+must reference the same case and exact document version. The optional Web
+profile can create the request and link its slots. Existing rows are preserved.
+`0040` adds an optional short Staff instruction to the existing request. The
+scoped Web profile can read it and set it when creating the request. It has no
+permission to edit that instruction later.
+`0041` admits document-request delivery for a protected Case and its named
+Client. The delivery source is the saved request ID. Existing delivery fields
+and permissions stay in place.
+`0042` registers separately granted manual filing evidence and append-only
+events. `0043` binds a fee agreement, opaque provider invoice and verified
+settlement history to the exact approved return and payer. These tables keep
+actual filing evidence and fee settlement separate from practice outcomes.
+`0044` extends the existing upload metadata check to accept the private
+release S3 path. Existing cases and upload receipts are preserved, and the
+migration needs no new database grants.
+`0045` registers the practice signing request bound to the exact signer
+grant. It grants no access to the ordinary Web or Mail roles.
+`0046` registers append-only fee evidence for invoice, checkout and
+settlement verification. The explicit Web option reads only the required
+fields and grants no write access to this evidence.
+`0047` registers the approved Intake scope, the matching Case authority and
+the append-only Staff handoff for the exact saved Send. The new tables grant
+no public access. The explicit Web profile can read the matched authority
+and record a handoff, while approval and evidence remain separately managed.
+`0048` adds the assigned senior's completeness confirmation to the existing
+preparation actions.
+
+### Preparation quote history
+
+The owner approved `0049` for disposable local testing only. The
+[quote events](0049_tax_filing_preparation_quote_history.sql) retain the
+proposal, independent approval and named payer's acceptance. Two supporting
+indexes bind the proposal to the same case, Send and completeness decision.
+The optional [Web permission](../scripts/neon-runtime-profile.md#preparation-quote-history)
+allows new records without edits or deletion. Other profiles are unchanged.
+
+With local PostgreSQL server tools, run `pnpm test migrations preparation-quote-history`.
+On December 15 the [focused check](../tests/database/migration-chain.test.mjs#L118)
+passed on PostgreSQL 17.12 with fictional rows and a separate Web login.
+It refused mixed cases and revisions, self-approval, the wrong payer, duplicate
+decisions, invalid terms and attempts to change history or set the clock.
+An injected failure rolled back the table and both indexes. A successful
+upgrade followed by a retry preserved the records and migration history.
+The disposable cluster was removed. Hosted rollout and application access
+checks remain separate.
+
+### Practice Form 8879 history
+
+`0051` adds the practice action and completed-copy records to disposable
+PostgreSQL only. Use `pnpm test migrations practice-flow` or, from `apps/web`,
+`node --test --test-name-pattern='completed practice copy upgrade' tests/database/migration-chain.test.mjs`
+for this upgrade alone. The December 15 check interrupted the upgrade
+after the last statement. Both tables and the new history entry rolled
+back. The successful upgrade and retry preserved the earlier account,
+verification and original document tables, and exact migration history.
+A role without explicit grants had no table or column access. The temporary
+database was removed. The [Identity record](../../../docs/output/form-8879-requirements-preparation-2026-11-07/review.json)
+covers the separate practice flow. No hosted change is authorized.
+
+### Other practice permissions
+
+Use the explicit Web and setup options in the [runtime profile](../scripts/neon-runtime-profile.md). The Mail
+worker keeps its existing delivery permissions and receives no direct return
+or Identity access. The base Identity tables grant no live reviewer access.
+
+Run `pnpm test migrations practice-flow` with disposable PostgreSQL. It checks
+the registered definitions, rollback, retained rows, a no-op retry and effective
+roles. `pnpm test runtime-profile grant-shape` checks the grant renderer. Applying
+the schema and grants to a retained database is a separate operation.
+
 ## Historical migration boundaries
 
 - `0000`–`0003` are Auth history. `0004` creates Case foundations; `0005` and

@@ -20,8 +20,9 @@ Shared Auth policy gives current founders/Workspace Admins a30-minute idle windo
 with warning at29 minutes; ordinary Staff retains five minutes/warning at4 and
 clients fifteen minutes/warning at14. Admin selection requires current authority
 and retained founder provenance. All retain the eight-hour absolute lifetime.
-Separate five-minute original-export and passkey-enrollment freshness checks are
-unchanged. The browser's shared Admin reauthentication modal requires a strong
+Original export requires verified sign-in within fifteen minutes. Passkey
+enrollment requires verified sign-in within five minutes. The browser's shared
+Admin reauthentication modal requires a strong
 same-account sign-in with a new native session/sign-in group and fresh workspace
 admission before restoring protected content. Timing or modal completion grants
 no additional resource authority.
@@ -80,6 +81,12 @@ token and deadline on the same pending invitation, invalidating the earlier toke
 this is the implementation's single-use security behavior. Cancellation and
 expired/accepted tokens cannot activate membership.
 
+Opening the current invite takes existing recipients to sign-in and new
+recipients to account creation. A current invitation pre-fills the recipient’s
+email address. The server checks for an account at that address each time the
+link opens. Verification, sign-in and security setup stay inside that invitation. The recipient still selects **Accept
+invitation** before entering Staff Workspace.
+
 `invitationStatus` checks the native session and the invitation on a single
 connection. The read returns a state and the current viewer binding. An absent
 or replaced token and a different recipient produce the same response. The
@@ -93,8 +100,7 @@ current native security setup, a live inviting Admin and current resource proof.
 It activates the explicitly invited access without another Admin approval. It
 creates/updates the legacy staff timing/ordinary support row with no management
 grant; any old eligibility revision advances so retained case grants do not revive.
-The temporary four-address signup policy remains unchanged. Invitation acceptance
-does not let other addresses register or create a separate credential system.
+The server’s test signup allowlist also applies to invited recipients.
 
 Staff revocation atomically revokes membership and suspends `staff_access`,
 advancing its revision while preserving stored capability flags and audit history.

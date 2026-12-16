@@ -133,7 +133,7 @@ function reviewQuestions(answers: IntakeAnswers, verifiedChoices: ReadonlySet<st
   if (!incomeOnly && hasDependents === 'yes') for (const dependent of guided?.dependents?.slice(0, answers.dependentCount ?? undefined) ?? []) {
     add(`dependents:${dependent.id}`, 'dependents', dependent.id);
     for (const field of ['relationship', 'birthDate', 'monthsAtHome', 'fullTimeStudent', 'disabled',
-      'selfSupport', 'filerSupport', 'jointReturn', 'otherClaimant'] as const) {
+      'selfSupport', 'filerSupport', 'jointReturn', 'otherClaimant', 'custodyOrRelease'] as const) {
       uncertain(`dependent:${dependent.id}:${field}`, dependent[field], dependent.id);
     }
   }
@@ -264,7 +264,8 @@ export function resolveGuidedIntakeReview({ intake, files, checks }: {
     const complete = received.length > 0 && (definition.kind !== 'w2' || [...formNumbers].every(number =>
       orderedGuidedW2FormFiles(received.filter(file => file.formNumber === number)) !== null));
     const states = received.map(fileState);
-    const status = !complete ? 'missing' : states.every(state => state === 'safe' || state === 'simulated-safe') ? 'complete'
+    const status = !complete ? 'missing' : states.includes('blocked') ? 'blocked'
+      : states.every(state => state === 'safe' || state === 'simulated-safe') ? 'complete'
       : states.some(state => state !== undefined) ? 'checking' : 'received';
     return { id: definition.id, kind: definition.kind, sourceId: definition.sourceId,
       status, versionIds: received.map(file => file.versionId),

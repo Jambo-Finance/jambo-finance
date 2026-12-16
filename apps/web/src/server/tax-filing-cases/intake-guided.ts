@@ -1,16 +1,21 @@
 import 'server-only';
 
+import { canonicalGuidedJson, digest } from './document-model';
+export { canonicalGuidedJson } from './document-model';
+
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { APIError } from 'better-auth/api';
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { taxFilingCaseGuidedIntake, taxFilingCaseGuidedIntakeCommand, taxFilingCaseGuidedIntakeHandoff } from '../../database/tax-filing-case-guided-intake';
 import { taxFilingCaseIntake, taxFilingCaseIntakeCommand } from '../../database/tax-filing-case-intake';
-import { guidedIntakeMaximumBytes, isGuidedDocumentReceipts, isGuidedIntakeAnswers, isGuidedIntakeReviewFacts } from '../../features/client-account/intake-contracts';
-import type { GuidedDocumentReceipt, GuidedIntakeAnswers, GuidedIntakeReviewFacts, IntakeDocumentSnapshot, IntakeRecord, IntakeReviewConfirmation,
+import { guidedIntakeMaximumBytes, isGuidedDocumentReceipts, isGuidedIntakeAnswers, isGuidedIntakeReviewFacts,
+  isIntakeDocumentSnapshot, orderSubmittedFiles } from '../../features/client-account/intake-contracts';
+import type { GuidedDocumentReceipt, GuidedIntakeAnswers, GuidedIntakeReviewFacts, IntakeDocumentSafety, IntakeDocumentSnapshot, IntakeRecord, IntakeReviewConfirmation,
   IntakeReviewVersionSelection } from '../../features/client-account/intake-contracts';
 import type { TaxFilingCaseTransaction } from './transactions';
-import type { IntakeRuleSelection } from './intake-versions';
+import type { ApprovedIntakeRuleSelection, IntakeRuleSelection } from './intake-versions';
+import type { OrdinaryIntakeReviewAdapter } from './ordinary-intake-review';
 import { isGuidedDocumentRequested } from '../../features/client-account/intake-review-model';
 
 type DocumentContext = { taxFilingCaseId: string; userId: string };
@@ -37,7 +42,7 @@ type MockIntakeReadContext = { intake: IntakeRecord; userId: string; transaction
    * own-case and mock predicate check on this same locked connection. */
   scopeChecked?: true };
 export type MockIntakeReviewContext = MockIntakeReadContext & {
-  files: readonly GuidedDocumentReceipt[]; selection: IntakeRuleSelection };
+  files: readonly GuidedDocumentReceipt[]; selection: IntakeRuleSelection; selectedPackage?: true };
 export type MockQuestionsOnlyGuidedIntakeOptions = Readonly<{
   initialVersions?: Readonly<{ ruleSetVersionId: string; taxSlayerMappingVersionId: string }>;
   assertCase: (context: DocumentContext & { transaction: TaxFilingCaseTransaction }) => Promise<void>;
@@ -46,14 +51,28 @@ export type MockQuestionsOnlyGuidedIntakeOptions = Readonly<{
   resolveCompletedUpload: (context: CompletedIntakeUploadContext & { transaction: TaxFilingCaseTransaction }) => Promise<GuidedDocumentReceipt>;
   resolveReview: (context: MockIntakeReviewContext) => Promise<GuidedIntakeReviewFacts>;
   readDocuments?: (context: MockIntakeReadContext) => Promise<IntakeDocumentSnapshot | undefined>;
+  assertStaffReadPrintedDetailsSubject?: (context: MockIntakeReadContext & { document: GuidedDocumentReceipt }) => Promise<void>;
+  documentSafetyPredicate?: (caseId: string, file: GuidedDocumentReceipt, proof: IntakeDocumentSafety) => SQL<boolean>;
 }>;
 type MockIntakeReview = Readonly<{ mode: 'mock-development';
   initialVersions?: MockQuestionsOnlyGuidedIntakeOptions['initialVersions'];
   assertCase: MockQuestionsOnlyGuidedIntakeOptions['assertCase'];
   accessPredicate?: MockQuestionsOnlyGuidedIntakeOptions['accessPredicate'];
   resolveReview: MockQuestionsOnlyGuidedIntakeOptions['resolveReview'];
-  readDocuments?: MockQuestionsOnlyGuidedIntakeOptions['readDocuments'] }>;
+  readDocuments?: MockQuestionsOnlyGuidedIntakeOptions['readDocuments'];
+  assertStaffReadPrintedDetailsSubject?: MockQuestionsOnlyGuidedIntakeOptions['assertStaffReadPrintedDetailsSubject'];
+  documentSafetyPredicate?: MockQuestionsOnlyGuidedIntakeOptions['documentSafetyPredicate'] }>;
 const normalMockAdapters = new WeakSet<object>();
+const ordinaryReviewAdapters = new WeakSet<OrdinaryIntakeReviewAdapter>();
+
+export function registerOrdinaryIntakeReviewAdapter(adapter: OrdinaryIntakeReviewAdapter): OrdinaryIntakeReviewAdapter {
+  ordinaryReviewAdapters.add(adapter);
+  return adapter;
+}
+
+export function isOrdinaryIntakeReviewAdapter(adapter: OrdinaryIntakeReviewAdapter): boolean {
+  return ordinaryReviewAdapters.has(adapter);
+}
 export type LocalQuestionsOnlyGuidedIntakeOptions = LocalGuidedIntakeOptions & {
   resolveCompletedUpload: MockIntakeDocuments['resolveCompletedUpload'];
 };
@@ -148,7 +167,10 @@ export function createMockQuestionsOnlyGuidedIntakeAdapter(options: MockQuestion
     mockReview: Object.freeze({ mode: 'mock-development' as const,
       ...(options.initialVersions ? { initialVersions: Object.freeze({ ...options.initialVersions }) } : {}),
       assertCase: options.assertCase, resolveReview: options.resolveReview,
+      ...(options.documentSafetyPredicate ? { documentSafetyPredicate: options.documentSafetyPredicate } : {}),
       ...(options.accessPredicate ? { accessPredicate: options.accessPredicate } : {}),
+      ...(options.assertStaffReadPrintedDetailsSubject
+        ? { assertStaffReadPrintedDetailsSubject: options.assertStaffReadPrintedDetailsSubject } : {}),
       ...(options.readDocuments ? { readDocuments: options.readDocuments } : {}) }),
   });
   normalMockAdapters.add(adapter);
@@ -184,26 +206,6 @@ export function projectIntakeDocumentState({ intake, userId, stored, onBehalfAll
 
 function unavailable(): never { throw new APIError('SERVICE_UNAVAILABLE', { code: 'INTAKE_UNAVAILABLE' }); }
 function invalid(): never { throw new APIError('BAD_REQUEST', { code: 'INVALID_REQUEST' }); }
-
-/** Objects are ordered for retry fingerprints. Array order and stable source
- * identifiers retain the client's partial draft, including hidden branches. */
-function canonicalValue(value: unknown): unknown {
-  if (typeof value === 'string') {
-    if (!value.isWellFormed() || value.includes('\0')) invalid();
-    return value;
-  }
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
-    .filter(([, entry]) => entry !== undefined).sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
-    .map(([key, entry]) => [key, canonicalValue(entry)]));
-  return value;
-}
-
-export function canonicalGuidedJson(value: unknown): string {
-  const serialized = JSON.stringify(value);
-  if (serialized === undefined || Buffer.byteLength(serialized, 'utf8') > guidedIntakeMaximumBytes) invalid();
-  return JSON.stringify(canonicalValue(value));
-}
 
 export function parseGuidedIntakeAnswers(value: unknown): GuidedIntakeAnswers {
   if (!isGuidedIntakeAnswers(value)) invalid();
@@ -292,7 +294,7 @@ export async function resolveGuidedReview(adapter: LocalGuidedIntakeAdapter, int
   if (!adapter.resolveReview) unavailable();
   const files = await resolveGuidedDocuments(adapter, { taxFilingCaseId: intake.taxFilingCaseId, userId });
   const facts = await adapter.resolveReview({ intake, userId, files });
-  if (!isGuidedIntakeReviewFacts(facts, files)) unavailable();
+  if (!isGuidedIntakeReviewFacts(facts, files) || facts.checklistVersion === 'guided-office-v3') unavailable();
   const snapshot = { taxFilingCaseId: intake.taxFilingCaseId, taxYear: intake.taxYear, revision: intake.revision,
     answers: intake.answers, files, ...facts };
   const serialized = canonicalGuidedJson(snapshot);
@@ -304,7 +306,7 @@ export async function resolveGuidedReview(adapter: LocalGuidedIntakeAdapter, int
   return { ...bound, reviewToken: createHash('sha256').update(serialized).digest('hex') };
 }
 
-export function projectIntakeReviewVersions(selection: IntakeRuleSelection): IntakeReviewVersionSelection {
+export function projectIntakeReviewVersions(selection: IntakeRuleSelection | ApprovedIntakeRuleSelection): IntakeReviewVersionSelection {
   const { ruleSetVersion, taxSlayerMappingVersion } = selection.snapshot;
   return { id: selection.id, ruleSetVersionId: selection.ruleSetVersionId,
     taxSlayerMappingVersionId: selection.taxSlayerMappingVersionId,
@@ -313,25 +315,98 @@ export function projectIntakeReviewVersions(selection: IntakeRuleSelection): Int
     mappingKey: taxSlayerMappingVersion?.key ?? null, mappingVersion: taxSlayerMappingVersion?.version ?? null };
 }
 
+function selectionChanged(): never { throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' }); }
+
+export async function readCheckedIntakeReviewFiles(adapter: MockIntakeReview, context: MockIntakeReadContext,
+  allFiles: readonly GuidedDocumentReceipt[], ids: readonly string[]) {
+  const { intake, userId } = context;
+  const documents = await adapter.readDocuments?.(context);
+  if (intake.answers.guided?.questionnaireVersion !== 3
+    || !adapter.documentSafetyPredicate || !isIntakeDocumentSnapshot(documents, { viewerUserId: userId, intake })
+    || !documents.safety) selectionChanged();
+  const selected = new Set(ids);
+  const files = orderSubmittedFiles(allFiles.filter(file => selected.has(file.versionId)));
+  const checks = new Map(documents.safety.map(check => [check.versionId, check]));
+  const currentDocuments = new Set(documents.safety.filter(check => check.current).map(check => check.documentId));
+  const proof: SQL<boolean>[] = [];
+  if (!files || files.length !== ids.length) selectionChanged();
+  for (const [index, file] of files.entries()) {
+    const check = checks.get(file.versionId);
+    if (ids[index] !== file.versionId || file.uploadedBy !== documents.actor
+      || file.owner !== documents.actor && !documents.onBehalfAllowed
+      || !isGuidedDocumentRequested(intake, file) || check?.current !== true || check.status !== 'safe') selectionChanged();
+    proof.push(adapter.documentSafetyPredicate(intake.taxFilingCaseId, file, check));
+    if (file.kind !== 'w2') continue;
+    // A missing ledger pointer is unresolved. Only a proven current successor
+    // for that same document can remove an earlier receipt from the form.
+    const members = allFiles.filter(item => item.kind === 'w2' && item.owner === file.owner
+      && item.source?.id === file.source?.id && item.source?.personId === file.source?.personId
+      && item.formNumber === file.formNumber
+      && (checks.get(item.versionId)?.current === true || !currentDocuments.has(item.receipt.documentId)));
+    if (members.some(item => !selected.has(item.versionId))) selectionChanged();
+  }
+  return { files, proof: sql<boolean>`${sql.join(proof, sql` AND `)}` };
+}
+
 export async function resolveMockGuidedReview(adapter: NonNullable<ReturnType<typeof mockIntakeReview>>,
   intake: IntakeRecord, userId: string, selection: IntakeRuleSelection, transaction: TaxFilingCaseTransaction,
-  scopeChecked?: true) {
+  scopeChecked?: true, selectedVersionIds?: readonly string[]) {
   if (!scopeChecked) await adapter.assertCase({ taxFilingCaseId: intake.taxFilingCaseId, userId, transaction });
-  const files = receipts(intake.documentReceipts ?? []);
-  const facts = await adapter.resolveReview({ intake, userId, files, transaction, selection, ...(scopeChecked ? { scopeChecked } : {}) });
-  if (!isGuidedIntakeReviewFacts(facts, files)) unavailable();
+  const allFiles = receipts(intake.documentReceipts ?? []);
+  const context = { intake, userId, transaction, ...(scopeChecked ? { scopeChecked } : {}) };
+  const selected = selectedVersionIds ? await readCheckedIntakeReviewFiles(adapter, context, allFiles, selectedVersionIds) : undefined;
+  const files = selected?.files ?? allFiles;
+  const facts = await adapter.resolveReview({ ...context, files, selection, ...(selectedVersionIds ? { selectedPackage: true } : {}) });
+  if (!isGuidedIntakeReviewFacts(facts, files) || facts.checklistVersion === 'guided-office-v3') unavailable();
+  if (selectedVersionIds && facts.requirements.some(requirement => requirement.status !== 'complete')) selectionChanged();
   const snapshot = { taxFilingCaseId: intake.taxFilingCaseId, taxYear: intake.taxYear, revision: intake.revision,
-    answers: intake.answers, files, ...facts, versionSelection: projectIntakeReviewVersions(selection) };
+    answers: intake.answers, files, ...(selectedVersionIds ? { draftFilesHash: digest(allFiles) } : {}),
+    ...facts, versionSelection: projectIntakeReviewVersions(selection) };
   const serialized = canonicalGuidedJson(snapshot);
   if (Buffer.byteLength(serialized, 'utf8') > guidedIntakeMaximumBytes - 2_048) unavailable();
   const bound = JSON.parse(serialized) as typeof snapshot;
   const fingerprint = canonicalGuidedJson({ review: bound, ruleSetVersion: selection.snapshot.ruleSetVersion,
     taxSlayerMappingVersion: selection.snapshot.taxSlayerMappingVersion });
-  return { ...bound, reviewToken: createHash('sha256').update(fingerprint).digest('hex') };
+  return { review: { ...bound, reviewToken: createHash('sha256').update(fingerprint).digest('hex') }, proof: selected?.proof };
 }
 
-export function projectIntakeHandoffConfirmation(row: typeof taxFilingCaseGuidedIntakeHandoff.$inferSelect): IntakeReviewConfirmation {
+type HandoffRow = typeof taxFilingCaseGuidedIntakeHandoff.$inferSelect;
+type HandoffMode = IntakeReviewConfirmation['mode'];
+
+export function hasOrdinaryIntakeAuthority(snapshot: unknown): boolean {
+  return snapshot !== null && typeof snapshot === 'object' && Object.hasOwn(snapshot, 'ordinaryAuthority');
+}
+
+export function readOrdinaryIntakeAuthority(snapshot: unknown): Readonly<{
+  sha256: string; clientAccessRevision: number; staffHandoff?: true;
+}> {
+  if (!snapshot || typeof snapshot !== 'object' || !('ordinaryAuthority' in snapshot)
+    || !('checklistVersion' in snapshot) || snapshot.checklistVersion !== 'guided-office-v3') unavailable();
+  const marker = snapshot.ordinaryAuthority;
+  if (!marker || typeof marker !== 'object'
+    || !Object.hasOwn(marker, 'sha256') || !('sha256' in marker) || typeof marker.sha256 !== 'string'
+    || !/^[a-f0-9]{64}$/.test(marker.sha256) || !Object.hasOwn(marker, 'clientAccessRevision')
+    || !('clientAccessRevision' in marker) || typeof marker.clientAccessRevision !== 'number'
+    || !Number.isInteger(marker.clientAccessRevision) || marker.clientAccessRevision < 1
+    || marker.clientAccessRevision > 2_147_483_647) unavailable();
+  const staffHandoff = Object.hasOwn(marker, 'staffHandoff') && 'staffHandoff' in marker && marker.staffHandoff === true;
+  if (Object.keys(marker).length !== (staffHandoff ? 3 : 2)) unavailable();
+  return { sha256: marker.sha256, clientAccessRevision: marker.clientAccessRevision,
+    ...(staffHandoff ? { staffHandoff: true as const } : {}) };
+}
+
+function projectHandoffConfirmation<Mode extends HandoffMode>(row: HandoffRow, mode: Mode) {
   return { id: row.id, requestId: row.requestId, taxFilingCaseId: row.taxFilingCaseId,
     revision: row.revision, reviewToken: row.reviewToken, sentAt: row.createdAt.toISOString(),
-    mode: 'local-rehearsal', caseStatus: 'DRAFT' };
+    mode, caseStatus: 'DRAFT' as const };
+}
+
+export function projectIntakeHandoffConfirmation(row: HandoffRow) {
+  if (hasOrdinaryIntakeAuthority(row.snapshot)) unavailable();
+  return projectHandoffConfirmation(row, 'local-rehearsal');
+}
+
+export function projectOrdinaryIntakeHandoffConfirmation(row: HandoffRow) {
+  const { staffHandoff } = readOrdinaryIntakeAuthority(row.snapshot);
+  return { ...projectHandoffConfirmation(row, 'ordinary'), caseStatus: staffHandoff ? 'READY_FOR_STAFF' as const : 'DRAFT' as const };
 }

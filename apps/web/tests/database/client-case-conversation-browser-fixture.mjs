@@ -6,7 +6,8 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import { createGeneralSupportFixture } from './general-support-fixture.mjs';
-import { clientConversationPreferenceStatements, createClientCaseConversationRuntime, loadSources } from './client-case-conversation-runtime.mjs';
+import { clientConversationPreferenceStatements, createClientCaseConversationRuntime,
+  loadSources, seedConversationActor } from './client-case-conversation-runtime.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(path.join(app, 'package.json'));
@@ -14,13 +15,13 @@ const { Pool } = require('pg');
 const { Response } = globalThis;
 const file = name => path.join(app, 'src', `${name}.ts`);
 
-async function parentHandlers(runtime) {
+export async function parentHandlers(runtime) {
   const names = [
-    'database/authentication', 'database/staff-access', 'database/staff-workspace', 'database/audit-events',
+    'database/authentication', 'database/session-references', 'database/staff-access', 'database/staff-workspace', 'database/audit-events',
     'database/tax-filing-cases', 'database/general-support',
     'server/authentication/account-session-policy', 'server/authentication/session-policy-handler',
     'server/authentication/own-account', 'server/authentication/account-handler',
-    'server/general-support/capabilities',
+    'server/general-support/capabilities', 'server/tax-filing-cases/document-model', 'features/client-account/intake-contracts',
     'server/staff-workspace/contracts', 'server/staff-workspace/validation', 'server/staff-workspace/access',
     'server/staff-workspace/services', 'server/staff-workspace/http-handler',
     'server/staff-workspace/transport', 'server/staff-session/http-handler',
@@ -34,6 +35,7 @@ async function parentHandlers(runtime) {
     [file('server/authentication/session-access'), runtime],
     [file('server/tax-filing-cases/case-lists'), runtime],
     [file('server/tax-filing-cases/conversations'), runtime],
+    [file('server/tax-filing-cases/staff-notices'), runtime],
     [file('server/staff-session/policy-selection'), runtime],
     [file('server/staff-session/founder-evidence'), runtime],
     [file('server/staff-workspace/invitation-email'), { deliverStaffInvitation: async () => {
@@ -99,23 +101,7 @@ export async function createClientCaseConversationBrowserFixture({ prepareMail }
     const parents = await parentHandlers(runtime), origin = runtime.caseRequestOrigin;
 
     async function person(name, kind) {
-      const actor = await runtime.seed();
-      const authenticator = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
-        recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-        VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
-      if (kind === 'founder' || kind === 'staff') {
-        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
-          VALUES($1,'active',true,$2)`, [actor.userId, kind === 'founder']);
-        await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state)
-          VALUES($1,$2,'active')`, [actor.userId, kind === 'founder' ? 'admin' : 'staff']);
-      }
-      if (kind === 'founder') await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
-        revision,staff_status,can_handle_support,can_manage_support)
-        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
+      const actor = await seedConversationActor(owner, runtime, name, kind);
       return Object.assign(actor, { name, kind });
     }
     const actors = Object.freeze({ client: await person('Synthetic First Client Full Name', 'client'),

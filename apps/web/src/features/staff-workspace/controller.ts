@@ -19,6 +19,7 @@ type Snapshot = Readonly<{
   reauthenticationMode: 'inline' | 'dialog' | null;
   reauthenticationOpen: boolean;
 }>;
+type OriginalDownloadSelection = Readonly<{ caseId: string; submissionId: string; versionId: string }>;
 const initial: Snapshot = Object.freeze({ phase: 'checking', admission: null, error: null, epoch: 0,
   reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
 
@@ -47,6 +48,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   let reauthenticationSignInId: string | null = null;
   let announcedSession: string | null = null;
   let reauthenticationSequence = 0;
+  let originalDownloadReturn: { selection: OriginalDownloadSelection; sessionId: string | null } | null = null;
   let sessionRecheck: Promise<void> | undefined;
   const listeners = new Set<() => void>();
   const conversation = createConversationController(createConversationHttpClient());
@@ -70,7 +72,10 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     conversations.conceal(); conversation.conceal();
     update({ phase: 'concealed', admission: null, error: null, epoch: generation });
   }
-  function denied() { conceal(); update({ phase: 'unavailable', error: 'WORKSPACE_REQUIRED' }); }
+  function denied() {
+    originalDownloadReturn = null;
+    conceal(); update({ phase: 'unavailable', error: 'WORKSPACE_REQUIRED' });
+  }
   function recheckSession() {
     if (sessionRecheck) return sessionRecheck;
     conceal();
@@ -131,6 +136,10 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     onConceal() { conceal(); reflectSessionFailure(); },
   });
   function admit(admission: WorkspaceAdmission, signInId: string, entry: WorkspaceEntry | undefined) {
+    // The session panel rechecks admission when it returns after sign-in.
+    // Keep the selection only through a refresh of that same Admin session.
+    if (originalDownloadReturn?.sessionId && (originalDownloadReturn.sessionId !== admission.viewer.sessionId
+      || admission.membership.role !== 'admin')) originalDownloadReturn = null;
     if (lastAdmission && (lastAdmission.userId !== admission.viewer.userId || lastAdmission.sessionId !== admission.viewer.sessionId
       || lastAdmission.signInId !== signInId)) {
       conversations.invalidate(); conversation.invalidate();
@@ -159,6 +168,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     }
   });
   function exitReauthentication() {
+    originalDownloadReturn = null;
     conceal(); conversations.invalidate(); conversation.invalidate();
     currentViewer = null; lastAdmission = null; reauthenticationBinding = null; reauthenticationSignInId = null;
     session.conceal();
@@ -191,6 +201,10 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       lastAdmission = { userId: proof.userId, sessionId: proof.sessionId, signInId: admission.sessionPolicy.signInId! };
       reauthenticationBinding = null;
       reauthenticationSignInId = null;
+      if (originalDownloadReturn) {
+        if (admission.membership.role === 'admin') originalDownloadReturn.sessionId = proof.sessionId;
+        else originalDownloadReturn = null;
+      }
       update({ phase: 'active', admission, error: null, epoch, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
       return 'resumed';
     } catch (error) {
@@ -230,8 +244,11 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     conceal,
     async refresh() { if (sessionRecheck) await sessionRecheck; if (!disposed) await session.resume(); },
     recheckSession,
-    reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
+    reauthenticate(mode: 'inline' | 'dialog' = 'inline', originalDownload?: OriginalDownloadSelection) {
       if (disposed) return;
+      originalDownloadReturn = mode === 'dialog' && originalDownload && lastAdmission
+        && snapshot.phase === 'active' && snapshot.admission?.membership.role === 'admin'
+        ? { selection: originalDownload, sessionId: null } : null;
       reauthenticationBinding = lastAdmission;
       reauthenticationSignInId = lastAdmission?.signInId ?? session.getSnapshot().status?.signInId ?? null;
       conceal(); session.invalidate();
@@ -239,6 +256,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     },
     closeReauthentication() {
       if (snapshot.reauthenticationMode !== 'dialog') return;
+      originalDownloadReturn = null;
       conceal(); session.conceal(); update({ reauthenticationOpen: false });
     },
     reopenReauthentication() {
@@ -248,6 +266,14 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     completeReauthentication() {
       notifySessionChange(); session.invalidate();
       update({ reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
+    },
+    clearOriginalDownloadReturn() { originalDownloadReturn = null; },
+    takeOriginalDownloadReturn(caseId: string, submissionId: string) {
+      const pending = originalDownloadReturn;
+      if (!pending?.sessionId || snapshot.phase !== 'active' || snapshot.reauthenticationKey !== null
+        || snapshot.admission?.viewer.sessionId !== pending.sessionId) return;
+      originalDownloadReturn = null;
+      if (pending.selection.caseId === caseId && pending.selection.submissionId === submissionId) return pending.selection.versionId;
     },
     resumeAfterReauthentication, exitReauthentication,
     async loadConversations() {
@@ -307,6 +333,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     },
     denied,
     dispose() {
+      originalDownloadReturn = null;
       conceal(); disposed = true; stopSession(); stopList(); stopConversation(); session.dispose(); conversations.dispose(); conversation.dispose(); listeners.clear();
     },
   };

@@ -8,6 +8,8 @@ tmp
 # Version control and local tool/OS metadata
 .git
 .local
+.neon
+scripts/ci/leaseweb-terminal-handoff.txt
 # Private developer guidance is versioned, but is not application build input
 **/AGENTS.md
 **/AGENTS.override.md
@@ -24,6 +26,7 @@ tmp
 
 # Dependencies, build caches and verification output
 **/node_modules
+**/.pnpm-store
 **/.next
 **/.next-comparisons
 **/dist
@@ -36,6 +39,8 @@ tmp
 # Environment files and private keys stay outside the build context
 **/web.env
 **/worker.env
+**/document-worker.env
+**/document-worker-image.env
 **/.env
 **/.env.*
 **/*.pem

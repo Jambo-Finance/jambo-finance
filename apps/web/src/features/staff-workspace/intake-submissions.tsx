@@ -1,33 +1,45 @@
 'use client';
 
+import { ArrowLeft, MessageSquare } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { Timestamp } from '@/components/formatting/timestamp';
-import type { StaffIntakeSubmissionDetail, StaffIntakeSubmissionList, StaffIntakeSubmissionSummary } from '@/features/client-account/intake-contracts';
+import type { StaffIntakeSubmissionDetail, StaffIntakeSubmissionSummary } from '@/features/client-account/intake-contracts';
+import { intakeLabels } from '@/features/client-account/labels';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
 import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import { Link, usePathname } from '@/localization/navigation';
 import { useWorkspace } from './context';
 import { createStaffIntakeSubmissionsClient, createStaffSpousePermissionsClient,
-  type StaffSpousePermissionDetail, type StaffSpousePermissionList } from './intake-submissions-client';
+  type StaffIntakeSubmissionPage, type StaffSpousePermissionDetail,
+  type StaffSpousePermissionPage } from './intake-submissions-client';
 import { WorkspaceRequestError } from './http-client';
 import { MutationDialog } from './mutation-dialog';
 import { StaffIntakeDocument } from './intake-document';
+import { WorkspacePreparedReturnEntry } from './prepared-return';
+import { WorkspacePracticeFilingEntry } from './practice-filing';
+import { WorkspaceManualFilingEntry } from './return-evidence';
+import { PreparationFactsSources, preparationFactsSources } from './preparation';
 
-const Enabled = createContext(false);
+const SubmissionModes = createContext({ rehearsal: false, ordinary: false });
 const client = createStaffIntakeSubmissionsClient();
 const permissionClient = createStaffSpousePermissionsClient();
 const queuePath = '/staff/work/intake';
-type Resource = StaffIntakeSubmissionList | StaffIntakeSubmissionDetail | StaffSpousePermissionList | StaffSpousePermissionDetail;
+type Resource = StaffIntakeSubmissionPage | StaffIntakeSubmissionDetail
+  | StaffSpousePermissionPage | StaffSpousePermissionDetail;
 type Result = { key: string; phase: 'ready'; data: Resource } | { key: string; phase: 'error' | 'denied'; data: null };
 type IntakeSubmissionResource = { enabled: boolean; allowed: boolean; result: Result | null; retry: () => void };
 const SubmissionList = createContext<IntakeSubmissionResource | null>(null);
 const SpousePermissionList = createContext<IntakeSubmissionResource | null>(null);
 
 /** Configuration shows the module; each server request still authorizes the exact viewer and case. */
-export function StaffIntakeSubmissionsProvider({ enabled, children }: { enabled: boolean; children: ReactNode }) {
-  return <Enabled value={enabled}><StaffIntakeSubmissionListProvider>{children}</StaffIntakeSubmissionListProvider></Enabled>;
+export function StaffIntakeSubmissionsProvider({ rehearsalEnabled, ordinaryEnabled, children }: {
+  rehearsalEnabled: boolean; ordinaryEnabled: boolean; children: ReactNode;
+}) {
+  return <SubmissionModes value={{ rehearsal: rehearsalEnabled, ordinary: ordinaryEnabled }}>
+    <StaffIntakeSubmissionListProvider>{children}</StaffIntakeSubmissionListProvider>
+  </SubmissionModes>;
 }
 
 function StaffIntakeSubmissionListProvider({ children }: { children: ReactNode }) {
@@ -49,12 +61,15 @@ function StaffIntakeSubmissionListProvider({ children }: { children: ReactNode }
 
 /** A configured module or an empty list cannot expose tax-work navigation. */
 export function useIntakeSubmissionsWorkAccess() {
-  const resource = useContext(SubmissionList);
-  const permissions = useContext(SpousePermissionList);
+  const { submissions: resource, permissions } = useIntakeWorkQueues();
   return Boolean(resource?.allowed && resource.result?.phase === 'ready'
     && 'submissions' in resource.result.data && resource.result.data.submissions.length > 0
     || permissions?.allowed && permissions.result?.phase === 'ready'
       && 'requests' in permissions.result.data && permissions.result.data.requests.length > 0);
+}
+
+export function useIntakeWorkQueues() {
+  return { submissions: useContext(SubmissionList), permissions: useContext(SpousePermissionList) };
 }
 
 function useIntakeSubmissions(taxFilingCaseId?: string, submissionId?: string) {
@@ -64,7 +79,8 @@ function useIntakeSubmissions(taxFilingCaseId?: string, submissionId?: string) {
 }
 
 function useIntakeSubmissionResource(taxFilingCaseId?: string, submissionId?: string, requestEnabled = true, permission = false): IntakeSubmissionResource {
-  const enabled = useContext(Enabled);
+  const modes = useContext(SubmissionModes);
+  const enabled = modes.rehearsal || !permission && modes.ordinary;
   const { controller, state, locale } = useWorkspace();
   const nativeViewer = state.admission?.viewer;
   const userId = nativeViewer?.userId, sessionId = nativeViewer?.sessionId, epoch = state.epoch;
@@ -89,9 +105,9 @@ function useIntakeSubmissionResource(taxFilingCaseId?: string, submissionId?: st
       const request = Promise.resolve().then<Resource>(() => {
         if (!current()) throw new DOMException('Request cancelled.', 'AbortError');
         return permission ? taxFilingCaseId ? permissionClient.read({ taxFilingCaseId }, abort.signal, locale)
-          : permissionClient.list(abort.signal, locale) : taxFilingCaseId
+          : permissionClient.listPage(abort.signal, locale) : taxFilingCaseId
           ? client.read({ taxFilingCaseId, ...(submissionId ? { submissionId } : {}) }, abort.signal, locale)
-          : client.list(abort.signal, locale);
+          : client.listPage(abort.signal, locale);
       });
       void request.then(data => {
         if (!current()) return;
@@ -121,9 +137,10 @@ export function IntakeSubmissionPending({ detail = false }: { detail?: boolean }
         <Skeleton className='h-5 w-3/4' /><Skeleton className='h-6 w-1/3' /></div>)}
     </div>
   </div>;
-  return <div className='workspace-work-skeleton' aria-hidden='true' data-staff-resource-pending>
-    {Array.from({ length: 3 }, (_, row) => <div key={row} className='workspace-task min-h-11'>
+  return <div className='workspace-work-skeleton workspace-intake-card-list' aria-hidden='true' data-staff-resource-pending>
+    {Array.from({ length: 3 }, (_, row) => <div key={row} className='workspace-task workspace-intake-card-skeleton'>
       <Skeleton className={row % 2 ? 'h-5 w-2/3' : 'h-5 w-1/2'} />
+      <Skeleton className='h-4 w-3/5' /><Skeleton className='h-8 w-full' /><Skeleton className='h-4 w-1/3' />
     </div>)}
   </div>;
 }
@@ -132,92 +149,92 @@ function SubmissionRows({ rows }: { rows: readonly StaffIntakeSubmissionSummary[
   const { labels, locale } = useWorkspace();
   const copy = labels.intakeSubmissions;
   const caseLabels = conversationListLabels[locale];
-  return <ul className='workspace-work-rows' data-staff-intake-list>
+  return <ul className='workspace-work-rows workspace-intake-card-list' data-staff-intake-list>
     {rows.map(row => <li key={row.id} className='workspace-task min-w-0' data-intake-submission={row.id}>
-      <Link className='workspace-link grid min-h-11 content-center gap-1' href={`${queuePath}/${row.taxFilingCaseId}?submissionId=${row.id}`}>
-        <strong>{caseLabels.taxYear} {row.taxYear} · <CaseReference value={row.taxFilingCaseId} /></strong>
-        <span className='workspace-muted'>{copy.sentAt} <Timestamp value={row.sentAt} locale={locale} /> · {copy.revision} {row.revision}</span>
-        <span className='text-sm'>{copy.open}</span>
+      <Link className='workspace-link workspace-intake-card-link' href={`${queuePath}/${row.taxFilingCaseId}?submissionId=${row.id}`}>
+        <strong className='workspace-intake-card-title'>{caseLabels.taxYear} {row.taxYear}</strong>
+        <span className='workspace-intake-card-reference'><CaseReference value={row.taxFilingCaseId} /></span>
+        <dl className='workspace-intake-card-meta'>
+          <div><dt>{copy.sentAt}</dt><dd><Timestamp value={row.sentAt} locale={locale} /></dd></div>
+          <div><dt>{copy.revision}</dt><dd>{row.revision}</dd></div>
+        </dl>
+        <span className='workspace-intake-card-action'>{copy.open}</span>
       </Link>
     </li>)}
   </ul>;
 }
 
-export function IntakeSubmissionsWorkPreview({ noOtherQueues = false }: { noOtherQueues?: boolean }) {
-  const { labels } = useWorkspace();
-  const { enabled, result, retry } = useIntakeSubmissions();
-  // A configuration switch alone does not reveal this queue to unapproved Staff.
-  if (result?.phase !== 'ready' || !('submissions' in result.data)) {
-    if (!noOtherQueues) return null;
-    if (!enabled || result?.phase === 'denied') return <p className='workspace-work-domain'>{labels.work.noQueues}</p>;
-    if (result?.phase === 'error') return <section className='workspace-work-section grid gap-2'>
-      <p role='alert' className='workspace-error'>{labels.notices.loadFailed}</p>
-      <Button variant='secondary' className='justify-self-start' onClick={retry}>{labels.common.retry}</Button>
-    </section>;
-    return <><p role='status' className='sr-only'>{labels.common.loading}</p><IntakeSubmissionPending /></>;
-  }
-  const copy = labels.intakeSubmissions;
-  return <section className='workspace-work-section' data-staff-intake-preview>
-    <div className='workspace-work-section-heading'><h2>{copy.title}</h2>
-      <div className='workspace-actions'>
-        <Button variant='secondary' data-staff-intake-refresh onClick={retry}>{labels.common.refresh}</Button>
-        <Link className='workspace-link' href={queuePath}>{labels.work.viewAll}</Link>
-      </div></div>
-    {result.data.submissions.length ? <SubmissionRows rows={result.data.submissions.slice(0, 3)} />
-      : <p className='workspace-muted'>{copy.empty}</p>}
-  </section>;
-}
-
-export function WorkspaceIntakeSubmissionsPage({ caseId, submissionId }: { caseId?: string; submissionId?: string }) {
+export function WorkspaceIntakeSubmissionsPage({ caseId, submissionId, preparedReturnEnabled = false, practiceFilingEnabled = false,
+  manualFilingEnabled = false }: {
+  caseId?: string; submissionId?: string; preparedReturnEnabled?: boolean; practiceFilingEnabled?: boolean; manualFilingEnabled?: boolean;
+}) {
   const { labels, locale, state } = useWorkspace();
   const { enabled, allowed, result, retry } = useIntakeSubmissions(caseId, submissionId);
+  const { ordinary } = useContext(SubmissionModes);
   const copy = labels.intakeSubmissions;
   const detail = result?.phase === 'ready' && 'submission' in result.data ? result.data.submission : null;
   const review = detail?.review;
+  const exactSubmission = detail && caseId === detail.confirmation.taxFilingCaseId
+    && submissionId === detail.confirmation.id;
+  const showW2Review = detail && preparationFactsSources(detail).length > 0;
+  const showPreparedReturn = preparedReturnEnabled && exactSubmission;
+  const showPracticeFiling = practiceFilingEnabled && exactSubmission;
   if (!allowed && enabled) return null;
 
-  return <section className='workspace-work staff-intake-submission' aria-labelledby='staff-intake-title'
-    aria-busy={enabled && !result} data-staff-intake-submissions>
-    <header className='workspace-work-heading grid gap-2'>
-      {caseId && <div className='flex flex-wrap items-center justify-between gap-2'>
-        <Link className='workspace-link min-h-11 content-center' href={queuePath}>{copy.back}</Link>
-        {review && state.admission?.capabilities.caseConversations && <Link className='workspace-link min-h-11 content-center'
-          href={`/staff/work/conversations/${review.taxFilingCaseId}`} prefetch={false}>{conversationListLabels[locale].open}</Link>}
-      </div>}
-      <h1 id='staff-intake-title'>{caseId ? copy.detailTitle : copy.title}</h1>
-      <p className='workspace-muted'>{copy.notice}</p>
-      {!caseId && enabled && allowed && <Button variant='secondary' className='justify-self-start' data-staff-intake-refresh
-        disabled={!result || result.phase !== 'ready'} onClick={retry}>{labels.common.refresh}</Button>}
-    </header>
-    {!enabled ? <p className='workspace-muted'>{copy.disabled}</p> : !result ? <>
-      <p role='status' className='sr-only'>{copy.loading}</p><IntakeSubmissionPending detail={Boolean(caseId)} />
-    </> : result.phase !== 'ready' ? <section className='workspace-work-section grid min-h-96 content-start gap-3'>
-      <p className='workspace-error' role='alert'>{result.phase === 'denied' ? copy.denied : copy.unavailable}</p>
-      {result.phase === 'error' && <Button variant='secondary' className='justify-self-start' onClick={retry}>{labels.common.retry}</Button>}
-    </section> : detail && review ? <StaffIntakeDocument submission={detail} locale={locale} labels={labels} />
-      : 'submissions' in result.data ? result.data.submissions.length ? <SubmissionRows rows={result.data.submissions} />
-      : <p className='workspace-muted'>{copy.empty}</p> : null}
-  </section>;
-}
+  const renderSubmission = (filingPanel: ReactNode = null, filingAdmitted = false) => {
+    const filingOnly = filingAdmitted && result?.phase === 'denied';
+    return <section className='workspace-work staff-intake-submission' aria-labelledby='staff-intake-title'
+      aria-busy={enabled && !result} data-staff-intake-submissions>
+      <header className='workspace-work-heading grid gap-2'>
+        {caseId ? <div className='workspace-intake-detail-heading'>
+          <div className='workspace-intake-detail-title'>
+            <Link className='workspace-link workspace-intake-icon-link' href={queuePath} aria-label={copy.back} title={copy.back}>
+              <ArrowLeft size={18} aria-hidden='true' />
+            </Link>
+            <h1 id='staff-intake-title'>{filingOnly ? labels.returnEvidence.filingHeading : copy.detailTitle}</h1>
+            {review && state.admission?.capabilities.caseConversations && <Link className='workspace-link workspace-intake-icon-link'
+              href={`/staff/work/conversations/${review.taxFilingCaseId}`} prefetch={false}
+              aria-label={conversationListLabels[locale].open} title={conversationListLabels[locale].open}>
+              <MessageSquare size={18} aria-hidden='true' />
+            </Link>}
+          </div>
+          {(showW2Review || showPreparedReturn || showPracticeFiling) && <div className='workspace-intake-detail-links'>
+            {showW2Review && <a className='workspace-link' href='#staff-w2-review'>{labels.preparationFacts.title}</a>}
+            {showPreparedReturn && <a className='workspace-link' href='#staff-prepared-return'>{labels.preparedReturn.title}</a>}
+            {showPracticeFiling && <a className='workspace-link' href='#staff-practice-filing'>{labels.practiceFiling.title}</a>}
+          </div>}
+        </div> : <div className='workspace-intake-queue-heading'>
+          <h1 id='staff-intake-title'>{copy.title}</h1>
+          {enabled && allowed && <Button variant='secondary' data-staff-intake-refresh
+            disabled={!result || result.phase !== 'ready'} onClick={retry}>{labels.common.refresh}</Button>}
+        </div>}
+        {(!ordinary || detail?.confirmation.mode === 'local-rehearsal') && <p className='workspace-muted'>{copy.notice}</p>}
+      </header>
+      {filingPanel && <div id='staff-manual-filing' className='staff-intake-action-target workspace-work-section'>{filingPanel}</div>}
+      {!enabled ? <p className='workspace-muted'>{copy.disabled}</p> : !result ? <>
+        <p role='status' className='sr-only'>{copy.loading}</p><IntakeSubmissionPending detail={Boolean(caseId)} />
+      </> : filingOnly ? null : result.phase !== 'ready' ? <section className='workspace-work-section grid min-h-96 content-start gap-3'>
+        <p className='workspace-error' role='alert'>{result.phase === 'denied' ? copy.denied : copy.unavailable}</p>
+        {result.phase === 'error' && <Button variant='secondary' className='justify-self-start' onClick={retry}>{labels.common.retry}</Button>}
+      </section> : detail && review ? <>
+        <StaffIntakeDocument submission={detail} locale={locale} labels={labels} />
+        <PreparationFactsSources submission={detail} employerNumberLabel={intakeLabels[locale].guided.employerNumber} />
+        {showPreparedReturn && <div id='staff-prepared-return' className='staff-intake-action-target' tabIndex={-1}>
+          <WorkspacePreparedReturnEntry caseId={detail.confirmation.taxFilingCaseId} submissionId={detail.confirmation.id}
+            showFilingEvidence={!manualFilingEnabled} />
+        </div>}
+        {showPracticeFiling && <div id='staff-practice-filing' className='staff-intake-action-target' tabIndex={-1}>
+          <WorkspacePracticeFilingEntry caseId={detail.confirmation.taxFilingCaseId} submissionId={detail.confirmation.id} />
+        </div>}
+      </>
+        : 'submissions' in result.data ? result.data.submissions.length ? <SubmissionRows rows={result.data.submissions} />
+        : <p className='workspace-muted'>{copy.empty}</p> : null}
+    </section>;
+  };
 
-export function IntakeSpousePermissionsWorkPreview() {
-  const { labels } = useWorkspace();
-  const resource = useContext(SpousePermissionList);
-  if (!resource?.allowed || resource.result?.phase !== 'ready' || !('requests' in resource.result.data)) return null;
-  const copy = labels.intakeSpousePermissions;
-  return <section className='workspace-work-section' data-staff-spouse-permissions-preview>
-    <div className='workspace-work-section-heading'><h2>{copy.title}</h2>
-      <Button variant='secondary' onClick={resource.retry}>{labels.common.refresh}</Button></div>
-    <p className='workspace-muted'>{copy.notice}</p>
-    {resource.result.data.requests.length ? <ul className='workspace-work-rows'>
-      {resource.result.data.requests.map(request => <li key={request.taxFilingCaseId} className='workspace-task'>
-        <Link className='workspace-link grid min-h-11 content-center gap-1' href={`${queuePath}/${request.taxFilingCaseId}/spouse-permission`}>
-          <strong>{request.spouseName} · <CaseReference value={request.taxFilingCaseId} /></strong>
-          <span>{request.permission?.active ? copy.allowed : request.permission?.decision === 'revoke' ? copy.revoked : copy.pending}</span>
-        </Link>
-      </li>)}
-    </ul> : <p className='workspace-muted'>{copy.empty}</p>}
-  </section>;
+  return manualFilingEnabled && caseId && submissionId
+    ? <WorkspaceManualFilingEntry caseId={caseId} submissionId={submissionId}>{renderSubmission}</WorkspaceManualFilingEntry>
+    : renderSubmission();
 }
 
 export function WorkspaceSpousePermissionPage({ caseId }: { caseId: string }) {

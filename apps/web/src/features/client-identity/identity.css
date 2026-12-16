@@ -14,4 +14,12 @@
 .identity-corrections p{white-space:pre-wrap}
 .identity-actions{display:flex;flex-wrap:wrap;gap:.625rem;margin-top:1.25rem}
 .client-identity :is(a,button):focus-visible{outline:3px solid var(--ring);outline-offset:3px}
+.identity-practice-form{margin-top:1.25rem}
+.identity-practice-confirmation{display:flex;align-items:flex-start;gap:.625rem;max-width:62ch;min-height:2.75rem;line-height:1.6}
+.identity-practice-confirmation input{flex:none;inline-size:1.125rem;block-size:1.125rem;margin:.25rem 0 0;accent-color:var(--primary)}
+.identity-practice-confirmation input:focus-visible{outline:3px solid var(--ring);outline-offset:3px}
 @media(max-width:42rem){.client-identity{padding-block:1.5rem}}
+.identity-filing-form{container-type:inline-size;min-inline-size:0;overflow-wrap:anywhere}
+.identity-filing-form :is(a,button){max-inline-size:100%;white-space:normal}
+.identity-filing-form .identity-filing-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem 1rem;margin-top:1rem}
+@container (max-width:28rem){.identity-filing-form .identity-filing-fields>.form-field:nth-child(-n+4){grid-column:1/-1}}

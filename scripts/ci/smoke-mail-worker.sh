@@ -18,6 +18,7 @@ postgres="$fixture-postgres"
 export FIXTURE_WORKER="$fixture-worker"
 export FIXTURE_NETWORK="$fixture-network"
 export FIXTURE_SOCKET_VOLUME="$fixture-socket"
+export FIXTURE_CASE_NOTICE_VOLUME="$fixture-notice-socket"
 
 docker() {
   env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock "$@"
@@ -43,7 +44,7 @@ cleanup() {
     docker logs --tail 60 "$FIXTURE_WORKER" >&2 || true
   fi
   docker rm --force --volumes "$FIXTURE_WORKER" "$postgres" >/dev/null 2>&1 || true
-  docker volume rm "$FIXTURE_SOCKET_VOLUME" >/dev/null 2>&1 || true
+  docker volume rm "$FIXTURE_SOCKET_VOLUME" "$FIXTURE_CASE_NOTICE_VOLUME" >/dev/null 2>&1 || true
   docker network rm "$FIXTURE_NETWORK" >/dev/null 2>&1 || true
   rm -rf -- "$temporary_directory"
   exit "$status"
@@ -64,6 +65,8 @@ networks:
 volumes:
   mail-socket:
     name: ${FIXTURE_SOCKET_VOLUME}
+  case-notice-socket:
+    name: ${FIXTURE_CASE_NOTICE_VOLUME}
 YAML
 
 cat > "$temporary_directory/web-fixture.yaml" <<'YAML'
@@ -73,6 +76,8 @@ networks:
 volumes:
   mail-socket:
     name: ${FIXTURE_SOCKET_VOLUME}
+  case-notice-socket:
+    name: ${FIXTURE_CASE_NOTICE_VOLUME}
 YAML
 
 : > "$temporary_directory/web.env"
@@ -135,6 +140,26 @@ NODE
 
 worker_compose up --detach --pull never --no-build --wait --wait-timeout 90 worker
 web_compose run --rm --no-deps --pull never -T web node /app/check-mail-worker.mjs
+
+# Neither service is configured to start the private Case notice listener.
+# Check that the Web image can create a capability in the mounted directory
+# and that the real worker image cannot replace it through its read-only mount.
+web_compose run --rm --no-deps --pull never -T web node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { stat, writeFile } from "node:fs/promises";
+  const directory = "/run/jambo-finance-case-notice";
+  const state = await stat(directory);
+  assert.equal(state.uid, process.getuid());
+  assert.equal(state.mode & 0o777, 0o700);
+  assert.equal(process.env.CASE_NOTICE_READER_SOCKET_PATH, undefined);
+  await writeFile(directory + "/fixture-marker", "web-owned", { flag: "wx", mode: 0o600 });'
+worker_compose exec -T worker node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFile, writeFile } from "node:fs/promises";
+  const marker = "/run/jambo-finance-case-notice/fixture-marker";
+  assert.equal(process.env.CASE_NOTICE_READER_SOCKET_PATH, undefined);
+  assert.equal(await readFile(marker, "utf8"), "web-owned");
+  await assert.rejects(writeFile(marker, "worker-write"), { code: "EROFS" });'
 
 # The one-off web process has the real non-root image user and read-only mount.
 # Check that it can wake another drain and observe the worker returning to idle.

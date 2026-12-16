@@ -47,8 +47,63 @@ services:
       proxy:
         aliases:
           - jambo-finance-web
+    volumes:
+      - intake-document-state:/var/lib/jambo-finance-intake
+      - intake-document-wake:/run/jambo-finance-document:ro
+      - intake-scanner-profile:/run/jambo-scanner-check:ro
+
+  document-worker:
+    profiles: [documents]
+    image: '${DOCUMENT_WORKER_IMAGE:-jambo-finance-document-worker:unselected}'
+    pull_policy: never
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+
+    env_file:
+      - path: ./document-worker.env
+        required: false
+        format: raw
+    environment:
+      # Shared worker settings parser. Documents use their own socket and queue.
+      PUBLIC_APP_ORIGIN: https://jambofinance.com
+      MAIL_POLL_SECONDS: '5'
+      JAMBO_DOCUMENT_WAKE_SOCKET_PATH: /run/jambo-finance-document/worker.sock
+
+    healthcheck:
+      test: ['CMD', 'node', '/app/check-mail-worker.mjs', 'document-ready']
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - intake-document-state:/var/lib/jambo-finance-intake
+      - intake-document-wake:/run/jambo-finance-document
+      - intake-scanner-profile:/run/jambo-scanner-check:ro
+    tmpfs:
+      - /tmp:mode=1777,size=32m,noexec,nosuid,nodev
+      - /var/lib/jambo-finance-intake/processor-scratch:uid=1000,gid=1000,mode=0700,size=768m,noexec,nosuid,nodev
+    logging:
+      driver: local
+      options:
+        max-size: '10m'
+        max-file: '3'
 
 networks:
   proxy:
     external: true
     name: jambo-finance-proxy
+
+volumes:
+  intake-document-state:
+  intake-document-wake:
+  intake-scanner-profile:
+    name: '${DOCUMENT_PROFILE_VOLUME:-jambo-finance-web_intake-scanner-profile}'
+    external: ${DOCUMENT_PROFILE_EXTERNAL:-false}

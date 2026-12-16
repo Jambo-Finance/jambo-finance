@@ -49,6 +49,15 @@ export function buildPgBossQueueGrantStatements(role, profile = 'worker') {
   return Object.freeze(statements);
 }
 
+/** Optional two-file development rehearsal. The existing document queue role
+ * keeps its ordinary lifecycle rights. The Web and Mail roles need no change. */
+export function buildDocumentProcessingClaimGrantStatements(role) {
+  const target = roleName(role, 'INVALID_QUEUE_ROLE_IDENTIFIER');
+  return Object.freeze([
+    `GRANT EXECUTE ON FUNCTION "application_jobs"."claim_document_processing_job"(uuid[]) TO ${target}`,
+  ]);
+}
+
 export function buildGeneralSupportMailGrantStatements(role, profile = 'web', { staffDelivery = false } = {}) {
   const target = roleName(role);
   if (!['web', 'worker', 'operator'].includes(profile)) throw new Error('INVALID_MAIL_RUNTIME_PROFILE');

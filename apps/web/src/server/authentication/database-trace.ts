@@ -9,7 +9,10 @@ import type { Pool, PoolClient } from 'pg';
 import { getDatabase } from '../database';
 
 type Operation = 'heartbeat' | 'intake' | 'dashboard' | 'passkey_list' | 'passkey_rename' | 'passkey_remove'
-  | 'staff_workspace' | 'staff_intake' | 'staff_activity' | 'staff_conversation';
+  | 'staff_workspace' | 'staff_intake' | 'staff_activity' | 'staff_conversation' | 'staff_preparation' | 'approved_return_pdf';
+type ProtectedFilePhase = 'initial_admission' | 'private_file_read' | 'final_admission';
+export type MeasureProtectedFile = <T>(phase: ProtectedFilePhase, work: () => Promise<T>) => Promise<T>;
+type ProtectedFileTiming = { phase: ProtectedFilePhase; startedMs: number; durationMs: number; failed: boolean };
 type ServerRouteTiming = Readonly<{ enteredAt: number }>;
 type Checkout = {
   durationMs: number; total: number; idle: number; waiting: number;
@@ -18,7 +21,7 @@ type Checkout = {
 type Statement = { phase: string; startedMs: number; durationMs: number; failed: boolean };
 type Trace = {
   runId: string; traceId: string; started: number; active: boolean;
-  checkouts: Checkout[]; statements: Statement[]; omitted: number;
+  checkouts: Checkout[]; statements: Statement[]; protectedFile: ProtectedFileTiming[]; omitted: number;
 };
 type ConnectCallback = Parameters<Pool['connect']>[0];
 type PoolTraceHooks = { users: number; restore: () => void };
@@ -41,6 +44,21 @@ function record<T>(trace: Trace, entries: T[], value: T) {
   if (entries.length < 128) entries.push(value);
   else trace.omitted++;
 }
+
+export const measureProtectedFile: MeasureProtectedFile = async (phase, work) => {
+  const trace = traceStorage.getStore();
+  if (!trace?.active || (phase !== 'initial_admission' && phase !== 'private_file_read' && phase !== 'final_admission')) return work();
+  const started = performance.now();
+  let failed = true;
+  try {
+    const result = await work();
+    failed = false;
+    return result;
+  } finally {
+    record(trace, trace.protectedFile, { phase, startedMs: milliseconds(started - trace.started),
+      durationMs: milliseconds(performance.now() - started), failed });
+  }
+};
 
 function statementPhase(text: string): { phase: string; tag?: true } {
   if (/^begin\b/i.test(text)) return { phase: 'begin' };
@@ -168,11 +186,12 @@ function installPoolTrace(pool: Pool): () => void {
 export async function captureAuthDatabaseTiming<T>(pool: Pool, traceId: string, runId: string, work: () => Promise<T>) {
   if (!captureId.test(runId) || !captureId.test(traceId)) throw new Error('Invalid Auth trace identifier.');
   const release = installPoolTrace(pool);
-  const trace: Trace = { traceId, runId, started: performance.now(), active: true, checkouts: [], statements: [], omitted: 0 };
+  const trace: Trace = { traceId, runId, started: performance.now(), active: true, checkouts: [], statements: [], protectedFile: [], omitted: 0 };
   try {
     const result = await traceStorage.run(trace, work);
     return { result, timing: { durationMs: milliseconds(performance.now() - trace.started),
-      checkouts: trace.checkouts, statements: trace.statements, omitted: trace.omitted } };
+      checkouts: trace.checkouts, statements: trace.statements, omitted: trace.omitted,
+      ...(trace.protectedFile.length ? { protectedFile: trace.protectedFile } : {}) } };
   } finally {
     trace.active = false;
     release();

@@ -63,6 +63,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
   const pathname = usePathname(), router = useRouter();
   const searchParams = useSearchParams();
+  const selectedSubmission = searchParams?.get('submissionId');
+  useLayoutEffect(() => () => controller.clearOriginalDownloadReturn(), [controller, pathname, selectedSubmission]);
   const [drawerEpoch, setDrawerEpoch] = useState<number | null>(null);
   const [desktopMenu, setDesktopMenu] = useState<{ name: DesktopMenu; epoch: number; pathname: string } | null>(null);
   const lastOpenedDesktopMenu = useRef<DesktopMenu | null>(null);
@@ -98,6 +100,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   }, [controller, pathname]);
   const detailLayout = detailId !== undefined && isUuid(detailId);
   const detailSlot = allowed && detailLayout;
+  const intakeDetail = pathname.startsWith('/staff/work/intake/');
   const workSurface = pathname === '/staff' || pathname === '/staff/work' || pathname.startsWith('/staff/work/');
   const drawerOpen = allowed && drawerEpoch === state.epoch;
   const invitationsPage = pathname === '/staff/administration/invitations';
@@ -186,7 +189,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   }, [allowed, detailLayout, pathname]);
 
   async function signOut() {
-    setLogoutPending(true); setLogoutFailed(false); controller.conceal(); controller.session.invalidate();
+    setLogoutPending(true); setLogoutFailed(false); controller.clearOriginalDownloadReturn();
+    controller.conceal(); controller.session.invalidate();
     try {
       const { createAuthenticationClient } = await import('@/features/authentication/authentication-client');
       const result = await createAuthenticationClient(origin).signOut();
@@ -261,9 +265,10 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   return <Dialog open={drawerOpen}
     onOpenChange={open => setDrawerEpoch(open && allowed ? state.epoch : null)}>
     <div className='staff-workspace' data-admitted={allowed} data-access-pending={accessPending || undefined}
+      data-staff-intake-detail={intakeDetail || undefined}
       onFocusCapture={event => { focusedContent.current = !!content.current?.contains(event.target); }}>
     <a className='workspace-skip' href='#staff-content'>{labels.common.skipToContent}</a>
-    <WorkspaceBackdrop labels={labels.slideshow} active={allowed}>{slideshowControls => <>
+    <WorkspaceBackdrop labels={labels.slideshow} active={allowed} showPhotos={!intakeDetail}>{slideshowControls => <>
     <aside className='workspace-sidebar'>{brand()}
       {allowed ? sidebarNavigation() : accessPending && <div className='grid gap-5 py-3' aria-hidden='true'>
         {[0, 1, 2, 3].map(row => <Skeleton key={row} className='h-4 w-28' />)}

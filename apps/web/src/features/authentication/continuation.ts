@@ -1,10 +1,13 @@
-import { clientCaseConversationPath, clientCaseIntakePath, clientIntakePath, clientIntakeReceiptPath, clientW2IntakePath, legacyClientIntakePath,
-  readClientCasePath, readIntakeReceiptSelection, readW2Selection,
-  type ClientCasePath, type ClientIntakeReceiptPath, type ClientW2IntakePath } from '../tax-filing-cases/client-routes';
+import { clientCaseConversationPath, clientCaseIntakePath, clientIntakePath, clientIntakeReceiptPath, clientPracticeReturnPath,
+  clientReplacementIntakePath, clientRequestedFilesPath, clientW2IntakePath, legacyClientIntakePath,
+  readClientCasePath, readClientPracticeReturnSelection, readIntakeReceiptSelection, readReplacementSelection, readW2Selection,
+  type ClientCasePath, type ClientIntakeReceiptPath, type ClientPracticeReturnPath, type ClientReplacementIntakePath,
+  type ClientRequestedFilesPath, type ClientW2IntakePath } from '../tax-filing-cases/client-routes';
 import { isUuidV4 } from '../../lib/route-identifiers';
 
 export const defaultAuthenticationContinuation = '/dashboard';
 export type SpouseIntakeContinuation = `${ReturnType<typeof clientCaseIntakePath>}?participant=spouse`;
+const requestedFilesPath = /^\/dashboard\/tax-filing-cases\/([^/]+)\/requested-files\/([^/]+)$/;
 const authenticationDestinations = [
   defaultAuthenticationContinuation, clientIntakePath, '/account', '/account/support', '/staff', '/staff/account', '/staff/work',
   '/staff/administration/members', '/staff/administration/invitations', '/staff/administration/case-email',
@@ -16,7 +19,8 @@ export type AuthenticationContinuation = typeof authenticationDestinations[numbe
   | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`
   | `/staff/work/intake/${string}`
   | `/staff/work/intake/${string}/spouse-permission`
-  | ClientCasePath | ClientIntakeReceiptPath | ClientW2IntakePath | SpouseIntakeContinuation;
+  | ClientCasePath | ClientIntakeReceiptPath | ClientW2IntakePath | ClientReplacementIntakePath | SpouseIntakeContinuation
+  | ClientRequestedFilesPath | ClientPracticeReturnPath;
 
 export function spouseIntakeContinuation(caseId: string): SpouseIntakeContinuation | null {
   if (!isUuidV4(caseId)) return null;
@@ -33,6 +37,8 @@ export function authenticationContinuationForPathname(pathname: string): Authent
   const clientCase = readClientCasePath(pathname);
   if (clientCase) return clientCase.page === 'intake'
     ? clientCaseIntakePath(clientCase.caseId) : clientCaseConversationPath(clientCase.caseId);
+  const requestedFiles = requestedFilesPath.exec(pathname);
+  if (requestedFiles?.[0] === pathname) return clientRequestedFilesPath(requestedFiles[1], requestedFiles[2]);
   const intake = /^\/staff\/work\/intake\/([^/]+)$/.exec(pathname);
   if (intake?.[0] === pathname && isUuidV4(intake[1])) return pathname as AuthenticationContinuation;
   const spousePermission = /^\/staff\/work\/intake\/([^/]+)\/spouse-permission$/.exec(pathname);
@@ -47,6 +53,11 @@ export function authenticationContinuationForLocation(
   parameters: Pick<URLSearchParams, 'getAll' | 'keys'>,
 ): AuthenticationContinuation | null {
   const destination = authenticationContinuationForPathname(pathname);
+  if (destination && requestedFilesPath.test(destination)) return parameters.keys().next().done ? destination : null;
+  if (pathname === defaultAuthenticationContinuation) {
+    const practiceReturn = readClientPracticeReturnSelection(parameters);
+    if (practiceReturn) return practiceReturn.valid ? clientPracticeReturnPath(practiceReturn.selection) : null;
+  }
   const caseRoute = readClientCasePath(pathname);
   if (caseRoute?.page === 'intake') {
     const participant = parameters.getAll('participant');
@@ -56,6 +67,8 @@ export function authenticationContinuationForLocation(
     }
     const receipt = readIntakeReceiptSelection(parameters);
     if (receipt) return receipt.valid ? clientIntakeReceiptPath(caseRoute.caseId, receipt.receiptId) : null;
+    const replacement = readReplacementSelection(parameters);
+    if (replacement) return replacement.valid ? clientReplacementIntakePath(caseRoute.caseId, replacement.replacementRequestId) : null;
     const selection = readW2Selection(parameters);
     return selection ? clientW2IntakePath(caseRoute.caseId, selection) : destination;
   }
@@ -75,11 +88,19 @@ export function readAuthenticationContinuation(
   if (values.length !== 1) return null;
   const destination = authenticationContinuationForPathname(values[0]);
   if (destination) return destination;
+  const dashboardWithQuery = `${defaultAuthenticationContinuation}?`;
+  if (values[0].startsWith(dashboardWithQuery)) {
+    const practiceReturn = readClientPracticeReturnSelection(new URLSearchParams(values[0].slice(dashboardWithQuery.length)));
+    const canonical = practiceReturn?.valid ? clientPracticeReturnPath(practiceReturn.selection) : null;
+    return canonical === values[0] ? canonical : null;
+  }
   // Match the canonical form without decoding or carrying any other query/hash.
   const spouse = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?participant=spouse$/.exec(values[0]);
   if (spouse?.[0] === values[0]) return spouseIntakeContinuation(spouse[2]);
   const receipt = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?receiptId=([^/?&#]+)$/.exec(values[0]);
   if (receipt?.[0] === values[0]) return clientIntakeReceiptPath(receipt[2], receipt[3]);
+  const replacement = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?replacementRequestId=([^/?&#]+)$/.exec(values[0]);
+  if (replacement?.[0] === values[0]) return clientReplacementIntakePath(replacement[2], replacement[3]);
   const w2 = values[0].indexOf('?w2=');
   if (w2 >= 0) {
     const pathname = values[0].slice(0, w2);

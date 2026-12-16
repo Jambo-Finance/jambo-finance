@@ -2,10 +2,11 @@ import { Link } from "@/localization/navigation";
 import type { Locale } from "@/localization/routing";
 import { DashboardNavigationLink } from "./entry-context";
 
-export type PublicPageName = "about" | "blog" | "help";
+export type PublicPageName = "about" | "blog" | "help" | "tax-estimate";
 
 export type PublicLinkLabels = {
   howItWorks: string;
+  estimatePreview: string;
   about: string;
   help: string;
   blog: string;
@@ -13,6 +14,7 @@ export type PublicLinkLabels = {
 
 const navigationIcons = {
   howItWorks: "M4 5h4v4H4zM16 15h4v4h-4zM8 7h6a4 4 0 0 1 4 4v4",
+  estimate: "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 5h8m-8 5h1m6 0h1m-8 4h1m6 0h1",
   about: "M12 11v6M12 7h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
   help: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 1 1 5 2c-1 1-2 1.5-2 3M12 17h.01",
   blog: "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7",
@@ -47,6 +49,10 @@ export function PublicNavigationLinks({
   return (
     <>
       <a href={howItWorksHref}>{content("howItWorks", labels.howItWorks)}</a>
+      <Link href="/tax-estimate" locale={currentLocale} prefetch={false}
+        className="public-estimate-link" aria-current={currentPage === "tax-estimate" ? "page" : undefined}>
+        {content("estimate", labels.estimatePreview)}
+      </Link>
       <Link href="/about" locale={currentLocale} prefetch={false} aria-current={currentPage === "about" ? "page" : undefined}>
         {content("about", labels.about)}
       </Link>

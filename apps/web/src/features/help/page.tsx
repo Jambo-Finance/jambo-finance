@@ -4,6 +4,7 @@ import { Button } from "@/components/controls/button";
 import { ArtDirectedImage } from "@/components/imagery/art-directed-image";
 import { getPublicLabels } from "@/components/public/labels";
 import { PublicPageShell } from "@/components/public/page-shell";
+import { EstimatePreviewCallout } from "@/features/public-tax-estimate/estimate-preview-callout";
 import { Link } from "@/localization/navigation";
 import type { PublicMeetingLocation } from "@/localization/public-meeting-location";
 import type { Locale } from "@/localization/routing";
@@ -117,6 +118,10 @@ export function HelpPage({ locale, messages, location }: {
             </GuideDisclosure>
           </div>
         </section>
+      </div>
+
+      <div className="public-content-width">
+        <EstimatePreviewCallout locale={locale} placement="help" />
       </div>
 
       <section className={`${styles.contact} public-glass-surface`} aria-labelledby="help-contact">

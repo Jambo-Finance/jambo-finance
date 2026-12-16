@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef } from 'react';
 import { Button } from '@/components/controls/button';
+import { NativeSelect } from '@/components/controls/native-select';
 import type { ConversationController } from './conversation-controller';
 import type { SupportPickerState, SupportTeamPage, ConversationLabels } from './conversation-contracts';
 
@@ -83,7 +84,7 @@ export function SupportStaffPicker({ id, controller, picker, team, labels, block
       }}>
         <div className='filing-workspace-field'>
           <label htmlFor={id + '-staff'}>{labels.staffLabel}</label>
-          <select ref={select} id={id + '-staff'} value={picker.selectedUserId ?? ''}
+          <NativeSelect ref={select} id={id + '-staff'} containerClassName='w-full' value={picker.selectedUserId ?? ''}
             disabled={locked || picker.loading} required
             onChange={(event) => controller.selectStaff(event.target.value)} data-testid='staff-select'>
             <option value='' disabled>{labels.chooseStaff}</option>
@@ -92,7 +93,7 @@ export function SupportStaffPicker({ id, controller, picker, team, labels, block
                 {member.fullName ?? labels.missingName} · {member.role === 'founder' ? labels.founderRole : labels.staff}{references[index]}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </div>
         {!picker.loading && !staff.length && !picker.error
           && <p className='filing-workspace-muted'>{labels.noStaff}</p>}

@@ -107,6 +107,16 @@
     margin-inline: -.75rem;
     padding-inline-end: .25rem;
   }
+
+  .client-account-navigation a {
+    flex: 0 1 auto;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .client-account-navigation [data-client-navigation-secondary] {
+    display: none;
+  }
 }
 
 @media (max-width: 22rem) {

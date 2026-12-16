@@ -96,7 +96,7 @@ export async function renderEmail(input: RenderEmailInput): Promise<RenderedEmai
     validateActionUrl(input.actionUrl);
     requireTextFields(content, ['cta', 'fallback']);
   }
-  if (['case-reply', 'document-request', 'replacement-needed'].includes(template)
+  if (template === 'case-reply'
     && (typeof content.message !== 'string' || content.message.trim() === '')) {
     throw new Error('This template requires the complete public message.');
   }

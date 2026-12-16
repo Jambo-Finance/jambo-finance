@@ -62,15 +62,15 @@ function BackdropPhoto({ index, current, previous, onLoad, onError }: {
   </picture>;
 }
 
-export function WorkspaceBackdrop({ labels, active, children }: {
-  labels: WorkspaceLabels['slideshow']; active: boolean; children: (controls: ReactNode) => ReactNode;
+export function WorkspaceBackdrop({ labels, active, showPhotos = true, children }: {
+  labels: WorkspaceLabels['slideshow']; active: boolean; showPhotos?: boolean; children: (controls: ReactNode) => ReactNode;
 }) {
   const [slide, setSlide] = useState<Slide>({ current: 0, previous: null, requested: 0, failed: [] });
   const [autoplay, setAutoplay] = useState(true);
   const reduceMotion = useSyncExternalStore(subscribeToMotion,
     () => window.matchMedia(motionQuery).matches || window.matchMedia(solidBackdropQuery).matches, () => true);
   const visible = useSyncExternalStore(subscribeToVisibility, () => document.visibilityState === 'visible', () => false);
-  const rotating = active && autoplay && visible && !reduceMotion;
+  const rotating = showPhotos && active && autoplay && visible && !reduceMotion;
 
   useEffect(() => {
     if (!rotating || slide.current !== slide.requested) return;
@@ -99,6 +99,7 @@ export function WorkspaceBackdrop({ labels, active, children }: {
     if (event.currentTarget.matches(':focus-visible')) setAutoplay(false);
   }
 
+  if (!showPhotos) return children(null);
   const displayed = new Set([slide.current, slide.previous, slide.requested]);
   const controls = active && <div className='workspace-slideshow-controls' role='group' aria-label={labels.title}>
     {!reduceMotion && <Button variant='secondary' size='icon' aria-label={autoplay ? labels.pause : labels.play}

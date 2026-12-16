@@ -57,6 +57,11 @@
       "import": "./dist/wake.js",
       "default": "./dist/wake.js"
     },
+    "./zeptomail-feedback": {
+      "types": "./dist/zeptomail-feedback-recorder.d.ts",
+      "import": "./dist/zeptomail-feedback-recorder.js",
+      "default": "./dist/zeptomail-feedback-recorder.js"
+    },
     "./render": {
       "types": "./dist/render.d.ts",
       "import": "./dist/render.js",

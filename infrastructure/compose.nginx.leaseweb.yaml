@@ -1,0 +1,38 @@
+# Install on the shared host only. Pair this file with the release's own
+# compose.nginx.yaml. The host Caddy is the only public listener.
+services:
+  nginx:
+    ports: !override
+      - '127.0.0.1:18443:8443'
+    volumes:
+      - type: bind
+        source: /etc/jambo-finance/tls/edge-client-ca.pem
+        target: /etc/nginx/tls/edge-client-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    # Keep the reviewed image and its entire logging, size and compression
+    # policy. Refuse a changed base config until its private variant is reviewed.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        printf '%s  %s\n' 9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5 /etc/nginx/nginx.conf | sha256sum -c - >/dev/null
+        awk '
+          { print }
+          $$0 == "        ssl_certificate_key /etc/nginx/tls/origin.key;" {
+            print "        ssl_client_certificate /etc/nginx/tls/edge-client-ca.pem;"
+            print "        ssl_verify_client on;"
+            print "        set_real_ip_from 0.0.0.0/0;"
+            print "        set_real_ip_from ::/0;"
+            print "        real_ip_header X-Real-IP;"
+            print "        if ($$http_x_real_ip !~ \"^[0-9a-fA-F:.]+$$\") { return 400; }"
+            inserted++
+          }
+          END { if (inserted != 1) exit 1 }
+        ' /etc/nginx/nginx.conf > /tmp/jambo-finance-leaseweb.conf
+        test "$$1" = nginx
+        shift
+        exec /docker-entrypoint.sh nginx -c /tmp/jambo-finance-leaseweb.conf "$$@"
+      - leaseweb-nginx
+    command: [nginx, -g, 'daemon off;']

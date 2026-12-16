@@ -1,4 +1,4 @@
-/* global BroadcastChannel, Event, document, getComputedStyle, innerWidth, localStorage, location, sessionStorage */
+/* global BroadcastChannel, Event, document, getComputedStyle, innerWidth, localStorage, location, sessionStorage, window */
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
@@ -27,8 +27,9 @@ if (option === '--browser') {
   const browserModes = {
     'guest': runGuestSupportBrowser,
     'signed-in': runSignedInSupportBrowser,
+    'phone-reopen': runPhoneReopenBrowser,
   };
-  assert.ok(Object.hasOwn(browserModes, mode), 'Select a support browser mode (guest, signed-in).');
+  assert.ok(Object.hasOwn(browserModes, mode), 'Select a support browser mode (guest, signed-in, phone-reopen).');
   const { startWorkspaceHost } = await import('./workspace-host.mjs');
   await browserModes[mode](args, startWorkspaceHost);
 } else {
@@ -1116,7 +1117,8 @@ async function runSupportHttpChecks() {
     'server/general-support/route-handler', 'app/api/general-support/route',
     'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
     'app/api/general-support/guest/route', 'server/general-support/guest-proof',
-    'server/general-support/mail-origin',
+    'server/general-support/mail-origin', 'server/general-support/notifications', 'server/general-support/validation', 'server/general-support/staff-push-config',
+    'server/general-support/staff-push-handler', 'app/api/staff-workspace/desktop-notifications/route',
     'server/mail-worker/wake-relay', 'app/api/mail-worker/wake/route', 'server/mail-worker/admin-status', 'server/staff-workspace/access'];
   const sourcePaths = files.map(file => [file, path.join(app, 'src', `${file}.ts`)]);
   for (const file of ['config', 'wake']) {
@@ -1188,6 +1190,70 @@ async function runSupportHttpChecks() {
     });
   });
 
+  describe('Reply notification policy', () => {
+    function fixture(PUBLIC_APP_ORIGIN) {
+      const { evaluate } = transportFixture('local', {}, false, []);
+      const config = evaluate('mail/config', specifier => assert.fail(`Unexpected mail configuration dependency ${specifier}`));
+      const origin = evaluate('server/general-support/mail-origin', specifier => {
+        if (specifier === 'server-only') return {};
+        assert.equal(specifier, '@jambo-finance/mail/config'); return config;
+      });
+      const state = { originReads: 0, databaseTouches: 0, queueTouches: 0, error: null };
+      const policy = evaluate('server/general-support/notifications', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === 'node:crypto') return { randomUUID };
+        if (specifier === 'drizzle-orm') return requireApp(specifier);
+        if (specifier === '../../database/general-support-notifications') return { generalSupportNotificationPreference: {} };
+        if (specifier === '@jambo-finance/mail/queue') return {
+          fromDrizzle() { state.queueTouches++; assert.fail('An unnotified self-reply must not open a queue boundary.'); },
+          enqueueSupportNotice() { state.queueTouches++; assert.fail('No outbound intent is allowed in this policy fixture.'); },
+        };
+        assert.equal(specifier, './mail-origin');
+        return { generalSupportMailOrigin() {
+          state.originReads++;
+          try { return origin.generalSupportMailOrigin({ PUBLIC_APP_ORIGIN }); }
+          catch (error) { state.error = error; throw error; }
+        } };
+      });
+      const context = actor => ({ actor, get transaction() {
+        state.databaseTouches++; return assert.fail('Suppression or configuration refusal must precede database work.');
+      } });
+      return { state, context, notify: policy.enqueueGeneralSupportNotice };
+    }
+
+    test('Staff and Admin self-replies need no outbound configuration or notification work', async () => {
+      for (const role of ['staff', 'admin']) for (const setting of [undefined, 'https://portal.example.invalid/support']) {
+        const f = fixture(setting), userId = `fictional-${role}`;
+        await f.notify(f.context({ kind: 'user', userId, sessionId: `fictional-${role}-session` }),
+          { kind: 'staff-reply', eventId: randomUUID(), ticket: { requesterUserId: userId } });
+        assert.equal(f.state.originReads, 0); assert.equal(f.state.databaseTouches, 0); assert.equal(f.state.queueTouches, 0);
+      }
+    });
+
+    test('a reply to another requester still requires the actual canonical outbound origin', async () => {
+      for (const setting of [undefined, 'https://portal.example.invalid/support']) {
+        const f = fixture(setting);
+        await assert.rejects(f.notify(f.context({ kind: 'user', userId: 'fictional-staff', sessionId: 'fictional-session' }),
+          { kind: 'staff-reply', eventId: randomUUID(), ticket: { requesterUserId: 'fictional-requester' } }),
+        error => error === f.state.error);
+        assert.equal(f.state.originReads, 1); assert.equal(f.state.databaseTouches, 0); assert.equal(f.state.queueTouches, 0);
+      }
+    });
+
+    test('receipt, resolution and guest-recipient notices cannot use the self-reply exemption', async () => {
+      for (const value of [
+        { kind: 'received', actor: { kind: 'user', userId: 'fictional-requester' }, requesterUserId: 'fictional-requester' },
+        { kind: 'resolved', actor: { kind: 'user', userId: 'fictional-requester' }, requesterUserId: 'fictional-requester' },
+        { kind: 'staff-reply', actor: { kind: 'guest', guestId: 'fictional-guest' }, requesterUserId: null },
+      ]) {
+        const f = fixture(undefined);
+        await assert.rejects(f.notify(f.context(value.actor), { kind: value.kind, eventId: randomUUID(),
+          ticket: { requesterUserId: value.requesterUserId, requesterGuestId: 'fictional-guest' } }), error => error === f.state.error);
+        assert.equal(f.state.originReads, 1); assert.equal(f.state.databaseTouches, 0); assert.equal(f.state.queueTouches, 0);
+      }
+    });
+  });
+
   function requestHandler(entries, profile, { pathname, operation, headers: defaults }) {
     return async (options = {}) => {
       const method = options.method ?? 'POST', spec = profiles[profile];
@@ -1242,6 +1308,54 @@ async function runSupportHttpChecks() {
         headers: { cookie: 'synthetic-native-cookie=opaque' } });
       return { state, http, handle };
     }
+
+    test('desktop settings enforce the exact origin, authorized native sign-in and browser endpoint shape', async () => {
+      const profile = 'deployed';
+      const { config, evaluate } = transportFixture(profile, {}, false, ['STAFF_WEB_PUSH_PRIVATE_KEY']);
+      const mailConfig = evaluate('mail/config', specifier => assert.fail(specifier));
+      const pushConfig = evaluate('server/general-support/staff-push-config', specifier => {
+        assert.equal(specifier, '@jambo-finance/mail/config'); return mailConfig;
+      });
+      const validation = evaluate('server/general-support/validation', specifier => {
+        assert.equal(specifier, 'better-auth/api'); return { APIError, isAPIError };
+      });
+      let entered = 0;
+      const actor = { userId: 'staff-test', sessionId: 'native-session' };
+      const handler = evaluate('server/general-support/staff-push-handler', specifier => {
+        const dependencies = {
+          'server-only': {}, 'drizzle-orm': {}, 'better-auth/api': { APIError, isAPIError }, '@jambo-finance/mail/config': mailConfig,
+          '@jambo-finance/mail/queue': {}, '../../database/staff-push-subscriptions': {}, './staff-push-config': pushConfig,
+          './validation': validation, './transactions': {
+            async withAccount(_headers, { mode, expectedViewerUserId }, work) {
+              entered++;
+              assert.equal(mode, 'staff');
+              if (expectedViewerUserId !== actor.userId) validation.accessDenied();
+              return { ...await work({ actor }), viewerUserId: actor.userId, viewerSessionId: actor.sessionId };
+            },
+            requireStaff: () => ({ membershipRevision: 1 }),
+          },
+        };
+        assert.ok(Object.hasOwn(dependencies, specifier)); return dependencies[specifier];
+      });
+      const route = evaluate('app/api/staff-workspace/desktop-notifications/route', specifier => {
+        if (specifier === '@/configuration/authentication-access') return config;
+        assert.equal(specifier, '@/server/general-support/staff-push-handler'); return handler;
+      });
+      const handle = requestHandler(route, profile, { pathname: '/api/staff-workspace/desktop-notifications' });
+      const input = { expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId };
+      const body = (fields = {}, operation = 'status') => JSON.stringify({ operation, input: { ...input, ...fields } });
+      assert.equal((await handle({ body: body(), headers: { origin: 'https://unrelated.example.invalid' } })).status, 404);
+      assert.equal((await handle({ body: body({ endpoint: 'https://localhost/secret' }) })).status, 400);
+      assert.equal((await handle({ body: body({ endpoint: 'https://fcm.googleapis.com@unrelated.example.invalid/fcm/send/fake' }) })).status, 400);
+      assert.equal(entered, 0);
+      assert.equal((await handle({ body: body({ expectedViewerSessionId: 'old-session' }) })).status, 403);
+      assert.equal((await handle({ body: body({ expectedViewerUserId: 'other-staff' }) })).status, 403);
+      const response = await handle({ body: body() });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.deepEqual(await response.json(), { data: { enabled: false, publicKey: null,
+        viewerUserId: actor.userId, viewerSessionId: actor.sessionId } });
+    });
 
     test('real route canonicalizes local/ngrok/deployed transport and preserves the request cookie', async () => {
       for (const profile of Object.keys(profiles)) {
@@ -5828,20 +5942,31 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
 }
 
 async function runSignedInSupportBrowser(args, startWorkspaceHost) {
-  const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+  const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
 
   const app = fileURLToPath(new URL('../../', import.meta.url));
   const repository = path.resolve(app, '../..');
   const fixtureFile = fileURLToPath(new URL('./general-support-fixture.tsx', import.meta.url));
-  const output = path.join(repository, 'docs/output/.tmp/support-browser/g1b-browser');
+  const timing = args.includes('--performance');
+  const outputRoot = path.join(repository, 'docs/output/.tmp/support-browser',
+    timing ? 'g1b-browser-performance' : 'g1b-browser');
   const { AbortSignal, Buffer, fetch } = globalThis;
   const ticketId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const createdTicketId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const filingCaseId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const longTicketId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
   const moduleSelector = '[data-general-support-mode]';
+  const accountSupportPath = '/en/account/support';
+  const createForm = 'form[name="general-support-create"]';
+  const createSubject = `${createForm} input[name="subject"]`;
+  const createBody = `${createForm} textarea`;
+  const replyBody = 'form[name="general-support-reply"] textarea';
+  const historyLink = `.support-ticket-link[href$="/${ticketId}"]`;
+  const measurementTimeoutMs = 8_000;
   const sourceFolders = ['src/features/general-support', 'src/features/staff-workspace', 'src/features/client-account',
-    'src/features/account-settings', 'src/features/staff-session', 'src/features/authentication', 'src/components/controls',
+    'src/features/account-settings', 'src/features/tax-filing-cases', 'src/features/staff-session', 'src/features/authentication', 'src/components/controls',
     'src/components/branding', 'src/components/theme', 'src/components/navigation', 'src/localization',
     'message-catalogs/general-support', 'message-catalogs/staff-workspace', 'message-catalogs/account', 'message-catalogs/authentication'];
   const catalog = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
@@ -5851,6 +5976,9 @@ async function runSignedInSupportBrowser(args, startWorkspaceHost) {
     const names = ['src/app/globals.css', 'tests/browser/general-support-fixture.tsx',
       'tests/browser/support.test.mjs', 'tests/browser/workspace-host.mjs',
       'message-catalogs/en.json', 'message-catalogs/sw.json',
+      'src/app/[locale]/(staff)/staff/page.tsx', 'src/app/[locale]/(staff)/staff/work/page.tsx',
+      'src/app/[locale]/(staff)/staff/work/conversations/page.tsx',
+      'src/app/[locale]/(staff)/staff/work/conversations/[caseId]/page.tsx',
       'src/app/[locale]/(staff)/staff/work/general-support/page.tsx',
       'src/app/[locale]/(staff)/staff/work/general-support/[ticketId]/page.tsx',
       'src/app/[locale]/(client)/account/support/page.tsx',
@@ -5898,7 +6026,13 @@ export default async function Layout({children,params}:{children:ReactNode;param
           `export {default,generateMetadata} from ${JSON.stringify(original)};\n`);
       }
     }
-    for (const route of ['sign-in', 'account', 'staff']) {
+    for (const route of ['staff', 'staff/work', 'staff/work/conversations', 'staff/work/conversations/[caseId]']) {
+      const folder = path.join(appDirectory, '[locale]', route);
+      await mkdir(folder, { recursive: true });
+      const original = path.join(app, 'src/app/[locale]/(staff)', route, 'page.tsx');
+      await writeFile(path.join(folder, 'page.tsx'), `export {default} from ${JSON.stringify(original)};\n`);
+    }
+    for (const route of ['sign-in', 'account']) {
       const folder = path.join(appDirectory, '[locale]', route);
       await mkdir(folder, { recursive: true });
       await writeFile(path.join(folder, 'page.tsx'), `export {GeneralSupportFixtureDestination as default} from ${JSON.stringify(fixtureFile)};\n`);
@@ -5908,13 +6042,15 @@ export default async function Layout({children,params}:{children:ReactNode;param
       .map(folder => `\n@source ${JSON.stringify(path.join(app, folder))};`).join(''));
   }
 
-  function backend(role = 'admin') {
+  function backend(role = 'admin', { historyDelayMs = 0, createDelayMs = 0, caseConversations = false } = {}) {
     const started = Date.now();
     const state = { viewer: role === 'client' ? 'synthetic-requester' : `synthetic-${role}`, role,
       sessionId: 'synthetic-native-session', active: true, locked: false, generalSupport: true,
-      lastActivity: started, policyRevision: 1, nextWrite: 'normal', readGate: null, statusGate: null,
+      lastActivity: started, policyRevision: 1, nextWrite: 'normal', readGate: null, caseReadGate: null, listGate: null, statusGate: null,
       staffAccess: false, accessRevision: 0 };
-    const calls = [], writeBodies = [], receipts = new Map();
+    const calls = [], writeBodies = [], receipts = new Map(), claims = [];
+    const seedClaim = (id = ticketId) => claims.push({ claimId: identifier(950 + claims.length), ticketId: id, state: 'pending',
+      requestedAt: new Date().toISOString(), requester: { userId: 'synthetic-staff', fullName: 'Asha Example' }, eligibleToApprove: true });
     const tickets = new Map([[ticketId, { id: ticketId, subject: 'I need help opening my account settings', status: 'open', revision: 1,
       requester: {userId:'synthetic-requester',fullName:'Neema Example',role:'requester'}, assignee: null, createdAt: new Date(started).toISOString(), updatedAt: new Date(started).toISOString(), resolvedAt: null }]]);
     const messages = new Map([[ticketId, [{ id: identifier(1), number: '1', body: 'The settings page did not load. What should I try next?',
@@ -5931,6 +6067,12 @@ export default async function Layout({children,params}:{children:ReactNode;param
     }
     const viewer = () => ({ viewerUserId: state.viewer, viewerSessionId: state.sessionId });
     const viewerName = () => state.role === 'client' ? 'Neema Example' : state.role === 'staff' ? 'Asha Example' : 'Baraka Example';
+    const workspaceAdmission = sessionPolicy => ({
+      viewer: { userId: state.viewer, sessionId: state.sessionId, fullName: viewerName(), email: `${state.role}@example.invalid` },
+      membership: { role: state.role === 'admin' ? 'admin' : 'staff', state: 'active', revision: 1 }, sessionPolicy,
+      capabilities: { caseConversations, manageCaseConversations: caseConversations && state.role === 'admin',
+        generalSupport: state.generalSupport, manageGeneralSupport: state.role === 'admin' },
+    });
     const result = data => ({ value: { data: { ...viewer(), ...data } }, status: 200 });
     const fail = (code, status = 503) => ({ value: { code }, status });
     const staff = () => ({ role: state.role, revision: 1, membershipRevision: 1 });
@@ -5942,7 +6084,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
       const url = new URL(request.url);
       const envelope = request.postData ? JSON.parse(request.postData) : null;
       const input = envelope?.input ?? {};
-      calls.push({ path: url.pathname, method: request.method, operation: envelope?.operation ?? null, after: input.after ?? null });
+      calls.push({ path: url.pathname, method: request.method, operation: envelope?.operation ?? null,
+        ticketId: input.ticketId ?? null, after: input.after ?? null, ...(input.queue && { queue: input.queue }) });
       if (/\/api\/(?:account|staff-workspace)\/session\/(?:status|activity|lock)$/.test(url.pathname)) {
         if (url.pathname.endsWith('/status') && state.statusGate) await state.statusGate.promise;
         if (url.pathname.endsWith('/activity')) { state.lastActivity = Date.now(); state.policyRevision++; }
@@ -5950,6 +6093,13 @@ export default async function Layout({children,params}:{children:ReactNode;param
         return { value: policy(), status: 200 };
       }
       if (url.pathname === '/api/auth/sign-out') { state.active = false; return { value: { success: true }, status: 200 }; }
+      if (url.pathname === '/api/staff-workspace' && envelope?.operation === 'entry') {
+        if (state.statusGate) await state.statusGate.promise;
+        if (!state.active) return fail('UNAUTHORIZED', 401);
+        const sessionPolicy = policy();
+        const admission = state.locked ? null : workspaceAdmission(sessionPolicy);
+        return { value: { data: { sessionPolicy, admission } }, status: 200 };
+      }
       if (!state.active || state.locked) return fail('UNAUTHORIZED', 401);
       if (url.pathname === '/api/account/profile') return { value: {
         viewer: { userId: state.viewer, sessionId: state.sessionId },
@@ -5958,20 +6108,58 @@ export default async function Layout({children,params}:{children:ReactNode;param
       }, status: 200 };
       if (url.pathname === '/api/account/intake') return { value: { data: { viewerUserId: state.viewer, drafts: [] } }, status: 200 };
       if (url.pathname === '/api/staff-workspace') {
-        if (envelope.operation === 'admission') return { value: { data: {
-          viewer: { userId: state.viewer, sessionId: state.sessionId, fullName: viewerName(), email: `${state.role}@example.invalid` },
-          membership: { role: state.role === 'admin' ? 'admin' : 'staff', state: 'active', revision: 1 }, sessionPolicy: policy(),
-          capabilities: { caseConversations: false, manageCaseConversations: false,
-            generalSupport: state.generalSupport, manageGeneralSupport: state.role === 'admin' },
+        if (envelope.operation === 'admission') return { value: { data: workspaceAdmission(policy()) }, status: 200 };
+        return { value: { data: { viewer: { userId: state.viewer, sessionId: state.sessionId },
+          activeMembers: 3, pendingInvitations: 0, conversationsShown: caseConversations ? 1 : null } }, status: 200 };
+      }
+      if (url.pathname === '/api/tax-filing-cases/inbox' && caseConversations) {
+        return { value: { viewerUserId: state.viewer, scope: state.role === 'admin' ? 'manager' : 'staff', taxFilingCases: [{
+          id: filingCaseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1, createdAt: new Date(started).toISOString(), primarySupport: null,
+        }], nextCursor: null }, status: 200 };
+      }
+      if (url.pathname === '/api/tax-filing-cases/workspace' && caseConversations && (!envelope || (envelope.operation === 'read' && input.taxFilingCaseId === filingCaseId))) {
+        if (state.caseReadGate) await state.caseReadGate.promise;
+        return { value: { viewerUserId: state.viewer, workspace: {
+          taxFilingCase: { id: filingCaseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
+          access: { kind: 'manager' },
+          permissions: { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: true },
+          supportTeam: { members: [], nextCursor: null },
+          messages: [{ id: identifier(171), number: '1', authorUserId: 'synthetic-case-client',
+            body: 'Synthetic filing conversation.', createdAt: new Date(started).toISOString() }], nextAfter: null,
         } }, status: 200 };
-        return { value: { data: { activeMembers: 3, pendingInvitations: 0 } }, status: 200 };
       }
       if (url.pathname !== '/api/general-support') return fail('FIXTURE_CLOSED');
       const operation = envelope.operation;
-      if (['listStaff', 'readStaff', 'staff', 'listAccess', 'setAccess', 'replyStaff', 'assign', 'resolve'].includes(operation)
+      if (['listStaff', 'readStaff', 'staff', 'listAccess', 'setAccess', 'replyStaff', 'assign', 'resolve', 'listStaffNotices', 'listClaims', 'requestClaim', 'claimForSelf', 'decideClaim'].includes(operation)
         && !state.generalSupport) return fail('FORBIDDEN', 403);
-      if (operation === 'listOwn' || operation === 'listStaff') return result({ tickets: [...tickets.values()], nextAfterId: null,
-        ...(operation === 'listStaff' ? { staff: staff() } : {}) });
+      if (['staff', 'assign', 'claimForSelf', 'decideClaim'].includes(operation) && state.role !== 'admin') return fail('FORBIDDEN', 403);
+      if (operation === 'listStaffNotices') {
+        const pending = !input.afterId && state.role === 'admin' && claims.find(claim => claim.state === 'pending');
+        return result({ notices: pending ? [{ id: pending.claimId, ticketId: pending.ticketId, claimId: pending.claimId,
+          kind: 'claim-requested', createdAt: pending.requestedAt }] : [], nextAfterId: null });
+      }
+      if (operation === 'listClaims') {
+        const selected = claims.filter(claim => claim.ticketId === input.ticketId && (!input.pendingOnly || claim.state === 'pending'));
+        return result({ claims: state.role === 'admin' ? selected : selected.map(({ claimId, ticketId, state, requestedAt }) =>
+          ({ claimId, ticketId, state, requestedAt })), nextAfterId: null });
+      }
+      if (operation === 'listOwn' || operation === 'listStaff') {
+        if (state.listGate) await state.listGate.promise;
+        if (historyDelayMs) await delay(historyDelayMs);
+        const rows = [...tickets.values()].filter(ticket => {
+          if (input.queue === 'active') return ticket.status === 'open';
+          if (input.queue === 'available') return ticket.status === 'open' && !ticket.assignee;
+          if (input.queue === 'myWork') return ticket.status === 'open' && ticket.assignee?.userId === state.viewer;
+          if (input.queue === 'needsApproval' || input.queue === 'myRequests') return ticket.status === 'open' && !ticket.assignee
+            && claims.some(claim => claim.ticketId === ticket.id && claim.state === 'pending');
+          return true;
+        });
+        const after = input.afterId ? rows.findIndex(row => row.id === input.afterId) + 1 : 0;
+        if (input.afterId && after === 0) return fail('NOT_FOUND', 404);
+        const page = rows.slice(after, after + (input.limit ?? rows.length));
+        return result({ tickets: page, nextAfterId: after + page.length < rows.length ? page.at(-1)?.id ?? null : null,
+          ...(operation === 'listStaff' ? { staff: staff() } : {}) });
+      }
       if (operation === 'staff') return result({ staff: staffRows(), nextAfterUserId: null });
       if (operation === 'listAccess') return result({ members: accessRows(), staff: staff(), nextAfterUserId: null });
       if (operation === 'read' || operation === 'readStaff') {
@@ -5984,7 +6172,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
         return { value: { data: { ...captured, ticket: { ...ticket }, messages: page,
           nextAfter: remaining.length > limit ? page.at(-1).number : null,
           permissions: { requester: operation === 'read', staffRevision: operation === 'readStaff' ? staff().revision : null,
-            membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff',
+            membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff' && state.role === 'admin',
             resolve: operation === 'readStaff' && (state.role === 'admin' || ticket.assignee?.userId === state.viewer) } } }, status: 200 };
       }
       writeBodies.push(request.postData);
@@ -6001,12 +6189,28 @@ export default async function Layout({children,params}:{children:ReactNode;param
       }
       let id = input.ticketId;
       if (operation === 'create') {
+        if (createDelayMs) await delay(createDelayMs);
         id = createdTicketId;
         tickets.set(id, { id, subject: input.subject, status: 'open', revision: 1, requester:{userId:state.viewer,fullName:'Neema Example',role:'requester'}, assignee: null,
           createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), resolvedAt: null });
         messages.set(id, []);
       }
       const ticket = tickets.get(id); if (!ticket) return fail('FORBIDDEN', 403);
+      if (operation === 'requestClaim' || operation === 'decideClaim') {
+        if (ticket.assignee || ticket.status !== 'open' || input.expectedRevision !== ticket.revision) return fail('TICKET_CHANGED', 409);
+        if (operation === 'requestClaim' && state.role === 'staff') seedClaim();
+        const claim = operation === 'requestClaim' ? claims.at(-1) : claims.find(row => row.claimId === input.claimId);
+        if (!claim || claim.state !== 'pending') return fail('CLAIM_CHANGED', 409);
+        if (operation === 'decideClaim') {
+          claim.state = input.decision;
+          if (input.decision === 'approved') { ticket.assignee = staffRows()[0]; ticket.revision++; }
+        }
+        const response = result({ claimId: claim.claimId, ticketId: id,
+          ...(operation === 'requestClaim' ? { initialState: 'pending' } : { state: claim.state }) });
+        receipts.set(input.requestId, { fingerprint, response });
+        if (state.nextWrite === 'commit-unconfirmed') { state.nextWrite = 'normal'; return { fail: true }; }
+        return response;
+      }
       if (operation !== 'create') ticket.revision++;
       ticket.updatedAt = new Date().toISOString();
       let message;
@@ -6017,23 +6221,26 @@ export default async function Layout({children,params}:{children:ReactNode;param
             role: operation === 'replyStaff' ? state.role : 'requester' }, createdAt: ticket.updatedAt };
         thread.push(message);
       }
-      if (operation === 'assign') ticket.assignee = staffRows().find(row => row.userId === input.targetUserId);
+      if (operation === 'assign' || operation === 'claimForSelf') {
+        ticket.assignee = staffRows().find(row => row.userId === (operation === 'claimForSelf' ? state.viewer : input.targetUserId));
+        for (const claim of claims) if (claim.ticketId === id && claim.state === 'pending') claim.state = 'superseded';
+      }
       if (operation === 'resolve') { ticket.status = 'resolved'; ticket.resolvedAt = ticket.updatedAt; }
       if (operation === 'reopen') { ticket.status = 'open'; ticket.resolvedAt = null; }
       const response = result({ ticketId: id, eventId: identifier(400 + receipts.size), revision: ticket.revision,
         action: operation === 'create' ? 'ticket.created' : operation.startsWith('reply') ? 'message.created'
-          : operation === 'assign' ? 'ticket.assigned' : operation === 'resolve' ? 'ticket.resolved' : 'ticket.reopened',
+          : ['assign', 'claimForSelf'].includes(operation) ? 'ticket.assigned' : operation === 'resolve' ? 'ticket.resolved' : 'ticket.reopened',
         occurredAt: ticket.updatedAt, ...(message ? { message } : {}) });
       receipts.set(input.requestId, { fingerprint, response });
       if (state.nextWrite === 'commit-unconfirmed') { state.nextWrite = 'normal'; return { fail: true }; }
       return response;
     }
-    return { state, calls, writeBodies, tickets, messages, handle };
+    return { state, calls, writeBodies, tickets, messages, claims, seedClaim, staffRows, handle };
   }
 
-  async function waitFor(page, fn, argument, timeout = 20_000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(60); }
+  async function waitFor(page, fn, argument, timeout = 20_000, interval = 60) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(interval); }
     const excerpt = await page.eval(() => document.body.innerText.slice(-1500));
     throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}; ${excerpt}`);
   }
@@ -6075,24 +6282,189 @@ export default async function Layout({children,params}:{children:ReactNode;param
   }
   function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 
+  function usable(selector) {
+    const field = document.querySelector(selector);
+    return !!field && !field.disabled && !field.closest('[hidden],[inert]') && !!field.getClientRects().length;
+  }
+
+  function requesterAccessGeometry() {
+    const rect = selector => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return [x, y, width, height].map(Math.round);
+    };
+    return { scroll: Math.round(window.scrollY), masthead: rect('.account-masthead'),
+      session: rect('.account-session'), body: rect('.account-content') };
+  }
+
+  function ticketHistoryPosition(top) {
+    const history = document.querySelector('.support-history');
+    if (!history || history.closest('[hidden],[inert]')) return null;
+    if (top !== undefined) history.scrollTop = top;
+    const edge = history.getBoundingClientRect().top;
+    const first = [...history.querySelectorAll('[data-support-message-number]')].find(message =>
+      message.getBoundingClientRect().bottom > edge);
+    return { top: Math.round(history.scrollTop), number: first?.dataset.supportMessageNumber ?? null,
+      offset: first ? Math.round(first.getBoundingClientRect().top - edge) : null };
+  }
+
+  async function coverPage(browser, page, hiddenContent = replyBody) {
+    await page.send('Page.bringToFront');
+    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+    try {
+      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      const covering = new Page(browser, targetId, sessionId);
+      await covering.send('Page.bringToFront');
+      await waitFor(page, selector => document.visibilityState === 'hidden' && !document.querySelector(selector),
+        hiddenContent, measurementTimeoutMs, 15);
+      return covering;
+    } catch (error) {
+      await browser.send('Target.closeTarget', { targetId });
+      throw error;
+    }
+  }
+
+  function timingSampleCount() {
+    const option = args.find(argument => argument.startsWith('--performance-samples='));
+    const samples = Number(option?.slice('--performance-samples='.length) ?? 20);
+    assert.ok(Number.isInteger(samples) && samples >= 1 && samples <= 30,
+      'Performance samples must be an integer from 1 to 30 per cache condition.');
+    return samples;
+  }
+
+  function summarizeMeasurements(samples) {
+    const groups = Map.groupBy(samples, ({ cache, metric }) => `${cache}:${metric}`);
+    return Object.fromEntries([...groups].map(([key, observations]) => {
+      const durations = observations.filter(sample => sample.milliseconds !== undefined)
+        .map(sample => sample.milliseconds).sort((left, right) => left - right);
+      const percentile = fraction => durations[Math.ceil(fraction * durations.length) - 1] ?? null;
+      return [key, { attempts: observations.length, failures: observations.length - durations.length,
+        p50Ms: percentile(0.5), p95Ms: percentile(0.95),
+        requestCount: observations.reduce((total, sample) => total + sample.calls.length, 0),
+        cancellationCount: observations.reduce((total, sample) => total + sample.cancellations.length, 0) }];
+    }));
+  }
+
+  function seedLongThread(model, id = ticketId) {
+    const now = new Date().toISOString();
+    model.tickets.set(id, { ...model.tickets.get(ticketId), id, revision: 60 });
+    model.messages.set(id, Array.from({ length: 60 }, (_, index) => ({
+      id: identifier(1000 + index), number: String(index + 1), body: `Synthetic history message ${index + 1}.`,
+      author: { userId: 'synthetic-requester', fullName: 'Neema Example', role: 'requester' }, createdAt: now,
+    })));
+  }
+
+  function ticketReady({ path, minimumMessages = 1 }) {
+    const field = document.querySelector('form[name="general-support-reply"] textarea');
+    return document.location.pathname === path && document.visibilityState === 'visible'
+      && !!field && !field.disabled && !!field.getClientRects().length
+      && document.querySelectorAll('.support-message').length >= minimumMessages;
+  }
+
+  async function collectPerformance({ browser, scenario, publicOrigin, measurements }) {
+    const attempts = timingSampleCount();
+    const help = accountSupportPath;
+    const ticket = `${help}/${ticketId}`;
+    const longTicket = `${help}/${longTicketId}`;
+    const createdTicket = `${help}/${createdTicketId}`;
+    const waitMeasured = (page, condition, argument) => waitFor(page, condition, argument, measurementTimeoutMs, 15);
+    let consecutiveFailures = 0;
+
+    for (let index = 1; index <= attempts && consecutiveFailures < 3; index++) {
+      for (const cache of ['cold', 'warm']) {
+        const current = await scenario({ role: 'client', historyDelayMs: 400, createDelayMs: 120 });
+        const { page, model, cancellations } = current;
+        const navigate = pathname => page.goto(publicOrigin + pathname, { settleMs: 0, timeoutMs: measurementTimeoutMs });
+        const sample = { cache, index };
+        async function measure(action, checkpoints) {
+          const started = performance.now(), firstCall = model.calls.length, firstCancel = cancellations.length;
+          for (const [position, [metric, condition, argument]] of checkpoints.entries()) {
+            try {
+              if (position === 0) await action();
+              await waitMeasured(page, condition, argument);
+              measurements.samples.push({ ...sample, metric, milliseconds: Math.round(performance.now() - started),
+                calls: model.calls.slice(firstCall), cancellations: cancellations.slice(firstCancel) });
+            } catch (error) {
+              measurements.samples.push({ ...sample, metric, error: error.message,
+                calls: model.calls.slice(firstCall), cancellations: cancellations.slice(firstCancel) });
+              throw error;
+            }
+          }
+        }
+
+        try {
+          seedLongThread(model, longTicketId);
+          await page.send('Network.setCacheDisabled', { cacheDisabled: cache === 'cold' });
+          await page.send('Page.bringToFront');
+          if (cache === 'warm') {
+            await navigate(help);
+            await waitMeasured(page, usable, historyLink);
+            await navigate(ticket);
+            await waitMeasured(page, ticketReady, { path: ticket });
+          }
+          await measure(() => navigate(help), [
+            ['help-to-compose', usable, createSubject],
+            ['help-to-history', usable, historyLink],
+          ]);
+          await measure(() => navigate(ticket), [['ticket-to-thread', ticketReady, { path: ticket }]]);
+          const covering = await coverPage(browser, page);
+          try {
+            await measure(() => page.send('Page.bringToFront'), [['return-to-thread', ticketReady, { path: ticket }]]);
+          } finally {
+            await covering.close();
+          }
+          await measure(() => navigate(longTicket), [['long-ticket-to-thread', ticketReady, { path: longTicket, minimumMessages: 25 }]]);
+          await navigate(help);
+          await waitMeasured(page, usable, createSubject);
+          await waitMeasured(page, usable, historyLink);
+          await type(page, createSubject, 'Synthetic request timing');
+          await type(page, createBody, 'Synthetic request body for the browser timing fixture.');
+          await measure(() => click(page, `${createForm} button[type="submit"]`), [
+            ['create-to-feedback', usableStatus, `${moduleSelector}[aria-busy="true"]`],
+            ['create-to-confirmed-ticket', ticketReady, { path: createdTicket }],
+          ]);
+          consecutiveFailures = 0;
+        } catch (error) {
+          measurements.failedSamples.push({ ...sample, error: error.message });
+          consecutiveFailures++;
+        } finally {
+          await current.close();
+        }
+        if (consecutiveFailures >= 3) break;
+      }
+    }
+    measurements.summary = summarizeMeasurements(measurements.samples);
+  }
+
+  function usableStatus(selector) {
+    return !!document.querySelector(selector)?.getClientRects().length;
+  }
+
   async function run({ publicOrigin, child, temporaryDirectory }) {
-    await mkdir(output, { recursive: true });
+    await mkdir(outputRoot, { recursive: true });
+    const output = await mkdtemp(path.join(outputRoot, 'run-'));
     const before = await hashes();
     const receipt = { scope: 'Actual routed general-support React module composed in real Account/Staff frames; synthetic HTTP DTOs only.',
       limits: ['No native Auth ceremony, account, database, permissions activation, email, provider or deployment.',
-        'Tab returns use actual Chrome visibility. Select changes are synthetic; text entry, clicks and Tab keys use browser CDP input.',
-        'No screen reader, physical device, native-language, performance or live notification acceptance.'],
+        'Text entry, clicks and Tab keys use browser CDP input. Performance return samples use actual tab visibility.',
+        'No screen reader, physical device, native-language, deployed performance or live notification acceptance.'],
       node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flowScreenshots: [], flows: [],
       resources: { publicOrigin, temporaryDirectory, serverPid: child.pid, browserProfile: null,
         browserPid: null, browserProfileRemoved: false }, expectedCancellations: [], externalRequests: [], errors: [] };
     let browser;
-    async function scenario({ role = 'admin', theme = 'light', width = 1440, height = 900 } = {}) {
-      const model = backend(role), page = await browser.newPage({ width, height });
-      const canceled = new Set(), outstanding = new Set();
+    async function scenario({ role = 'admin', theme = 'light', width = 1440, height = 900, historyDelayMs, createDelayMs, caseConversations } = {}) {
+      const model = backend(role, { historyDelayMs, createDelayMs, caseConversations }), page = await browser.newPage({ width, height });
+      const canceled = new Set(), outstanding = new Set(), apiRequests = new Map(), cancellations = [];
       let closing = false;
       await page.send('Network.enable');
+      const stopRequests = browser.on(page.sessionId, 'Network.requestWillBeSent', event => {
+        const url = new URL(event.request.url);
+        if (url.origin === publicOrigin && url.pathname.startsWith('/api/')) apiRequests.set(event.requestId, url.pathname);
+      });
       const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
-        if (event.canceled) canceled.add(event.requestId);
+        if (!event.canceled) return;
+        canceled.add(event.requestId);
+        const requestPath = apiRequests.get(event.requestId);
+        if (requestPath) cancellations.push(requestPath);
       });
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
       await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
@@ -6102,7 +6474,11 @@ export default async function Layout({children,params}:{children:ReactNode;param
           if (url.origin !== publicOrigin) { receipt.externalRequests.push({ origin: url.origin });
             await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
           if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
-          const response = await model.handle(event.request);
+          const pending = { ...event.request };
+          if (pending.hasPostData && !pending.postData && event.networkId) {
+            pending.postData = (await page.send('Network.getRequestPostData', { requestId: event.networkId })).postData;
+          }
+          const response = await model.handle(pending);
           if (response.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
           await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: response.status,
             responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
@@ -6115,32 +6491,52 @@ export default async function Layout({children,params}:{children:ReactNode;param
         }).finally(() => outstanding.delete(work));
         outstanding.add(work);
       });
-      async function goto(pathname) {
+      async function goto(pathname, selector = moduleSelector) {
         await page.goto(publicOrigin + pathname, { settleMs: 100 }); await page.send('Page.bringToFront');
-        await waitFor(page, selector => !!document.querySelector(selector), moduleSelector);
+        await waitFor(page, selector => !!document.querySelector(selector), selector);
       }
-      return { model, page, goto, async close() {
+      return { model, page, goto, cancellations, async close() {
         closing = true; stopFetch();
         model.state.readGate?.resolve(); model.state.readGate = null;
+        model.state.caseReadGate?.resolve(); model.state.caseReadGate = null;
+        model.state.listGate?.resolve(); model.state.listGate = null;
         model.state.statusGate?.resolve(); model.state.statusGate = null;
         await page.send('Fetch.disable');
         await Promise.allSettled([...outstanding]);
         receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
-        await page.close(); stopNetwork();
+        await page.close(); stopNetwork(); stopRequests();
       } };
     }
     try {
       const deadline = Date.now() + 60_000;
-      for (;;) {
-        try { const response = await fetch(publicOrigin + '/en/account/support', { signal: AbortSignal.timeout(2000) }); if (response.ok) break; }
-        catch { /* Wait only for the owned fixture host to compile. */ }
-        if (Date.now() >= deadline) throw new Error('Owned fixture host did not become ready.');
-        await delay(100);
+      const prime = timing ? [accountSupportPath, ...[ticketId, longTicketId, createdTicketId].map(id => `${accountSupportPath}/${id}`)]
+        : [accountSupportPath];
+      for (const pathname of prime) {
+        for (;;) {
+          try { const response = await fetch(publicOrigin + pathname, { signal: AbortSignal.timeout(2000) }); if (response.ok) break; }
+          catch { /* Wait only for the owned fixture host to compile. */ }
+          if (Date.now() >= deadline) throw new Error('Owned fixture host did not become ready.');
+          await delay(100);
+        }
       }
       browser = await Browser.launch();
       receipt.resources.browserProfile = browser.dir;
       receipt.resources.browserPid = browser.proc.pid;
-      if (!args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
+      if (timing) {
+        receipt.performance = {
+          scope: 'Chrome CDP on isolated Next development host with synthetic signed-in API responses and precompiled routes.',
+          cold: 'Fresh page and HTTP cache disabled. Server compilation excluded.',
+          warm: 'HTTP cache enabled. Help and ordinary detail primed in the same page. Server compilation excluded.',
+          timing: 'Monotonic wall time from operation start through observed usable content. Navigation waits for page load; readiness is sampled every 15 ms.',
+          counts: 'API calls observed by the fixture and same-origin API cancellations observed by Chrome. Checkpoints for one action are cumulative.',
+          model: 'Two seeded tickets, including one 60-message thread. History response delayed 400 ms and create response delayed 120 ms.',
+          browser: (await browser.send('Browser.getVersion')).product,
+          requestedPerCache: timingSampleCount(), samples: [], failedSamples: [],
+        };
+        await collectPerformance({ browser, scenario, publicOrigin, measurements: receipt.performance });
+        assert.equal(receipt.performance.failedSamples.length, 0, 'See failed browser timing samples in review.json.');
+      }
+      if (!timing && !args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
         for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const surface of ['staff', 'account']) {
           const current = await scenario({ role: surface === 'staff' ? 'admin' : 'client', theme, width, height });
           try {
@@ -6165,7 +6561,174 @@ export default async function Layout({children,params}:{children:ReactNode;param
           } finally { await current.close(); }
         }
       }
-      if (!args.includes('--screens-only')) {
+      if (!timing && !args.includes('--screens-only')) {
+        for (const [width, height, theme] of [[1440, 900, 'light'], [390, 844, 'dark']]) {
+          const desk = await scenario({ width, height, theme, caseConversations: true });
+          const surface = '[data-workspace-work-surface]';
+          const casePath = `/en/staff/work/conversations/${filingCaseId}`;
+          const supportPath = `/en/staff/work/general-support/${ticketId}?queue=needsApproval`;
+          const frameworkPath = '/en/staff/work';
+          const capture = (name) => desk.page.screenshot({ path: join(output, `${name}-${width}.png`), format: 'png' });
+          let covering;
+          try {
+            desk.model.seedClaim();
+            const original = desk.model.tickets.get(ticketId);
+            for (let index = 1; index < 99; index++) {
+              const id = identifier(2_000 + index);
+              desk.model.tickets.set(id, { ...original, id, subject: `Synthetic work item ${index}` });
+              if (index < 5) desk.model.seedClaim(id);
+            }
+            await desk.goto('/en/staff', '.workspace-overview');
+            await waitFor(desk.page, path => [...document.querySelectorAll('.workspace-overview-updates .workspace-notice')].some(notice =>
+              notice.querySelector('.workspace-notice-title')?.textContent === 'Claim awaiting your review'
+              && notice.querySelector('a')?.getAttribute('href') === path), supportPath);
+            await waitFor(desk.page, path => [...document.querySelectorAll('.workspace-ledger a')].some(link => link.getAttribute('href') === path), supportPath);
+            assert.equal(await desk.page.eval(path => [...document.querySelectorAll('.workspace-ledger a')].some(link => link.getAttribute('href') === path), frameworkPath), true);
+            await waitFor(desk.page, () => document.querySelectorAll('.workspace-overview-primary .workspace-work-rows li').length === 3);
+            await capture('overview-active-work');
+            const nav = width > 1024 ? '.workspace-nav-top' : '.workspace-drawer';
+            if (width <= 1024) await clickText(desk.page, 'Menu');
+            await click(desk.page, `${nav} a[href="${frameworkPath}"]`);
+            await waitFor(desk.page, () => !!document.querySelector('#staff-work-title'));
+            const caseItem = `[data-work-item="case:${filingCaseId}"]`;
+            const queue = '.workspace-work-list-panel';
+            const paginator = '.workspace-work-paginator';
+            const pageSelect = `${paginator} select`;
+            const selectedAction = '#staff-work-detail a';
+            const back = '.workspace-work-back';
+            assert.equal(await desk.page.eval(selector => !!document.querySelector(selector), selectedAction), false);
+            await waitFor(desk.page, ({ queue, pageSelect }) =>
+              !!document.querySelector(pageSelect) && !document.querySelector(`${queue} [role=status]`).textContent.includes('Loading queues'),
+            { queue, pageSelect });
+            const caret = await desk.page.eval(selector => {
+              const select = document.querySelector(selector);
+              const arrow = select.parentElement.querySelector('.native-select-chevron');
+              const box = select.getBoundingClientRect(), icon = arrow.getBoundingClientRect();
+              return { center: Math.abs((box.top + box.bottom - icon.top - icon.bottom) / 2),
+                inset: box.right - icon.right, padding: parseFloat(getComputedStyle(select).paddingInlineEnd),
+                arrowWidth: icon.width, pointerEvents: getComputedStyle(arrow).pointerEvents };
+            }, pageSelect);
+            assert.ok(caret.center <= 1 && caret.inset >= 11 && caret.padding > caret.inset + caret.arrowWidth);
+            assert.equal(caret.pointerEvents, 'none');
+            const queueReady = (number, rows) => waitFor(desk.page, ({ queue, pageSelect, number, rows }) => {
+              const list = document.querySelector(queue);
+              return list.getAttribute('aria-busy') !== 'true' && document.querySelector(pageSelect)?.value === String(number)
+                && list.querySelectorAll('[data-work-item]').length === rows;
+            }, { queue, pageSelect, number, rows });
+            await queueReady(1, 8);
+            await click(desk.page, `[data-work-item="support:${ticketId}"]`);
+            await waitFor(desk.page, path => !!document.querySelector(`#staff-work-detail a[href="${path}"]`), supportPath);
+            if (width === 390) {
+              await click(desk.page, back);
+              await waitFor(desk.page, id => document.activeElement.getAttribute('data-work-item') === `support:${id}`, ticketId);
+            }
+            const next = `${paginator} button:last-child`;
+            const previous = `${paginator} button:first-child`;
+            for (let number = 2; number <= 13; number++) {
+              await waitFor(desk.page, selector => !document.querySelector(selector).disabled, next);
+              await click(desk.page, next);
+              await queueReady(number, number === 13 ? 4 : 8);
+            }
+            assert.equal(await desk.page.eval(selector => document.querySelector(selector).disabled, next), true);
+            assert.ok(await desk.page.eval(selector => document.querySelector(selector).textContent.includes('97–100 of 100'),
+              `${queue} [role="status"]`));
+            await capture('work-100-items');
+            const move = (selector, number) => click(desk.page, selector).then(() => queueReady(number, 8));
+            await click(desk.page, previous);
+            await queueReady(12, 8);
+            const pageTimings = [];
+            for (let sample = 0; sample < 20; sample++) {
+              const started = performance.now();
+              await move(sample % 2 === 0 ? previous : next, sample % 2 === 0 ? 11 : 12);
+              pageTimings.push(performance.now() - started);
+            }
+            const ordered = pageTimings.toSorted((a, b) => a - b);
+            receipt.workPagination ??= [];
+            receipt.workPagination.push({ width, height, theme, workItems: 100, pageTimings,
+              p95Ms: ordered[Math.ceil(.95 * ordered.length) - 1] });
+            await desk.page.eval(({ selector, page }) => {
+              const select = document.querySelector(selector);
+              select.value = page;
+              select.dispatchEvent(new Event('change', { bubbles: true }));
+            }, { selector: pageSelect, page: '2' });
+            await queueReady(2, 8);
+            await waitFor(desk.page, selector => !!document.querySelector(selector), caseItem);
+            await click(desk.page, caseItem);
+            await waitFor(desk.page, path => !!document.querySelector(`#staff-work-detail a[href="${path}"]`), casePath);
+            if (width === 390) {
+              await click(desk.page, back);
+              await queueReady(2, 8);
+              await waitFor(desk.page, selector => document.activeElement.matches(selector), caseItem);
+              await click(desk.page, caseItem);
+            }
+            await capture('work-active-queue');
+            await click(desk.page, `.workspace-work a[href="${casePath}"]`);
+            await waitFor(desk.page, () => document.body.innerText.includes('Synthetic filing conversation.'));
+            assert.ok(await desk.page.eval(selector => document.querySelector(selector)?.contains(document.querySelector('.filing-workspace-content')), surface));
+            await capture('case-in-shared-card');
+            await desk.goto(supportPath);
+            await waitFor(desk.page, usable, replyBody);
+            await desk.page.eval(() => globalThis.scrollTo(0, 0));
+            const geometry = () => desk.page.eval(selector => {
+              const shell = document.querySelector(selector);
+              const box = shell.getBoundingClientRect();
+              const paint = getComputedStyle(shell, '::before');
+              return { x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height),
+                filter: paint.backdropFilter, border: paint.borderTopWidth, width: innerWidth, scrollWidth: document.documentElement.scrollWidth };
+            }, surface);
+            const live = await geometry();
+            assert.equal(live.border, '1px');
+            assert.match(live.filter, /blur/);
+            assert.ok(live.scrollWidth <= width + 1);
+            covering = await coverPage(browser, desk.page);
+            desk.model.state.statusGate = deferred();
+            desk.model.state.readGate = deferred();
+            await desk.page.send('Page.bringToFront');
+            await waitFor(desk.page, () => !!document.querySelector('.workspace-access-skeleton'));
+            assert.equal(await desk.page.eval(usable, replyBody), false);
+            const pending = await geometry();
+            desk.model.state.statusGate.resolve();
+            await waitFor(desk.page, () => !!document.querySelector('.support-body-pending'));
+            const loading = await geometry();
+            desk.model.state.readGate.resolve();
+            await waitFor(desk.page, usable, replyBody);
+            const returned = await geometry();
+            for (const sample of [pending, loading, returned]) assert.deepEqual([sample.x, sample.y, sample.w, sample.h],
+              [live.x, live.y, live.w, live.h], JSON.stringify({ live, sample }));
+            await capture('general-support-in-shared-card');
+            receipt.flows.push({ name: 'Overview and direct Work navigation reveal scoped queues; both detail routes share one card; General Support geometry holds through admission and resource loading',
+              width, height, theme, layout: { live, pending, loading, returned } });
+          } finally { await covering?.close(); await desk.close(); }
+        }
+
+        const pendingHistory = await scenario({ role: 'client' });
+        const createdPath = `${accountSupportPath}/${createdTicketId}`;
+        const createdNavigations = [];
+        const stopCreateNavigation = browser.on(pendingHistory.page.sessionId, 'Page.navigatedWithinDocument', ({ url }) => {
+          if (new URL(url).pathname === createdPath) createdNavigations.push(url);
+        });
+        try {
+          pendingHistory.model.state.listGate = deferred();
+          await pendingHistory.goto(accountSupportPath);
+          await waitFor(pendingHistory.page, usable, createSubject);
+          assert.equal(await pendingHistory.page.eval(selector => !!document.querySelector(selector), historyLink), false);
+          assert.equal(pendingHistory.model.calls.filter(call => call.operation === 'listOwn').length, 1);
+          await type(pendingHistory.page, createSubject, 'A request while history is pending');
+          await type(pendingHistory.page, createBody, 'Please keep this new request usable while history loads.');
+          await clickText(pendingHistory.page, catalog.en.sendRequest);
+          await waitFor(pendingHistory.page, ticketReady, { path: createdPath });
+          pendingHistory.model.state.listGate.resolve();
+          await delay(120);
+          assert.equal(pendingHistory.model.calls.filter(call => call.operation === 'listOwn').length, 1);
+          assert.equal(pendingHistory.model.calls.filter(call => call.operation === 'create').length, 1);
+          assert.deepEqual(pendingHistory.model.calls.filter(call => call.operation === 'read').map(call => call.ticketId), [createdTicketId]);
+          assert.equal(createdNavigations.length, 1);
+          receipt.flows.push({ name: 'usable composer while history is held; one create receipt navigation and selected destination read' });
+        } finally {
+          stopCreateNavigation();
+          await pendingHistory.close();
+        }
+
         const customer = await scenario({ role: 'client', width: 390, height: 844 });
         try {
           await customer.goto('/en/account/support');
@@ -6245,14 +6808,26 @@ export default async function Layout({children,params}:{children:ReactNode;param
 
         const longThread = await scenario({ role: 'client' });
         try {
-          const now = new Date().toISOString();
-          longThread.model.messages.set(ticketId, Array.from({ length: 60 }, (_, index) => ({
-            id: identifier(1000 + index), number: String(index + 1), body: `Synthetic history message ${index + 1}.`,
-            author: { userId: 'synthetic-requester', fullName: 'Neema Example', role: 'requester' }, createdAt: now,
-          })));
-          longThread.model.tickets.get(ticketId).revision = 60;
+          seedLongThread(longThread.model);
           await longThread.goto('/en/account/support/' + ticketId);
           await waitFor(longThread.page, () => document.querySelectorAll('.support-message').length === 25);
+          await longThread.page.setViewport({ width: 390, height: 540 });
+          await waitFor(longThread.page, () => Math.round(document.querySelector('.client-account').getBoundingClientRect().bottom) === 540);
+          const layout = await longThread.page.eval(() => {
+            const slot = document.querySelector('[data-conversation-slot]');
+            const history = slot.querySelector('.support-history');
+            const send = slot.querySelector('form[name="general-support-reply"] button[type="submit"]');
+            const detail = document.querySelector('.account-main');
+            const bottom = send.getBoundingClientRect().bottom;
+            history.scrollTop = 100;
+            const result = { fits: bottom <= window.visualViewport.height, scrolled: history.scrollTop > 0,
+              outerStill: window.scrollY === 0 && detail.scrollTop === 0,
+              usesSlot: getComputedStyle(history).maxBlockSize === 'none' };
+            history.scrollTop = 0;
+            return result;
+          });
+          assert.deepEqual(layout, { fits: true, scrolled: true, outerStill: true, usesSlot: true });
+          await longThread.page.setViewport({ width: 1440, height: 900 });
           await type(longThread.page, 'form[name="general-support-reply"] textarea', 'My new reply remains visible on a long thread.');
           await clickText(longThread.page, catalog.en.sendReply);
           await waitFor(longThread.page, () => document.body.innerText.includes('My new reply remains visible on a long thread.'));
@@ -6270,18 +6845,89 @@ export default async function Layout({children,params}:{children:ReactNode;param
           receipt.flows.push({ name: '61-message thread preserves the acknowledged reply, exposes the history gap and restores composer focus' });
         } finally { await longThread.close(); }
 
-        const ordinary = await scenario({ role: 'staff', width: 768, height: 1024 });
+        for (const [locale, width, height] of [['en', 1440, 900], ['sw', 390, 844]]) {
+          const labels = catalog[locale], base = `/${locale}/staff/work/general-support`;
+          const desk = await scenario({ width, height, theme: locale === 'sw' ? 'dark' : 'light' });
+          const file = `claim-review-${locale}-${width}.png`;
+          try {
+            desk.model.seedClaim();
+            await desk.goto(base);
+            await waitFor(desk.page, () => !!document.querySelector('[data-support-view="inbox"] .support-ticket-link'));
+            assert.equal(await desk.page.eval(() => document.querySelector('.support-selection').getClientRects().length > 0), width >= 1088);
+            await clickText(desk.page, labels.queue.needsApproval);
+            const selected = `.support-case-queue a[href="${base}/${ticketId}?queue=needsApproval"]`;
+            await waitFor(desk.page, selector => !!document.querySelector(selector)?.getClientRects().length, selected);
+            await click(desk.page, selected);
+            await waitFor(desk.page, () => !!document.querySelector('.support-claim-review summary'));
+            if (width >= 1088) await waitFor(desk.page, selector => document.querySelector(selector)?.getAttribute('aria-current') === 'page', selected);
+            assert.equal(await desk.page.eval(() => document.querySelector('.support-case-queue').getClientRects().length > 0), width >= 1088);
+            assert.equal(await desk.page.eval(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+            await click(desk.page, '.support-claim-review summary');
+            await waitFor(desk.page, () => document.querySelector('.support-claim-review')?.open === true);
+            await desk.page.screenshot({ path: path.join(output, file), format: 'png' });
+            receipt.flowScreenshots.push(file);
+            await clickText(desk.page, labels.claim.approve);
+            await waitFor(desk.page, () => [...document.querySelectorAll('.support-facts dd')].some(node => node.textContent === 'Asha Example'));
+            assert.equal(desk.model.tickets.get(ticketId).assignee?.userId, 'synthetic-staff');
+            await clickText(desk.page, labels.back);
+            await waitFor(desk.page, text => [...document.querySelectorAll('.support-queue-filters button')]
+              .some(button => button.textContent.trim() === text && button.getAttribute('aria-pressed') === 'true'), labels.queue.needsApproval);
+            await waitFor(desk.page, text => document.body.innerText.includes(text), labels.queue.empty);
+          } finally { await desk.close(); }
+          receipt.flows.push({ name: `Admin Case Desk approval, ${locale}, ${width}px` });
+        }
+
+        const decisions = await scenario();
         try {
-          await ordinary.goto('/en/staff/work/general-support/' + ticketId);
+          const base = '/en/staff/work/general-support';
+          decisions.model.seedClaim();
+          await decisions.goto(`${base}/${ticketId}`);
+          await waitFor(decisions.page, () => !!document.querySelector('.support-claim-review summary'));
+          await click(decisions.page, '.support-claim-review summary');
+          await clickText(decisions.page, catalog.en.claim.decline);
+          await waitFor(decisions.page, text => document.body.innerText.includes(text), catalog.en.claim.empty);
+          assert.equal(decisions.model.tickets.get(ticketId).assignee, null);
+          await clickText(decisions.page, catalog.en.claim.self);
+          await waitFor(decisions.page, () => [...document.querySelectorAll('.support-facts dd')].some(node => node.textContent === 'Baraka Example'));
+          assert.equal(decisions.model.tickets.get(ticketId).assignee.userId, 'synthetic-admin');
+          await clickText(decisions.page, catalog.en.queue.myWork);
+          await waitFor(decisions.page, () => !!document.querySelector('.support-case-queue [aria-current="page"]'));
+          receipt.flows.push({ name: 'Admin declines without assigning, self-claims and finds the confirmed assignment in My work' });
+        } finally { await decisions.close(); }
+
+        const ordinary = await scenario({ role: 'staff', width: 390, height: 844 });
+        try {
+          const base = '/en/staff/work/general-support';
+          const path = `${base}/${ticketId}`;
+          await ordinary.goto(path);
           await waitFor(ordinary.page, () => !!document.querySelector('form[name="general-support-reply"]'));
-          assert.equal(await ordinary.page.eval(text => [...document.querySelectorAll('button')]
-            .some(node => node.textContent.trim() === text), catalog.en.resolve), false);
-          await clickText(ordinary.page, catalog.en.assign);
-          await waitFor(ordinary.page, () => !!document.querySelector('form[name="general-support-assignment"] select'));
-          await choose(ordinary.page, 'form[name="general-support-assignment"] select', 'synthetic-staff');
-          await clickText(ordinary.page, catalog.en.assign);
-          await waitFor(ordinary.page, text => [...document.querySelectorAll('button')]
-            .some(node => node.textContent.trim() === text), catalog.en.resolve);
+          const unauthorized = [catalog.en.resolve, catalog.en.assign, catalog.en.claim.self, catalog.en.claim.approve, catalog.en.claim.decline];
+          assert.equal(await ordinary.page.eval(labels => [...document.querySelectorAll('button')]
+            .some(node => labels.includes(node.textContent.trim())), unauthorized), false);
+          await type(ordinary.page, 'form[name="general-support-reply"] textarea', 'Keep this unfinished staff reply.');
+          ordinary.model.state.nextWrite = 'commit-unconfirmed';
+          await clickText(ordinary.page, catalog.en.claim.request);
+          await clickText(ordinary.page, catalog.en.retry);
+          await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.claim.pending);
+          assert.equal(ordinary.model.claims.length, 1);
+          assert.equal(ordinary.model.tickets.get(ticketId).assignee, null);
+          assert.equal(await ordinary.page.eval(() => document.querySelector('form[name="general-support-reply"] textarea')?.value), 'Keep this unfinished staff reply.');
+          assert.equal(ordinary.model.writeBodies[0], ordinary.model.writeBodies[1]);
+          await ordinary.goto(base);
+          await clickText(ordinary.page, catalog.en.queue.myRequests);
+          const selected = `.support-case-queue a[href="${path}?queue=myRequests"]`;
+          await waitFor(ordinary.page, selector => !!document.querySelector(selector)?.getClientRects().length, selected);
+          await click(ordinary.page, selected);
+          await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.claim.pending);
+          await ordinary.page.screenshot({ path: join(output, 'staff-claim-pending-phone.png'), format: 'png' });
+          receipt.flowScreenshots.push('staff-claim-pending-phone.png');
+          assert.equal(ordinary.model.calls.some(row => row.operation === 'assign' || row.operation === 'staff'), false);
+          // Model an Admin decision from another session. Actual authorization,
+          // transaction races and durable settlement run in the PostgreSQL suite.
+          ordinary.model.claims[0].state = 'approved';
+          ordinary.model.tickets.get(ticketId).assignee = ordinary.model.staffRows()[0];
+          await clickText(ordinary.page, catalog.en.refresh);
+          await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.claim.approved);
           await clickText(ordinary.page, catalog.en.resolve);
           await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
           ordinary.model.state.generalSupport = false;
@@ -6289,7 +6935,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
           await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.accessLost);
           assert.equal(await ordinary.page.eval(() => !!document.querySelector('form[name="general-support-reply"]')), false);
           assert.equal(ordinary.model.calls.some(row => row.operation === 'listAccess' || row.operation === 'setAccess'), false);
-          receipt.flows.push({ name: 'ordinary Staff cannot resolve unassigned work; self-assignment enables resolution; approval loss conceals facts' });
+          receipt.flows.push({ name: 'Staff requests on phone, retries exactly, sees pending after navigation, can resolve only after approval, and loses access safely' });
         } finally { await ordinary.close(); }
 
         const mismatch = await scenario({ role: 'client' });
@@ -6305,83 +6951,178 @@ export default async function Layout({children,params}:{children:ReactNode;param
           receipt.flows.push({ name: 'expected-viewer rejection conceals ticket facts and prevents stale account write' });
         } finally { await mismatch.close(); }
 
-        function readingPosition(top) {
-          const history = document.querySelector('.support-history');
-          if (!history?.getClientRects().length) return null;
-          if (top !== undefined) history.scrollTop = top;
-          const edge = history.getBoundingClientRect().top;
-          const visible = [...history.querySelectorAll('[data-support-message-number]')]
-            .find(message => message.getBoundingClientRect().bottom > edge);
-          return { top: history.scrollTop, message: visible?.dataset.supportMessageNumber,
-            offset: visible && Math.round(visible.getBoundingClientRect().top - edge) };
-        }
-
-        for (const [role, width, height] of [['client', 1440, 900], ['staff', 390, 844]]) {
-          const guarded = await scenario({ role, width, height });
-          const parentPath = role === 'client' ? '/api/account/session/status' : '/api/staff-workspace/session/status';
-          const operation = role === 'client' ? 'read' : 'readStaff';
-          const base = role === 'client' ? '/en/account/support' : '/en/staff/work/general-support';
+        async function checkRequesterReturn(width, height) {
+          const guarded = await scenario({ role: 'client', width, height });
           const messages = guarded.model.messages.get(ticketId);
-          for (let number = 2; number <= 50; number++) {
-            messages.push({ ...messages[0], id: identifier(number), number: String(number),
-              body: `Synthetic history message ${number}.` });
-          }
-          const statusGate = deferred(), readGate = deferred();
-          let covering;
+          for (let index = 2; index <= 14; index++) messages.push({ ...messages[0], id: identifier(index + 100),
+            number: String(index), body: `Synthetic support message ${index}` });
+          const captureReturn = async phase => {
+            const filename = `customer-ticket-return-${width}-${phase}.png`;
+            await guarded.page.screenshot({ path: path.join(output, filename), format: 'png' });
+            receipt.flowScreenshots.push(filename);
+          };
           try {
-            await guarded.goto(`${base}/${ticketId}`);
-            const composer = 'form[name="general-support-reply"] textarea';
-            await waitFor(guarded.page, selector => !!document.querySelector(selector), composer);
-            await guarded.page.eval(selector => document.querySelector(selector).focus(), composer);
+            const ticketPath = `${accountSupportPath}/${ticketId}`;
+            await guarded.goto(ticketPath);
+            await waitFor(guarded.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+            // Native Tab key moves focus among rendered usable controls.
+            await guarded.page.eval(() => document.querySelector('form[name="general-support-reply"] textarea').focus());
             await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
             await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-            assert.equal(await guarded.page.eval(() => document.activeElement !== document.body
-              && !document.activeElement.disabled && document.activeElement.getClientRects().length > 0), true);
-            if (role === 'staff') {
-              await clickText(guarded.page, catalog.en.earlierMessages);
-              await waitFor(guarded.page, () => !!document.querySelector('[data-support-message-number="50"]'));
+            const focus = await guarded.page.eval(() => { const node = document.activeElement; const rect = node.getBoundingClientRect();
+              return { tag: node.tagName, disabled: !!node.disabled, visible: rect.width > 0 && rect.height > 0 }; });
+            assert.equal(focus.visible, true); assert.equal(focus.disabled, false); assert.notEqual(focus.tag, 'BODY');
+            const beforeRefocus = guarded.model.calls.length;
+            await guarded.page.eval(() => {
+              window.dispatchEvent(new Event('blur'));
+              window.dispatchEvent(new Event('focus'));
+            });
+            await delay(120);
+            await waitFor(guarded.page, ticketReady, { path: ticketPath });
+            const refocusCalls = guarded.model.calls.slice(beforeRefocus);
+            const parentChecks = refocusCalls.filter(call => call.path === '/api/account/session/status');
+            const profiles = refocusCalls.filter(call => call.path === '/api/account/profile');
+            const selectedReads = refocusCalls.filter(call => call.path === '/api/general-support');
+            assert.ok(parentChecks.length <= 1 && profiles.length <= parentChecks.length);
+            assert.ok(selectedReads.length <= parentChecks.length);
+            assert.ok(selectedReads.every(call => call.operation === 'read' && call.ticketId === ticketId));
+
+            await guarded.page.eval(async () => {
+              await document.fonts.ready;
+              window.scrollTo(0, Math.min(800, Math.max(0, document.documentElement.scrollHeight - window.innerHeight)));
+              await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+              const entries = [];
+              const record = list => entries.push(...list.map(entry => ({ time: entry.startTime, value: entry.value, recentInput: entry.hadRecentInput })));
+              const observer = new window.PerformanceObserver(list => record(list.getEntries()));
+              observer.observe({ type: 'layout-shift' });
+              window.fixtureSupportLayoutShifts = () => {
+                record(observer.takeRecords()); observer.disconnect(); return entries;
+              };
+            });
+            const admitted = await guarded.page.eval(requesterAccessGeometry);
+            const position = await guarded.page.eval(ticketHistoryPosition, 140);
+            assert.equal(position.top, 140);
+            await captureReturn('before');
+            const covering = await coverPage(browser, guarded.page);
+            let layoutShifts;
+            try {
+              const beforeReturn = guarded.model.calls.length;
+              const statusGate = deferred(), readGate = deferred();
+              guarded.model.state.statusGate = statusGate;
+              guarded.model.state.readGate = readGate;
+              await guarded.page.send('Page.bringToFront');
+              await waitFor(guarded.page, () => document.visibilityState === 'visible'
+                && !!document.querySelector('[data-account-skeleton="support-ticket"]'));
+              assert.equal(await guarded.page.eval(usable, replyBody), false);
+              assert.equal(await guarded.page.eval(ticketHistoryPosition), null);
+              assert.deepEqual(await guarded.page.eval(requesterAccessGeometry), admitted);
+              await captureReturn('session-pending');
+              guarded.model.state.statusGate = null; statusGate.resolve();
+              await waitFor(guarded.page, () => !!document.querySelector('[data-general-support-mode="requester"][data-client-resource-pending]'));
+              await delay(700);
+              assert.equal(await guarded.page.eval(usable, replyBody), false);
+              assert.equal(await guarded.page.eval(ticketHistoryPosition), null);
+              assert.equal(await guarded.page.eval(() => document.activeElement?.closest('[hidden],[inert]') !== null), false);
+              assert.equal(await guarded.page.eval(() => {
+                const box = document.querySelector('.support-body-pending').getBoundingClientRect();
+                return box.height > 0 && box.bottom > 0 && box.top < window.innerHeight;
+              }), true);
+              assert.deepEqual(await guarded.page.eval(requesterAccessGeometry), admitted);
+              await captureReturn('ticket-pending');
+              guarded.model.state.readGate = null;
+              readGate.resolve();
+              await waitFor(guarded.page, ticketReady, { path: ticketPath });
+              assert.deepEqual(await guarded.page.eval(requesterAccessGeometry), admitted);
+              assert.deepEqual(await guarded.page.eval(ticketHistoryPosition), position);
+              await captureReturn('restored');
+              layoutShifts = await guarded.page.eval(() => window.fixtureSupportLayoutShifts());
+              assert.deepEqual(layoutShifts, []);
+              const returnCalls = guarded.model.calls.slice(beforeReturn);
+              assert.equal(returnCalls.filter(call => call.path === '/api/account/session/status').length, 1);
+              assert.deepEqual(returnCalls.filter(call => call.path === '/api/general-support').map(call => call.operation), ['read']);
+            } finally {
+              await covering.close();
             }
-            const position = await guarded.page.eval(readingPosition, role === 'staff' ? 100_000 : 140);
-            if (role === 'staff') assert.ok(Number(position.message) > 25);
-            else assert.equal(position.top, 140);
+            receipt.flows.push({ name: 'real keyboard focus; visible refocus follows parent policy; actual hidden return uses one parent admission and thread read',
+              width, height, position, focus, layoutShifts, visibleRefocus: { status: parentChecks.length, profiles: profiles.length, selectedReads: selectedReads.length } });
 
-            ({ targetId: covering } = await browser.send('Target.createTarget',
-              { url: 'about:blank', newWindow: false, background: false }));
-            await browser.send('Target.activateTarget', { targetId: covering });
-            await waitFor(guarded.page, () => document.hidden && !document.querySelector('.support-history')?.getClientRects().length);
-
-            const firstCall = guarded.model.calls.length;
-            const returnCalls = () => guarded.model.calls.slice(firstCall);
-            guarded.model.state.statusGate = statusGate;
-            guarded.model.state.readGate = readGate;
-            await guarded.page.send('Page.bringToFront');
-            for (let deadline = Date.now() + 10_000; !returnCalls().some(call => call.path === parentPath)
-              && Date.now() < deadline; ) await delay(20);
-            assert.equal(returnCalls().some(call => call.path === parentPath), true);
-            assert.equal(returnCalls().some(call => call.operation === operation), false);
-            assert.equal(await guarded.page.eval(readingPosition), null);
-
-            guarded.model.state.statusGate = null; statusGate.resolve();
-            for (let deadline = Date.now() + 10_000; !returnCalls().some(call => call.operation === operation)
-              && Date.now() < deadline; ) await delay(20);
-            assert.equal(returnCalls().some(call => call.operation === operation), true);
-            assert.equal(await guarded.page.eval(readingPosition), null);
-
-            guarded.model.state.readGate = null; readGate.resolve();
-            await waitFor(guarded.page, number => !!document.querySelector(
-              `[data-support-message-number="${number}"]`)?.getClientRects().length, position.message);
-            assert.deepEqual(await guarded.page.eval(readingPosition), position);
-            assert.equal(returnCalls().filter(call => call.path === parentPath).length, 1);
-            assert.deepEqual(returnCalls().filter(call => call.operation === operation).map(call => call.after),
-              role === 'staff' ? [null, '25'] : [null]);
-            receipt.flows.push({ name: 'real tab return restores the ticket reading position after both access checks',
-              role, width, height, position });
-          } finally {
-            statusGate.resolve(); readGate.resolve();
-            if (covering) await browser.send('Target.closeTarget', { targetId: covering });
-            await guarded.close();
-          }
+            const revokedCover = await coverPage(browser, guarded.page);
+            try {
+              const beforeReturn = guarded.model.calls.length;
+              const gate = deferred();
+              guarded.model.state.statusGate = gate;
+              await guarded.page.send('Page.bringToFront');
+              await waitFor(guarded.page, () => document.visibilityState === 'visible');
+              await delay(120);
+              assert.equal(await guarded.page.eval(usable, replyBody), false);
+              assert.equal(guarded.model.calls.slice(beforeReturn).filter(call => call.path === '/api/account/session/status').length, 1);
+              guarded.model.state.active = false;
+              guarded.model.state.statusGate = null;
+              gate.resolve();
+              await waitFor(guarded.page, () => document.location.pathname === '/en/sign-in'
+                || !!document.querySelector('.reauthentication-dialog, .account-access'));
+              assert.equal(await guarded.page.eval(usable, replyBody), false);
+              assert.equal(guarded.model.calls.slice(beforeReturn).filter(call => call.path === '/api/general-support').length, 0);
+            } finally {
+              await revokedCover.close();
+            }
+            receipt.flows.push({ name: 'session revoked while parent return is pending stays concealed without a ticket read' });
+          } finally { await guarded.close(); }
         }
+        for (const [width, height] of [[1440, 900], [390, 844]]) await checkRequesterReturn(width, height);
+
+        async function checkPagedHistoryReturn(role, width, height) {
+          const guarded = await scenario({ role, width, height });
+          const base = role === 'client' ? accountSupportPath : '/en/staff/work/general-support';
+          const ticketPath = `${base}/${ticketId}`;
+          const operation = role === 'client' ? 'read' : 'readStaff';
+          const parent = call => role === 'client' ? call.path === '/api/account/session/status'
+            : call.path === '/api/staff-workspace' && call.operation === 'entry';
+          seedLongThread(guarded.model);
+          try {
+            await guarded.goto(ticketPath);
+            await waitFor(guarded.page, ticketReady, { path: ticketPath, minimumMessages: 25 });
+            await clickText(guarded.page, catalog.en.earlierMessages);
+            await waitFor(guarded.page, ticketReady, { path: ticketPath, minimumMessages: 50 });
+            const position = await guarded.page.eval(ticketHistoryPosition, 100_000);
+            assert.ok(Number(position.number) > 25, 'Anchor is beyond the first page.');
+
+            const covering = await coverPage(browser, guarded.page);
+            const statusGate = deferred(), readGate = deferred();
+            try {
+              const start = guarded.model.calls.length;
+              guarded.model.state.statusGate = statusGate;
+              guarded.model.state.readGate = readGate;
+              await guarded.page.send('Page.bringToFront');
+              await waitFor(guarded.page, () => document.visibilityState === 'visible');
+              assert.equal(await guarded.page.eval(ticketHistoryPosition), null);
+              assert.equal(guarded.model.calls.slice(start).some(call => call.operation === operation), false);
+              guarded.model.state.statusGate = null;
+              statusGate.resolve();
+              await waitFor(guarded.page, () => !!document.querySelector('.support-body-pending'));
+              assert.equal(await guarded.page.eval(ticketHistoryPosition), null);
+              assert.equal(await guarded.page.eval(usable, replyBody), false);
+              guarded.model.state.readGate = null;
+              readGate.resolve();
+              await waitFor(guarded.page, ({ number, offset }) => {
+                const history = document.querySelector('.support-history');
+                const message = history?.querySelector(`[data-support-message-number="${number}"]`);
+                return message && Math.round(message.getBoundingClientRect().top - history.getBoundingClientRect().top) === offset;
+              }, position);
+              assert.deepEqual(await guarded.page.eval(ticketHistoryPosition), position);
+              const calls = guarded.model.calls.slice(start);
+              assert.equal(calls.filter(parent).length, 1);
+              assert.deepEqual(calls.filter(call => call.operation === operation).map(call => call.after), [null, '25']);
+              receipt.flows.push({ name: 'later history page returns to the same message after both checks', role, width, height, position });
+            } finally {
+              statusGate.resolve();
+              readGate.resolve();
+              await covering.close();
+            }
+          } finally { await guarded.close(); }
+        }
+        await checkPagedHistoryReturn('client', 1440, 900);
+        await checkPagedHistoryReturn('staff', 390, 844);
       }
       assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
       const after = await hashes(); receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);
@@ -6400,6 +7141,425 @@ export default async function Layout({children,params}:{children:ReactNode;param
 
   if (!args.includes('--run')) {
     process.stdout.write('General support synthetic browser source prepared. No Next or Chrome process started.\n');
-    process.stdout.write('After the coordinated window release: pnpm test support browser-signed-in --run\n');
+    process.stdout.write('After the coordinated window release: ./node_modules/.bin/node apps/web/tests/browser/support.test.mjs --browser signed-in --run\n');
+    process.stdout.write('For matched browser timings add --performance [--performance-samples=20].\n');
   } else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run });
+}
+
+/** One remaining sprint handoff. Setup uses native services; only reopening and
+ * the fresh Staff views are browser assertions. The existing menu owns launch.
+ * No mail runtime, worker, provider, Case record or owner browser is used. */
+async function runPhoneReopenBrowser(args, startWorkspaceHost) {
+  if (!args.includes('--run')) {
+    process.stdout.write('Phone reopening proof: pnpm test support browser-phone-reopen --run --deadline-utc=<assigned UTC stop>. No resources started.\n');
+    return;
+  }
+  const stopArgument = args.find(value => value.startsWith('--deadline-utc='));
+  const deadline = Date.parse(stopArgument?.slice('--deadline-utc='.length) ?? '');
+  assert.ok(Number.isFinite(deadline) && deadline > Date.now() + 120_000 && deadline <= Date.now() + 600_000,
+    'Record the assigned stop within ten minutes, leaving at least two minutes for work and cleanup.');
+  const { AbortController, Headers, Request, Response, clearTimeout, setTimeout } = globalThis;
+  const [{ createServer: createHttpServer }, { createServer: createNetServer }, { realpath },
+    { tmpdir }, { readLocalBody }, { createGeneralSupportFixture }, { createGeneralSupportRuntime }, { parentHandlers },
+    { buildNeonRuntimeGrantStatements }, { buildGeneralSupportGrantStatements }, { Browser, Page }] = await Promise.all([
+    import('node:http'), import('node:net'), import('node:fs/promises'), import('node:os'),
+    import('./local-http.mjs'), import('../database/general-support-fixture.mjs'), import('../database/general-support-runtime.mjs'),
+    import('../database/client-case-conversation-browser-fixture.mjs'), import('../../scripts/neon-runtime-profile.mjs'),
+    import('../../scripts/general-support-permissions.mjs'), import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'),
+  ]);
+  const app = fileURLToPath(new URL('../../', import.meta.url)), repository = path.resolve(app, '../..');
+  const output = await mkdtemp(path.join(repository, 'docs/output/.tmp/general-support-phone-reopen-'));
+  const receiptPath = path.join(output, 'receipt.json');
+  const round = value => Math.round(value * 1000) / 1000;
+  const failureInfo = error => ({ name: error?.name ?? 'Error', message: String(error?.message ?? error).slice(0, 400),
+    code: error?.body?.code, status: error?.status, stack: String(error?.stack ?? '').slice(0, 1800),
+    ...(error?.cause && { cause: { message: String(error.cause.message ?? error.cause).slice(0, 600), code: error.cause.code,
+      status: error.cause.status, signal: error.cause.signal, stderr: String(error.cause.stderr ?? '').slice(0, 800) } }) });
+  const sourceNames = [
+    'apps/web/tests/browser/support.test.mjs', 'apps/web/tests/browser/general-support-fixture.tsx',
+    'apps/web/tests/browser/workspace-host.mjs', 'apps/web/tests/browser/local-http.mjs',
+    'apps/web/tests/database/general-support-fixture.mjs', 'apps/web/tests/database/general-support-runtime.mjs',
+    'apps/web/tests/database/client-case-conversation-browser-fixture.mjs', 'apps/web/tests/database/client-case-conversation-runtime.mjs',
+    'apps/web/tests/database/fixture.mjs', 'apps/web/tests/database/runtime.mjs',
+    'apps/web/scripts/neon-runtime-profile.mjs', 'apps/web/scripts/general-support-permissions.mjs',
+    'apps/web/src/features/general-support/pages.tsx', 'apps/web/src/features/general-support/controller.ts',
+    'apps/web/src/features/general-support/history-position.ts', 'apps/web/src/features/general-support/http-client.ts',
+    'apps/web/src/features/staff-workspace/work.tsx', 'apps/web/src/features/staff-workspace/frame.tsx',
+    'apps/web/src/features/staff-workspace/controller.ts', 'apps/web/src/features/client-account/frame.tsx',
+    'apps/web/src/features/client-account/controller.ts', 'apps/web/src/server/general-support/tickets.ts',
+    'apps/web/src/server/general-support/transactions.ts', 'apps/web/src/server/general-support/http-handler.ts',
+    'apps/web/src/server/general-support/capabilities.ts', 'apps/web/src/server/authentication/account-handler.ts',
+    'apps/web/src/server/authentication/session-access.ts', 'apps/web/src/server/authentication/current-session.ts',
+    'apps/web/src/server/staff-workspace/access.ts', 'apps/web/src/server/staff-workspace/transport.ts',
+    'apps/web/src/server/tax-filing-cases/document-model.ts', 'apps/web/src/features/client-account/intake-contracts.ts',
+    'apps/web/src/database/session-references.ts',
+    'apps/web/message-catalogs/general-support/en.json', 'apps/web/message-catalogs/staff-workspace/en.json',
+    'docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs',
+  ];
+  const sourceHashes = async () => Object.fromEntries(await Promise.all(sourceNames.map(async name =>
+    [name, createHash('sha256').update(await readFile(path.join(repository, name))).digest('hex')])));
+  const receipt = { status: 'starting', startedUtc: new Date().toISOString(), assignedStopUtc: new Date(deadline).toISOString(),
+    sourceScope: 'Listed current handler, fixture and rendered-flow sources, including uncommitted bytes; no whole-release claim.',
+    sourceBefore: await sourceHashes(), node: process.version,
+    scope: 'One fictional resolved General Support ticket reopened by its customer on a phone, then found through fresh Staff Work and My work reads.',
+    qualifications: ['One 390×844 browser sample; not a physical-device, keyboard, hosted or p95 acceptance.',
+      'Staff navigates to a fresh authorized view; no automatic refresh or arrival-notification claim.',
+      'Earlier create, assign, reply and resolve browser results are reused; those actions here are fixture setup only.'],
+    profile: { requester: { width: 390, height: 844, mobile: true }, staff: { width: 1440, height: 1000 } },
+    http: [], steps: [], screenshots: [], errors: [], cleanup: {}, resources: { runnerPid: process.pid, output, receiptPath },
+    settings: { mail: false, notices: false, push: false, worker: false, liveServices: false } };
+  const save = async () => writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
+  await save();
+  process.stdout.write(JSON.stringify({ status: 'GENERAL_SUPPORT_PHONE_REOPEN_START', startedUtc: receipt.startedUtc,
+    assignedStopUtc: receipt.assignedStopUtc, output, runnerPid: process.pid }) + '\n');
+  const environment = { GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false',
+    GENERAL_SUPPORT_STAFF_NOTICES_ENABLED: 'false', CASE_STAFF_NOTICES_ENABLED: 'false',
+    STAFF_NOTICE_DELIVERY_ENABLED: 'false', STAFF_WEB_PUSH_ENABLED: 'false' };
+  const previous = Object.fromEntries(Object.keys(environment).map(name => [name, process.env[name]]));
+  for (const [name, value] of Object.entries(environment)) process.env[name] = value;
+  const lifetime = new AbortController(), workDeadline = deadline - 90_000;
+  const checkBudget = () => { if (Date.now() >= workDeadline || lifetime.signal.aborted) throw new Error('Assigned work time ended; preserve the result and clean up.'); };
+  const appRequire = createRequire(path.join(app, 'package.json')), { Pool } = appRequire('pg');
+  const role = 'fixture_general_phone_reopen', capability = randomBytes(32).toString('hex');
+  const actors = {}, pages = {}, contexts = [], activeRequests = new Set();
+  let fixture, owner, pool, runtime, parents, handler, bridge, host, browser, publicOrigin, bridgeOrigin, ticketId;
+  let stopping = false, browserCloseAttempted = false;
+  const processExited = child => child.exitCode !== null || child.signalCode !== null;
+  const haltWork = setTimeout(() => { lifetime.abort(); host?.kill('SIGTERM'); bridge?.closeAllConnections(); }, Math.max(0, workDeadline - Date.now()));
+  const hardStop = setTimeout(() => { receipt.hardStopTriggered = true; lifetime.abort(); host?.kill('SIGKILL');
+    browser?.proc.kill('SIGKILL'); bridge?.closeAllConnections(); }, Math.max(0, deadline - Date.now()));
+  const jsonFailure = (status, code) => new Response(JSON.stringify({ code }), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' } });
+  async function dispatch(request) {
+    const url = new URL(request.url), payload = url.pathname === '/api/general-support' ? await request.clone().json() : null;
+    const trace = { id: receipt.http.length + 1, path: url.pathname, method: request.method,
+      operation: payload?.operation ?? null, input: payload?.input ?? null,
+      startedMs: round(performance.now()), startedUtc: new Date().toISOString(), sql: [] };
+    receipt.http.push(trace);
+    const observed = await runtime.observe(() => url.pathname === '/api/general-support' ? handler(request)
+      : url.pathname === '/api/staff-workspace' ? parents.workspace(request)
+        : url.pathname.startsWith('/api/staff-workspace/session/') ? parents.workspaceSession(request)
+          : parents.account(request, { origin: runtime.caseRequestOrigin }), async (query, run) => {
+      const row = { statement: query.sql, startedMs: round(performance.now()) }; trace.sql.push(row);
+      try { const value = await run(); row.succeeded = true; return value; }
+      finally { row.completedMs = round(performance.now()); if (row.succeeded && /^\s*commit\b/i.test(query.sql)) trace.commitMs = row.completedMs; }
+    }).done;
+    trace.completedMs = round(performance.now()); trace.elapsedMs = round(trace.completedMs - trace.startedMs);
+    if (!observed.ok) { trace.failure = failureInfo(observed.error); return jsonFailure(503, 'PRIVATE_HANDLER_FAILED'); }
+    const response = observed.value; trace.status = response.status;
+    if (url.pathname === '/api/general-support') {
+      const value = await response.clone().json();
+      trace.result = response.status === 200 ? value.data : { code: value.code };
+    }
+    await save(); return response;
+  }
+  async function bridgeRequest(incoming) {
+    if (stopping || !['127.0.0.1', '::ffff:127.0.0.1'].includes(incoming.socket.remoteAddress)
+      || incoming.headers.host !== new URL(bridgeOrigin).host || incoming.headers['x-jambo-local-capability'] !== capability) return jsonFailure(403, 'FORBIDDEN');
+    const url = new URL(incoming.url, bridgeOrigin), method = incoming.method;
+    const paths = new Map([['/api/general-support', ['POST']], ['/api/account/profile', ['GET']], ['/api/account/session/status', ['GET']],
+      ['/api/account/session/activity', ['POST']], ['/api/account/session/lock', ['POST']], ['/api/staff-workspace', ['POST']],
+      ['/api/staff-workspace/session/status', ['GET']], ['/api/staff-workspace/session/activity', ['POST']], ['/api/staff-workspace/session/lock', ['POST']]]);
+    if (url.origin !== bridgeOrigin || url.search || url.hash || !paths.get(url.pathname)?.includes(method)
+      || incoming.headers.origin !== undefined && incoming.headers.origin !== publicOrigin || method === 'POST' && incoming.headers.origin !== publicOrigin
+      || incoming.headers['sec-fetch-site'] !== undefined && incoming.headers['sec-fetch-site'] !== 'same-origin') return jsonFailure(403, 'FORBIDDEN');
+    const body = method === 'POST' ? await readLocalBody(incoming) : undefined, headers = new Headers();
+    for (const name of ['cookie', 'content-type', 'content-encoding', 'user-agent', 'accept', 'x-jambo-finance-locale']) {
+      const value = incoming.headers[name]; if (typeof value === 'string') headers.set(name, value);
+    }
+    const origin = new URL(runtime.caseRequestOrigin);
+    for (const [name, value] of Object.entries({ host: origin.host, origin: origin.origin, 'sec-fetch-site': 'same-origin',
+      'x-forwarded-host': origin.host, 'x-forwarded-proto': origin.protocol.slice(0, -1), 'x-forwarded-port': origin.port || '443',
+      'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' })) headers.set(name, value);
+    return dispatch(new Request(origin.origin + url.pathname, { method, headers, ...(body ? { body } : {}), signal: lifetime.signal }));
+  }
+  async function until(check, description, timeoutMs = 30_000) {
+    const end = Math.min(Date.now() + timeoutMs, workDeadline);
+    while (Date.now() < end) { checkBudget(); const value = await check(); if (value) return value; await delay(30); }
+    throw new Error(description);
+  }
+  function inspectControl(input) {
+    const node = [...document.querySelectorAll(input.selector)].find(value => input.text === undefined || value.textContent?.trim() === input.text);
+    if (!node?.isConnected || node.closest('[hidden],[inert]')) return { present: Boolean(node), visible: false };
+    const rect = node.getBoundingClientRect(), visual = window.visualViewport;
+    const bounds = { left: Math.max(visual?.offsetLeft ?? 0, rect.left), top: Math.max(visual?.offsetTop ?? 0, rect.top),
+      right: Math.min((visual?.offsetLeft ?? 0) + (visual?.width ?? window.innerWidth), rect.right),
+      bottom: Math.min((visual?.offsetTop ?? 0) + (visual?.height ?? window.innerHeight), rect.bottom) };
+    for (let parent = node; parent; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || ['hidden', 'collapse'].includes(style.visibility) || style.contentVisibility === 'hidden'
+        || Number(style.opacity) === 0) return { present: true, visible: false };
+      if (parent === node) continue;
+      const box = parent.getBoundingClientRect();
+      if (['auto', 'scroll', 'hidden', 'clip'].includes(style.overflowX)) {
+        bounds.left = Math.max(bounds.left, box.left + parent.clientLeft);
+        bounds.right = Math.min(bounds.right, box.left + parent.clientLeft + parent.clientWidth);
+      }
+      if (['auto', 'scroll', 'hidden', 'clip'].includes(style.overflowY)) {
+        bounds.top = Math.max(bounds.top, box.top + parent.clientTop);
+        bounds.bottom = Math.min(bounds.bottom, box.top + parent.clientTop + parent.clientHeight);
+      }
+    }
+    const visible = bounds.right > bounds.left && bounds.bottom > bounds.top;
+    const point = visible ? { x: (bounds.left + bounds.right) / 2, y: (bounds.top + bounds.bottom) / 2 } : null;
+    const top = point ? document.elementFromPoint(point.x, point.y) : null;
+    return { present: true, visible, pageVisible: document.visibilityState === 'visible', text: node.textContent?.trim(),
+      disabled: Boolean(node.disabled), receivesTap: Boolean(top && (node === top || node.contains(top))), point,
+      pathname: location.pathname, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight };
+  }
+  const surface = (page, input) => page.eval(inspectControl, input);
+  async function tap(page, input) {
+    checkBudget();
+    await page.eval(value => [...document.querySelectorAll(value.selector)]
+      .find(node => value.text === undefined || node.textContent?.trim() === value.text)
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }), input);
+    const found = await until(async () => { const value = await surface(page, input);
+      return value.visible && value.pageVisible && !value.disabled && value.receivesTap ? value : null;
+    }, 'The real control must be visible, enabled and clear to tap: ' + JSON.stringify(input));
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...found.point });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...found.point });
+    return found;
+  }
+  async function ticketState() {
+    return (await owner.query(`SELECT status,revision,assignee_user_id,assignee_role,assignee_staff_revision,
+      assignee_membership_revision,resolved_at FROM general_support_ticket WHERE id=$1`, [ticketId])).rows[0];
+  }
+  async function screenshot(name, page) {
+    const filename = name + '.png'; await page.screenshot({ path: path.join(output, filename), format: 'png' }); receipt.screenshots.push(filename);
+  }
+  async function closeBrowser() {
+    if (!browser) return;
+    if (!browserCloseAttempted) {
+      browserCloseAttempted = true;
+      for (const page of Object.values(pages)) { await page.send('Fetch.disable').catch(() => {}); await page.close().catch(() => {}); }
+      for (const context of contexts) await browser.send('Target.disposeBrowserContext', { browserContextId: context.id }).catch(() => {});
+      await browser.close();
+    }
+    let end = Date.now() + 4000; while (!processExited(browser.proc) && Date.now() < end) await delay(30);
+    if (!processExited(browser.proc)) {
+      browser.proc.kill('SIGKILL'); receipt.resources.chromeRequiredSigkill = true;
+      end = Date.now() + 2000; while (!processExited(browser.proc) && Date.now() < end) await delay(30);
+    }
+    assert.ok(processExited(browser.proc), 'Owned Chrome must actually exit.');
+    try {
+      await access(browser.dir); assert.match(path.basename(browser.dir), /^ad-chrome-/);
+      assert.equal(await realpath(path.dirname(browser.dir)), await realpath(tmpdir())); await rm(browser.dir, { recursive: true, force: true });
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    await assert.rejects(access(browser.dir), { code: 'ENOENT' });
+  }
+  try {
+    checkBudget(); fixture = await createGeneralSupportFixture(); owner = fixture.pool;
+    receipt.resources.postgres = { directory: fixture.directory, socketDirectory: owner.options.host, port: owner.options.port };
+    try { receipt.resources.postgres.reportedPostmasterPid = Number((await readFile(path.join(fixture.directory, 'data/postmaster.pid'), 'utf8')).split('\n')[0]); }
+    catch { receipt.resources.postgres.reportedPostmasterPidUnavailable = true; }
+    await save();
+    await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+    for (const statement of [...buildNeonRuntimeGrantStatements(role, { staffWorkspace: true }), ...buildGeneralSupportGrantStatements(role)]) await owner.query(statement);
+    pool = new Pool({ ...owner.options, user: role, max: 4, application_name: 'general_support_phone_reopen' });
+    runtime = await createGeneralSupportRuntime(pool, { fixtureOwnerPool: owner, mail: false });
+    parents = await parentHandlers(runtime); handler = runtime.createGeneralSupportRequestHandler({ origin: runtime.caseRequestOrigin });
+    receipt.target = { kind: 'owned disposable local Unix-socket PostgreSQL', database: owner.options.database,
+      schemaOwner: owner.options.user, runtimeRole: role, poolMax: 4, version: (await owner.query('SHOW server_version')).rows[0].server_version,
+      identityGuard: 'Existing runtime verifies owned database, socket, data directory and null server address.', normalApp: false, Neon: false };
+    async function person(key, workspaceRole) {
+      const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
+      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,recovery_codes_version=$4,
+        recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, 'Fictional ' + key, authenticator, recovery]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified) VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      if (workspaceRole) await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`, [actor.userId, workspaceRole]);
+      if (workspaceRole === 'staff') await owner.query(`INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)`, [actor.userId]);
+      if (workspaceRole === 'admin') {
+        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)`, [actor.userId]);
+        await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,staff_status,can_handle_support,can_manage_support)
+          VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
+      }
+      actors[key] = actor;
+    }
+    await person('requester'); await person('staff', 'staff'); await person('admin', 'admin');
+    receipt.actors = Object.fromEntries(Object.entries(actors).map(([key, actor]) => [key, { userId: actor.userId, sessionId: actor.sessionId }]));
+    const services = runtime.createGeneralSupportServices(), subject = 'Fictional general-help reopening';
+    receipt.setupPhase = 'Create the fictional ticket'; await save();
+    const created = await services.createTicket(actors.requester.headers, { subject, body: 'A fictional account-navigation question.',
+      requestId: randomUUID(), expectedViewerUserId: actors.requester.userId });
+    ticketId = created.ticketId;
+    receipt.setupPhase = 'Assign the fictional ticket'; await save();
+    const assigned = await services.assignTicket(actors.admin.headers, { ticketId, requestId: randomUUID(), expectedRevision: created.revision,
+      staffRevision: 1, membershipRevision: 1, expectedViewerUserId: actors.admin.userId,
+      targetUserId: actors.staff.userId, targetStaffRevision: 1, targetMembershipRevision: 1 });
+    receipt.setupPhase = 'Resolve the fictional ticket'; await save();
+    const resolved = await services.resolveTicket(actors.staff.headers, { ticketId, requestId: randomUUID(), expectedRevision: assigned.revision,
+      staffRevision: 1, membershipRevision: 1, expectedViewerUserId: actors.staff.userId });
+    receipt.setup = { subject, ticketId, created, assigned, resolved, before: await ticketState(), method: 'Native service setup; earlier browser lifecycle is not rerun.' };
+    assert.equal(receipt.setup.before.status, 'resolved'); assert.equal(receipt.setup.before.assignee_user_id, actors.staff.userId);
+    assert.equal((await services.listStaffTickets(actors.staff.headers, { queue: 'active' })).tickets.length, 0);
+    assert.equal((await services.listStaffTickets(actors.staff.headers, { queue: 'myWork' })).tickets.length, 0);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case')).rows[0].count, 0); await save();
+    const portServer = createNetServer(); await new Promise((resolve, reject) => { portServer.once('error', reject); portServer.listen(0, '127.0.0.1', resolve); });
+    const port = portServer.address().port; await new Promise((resolve, reject) => portServer.close(error => error ? reject(error) : resolve()));
+    assert.notEqual(port, 3000, 'The owner app port is outside this proof.'); publicOrigin = `http://localhost:${port}`;
+    bridge = createHttpServer((incoming, outgoing) => {
+      const task = bridgeRequest(incoming).then(async response => {
+        const headers = Object.fromEntries(response.headers); delete headers['set-cookie']; const cookies = response.headers.getSetCookie();
+        if (cookies.length) headers['Set-Cookie'] = cookies; outgoing.writeHead(response.status, headers); outgoing.end(Buffer.from(await response.arrayBuffer()));
+      }).catch(error => { receipt.errors.push({ kind: 'bridge', ...failureInfo(error) }); if (!outgoing.headersSent) outgoing.writeHead(503); outgoing.end(); });
+      activeRequests.add(task); void task.finally(() => activeRequests.delete(task));
+    });
+    bridge.headersTimeout = 6000; bridge.requestTimeout = 10_000; bridge.keepAliveTimeout = 1000;
+    await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+    bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`; assert.notEqual(bridge.address().port, 3000);
+    receipt.resources.bridgeOrigin = bridgeOrigin; receipt.resources.publicOrigin = publicOrigin; await save();
+    const fixtureFile = path.join(app, 'tests/browser/general-support-fixture.tsx');
+    await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, nativeAuth: true, bridge: { origin: bridgeOrigin, capability },
+      async prepare({ appDirectory }) {
+        await rm(path.join(appDirectory, 'page.tsx')); await rm(path.join(appDirectory, 'layout.tsx'));
+        await mkdir(path.join(appDirectory, '[locale]'), { recursive: true });
+        await writeFile(path.join(appDirectory, '[locale]/layout.tsx'), `import type {ReactNode} from 'react';\nimport localFont from 'next/font/local';\nimport '../review.css';\nconst outfit=localFont({src:'../outfit.woff2',weight:'100 900',style:'normal',display:'swap',variable:'--font-jambo-finance-sans'});\nexport const metadata={title:'Private General Support reopening',robots:{index:false,follow:false}};\nexport default function Layout({children}:{children:ReactNode}) {return <html lang='en' className={outfit.variable} data-theme='light' suppressHydrationWarning><body>{children}</body></html>;}\n`);
+        for (const surfaceName of ['account', 'staff']) {
+          const root = path.join(appDirectory, '[locale]', surfaceName), relative = surfaceName === 'account' ? 'support' : 'work/general-support';
+          const source = surfaceName === 'account' ? '(client)/account/support' : '(staff)/staff/work/general-support';
+          await mkdir(path.join(root, relative, '[ticketId]'), { recursive: true });
+          await writeFile(path.join(root, 'layout.tsx'), `import type {ReactNode} from 'react';\nimport {GeneralSupportFixtureLayout} from ${JSON.stringify(fixtureFile)};\nimport {getAuthenticationMessages} from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};\nexport default async function Layout({children}:{children:ReactNode}) {return <GeneralSupportFixtureLayout surface='${surfaceName}' locale='en' origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages('en')}>{children}</GeneralSupportFixtureLayout>;}\n`);
+          for (const detail of [false, true]) await writeFile(path.join(root, relative, detail ? '[ticketId]/page.tsx' : 'page.tsx'),
+            `export {default,generateMetadata} from ${JSON.stringify(path.join(app, 'src/app/[locale]', source, detail ? '[ticketId]/page.tsx' : 'page.tsx'))};\n`);
+        }
+        await writeFile(path.join(appDirectory, '[locale]/staff/work/page.tsx'),
+          `export {default} from ${JSON.stringify(path.join(app, 'src/app/[locale]/(staff)/staff/work/page.tsx'))};\n`);
+        const css = path.join(appDirectory, 'review.css'); await writeFile(css, await readFile(css, 'utf8') + '\n'
+          + ['general-support', 'client-account', 'client-dashboard', 'staff-workspace'].map(name => '@source ' + JSON.stringify(path.join(app, 'src/features', name)) + ';').join('\n'));
+      },
+      async onReady({ child, temporaryDirectory }) {
+        host = child; receipt.resources.next = { pid: child.pid, directory: temporaryDirectory }; await save();
+        try {
+          checkBudget(); browser = await Browser.launch(); receipt.resources.chrome = { pid: browser.proc.pid, profile: browser.dir };
+          receipt.browser = (await browser.send('Browser.getVersion')).product; await save();
+          for (const key of ['requester', 'staff']) {
+            const actor = actors[key], { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
+            const context = { actor: key, id: browserContextId }; contexts.push(context); receipt.resources.contexts = contexts; await save();
+            const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
+            const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+            const page = new Page(browser, targetId, sessionId); pages[key] = page; context.targetId = targetId;
+            await page.send('Page.enable'); await page.send('Runtime.enable'); await page.send('Network.enable'); await page.setViewport(receipt.profile[key]);
+            const cookies = (actor.headers.get('cookie') ?? '').split(';').map(value => value.trim()).filter(value => /^(?:__Secure-)?better-auth\.session_token=/.test(value)); assert.equal(cookies.length, 1);
+            const separator = cookies[0].indexOf('=');
+            assert.equal((await page.send('Network.setCookie', { name: cookies[0].slice(0, separator), value: cookies[0].slice(separator + 1),
+              url: publicOrigin, path: '/', httpOnly: true, secure: cookies[0].startsWith('__Secure-'), sameSite: 'Lax' })).success, true);
+            await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+            browser.on(page.sessionId, 'Fetch.requestPaused', event => {
+              const url = new URL(event.request.url), local = url.origin === publicOrigin || ['about:', 'data:'].includes(url.protocol);
+              if (!local) receipt.errors.push({ kind: 'external-browser-request', origin: url.origin });
+              void page.send(local ? 'Fetch.continueRequest' : 'Fetch.failRequest', local ? { requestId: event.requestId } : { requestId: event.requestId, errorReason: 'BlockedByClient' })
+                .catch(error => receipt.errors.push({ kind: 'network-control', ...failureInfo(error) }));
+            });
+          }
+          const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/en.json'), 'utf8'));
+          const navigate = async (page, pathname) => {
+            checkBudget(); await page.goto(publicOrigin + pathname, { settleMs: 0, timeoutMs: Math.min(60_000, Math.max(1000, workDeadline - Date.now())) });
+            await page.send('Page.bringToFront');
+          };
+          await navigate(pages.staff, '/en/staff/work/general-support/' + ticketId);
+          await until(async () => (await surface(pages.staff, { selector: '.support-status[data-status="resolved"]' })).visible,
+            'Assigned Staff must read the resolved ticket before the denied reopening request.');
+          const denied = await pages.staff.eval(async input => {
+            const response = await window.fetch('/api/general-support', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ operation: 'reopen', input }) }); return { status: response.status, value: await response.json() };
+          }, { ticketId, requestId: randomUUID(), expectedRevision: resolved.revision, expectedViewerUserId: actors.staff.userId });
+          assert.equal(denied.status, 403); assert.equal((await ticketState()).status, 'resolved');
+          receipt.steps.push({ name: 'Ordinary Staff cannot reopen', status: 'passed', response: denied }); await save();
+          await navigate(pages.requester, '/en/account/support/' + ticketId);
+          await until(async () => (await surface(pages.requester, { selector: '.support-status[data-status="resolved"]' })).visible,
+            'The customer must read the resolved ticket before reopening.');
+          const beforeRequest = receipt.http.length, actionStart = performance.now();
+          const tapped = await tap(pages.requester, { selector: 'button', text: copy.reopen });
+          const response = await until(() => receipt.http.slice(beforeRequest).find(row => row.operation === 'reopen' && row.status),
+            'The customer tap must send its own completed reopen request.');
+          assert.equal(response.status, 200, JSON.stringify(response.result)); assert.equal(response.result.action, 'ticket.reopened');
+          assert.equal(response.result.viewerUserId, actors.requester.userId); assert.equal(response.result.viewerSessionId, actors.requester.sessionId);
+          await until(async () => (await surface(pages.requester, { selector: '.support-status[data-status="open"]' })).visible,
+            'The customer must see the acknowledged open status.');
+          const visibleOpenMs = performance.now();
+          const after = await ticketState(), before = receipt.setup.before;
+          assert.equal(after.status, 'open'); assert.equal(after.revision, before.revision + 1); assert.equal(after.resolved_at, null);
+          for (const field of ['assignee_user_id', 'assignee_role', 'assignee_staff_revision', 'assignee_membership_revision']) assert.equal(after[field], before[field]);
+          const events = (await owner.query(`SELECT id,action,request_id,previous_revision,revision,actor_user_id
+            FROM general_support_event WHERE ticket_id=$1 AND action='ticket.reopened'`, [ticketId])).rows;
+          assert.equal(events.length, 1); assert.equal(events[0].id, response.result.eventId);
+          assert.equal(events[0].request_id, response.input.requestId); assert.equal(events[0].actor_user_id, actors.requester.userId);
+          receipt.reopen = { tapped, httpId: response.id, before, after, event: events[0], sampleCount: 1,
+            actionWallMs: round(visibleOpenMs - actionStart), httpMs: response.elapsedMs, p95Established: false };
+          receipt.steps.push({ name: 'Customer explicitly reopens once on the phone', status: 'passed' });
+          await screenshot('customer-phone-reopened', pages.requester); await save();
+          const beforeWorkRead = receipt.http.length;
+          await navigate(pages.staff, '/en/staff/work');
+          const workRequest = await until(() => receipt.http.slice(beforeWorkRead).find(row => row.operation === 'listStaff'
+            && row.input?.queue === 'active' && row.status === 200 && row.result?.tickets?.some(ticket => ticket.id === ticketId)),
+          'Fresh Staff Work must receive the reopened ticket in its active queue.');
+          const workRow = await until(async () => {
+            const value = await surface(pages.staff, { selector: 'button[data-work-item="support:' + ticketId + '"]' });
+            return value.visible && value.pageVisible && value.text?.includes(subject) && value.text.includes(copy.open) ? value : null;
+          }, 'Staff Work must visibly show the same open General Support ticket.');
+          assert.equal(workRequest.result.viewerUserId, actors.staff.userId);
+          receipt.staffWork = { httpId: workRequest.id, row: workRow, route: '/en/staff/work', filter: 'Active work', freshRead: true };
+          receipt.steps.push({ name: 'Reopened ticket returns to Staff Work active queue after a fresh read', status: 'passed' }); await save();
+          const beforeMyWorkRead = receipt.http.length;
+          await navigate(pages.staff, '/en/staff/work/general-support?queue=myWork');
+          const myWork = await until(() => receipt.http.slice(beforeMyWorkRead).find(row => row.operation === 'listStaff'
+            && row.input?.queue === 'myWork' && row.status === 200 && row.result?.tickets?.some(ticket => ticket.id === ticketId)),
+          'The current assignee must receive the reopened ticket through a fresh My work read.');
+          const myRow = await until(async () => {
+            const value = await surface(pages.staff, { selector: '.support-list a.support-ticket-link', text: undefined });
+            return value.visible && value.pageVisible && value.text?.includes(subject) ? value : null;
+          }, 'The assignee must visibly find the reopened ticket in My work.');
+          assert.equal(myWork.result.viewerUserId, actors.staff.userId);
+          const selected = await pages.staff.eval(label => [...document.querySelectorAll('button[aria-pressed="true"]')]
+            .some(button => button.textContent.trim() === label), copy.queue.myWork);
+          assert.equal(selected, true, 'My work must be the selected queue.');
+          const listed = myWork.result.tickets.find(ticket => ticket.id === ticketId);
+          assert.equal(listed.status, 'open'); assert.equal(listed.assignee.userId, actors.staff.userId);
+          receipt.staffMyWork = { httpId: myWork.id, row: myRow, ticket: listed, selectedQueue: 'myWork', freshRead: true };
+          receipt.steps.push({ name: 'Existing assignee finds the same reopened ticket in My work', status: 'passed' });
+          await screenshot('staff-assignee-my-work', pages.staff);
+          assert.equal(receipt.http.filter(row => row.operation === 'reopen' && row.status === 200).length, 1);
+          assert.equal((await owner.query('SELECT count(*)::int AS count FROM general_support_ticket')).rows[0].count, 1);
+          assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case')).rows[0].count, 0);
+          assert.equal(receipt.errors.length, 0, JSON.stringify(receipt.errors)); receipt.status = 'passed-phone-reopen'; await save();
+        } catch (error) {
+          if (receipt.screenshots.length < 2) await screenshot('phone-reopen-failure', pages.requester ?? pages.staff).catch(() => {});
+          throw error;
+        } finally { try { await closeBrowser(); } finally { child.kill('SIGTERM'); } }
+      } });
+  } catch (error) {
+    receipt.status = 'failed'; receipt.failure = failureInfo(error);
+    if (pages.requester && receipt.screenshots.length < 2) await screenshot('phone-reopen-failure', pages.requester).catch(() => {});
+  } finally {
+    stopping = true; lifetime.abort();
+    const close = async (name, work) => {
+      try { await work(); receipt.cleanup[name] = { closed: true, utc: new Date().toISOString() }; }
+      catch (error) { receipt.cleanup[name] = { closed: false, failure: failureInfo(error) }; receipt.status = 'failed'; }
+      await save();
+    };
+    await close('chrome', closeBrowser);
+    await close('next', async () => {
+      if (!host) return;
+      let end = Date.now() + 4000; host.kill('SIGTERM'); while (!processExited(host) && Date.now() < end) await delay(30);
+      if (!processExited(host)) { host.kill('SIGKILL'); end = Date.now() + 2000; while (!processExited(host) && Date.now() < end) await delay(30); }
+      assert.ok(processExited(host)); await assert.rejects(access(receipt.resources.next.directory), { code: 'ENOENT' });
+    });
+    await close('bridge', async () => {
+      if (bridge) {
+        const ended = new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
+        bridge.closeAllConnections(); await ended;
+      }
+      await Promise.allSettled([...activeRequests]);
+    });
+    runtime?.close(); await close('web-pool', async () => { await pool?.end(); });
+    await close('postgres', async () => { await fixture?.close(); if (fixture) await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); });
+    for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    clearTimeout(haltWork); clearTimeout(hardStop);
+    receipt.sourceAfter = await sourceHashes(); receipt.changedInputs = sourceNames.filter(name => receipt.sourceBefore[name] !== receipt.sourceAfter[name]);
+    if (receipt.changedInputs.length) { receipt.status = 'failed'; receipt.errors.push({ kind: 'source-changed-during-proof', files: receipt.changedInputs }); }
+    receipt.completedUtc = new Date().toISOString(); await save();
+    process.stdout.write(JSON.stringify({ status: receipt.status, receipt: receiptPath, cleanup: receipt.cleanup }) + '\n');
+  }
+  assert.equal(receipt.status, 'passed-phone-reopen', 'See the saved phone reopening receipt and actual cleanup.');
 }

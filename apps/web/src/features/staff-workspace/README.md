@@ -26,6 +26,28 @@ epoch to each module. Work and conversation details use the shared
 [server guide](../../server/staff-workspace/README.md) owns native admission and
 the mounted handlers.
 
+### Accepting an invitation
+
+A current invitation opens sign-in for an existing account or registration for
+a new one. The email field starts with the invited address. An unavailable link
+stops before the form, and a temporary lookup failure offers **Retry**. An
+accepted link opens ordinary sign-in with an empty email field. Staff access
+still requires the intended verified account and current membership.
+
+The recipient signs in and chooses **Accept invitation**. If the reply is lost,
+Retry uses the same request ID. The server can return the saved result without
+adding another membership. The confirmed action opens the localized `/staff`
+route without the invitation token.
+
+Run `pnpm test staff workspace` for the entry and retry states, and
+`pnpm test staff workspace-db` for the invitation lifecycle and restricted
+database permissions. The December 8 checks passed in English and Swahili at
+desktop and tablet sizes. The warm local browser measured p95 of 1.10 seconds
+or less across entry and Retry, with 20 attempts per action and profile. Full
+sign-in and acceptance passed with fictional accounts. Timings for those actions
+and physical-device acceptance for this change are still open.
+[December 8 verification](../../../../../docs/output/.tmp/auth-staff-invitation-entry-2026-12-08.utAmi5aM/verification.json).
+
 ### Inactivity and Overview loading
 
 Overview loads the admitted summary, then shows progress for protected updates
@@ -109,19 +131,141 @@ the exact form and ordered upload versions in the saved package. **Start
 preparing** requires explicit confirmation and closes Client editing only
 after the matching receipt. A current admission status alone cannot confirm
 an uncertain command. Check, Correct, or Approve the whole form only with
-current authority and preview safety evidence. The [Case review contract](../tax-filing-cases/README.md#reviewed-preparation-facts)
+current authority and preview safety evidence. Open **View source** from Check
+or Correct to compare the saved W-2. Checked PNG pages render inside the
+workspace for uploaded PDFs and images. Use actual-size view to read detail.
+Eligible saved primary 1099s have the same viewer in **Files received**. An
+active assignment and exact preview grant are required. The viewer does not
+serve upload originals. Original export requires separate founder custodian
+authority and recent verification under the [document access requirements](../../../../../docs/JAMBO_FINANCE_REQUIREMENTS.md#63-documents-for-r1-and-staff-review-in-r2).
+**Save correction** requires a reason and
+records a new review revision. The [Case review contract](../tax-filing-cases/README.md#reviewed-preparation-facts)
 owns the Admin and senior approval rules. The [current local review status](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board)
 records the open ordinary Admin acceptance.
+
+In the configured fictional original-export case, **Files received** offers
+**Download original file** only for versions the server authorizes for the
+current custodian. Choose an allowed purpose and enter a reason. If verification
+is older than 15 minutes, sign in again. Confirmation reopens for that version
+only after the same Admin returns and the server still offers the file. Enter
+a fresh reason and confirm. The Case service checks custody, grant, version
+and verification and records the authorization before returning the original.
+**View checked copy** uses embedded checked pages.
+
+The opt-in `JAMBO_STAFF_FACTS_BROWSER=1 pnpm test staff workspace` passed 137
+checks with the local processor and disposable PostgreSQL. Native password and
+authenticator sign-in in English on desktop returned to the selected file.
+Withdrawal during sign-in in the 390 px Swahili view left the download closed
+and a direct request was refused without reading the file or recording another
+authorization. One confirmed download matched the saved receipt in 80 ms.
+Download p95, physical devices and the regular app are pending. The fixture
+closed. [Browser and cleanup results](../../../../../docs/output/.tmp/staff-original-download-return-x0qg4dea/verification.json)
+
+For an eligible checked W-2 page, **Request a replacement page** asks for an
+instruction and waits for the Case receipt. While the review stays open,
+an uncertain response can be retried with the same page, reason and request ID.
+The client sends the checked replacement, then Staff reopens that saved package
+to check and approve the new version. This needs the Case migration and the
+assigned preparer's replacement permission.
+
+### Saved submission and manual preparation
+
+Use the Staff worksheet to read one saved submission in place. Short field
+labels keep household answers, employer records, jobs and 1099s grouped with
+the right person. On a joint submission, use the Primary taxpayer and Spouse
+links to open each person's income section. The sent files stay in their
+saved order and show whose file it is and who uploaded it. The same worksheet
+keeps unresolved questions and the saved version in view. Use the authorized
+checked copies and current reviewed values for manual TaxSlayer ProWeb entry.
+**Attachments** keeps saved files and files received through a private request
+in one list. The Staff reader needs separate permission to open a checked
+copy. **Request files** appears only when Case offers it for the exact saved
+submission. The requested file count tracks receipt of files. The Staff check
+and the saved Send receipt remain separate. Where Case reports an email issue,
+the saved worksheet shows whether sending failed or is unconfirmed.
+The workspace does not calculate tax, deductions or a payout. The
+`pnpm test staff workspace-intake` check covers the
+worksheet and its saved records. `pnpm test account intake` checks the shared
+reader with the Client question labels.
+Set `JAMBO_STAFF_ATTACHMENTS_BROWSER=1` for the 820 px checked-attachment case
+in the Staff selection and use `JAMBO_STAFF_ATTACHMENTS_BROWSER_LOCALE=sw`
+for the Swahili route. It needs disposable PostgreSQL and the current trusted
+profile at `JAMBO_DOCUMENT_PROCESSOR_PROFILE`. Reuse the native fixture's
+isolated profile override when the test profile differs from the running app.
+
+### Prepared return review
+
+In the local preparation pilot, open the exact saved submission for a configured
+case and select **Prepared return**. Enter the federal result, each applicable
+state result, and the agreed fee separately. Unknown amounts remain distinct
+from zero. Keep the fee separate from the tax results while the payment choice
+is open.
+The service supplies the available file versions and permitted actions. A
+review decision uses the current saved version and keeps its correction reason.
+After an uncertain result, retry the same action. The screen reloads the saved
+return after a matching receipt. The `pnpm test staff workspace` check covers
+submission matching, access changes and receipt verification. The joined
+browser check still needs a configured case, admitted files and return access.
+
+In the isolated local filing rehearsal, open the exact saved submission and
+select **View filing evidence**. Filing operators can open this section with
+the current grant for their jurisdiction. If filing opens and the worksheet
+read was denied, the page shows **Filing evidence** and focuses the
+jurisdiction selector. If neither opens, the submission denial stays visible.
+Preparation access is separate.
+The server supplies the evidence each actor can record. The Admin records
+the transmission and a separately authorized Staff member records the
+acknowledgment. The state retry stays linked to its prior attempt.
+
+The existing `renders authorized return evidence` Staff browser check uses
+`JAMBO_STAFF_RETURN_EVIDENCE_BROWSER=1`. Set
+`JAMBO_STAFF_NATIVE_FILING_MANIFEST` to the private fixture handoff to exercise
+the real local routes. Use the existing Case rehearsal fixture with separate
+filing actors and the normal restricted Web role. Keep that manifest and
+its fictional sessions inside the disposable run. The
+[focused December 11 visual check](../../../../../docs/output/.tmp/staff-ux-audit-2026-12-11/after-focus.log)
+used fictional replies and verified the filing-only view at 820 px English
+and 390 px Swahili, plus a refusal of both views. It does not establish warm
+p95, physical-device, or screen-reader acceptance.
 
 ### Preparation pickup pilot
 
 The disposable fixture opens Preparation in the existing Staff shell. The
 queue shows permitted work, current assignments, and pending approvals.
+When a pickup is confirmed, select **Work** on your assignment under
+**My work**. For an ordinary Intake assignment, the link opens the exact
+Send receipt for that case. The worksheet checks current Staff access.
 Joining, taking over, and reassigning have distinct permissions. The
 [Case pickup rehearsal](../tax-filing-cases/README.md#preparation-pickup-rehearsal)
 and [readiness record](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#preparation-pickup-pilot)
 cover the pilot. The [directory record](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#preparation-access-directory-pilot)
 covers scoped preparation access.
+
+For the saved fictional case, run
+`JAMBO_STAFF_PICKUP_RECEIPT_REPLAY=run-4ivty0 pnpm test staff workspace-intake-saved-receipt`.
+The browser replay follows the Work link using the recorded receipt and file
+identifiers. It needs the local Account test report and Chrome.
+Set `JAMBO_STAFF_PICKUP_NATIVE=in-app` to use disposable PostgreSQL and the
+real Staff handlers. Open the printed loopback entry in Codex, use **Work**
+after pickup, and confirm the original receipt before closing the fixture.
+For the checked W-2 preview, set `JAMBO_STAFF_PICKUP_NATIVE=1` and
+`JAMBO_STAFF_PICKUP_PREVIEW_CHECK=1` on the same command. With disposable
+PostgreSQL and Poppler installed, Chrome opens the page regenerated from the
+matching fictional PDF and checks denial after the preview grant is withdrawn.
+Use `JAMBO_STAFF_PICKUP_NATIVE=in-app` with the preview option to inspect the
+same checked page in Codex. `JAMBO_STAFF_PICKUP_INSPECT=1` waits for an explicit
+finish after the first checked page opens. The regular Staff session rules
+still apply.
+[Original receipt check](../../../../../docs/output/.tmp/staff-handoff-2026-12-06/verification.json)
+
+The native fixture uses
+`JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF=in-app pnpm test account browser-guided-intake`.
+In Codex, **Pick up case** moved one fictional Texas joint case to **My work**.
+**Work** opened its exact Send receipt and checked W-2 in the same Staff
+session. One first open took 2.13 seconds, including the development build
+and browser automation overhead. Warm p95 remains unmeasured. The
+disposable app, worker and database closed.
+[Codex in-app result](../../../../../docs/output/.tmp/account-browser/run-3zCXeQ/review.json)
 
 ## Original email status and manual controls — backlog
 

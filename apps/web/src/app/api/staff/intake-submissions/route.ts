@@ -1,9 +1,9 @@
 import { isAPIError } from 'better-auth/api';
 import { validateResourceRequest } from '@/configuration/authentication-access';
 import { privateJson } from '@/server/authentication/session-policy-handler';
-import { getIntakeMockConfiguration } from '@/server/tax-filing-cases/intake-mock-runtime';
-import { listStaffIntakeSubmissions, readStaffIntakeSubmission } from '@/server/tax-filing-cases/intake-submissions';
+import { listStaffIntakeSubmissions, listStaffIntakeSubmissionsPage, readStaffIntakeSubmission } from '@/server/tax-filing-cases/intake-submissions';
 import { readRequestBody } from '@/server/tax-filing-cases/request';
+import { getStaffIntakeSubmissionPolicy } from '@/server/tax-filing-cases/staff-intake-submission-policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,22 +15,23 @@ export async function POST(request: Request) {
   if (!admitted) return fail('FORBIDDEN', 403);
   const url = new URL(admitted.url);
   if (url.pathname !== '/api/staff/intake-submissions' || url.search || url.hash) return fail('INVALID_REQUEST', 400);
-  const configuration = getIntakeMockConfiguration();
-  if (!configuration) return fail('FORBIDDEN', 403);
-  if (admitted.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
-    || (admitted.headers.get('content-encoding') ?? 'identity') !== 'identity') return fail('INVALID_REQUEST', 415);
-  const length = admitted.headers.get('content-length');
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > 2048)) return fail('INVALID_REQUEST', 413);
   try {
+    const policy = getStaffIntakeSubmissionPolicy(url.origin);
+    if (!policy) return fail('FORBIDDEN', 403);
+    if (admitted.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
+      || (admitted.headers.get('content-encoding') ?? 'identity') !== 'identity') return fail('INVALID_REQUEST', 415);
+    const length = admitted.headers.get('content-length');
+    if (length !== null && (!/^\d+$/.test(length) || Number(length) > 2048)) return fail('INVALID_REQUEST', 413);
     const body = await readRequestBody(admitted, 2048);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail('INVALID_REQUEST', 400);
     const payload = body as { operation?: unknown; input?: unknown };
     if (Object.keys(payload).sort().join(',') !== 'input,operation'
-      || !['list', 'read'].includes(payload.operation as string)) return fail('INVALID_REQUEST', 400);
+      || !['list', 'listPage', 'read'].includes(payload.operation as string)) return fail('INVALID_REQUEST', 400);
     const respond = async () => {
       admitted.signal.throwIfAborted();
-      const data = await (payload.operation === 'list' ? listStaffIntakeSubmissions : readStaffIntakeSubmission)(
-        new Headers(admitted.headers), payload.input, { mockCaseIds: configuration.caseIds });
+      const operation = payload.operation === 'list' ? listStaffIntakeSubmissions
+        : payload.operation === 'listPage' ? listStaffIntakeSubmissionsPage : readStaffIntakeSubmission;
+      const data = await operation(new Headers(admitted.headers), payload.input, policy);
       admitted.signal.throwIfAborted();
       return privateJson({ data });
     };

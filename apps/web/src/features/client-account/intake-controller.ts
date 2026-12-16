@@ -1,5 +1,5 @@
-import type { GuidedDocumentReceipt, GuidedIntakeAnswers, GuidedJointAnswers, IntakeAdmissionDraft, IntakeAnswers, IntakeDocumentSnapshot, IntakeDraftSummary, IntakeListResult, IntakeOpenInput, IntakeRecord, IntakeResult, IntakeUploadReceiptResult } from './intake-contracts';
-import { currentGuidedQuestionnaireVersion, guidedQuestionnaireVersion, isIntakeDocumentSnapshot, isPristineQuestionsIntake } from './intake-contracts';
+import type { GuidedDocumentReceipt, GuidedIntakeAnswers, GuidedJointAnswers, HouseholdConfirmationInput, IntakeAdmissionDraft, IntakeAnswers, IntakeDocumentSnapshot, IntakeDraftSummary, IntakeListResult, IntakeOpenInput, IntakeRecord, IntakeResult, IntakeUploadReceiptResult } from './intake-contracts';
+import { currentGuidedQuestionnaireVersion, guidedQuestionnaireVersion, householdConfirmationTopics, isIntakeDocumentSnapshot, isPristineQuestionsIntake } from './intake-contracts';
 import { isIntakeAnswers, isIntakeUploadReceiptResult, IntakeRequestError, type IntakeClient, type IntakeConfiguredVersionsUpgrade } from './intake-client';
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'unconfirmed' | 'conflict' | 'error';
@@ -23,11 +23,19 @@ const initial: IntakeSnapshot = Object.freeze({ phase: 'concealed', viewerUserId
   intake: null, documents: null, answers: null, dirty: false, hasUnsavedWork: false, busy: false, backgroundSaving: false, saveState: 'idle', pendingOperation: null, error: null });
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function copyGuided(answers: GuidedIntakeAnswers): GuidedIntakeAnswers {
+  const confirmation = answers.householdConfirmation;
   return Object.freeze({ ...answers,
     ...(answers.forms1099 ? { forms1099: Object.freeze(answers.forms1099.map(row => Object.freeze({ ...row }))) } : {}),
     ...(answers.dependents ? { dependents: Object.freeze(answers.dependents.map(row => Object.freeze({ ...row }))) } : {}),
     ...(answers.employers ? { employers: Object.freeze(answers.employers.map(row => Object.freeze({ ...row }))) } : {}),
     ...(answers.businesses ? { businesses: Object.freeze(answers.businesses.map(row => Object.freeze({ ...row }))) } : {}),
+    ...(confirmation ? { householdConfirmation: Object.freeze({ ...confirmation,
+      people: Object.freeze(confirmation.people.map(person => {
+        const row = { ...person };
+        for (const topic of householdConfirmationTopics) if (row[topic]) row[topic] = Object.freeze({ ...row[topic] });
+        return Object.freeze(row);
+      })),
+    }) } : {}),
     ...(answers.joint ? { joint: Object.freeze({ ...answers.joint,
       ...(answers.joint.spouseIncome ? { spouseIncome: copyGuided(answers.joint.spouseIncome) } : {}) }) } : {}),
   });
@@ -90,7 +98,61 @@ const same = (first: IntakeAnswers, second: IntakeAnswers): boolean => first.fil
   && first.guided?.businessExpenseRecords === second.guided?.businessExpenseRecords
   && sameJoint(first.guided?.joint, second.guided?.joint);
 type SaveIntent = Readonly<{ viewerUserId: string; taxFilingCaseId: string; expectedRevision: number;
-  requestId: string; answers: Readonly<IntakeAnswers> }>;
+  requestId: string; answers: Readonly<IntakeAnswers>; householdConfirmation?: HouseholdConfirmationInput }>;
+
+function matchesSavedAnswers(saved: IntakeRecord, intent: SaveIntent): boolean {
+  const sent = intent.answers;
+  const before = new Map(sent.guided?.householdConfirmation?.people.map(person => [person.personId, person]));
+  const after = new Map(saved.answers.guided?.householdConfirmation?.people.map(person => [person.personId, person]));
+  const submitted = new Map(intent.householdConfirmation?.answers.map(person => [person.personId, person]));
+  if (!before.size && !submitted.size) return after.size === 0 && same(saved.answers, sent);
+  if (!sent.guided || !saved.answers.guided || !sent.guided.dependents || !saved.answers.guided.dependents) return false;
+  if ([...after.keys()].some(id => !before.has(id) && !submitted.has(id))) return false;
+
+  const dependents = sent.guided.dependents.map(person => ({ ...person }));
+  for (const [index, person] of dependents.entries()) {
+    const accepted = saved.answers.guided.dependents[index];
+    if (accepted?.id !== person.id) return false;
+    for (const topic of householdConfirmationTopics) {
+      const previous = before.get(person.id)?.[topic];
+      const stamp = after.get(person.id)?.[topic];
+      const reported = submitted.get(person.id)?.[topic];
+      if (reported !== undefined) {
+        if (stamp?.answer !== reported || stamp.scopeRevision !== saved.revision || stamp.actorUserId !== intent.viewerUserId) return false;
+        person[topic] = reported;
+      } else if (stamp) {
+        if (!previous || !sameSources([stamp], [previous])) return false;
+      } else if (previous?.answer === person[topic] && accepted[topic] === undefined) {
+        // The server removes a copied answer when a change invalidates its confirmation.
+        delete person[topic];
+      }
+    }
+  }
+  return same(saved.answers, { ...sent, guided: { ...sent.guided, dependents } });
+}
+
+function keepHouseholdAcknowledgement(edited: IntakeAnswers, sent: IntakeAnswers, saved: IntakeAnswers): IntakeAnswers {
+  if (!edited.guided || (!sent.guided?.householdConfirmation && !saved.guided?.householdConfirmation)) return edited;
+  const guided = { ...edited.guided };
+  const confirmation = saved.guided?.householdConfirmation;
+  if (confirmation) guided.householdConfirmation = confirmation;
+  else delete guided.householdConfirmation;
+  const earlier = new Map(sent.guided?.dependents?.map(person => [person.id, person]));
+  const accepted = new Map(saved.guided?.dependents?.map(person => [person.id, person]));
+  if (guided.dependents) guided.dependents = guided.dependents.map(person => {
+    const acknowledged = accepted.get(person.id);
+    const prior = earlier.get(person.id);
+    if (!acknowledged || !prior) return person;
+    const result = { ...person };
+    for (const topic of householdConfirmationTopics) if (person[topic] === prior[topic]) {
+      const answer = acknowledged[topic];
+      if (answer === undefined) delete result[topic];
+      else result[topic] = answer;
+    }
+    return result;
+  });
+  return { ...edited, guided };
+}
 type RetainedDraft = { viewerUserId: string; taxFilingCaseId: string; revision: number; answers: IntakeAnswers; dirty: boolean };
 type IntakeListView = 'summary' | 'dashboard';
 
@@ -431,10 +493,11 @@ export function createIntakeController(client: IntakeClient, options: {
     if (!current(epoch, actor)) return;
     try {
       const result = await client.save({ taxFilingCaseId: intent.taxFilingCaseId, expectedRevision: intent.expectedRevision,
-        requestId: intent.requestId, answers: copy(intent.answers) }, signal);
+        requestId: intent.requestId, answers: copy(intent.answers),
+        ...(intent.householdConfirmation ? { householdConfirmation: intent.householdConfirmation } : {}) }, signal);
       if (!resultViewer(result, epoch, actor)) return;
       if (result.intake.taxFilingCaseId !== intent.taxFilingCaseId || result.intake.taxYear !== 2026
-        || result.intake.revision <= intent.expectedRevision || !same(result.intake.answers, intent.answers)) {
+        || result.intake.revision <= intent.expectedRevision || !matchesSavedAnswers(result.intake, intent)) {
         throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
       }
       saveIntent = null;
@@ -446,7 +509,8 @@ export function createIntakeController(client: IntakeClient, options: {
         && state.intake.revision > result.intake.revision ? state.intake : result.intake;
       const intake = receipts.size ? { ...accepted, documentReceipts: [...receipts.values()] } : accepted;
       // Keep edits made after dispatch, including reverting to the previous saved value.
-      const answers = state.answers && !same(state.answers, intent.answers) ? state.answers : accepted.answers;
+      const answers = state.answers && !same(state.answers, intent.answers)
+        ? keepHouseholdAcknowledgement(state.answers, intent.answers, accepted.answers) : accepted.answers;
       const dirty = !same(answers, accepted.answers);
       const conflict = dirty && accepted.revision > result.intake.revision;
       if (!conflict) retained = null;
@@ -464,13 +528,17 @@ export function createIntakeController(client: IntakeClient, options: {
         pendingOperation: uncertain ? 'save' : null, error: safeError(error) });
     }
   }
-  async function writeDraft(inBackground: boolean) {
-    if (disposed || !viewer || state.phase !== 'editing' || !state.intake || !state.answers || !state.dirty
+  async function writeDraft(inBackground: boolean, householdConfirmation?: HouseholdConfirmationInput) {
+    if (disposed || !viewer || state.phase !== 'editing' || !state.intake || !state.answers || !state.dirty && !householdConfirmation
       || state.busy || saveIntent || createIntent || upgradeIntent || state.saveState === 'conflict') return;
     const requestId = newRequestId();
     if (!uuid.test(requestId)) { update({ saveState: 'error', error: 'INVALID_REQUEST' }); return; }
     saveIntent = Object.freeze({ viewerUserId: viewer, taxFilingCaseId: state.intake.taxFilingCaseId,
-      expectedRevision: state.intake.revision, requestId, answers: Object.freeze(copy(state.answers)) });
+      expectedRevision: state.intake.revision, requestId, answers: Object.freeze(copy(state.answers)),
+      ...(householdConfirmation ? { householdConfirmation: Object.freeze({
+        scopePersonIds: Object.freeze([...householdConfirmation.scopePersonIds]),
+        answers: Object.freeze(householdConfirmation.answers.map(answer => Object.freeze({ ...answer }))),
+      }) } : {}) });
     await sendSave(saveIntent, inBackground);
   }
   async function save() {
@@ -480,6 +548,10 @@ export function createIntakeController(client: IntakeClient, options: {
       if (epoch !== generation || state.saveState !== 'idle') return;
     }
     await writeDraft(false);
+  }
+  async function confirmHousehold(taxFilingCaseId: string, expectedRevision: number, confirmation: HouseholdConfirmationInput) {
+    if (state.intake?.taxFilingCaseId !== taxFilingCaseId || state.intake.revision !== expectedRevision || state.dirty) return;
+    await writeDraft(false, confirmation);
   }
   /** The mounted, admitted form owns one trailing timer. Inactive tabs never dispatch. */
   function scheduleAutosave() {
@@ -581,7 +653,7 @@ export function createIntakeController(client: IntakeClient, options: {
     loadSummary: (expectedViewerUserId: string) => loadDrafts(expectedViewerUserId, 'summary'),
     loadDashboard: (expectedViewerUserId: string, admission?: IntakeListResult | null) => loadDrafts(expectedViewerUserId, 'dashboard', admission),
     openDashboard, usePreparedDashboardIntake, cancelDashboardOpen, canOpenExactCase, dashboardPendingSaveCaseId,
-    open, openInput, select, createOrResume, edit, discardUnsavedAnswers, acknowledgeDocumentReceipt, consumeDocumentSnapshot, scheduleAutosave, save, retrySave, upgradeConfiguredVersions,
+    open, openInput, select, createOrResume, edit, discardUnsavedAnswers, acknowledgeDocumentReceipt, consumeDocumentSnapshot, scheduleAutosave, save, confirmHousehold, retrySave, upgradeConfiguredVersions,
     reload, conceal, invalidate, dispose };
 }
 export type IntakeController = ReturnType<typeof createIntakeController>;

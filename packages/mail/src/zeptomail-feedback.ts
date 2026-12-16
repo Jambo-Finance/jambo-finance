@@ -18,7 +18,7 @@ type ZeptoMailFeedbackEvent = Readonly<
   )
 >;
 
-type ZeptoMailFeedbackBatch = Readonly<{
+export type ZeptoMailFeedbackBatch = Readonly<{
   agentKey: string;
   webhookRequestId: string;
   payloadSha256: string;
@@ -31,9 +31,9 @@ const providerId = /^[A-Za-z0-9._:-]{1,512}$/;
 const mailbox = /^[^@\s,;<>\p{Cc}]+@[^@\s,;<>\p{Cc}]+\.[^@\s,;<>\p{Cc}]+$/u;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-async function readFormValue(
+async function readFormBody(
   body: ReadableStream<Uint8Array> | null,
-): Promise<string | 400 | 413> {
+): Promise<Buffer | 400 | 413> {
   if (!body || body.locked) return 400;
   const reader = body.getReader();
   try {
@@ -46,7 +46,18 @@ async function readFormValue(
       if (bytes > maximumFormBytes) return 413;
       chunks.push(part.value);
     }
-    const form = utf8.decode(Buffer.concat(chunks, bytes));
+    return Buffer.concat(chunks, bytes);
+  } catch {
+    return 400;
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function decodeFormValue(body: Buffer): string | 400 {
+  try {
+    const form = utf8.decode(body);
     const separator = form.indexOf('=');
     if (
       separator < 1 ||
@@ -57,9 +68,6 @@ async function readFormValue(
     return decodeURIComponent(form.slice(separator + 1).replace(/\+/g, ' '));
   } catch {
     return 400;
-  } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
   }
 }
 
@@ -139,6 +147,8 @@ function parseFeedback(
       : event_name[0] === 'softbounce'
         ? 'soft-bounce'
         : null;
+  // This is the complaint envelope exercised locally. Unknown event names need review.
+  if (!bounceType && event_name[0] !== 'fbl_complaint') return 400;
   const events: ZeptoMailFeedbackEvent[] = [];
   for (const item of event_message) {
     const { request_id, email_info, event_data } = record(item);
@@ -153,7 +163,6 @@ function parseFeedback(
     for (const entry of event_data) {
       const { object, details } = record(entry);
       if (!bounceType) {
-        // Zoho documents the nested complaint object, but a live envelope is still needed.
         if (object !== 'fbl_complaint' || info.object !== 'fbl_complaint')
           return 400;
         events.push({
@@ -242,12 +251,12 @@ export function createZeptoMailFeedbackHandler(
       clock(),
     );
     if (!signature) return reply(401);
-    const payload = await readFormValue(request.body);
-    if (typeof payload !== 'string') return reply(payload);
-    const expected = createHmac('sha256', signingSecret)
-      .update(payload, 'utf8')
-      .digest();
+    const body = await readFormBody(request.body);
+    if (typeof body === 'number') return reply(body);
+    const expected = createHmac('sha256', signingSecret).update(body).digest();
     if (!timingSafeEqual(signature, expected)) return reply(401);
+    const payload = decodeFormValue(body);
+    if (typeof payload !== 'string') return reply(payload);
     const batch = parseFeedback(payload, agentKey);
     if (typeof batch === 'number') return reply(batch);
     try {

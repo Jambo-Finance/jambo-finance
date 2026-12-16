@@ -49,6 +49,15 @@ disables global pg-boss supervision and uses document attempt fences. Queue
 installation is part of Case readiness. [Case guide](../web/src/features/tax-filing-cases/README.md)
 · [Queue policy and claims](src/document-processing-jobs.ts).
 
+For the two-file development rehearsal, install the optional
+[queue owner SQL](../web/migrations/drafts/case-document-processing-two-files.sql)
+and render `buildDocumentProcessingClaimGrantStatements` for only the document
+queue role. Use compatible Web and Worker builds and set
+`JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY=2` on the document-only worker. To return
+to one file, stop that worker cleanly and start the compatible worker with the
+setting unset. PostgreSQL caps current queue claims at two. Keep separate
+operator rechecks outside this rehearsal. Normal mail settings stay independent.
+
 ### Staff Workspace notice delivery
 
 `application-staff-notice` is separate from `application-mail`. Install the
@@ -124,6 +133,10 @@ pnpm --filter @jambo-finance/worker test
 pnpm test worker settings
 pnpm test worker documents
 pnpm test worker case-delivery
+pnpm test worker review-ready
+pnpm test worker replacement-needed
+pnpm test worker filing-update
+pnpm test worker document-request
 pnpm test worker case-references
 pnpm test worker case-provider-references
 pnpm test worker case-reference-capture
@@ -131,11 +144,120 @@ pnpm test worker case-reference-jobs
 pnpm test worker case-reference-readiness
 ```
 
+The replacement check uses a captured sender. The worker checks the exact
+open request, verified recipient and live delivery attempt before rendering
+and again before sending. The notice links to that request and omits Reply-To.
+On December 8, the eight replacement and ten review-ready worker checks passed.
+The in-app rehearsal opened the exact fictional W-2 page from the captured
+notice and confirmed the same request after reload.
+[Disposable rehearsal and cleanup](../../docs/output/.tmp/intensive-sprint-2026-12-05/household-in-app-tn680_28/run-q1o22pmv/settlement.json)
+For the ordinary joint W-2 replacement, the existing notice can address the
+verified primary filer and link to that exact saved request. Case and Account
+still need to apply the same current request, original file and assignment
+checks on the Staff action, Client page and protected reader. Queue the notice
+in the original request transaction. The Worker already sends this kind to
+the private reader and needs no Case grants. Before connecting it, verify the
+restricted Web role has the existing requested-page read and append rights.
+[Case authority](../web/src/server/tax-filing-cases/ordinary-intake-authority.ts) ·
+[Current replacement reader](../web/src/server/tax-filing-cases/intake.ts)
+
+The review-ready check also covers the private reader reporting that it is
+unavailable before submission. That attempt sends nothing and stays eligible
+for a queue retry.
+After the reader recovers, a new attempt checks the same saved notice and the
+fake sender records it once. An uncertain submission remains held for review.
+
+The document-request check covers one exact saved request, two current-event
+reads, one captured email and refusal after the request or recipient changes.
+The focused December 14 check passed. A claim for a different delivery could
+not change that row, and malformed Case, request or attempt IDs stopped before
+the protected reader. The check loaded the changed processor in memory and
+used no socket or database.
+The private reader separately checks a real local Unix connection using an
+injected authority and a fictional sender. `CASE_NOTICE_READER_SOCKET_PATH`
+opts the worker into the distinct Web-owned authority socket. It sends only
+delivery kind, delivery ID and current attempt token. Leaving the setting
+absent preserves the ordinary worker and the independent test-only capture
+path. The release has a private mount and supplies the review-ready reader.
+The ordinary approval producer is behind the default-off
+`JAMBO_REVIEW_READY_MAIL_ENABLED` setting. On Web, `JAMBO_DOCUMENT_REQUEST_MAIL_ENABLED=true`
+also connects the ordinary Case request policy to the same private reader.
+The reader checks the saved recipient through Case and then rechecks the
+exact delivery attempt. On December 15, `pnpm test cases document-request-reader`
+passed with fictional reads. It covered default refusal, missing policy,
+the exact saved request, a denied recipient and an expired or changed attempt.
+The joined December 15 check retained one ordinary request, one delivery and
+one ID-only job on exact retry. The restricted Web reader returned the named
+Client's exact link for the current attempt and refused the wrong token and
+the completed request. The separate file upload and the checked Staff and
+Client previews passed. Withdrawal was checked on the Client and Staff routes
+after upload. The fixture closed.
+[Account's joined result and command](../web/README.md#ordinary-private-file-request-check)
+
+Run `pnpm test worker document-request-wake` with built Mail and Worker
+packages, native PostgreSQL tools, and the retained fictional Staff receipt.
+The December 15 check started an idle Worker against an empty fixture queue.
+The Staff save woke it over the private socket. The exact retry kept one job,
+and the Worker accepted one captured message with the correct link. In a second
+fixture, revoking Case authority after the first read stopped delivery while
+the request was still open. The job completed, the delivery was skipped, and
+the capture count was zero. Both fixtures closed. The scoped run loaded current
+Worker and Mail wake source in memory and blocked outbound connections.
+[Local wake check log](../../docs/output/.tmp/document-request-wake-9TjeqCkb/native-check.log)
+
+The filing-update check captures a notice for one saved federal practice
+acceptance. Before capture, the Case service checks the same filing event,
+verified Client, and grant to view the return. The email opens the protected
+conversation and keeps the filing outcome inside the app.
+On December 8, all eight filing worker checks passed. The local browser followed
+one captured email through native sign-in to Federal — Accepted on the same
+fictional Case. Replaying the acceptance kept the same receipt and one notice.
+[Browser evidence](../../docs/output/.tmp/account-browser/run-8fVP1D/review.json)
+For ordinary filing, Case still needs to enqueue on a newly saved federal
+acceptance and supply a Web reader for that event, its retained transmission
+and evidence, and the exact current Client grant. The existing Mail job and
+Worker permissions cover the transport. Verify the restricted Web role can
+read the manual filing records before enabling the notice.
+[Manual filing event writer](../web/src/server/tax-filing-cases/manual-filing.ts)
+
+The captured practice signing link reached the named fictional signer and the
+exact unsigned Form 8879 after sign-in. The separate two-signer practice used
+its own approved package and separate grants. Its invitation helper targets
+only the spouse account. Inviting both signers from the ordinary Texas case
+requires one current saved approval for that exact package and an authorized
+invitation request for each named signer. Each capture must recheck the
+recipient, grant, return version and unsigned form. Ordinary delivery also
+needs a durable delivery record for retry across Worker restarts.
+[Practice notice evidence](../../docs/output/.tmp/review-ready-mail-2026-12-07/verification.json) ·
+[Journey's saved-case handoff](../../docs/output/.tmp/december-journey-phone-order-2026-12-06/question-map.md#december-16-joint-rehearsal-setup)
+
 Native Case reference checks require a disposable socket-only PostgreSQL
 fixture. Set `JAMBO_CASE_REFERENCE_TEST_SOCKET` to an owned
 `/private/tmp/jambo-case-reference-fixture-<suffix>` fixture with port 55435
 and owner `case_reference_fixture_owner`. Use synthetic data. The fixture
 creates and drops its own database and role and refuses network listeners.
+
+The same socket fixture enables the native `pnpm test worker documents` check.
+It exercises two active files, refusal of a third, slot reuse and protection
+against reclaiming a file still in progress. The [earlier 16 checks](../../docs/output/.tmp/intensive-sprint-2026-12-05/household-in-app-tn680_28/run-ak5haqug/settlement.json)
+passed on PostgreSQL 18.7 with a controlled processor. After building, run
+`node --test --test-name-pattern 'document readiness rejects|document rollback requires' apps/worker/tests/delivery.test.mjs`
+from the repository root. Both checks passed separately with simulated database
+replies. The private socket reported ready only after a successful queue check.
+It withdrew readiness on failure and when the simulated clock reached the
+definition expiry time. Release status checks use the dates already loaded
+at startup. Before removing the scanner, pause queue
+writers and run `node /app/check-mail-worker.mjs document-queue-empty` in the
+selected document image. This read-only check requires a visible queue with
+no created, retry or active jobs at that instant. An error blocks removal.
+The focused tests used no scanner image, database server or cloud storage.
+
+`pnpm test worker document-missed-wake` uses the shared disposable PostgreSQL
+fixture. Use PostgreSQL 18 and allow just over two minutes for the configured
+idle sweep. The December 11 check parked the worker with no open database
+connections, enqueued one job without an arm or restart, and saw it complete
+on its first attempt after a 120.106-second wait to claim. The processor callback
+was controlled by the test. [Recovery result](../../docs/output/.tmp/document-missed-wake.M2NAa8IV/check.log).
 
 [Document recovery verification](../../docs/output/.tmp/secure-upload-review-2026-11-25/local-app-integration/worker-connection-recovery/verification.json)
 · [Historical Support queue rehearsal](../../docs/output/general-support-foundation-2026-11-08/g1c-result.json)

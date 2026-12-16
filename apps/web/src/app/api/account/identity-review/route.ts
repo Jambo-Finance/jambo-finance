@@ -13,7 +13,16 @@ async function handleRequest(request: Request): Promise<Response> {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeRequest();
     const { createIdentityRequestHandler } = await import('@/server/identity-review/handler');
-    return await createIdentityRequestHandler({ origin: new URL(admitted.url).origin, audience: 'client' })(admitted);
+    return await createIdentityRequestHandler({ origin: new URL(admitted.url).origin, audience: 'client',
+      async getPracticeServices() {
+        const { getLocalReviewedReturnRuntime } = await import('@/server/tax-filing-cases/reviewed-return-handler');
+        const local = await getLocalReviewedReturnRuntime();
+        if (!local) return;
+        const { createPracticeAuthorizationService } = await import('@/server/identity-review/practice-authorization');
+        const { createPracticeReviewedReturnReader } = await import('@/server/identity-review/practice-reviewed-return');
+        const verification = await import('@/server/identity-review/form-8879-verification');
+        return createPracticeAuthorizationService(createPracticeReviewedReturnReader(local.policy), verification.localPracticeVerification());
+      } })(admitted);
   } catch {
     return Response.json({ code: 'IDENTITY_UNAVAILABLE' }, { status: 503, headers: {
       'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Cookie, Origin, Sec-Fetch-Site',

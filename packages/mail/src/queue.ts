@@ -5,7 +5,8 @@ import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './c
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
 import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress, staffNoticeMaximumAttempts,
   staffNoticeQueueName, type ProofCodeInput, type SupportNoticeInput, type SupportQueueNoticeInput, type CaseReplyInput, type CaseSupportQueueNoticeInput,
-  type MailLocale, type StaffNoticeDeliveryInput, type StaffPushTestInput, type StaffNoticeScope, type CaseStaffNoticeDeliveryInput } from './contracts.js';
+  type MailLocale, type StaffNoticeDeliveryInput, type StaffPushTestInput, type StaffNoticeScope, type CaseStaffNoticeDeliveryInput,
+  type ReviewReadyNoticeInput, type ReplacementNeededNoticeInput, type DocumentRequestNoticeInput, type FilingUpdateNoticeInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -234,6 +235,180 @@ function strictCaseUuid(value: string): string {
   return value.toLowerCase();
 }
 
+function requireCaseRecipient(userId: string, membershipRevision: number): void {
+  if (typeof userId !== 'string' || !userId || userId.trim() !== userId
+    || Buffer.byteLength(userId, 'utf8') > 512 || /[\u0000-\u001f\u007f-\u009f]/u.test(userId)
+    || !Number.isSafeInteger(membershipRevision) || membershipRevision < 1
+    || membershipRevision > 2_147_483_647) throw new Error('An exact case recipient generation is required.');
+}
+
+export function reviewReadySourceId(eventId: string, recipientUserId: string): string {
+  return derivedJobId('review-ready-source', JSON.stringify([strictCaseUuid(eventId), recipientUserId]));
+}
+
+/** Record an admitted approval and its ID-only job in the owning transaction. */
+type CaseNoticeDeliveryMode = 'queue' | 'capture-only';
+
+function requireCaseNoticeDeliveryMode(delivery: CaseNoticeDeliveryMode): void {
+  if (delivery !== 'queue' && delivery !== 'capture-only') throw new Error('Invalid case notice delivery mode.');
+}
+
+export async function enqueueReviewReadyNotice(db: Db, input: ReviewReadyNoticeInput,
+  delivery: CaseNoticeDeliveryMode = 'queue'): Promise<string> {
+  requireCaseNoticeDeliveryMode(delivery);
+  const { event, recipientUserId, membershipRevision } = input;
+  const { action, phase, actorKind, reviewRevision } = event;
+  if (action !== 'approve' || phase !== 'approved' || actorKind !== 'staff' || !Number.isSafeInteger(reviewRevision)
+    || reviewRevision < 1 || reviewRevision > 2_147_483_647) throw new Error('A saved return approval is required.');
+  const eventId = strictCaseUuid(event.eventId);
+  const taxFilingCaseId = strictCaseUuid(event.taxFilingCaseId);
+  const returnVersionId = strictCaseUuid(event.returnVersionId);
+  const clientGrantId = strictCaseUuid(input.clientGrantId);
+  requireCaseRecipient(recipientUserId, membershipRevision);
+  const recipientEmail = canonicalEmail(input.recipientEmail);
+  const locale = requireLocale(input.locale);
+  const origin = canonicalOrigin(input.origin);
+  const sourceId = reviewReadySourceId(eventId, recipientUserId);
+  const id = derivedJobId('review-ready-delivery', sourceId);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,tax_filing_case_id,case_return_review_event_id,case_return_version_id,case_return_review_revision,
+      case_return_client_grant_id,requester_user_id,membership_revision,recipient_email,locale,origin)
+    VALUES ($1,'review-ready',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, sourceId, taxFilingCaseId, eventId, returnVersionId, reviewRevision, clientGrantId, recipientUserId,
+    membershipRevision, recipientEmail, locale, origin]);
+  if (result.rows.length !== 1) {
+    const previous = await db.executeSql(`SELECT id,tax_filing_case_id,case_return_review_event_id,case_return_version_id,
+      case_return_review_revision,case_return_client_grant_id,requester_user_id,membership_revision,recipient_email,locale,origin
+      FROM mail_delivery WHERE kind='review-ready' AND source_id=$1`, [sourceId]);
+    const row = previous.rows[0];
+    if (!row || row.id !== id || row.tax_filing_case_id !== taxFilingCaseId || row.case_return_review_event_id !== eventId
+      || row.case_return_version_id !== returnVersionId || row.case_return_review_revision !== reviewRevision
+      || row.case_return_client_grant_id !== clientGrantId
+      || row.requester_user_id !== recipientUserId || row.membership_revision !== membershipRevision
+      || row.recipient_email !== recipientEmail || row.locale !== locale || row.origin !== origin) {
+      throw new Error('Return review notice correlation conflicts.');
+    }
+    return id;
+  }
+  if (delivery === 'queue') await schedule(db, id, id);
+  return id;
+}
+
+export function replacementNeededSourceId(replacementRequestId: string, recipientUserId: string): string {
+  return derivedJobId('replacement-needed-source', JSON.stringify([strictCaseUuid(replacementRequestId), recipientUserId]));
+}
+
+/** The capture lane retains the same intent without making it available to any Mail worker. */
+export async function enqueueReplacementNeededNotice(db: Db, input: ReplacementNeededNoticeInput,
+  delivery: CaseNoticeDeliveryMode = 'queue'): Promise<string> {
+  requireCaseNoticeDeliveryMode(delivery);
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['replacementRequestId', 'taxFilingCaseId', 'recipientUserId',
+      'membershipRevision', 'recipientEmail', 'locale', 'origin'].includes(key))) {
+    throw new Error('Only admitted replacement notice fields are allowed.');
+  }
+  const replacementRequestId = strictCaseUuid(input.replacementRequestId);
+  const taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId);
+  const { recipientUserId, membershipRevision } = input;
+  requireCaseRecipient(recipientUserId, membershipRevision);
+  const recipientEmail = canonicalEmail(input.recipientEmail);
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const sourceId = replacementNeededSourceId(replacementRequestId, recipientUserId);
+  const id = derivedJobId('replacement-needed-delivery', sourceId);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,tax_filing_case_id,case_replacement_request_id,requester_user_id,membership_revision,
+      recipient_email,locale,origin)
+    VALUES ($1,'replacement-needed',$2,$3,$4,$5,$6,$7,$8,$9)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, sourceId, taxFilingCaseId, replacementRequestId, recipientUserId, membershipRevision, recipientEmail, locale, origin]);
+  if (result.rows.length === 0) {
+    const existing = await db.executeSql(`SELECT id,tax_filing_case_id,case_replacement_request_id,
+      requester_user_id,membership_revision,recipient_email,locale,origin
+      FROM mail_delivery WHERE kind='replacement-needed' AND source_id=$1`, [sourceId]);
+    const row = existing.rows[0];
+    if (existing.rows.length !== 1 || row.id !== id || row.tax_filing_case_id !== taxFilingCaseId
+      || row.case_replacement_request_id !== replacementRequestId || row.requester_user_id !== recipientUserId
+      || row.membership_revision !== membershipRevision || row.recipient_email !== recipientEmail
+      || row.locale !== locale || row.origin !== origin) throw new Error('Replacement notice correlation conflicts.');
+    return id;
+  }
+  if (delivery === 'queue') await schedule(db, id, id);
+  return id;
+}
+
+/** One saved private request retains one recipient binding and no private request content. */
+export async function enqueueDocumentRequestNotice(db: Db, input: DocumentRequestNoticeInput,
+  delivery: CaseNoticeDeliveryMode = 'queue'): Promise<string> {
+  requireCaseNoticeDeliveryMode(delivery);
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['fileRequestId', 'taxFilingCaseId', 'recipientUserId',
+      'membershipRevision', 'recipientEmail', 'locale', 'origin'].includes(key))) {
+    throw new Error('Only admitted document request notice fields are allowed.');
+  }
+  const fileRequestId = strictCaseUuid(input.fileRequestId), taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId);
+  const { recipientUserId, membershipRevision } = input;
+  requireCaseRecipient(recipientUserId, membershipRevision);
+  const recipientEmail = canonicalEmail(input.recipientEmail);
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const id = derivedJobId('document-request-delivery', fileRequestId);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,tax_filing_case_id,requester_user_id,membership_revision,recipient_email,locale,origin)
+    VALUES ($1,'document-request',$2,$3,$4,$5,$6,$7,$8)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, fileRequestId, taxFilingCaseId, recipientUserId, membershipRevision, recipientEmail, locale, origin]);
+  if (result.rows.length === 0) {
+    const existing = await db.executeSql(`SELECT id,tax_filing_case_id,requester_user_id,membership_revision,
+      recipient_email,locale,origin FROM mail_delivery WHERE kind='document-request' AND source_id=$1`, [fileRequestId]);
+    const row = existing.rows[0];
+    if (existing.rows.length !== 1 || row.id !== id || row.tax_filing_case_id !== taxFilingCaseId
+      || row.requester_user_id !== recipientUserId || row.membership_revision !== membershipRevision
+      || row.recipient_email !== recipientEmail || row.locale !== locale || row.origin !== origin) {
+      throw new Error('Document request notice correlation conflicts.');
+    }
+    return id;
+  }
+  if (delivery === 'queue') await schedule(db, id, id);
+  return id;
+}
+
+/** One saved federal acceptance has one current Client publication, never a message snapshot. */
+export async function enqueueFilingUpdateNotice(db: Db, input: FilingUpdateNoticeInput,
+  delivery: CaseNoticeDeliveryMode = 'queue'): Promise<string> {
+  requireCaseNoticeDeliveryMode(delivery);
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['filingEventId', 'taxFilingCaseId', 'clientGrantId', 'recipientUserId',
+      'membershipRevision', 'recipientEmail', 'locale', 'origin'].includes(key))) {
+    throw new Error('Only admitted filing notice fields are allowed.');
+  }
+  const filingEventId = strictCaseUuid(input.filingEventId), taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId);
+  const clientGrantId = strictCaseUuid(input.clientGrantId);
+  const { recipientUserId, membershipRevision } = input;
+  requireCaseRecipient(recipientUserId, membershipRevision);
+  const recipientEmail = canonicalEmail(input.recipientEmail);
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const id = derivedJobId('filing-update-delivery', filingEventId);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,tax_filing_case_id,case_return_client_grant_id,requester_user_id,membership_revision,
+      recipient_email,locale,origin)
+    VALUES ($1,'filing-update',$2,$3,$4,$5,$6,$7,$8,$9)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, filingEventId, taxFilingCaseId, clientGrantId, recipientUserId, membershipRevision, recipientEmail, locale, origin]);
+  if (result.rows.length === 0) {
+    const existing = await db.executeSql(`SELECT id,tax_filing_case_id,case_return_client_grant_id,
+      requester_user_id,membership_revision,recipient_email,locale,origin
+      FROM mail_delivery WHERE kind='filing-update' AND source_id=$1`, [filingEventId]);
+    const row = existing.rows[0];
+    if (existing.rows.length !== 1 || row.id !== id || row.tax_filing_case_id !== taxFilingCaseId
+      || row.case_return_client_grant_id !== clientGrantId || row.requester_user_id !== recipientUserId
+      || row.membership_revision !== membershipRevision || row.recipient_email !== recipientEmail
+      || row.locale !== locale || row.origin !== origin) throw new Error('Filing notice correlation conflicts.');
+    return id;
+  }
+  if (delivery === 'queue') await schedule(db, id, id);
+  return id;
+}
+
 /** Source is the case, so the first eligible message keeps its correlation even
  * when another client submits concurrently or the same request is retried. */
 export async function enqueueCaseSupportQueueNotice(db: Db, input: CaseSupportQueueNoticeInput): Promise<void> {
@@ -251,9 +426,7 @@ export async function enqueueCaseSupportQueueNotice(db: Db, input: CaseSupportQu
 export async function enqueueCaseReply(db: Db, input: CaseReplyInput, dependencies: QueueDependencies): Promise<string> {
   const id = strictCaseUuid(input.deliveryId), taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId), caseMessageId = strictCaseUuid(input.messageId);
   const requesterUserId = input.recipientUserId;
-  if (typeof requesterUserId !== 'string' || !requesterUserId || requesterUserId.trim() !== requesterUserId
-    || Buffer.byteLength(requesterUserId, 'utf8') > 512 || /[\u0000-\u001f\u007f-\u009f]/u.test(requesterUserId)
-    || !Number.isSafeInteger(input.membershipRevision) || input.membershipRevision < 1 || input.membershipRevision > 2_147_483_647) throw new Error('An exact case recipient generation is required.');
+  requireCaseRecipient(requesterUserId, input.membershipRevision);
   const recipientEmail = canonicalEmail(input.recipientEmail), locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
   const now = dependencies.now?.() ?? new Date();
   if (!(input.expiresAt instanceof Date) || !Number.isFinite(input.expiresAt.getTime())
@@ -304,7 +477,7 @@ export async function replayDelivery(db: Db, input: {
     failed_at=NULL,last_failure_code=NULL,attempt_token=NULL,lease_expires_at=NULL,
     replay_count=replay_count+1,replay_review_id=$3,
     revision=revision+1,updated_at=clock_timestamp()
-    WHERE id=$1 AND revision=$2 AND kind!='proof-code'
+    WHERE id=$1 AND revision=$2 AND kind NOT IN ('proof-code','review-ready','replacement-needed','filing-update','document-request')
       AND (kind!='case-reply' OR (payload_purged_at IS NULL AND expires_at>clock_timestamp()))
       AND (state='failed' OR (state='sending' AND lease_expires_at<=clock_timestamp()))
       AND EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'

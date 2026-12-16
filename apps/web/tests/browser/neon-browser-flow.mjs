@@ -14,8 +14,6 @@ import { connectDevelopmentRole, developmentClientConfig, readDevelopmentCredent
 import { inspectNeonFounderTarget, readNeonFounderPlan, reviewedMigrationHistory } from '../../scripts/preflight-neon-founders.mjs';
 import { inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
 import { validateSyntheticBrowserNativeRequests } from '../../scripts/prepare-local-tax-filing-cases.mjs';
-import { cleanSyntheticRows, compositionAndCounts, observeApplicationPool,
-  validateLocalAppDatabaseUrl } from '../database/neon-development-flow.mjs';
 import { createNeonApplicationAuthRuntime } from './neon-auth-runtime.mjs';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -107,6 +105,8 @@ export function validateNeonBrowserIdentity(person, session, status, binding, st
  * created here. The returned runtime uses the original application's Pool. */
 export async function createNeonBrowserFlow(input) {
   const { origin, onProgress, planPath, secretsPath, caseRequestId } = validateNeonBrowserOptions(input);
+  const { cleanSyntheticRows, compositionAndCounts, observeApplicationPool, validateLocalAppDatabaseUrl } =
+    await import('../database/neon-development-release.test.mjs');
   const runId = randomUUID(), plan = createNeonBrowserPlan(runId);
   const ledger = { runId, actors: plan.map(person => ({ ...person })), caseIds: [], caseRequestId,
     founderRequestId: randomUUID(), staffRequestId: randomUUID(), verification: new Map(), rateKeys: new Set() };

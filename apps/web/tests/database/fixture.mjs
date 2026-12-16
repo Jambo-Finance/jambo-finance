@@ -89,9 +89,11 @@ async function schemaSql() {
   return statements;
 }
 
-export async function createFixture({ schema = 'current', workspace = false } = {}) {
+export async function createFixture({ schema = 'current', workspace = false, maxConnections = 10 } = {}) {
   assert.ok(['current', 'empty'].includes(schema), 'Choose an explicit fixture schema mode');
   assert.equal(typeof workspace, 'boolean');
+  assert.ok(Number.isInteger(maxConnections) && maxConnections >= 10 && maxConnections <= 20,
+    'Keep disposable PostgreSQL connection capacity bounded.');
   assert(!workspace || schema === 'current', 'Workspace extends only the explicit current fixture');
   const binaries = await postgresBinaries();
   const statements = schema === 'current' ? await schemaSql() : [];
@@ -158,7 +160,7 @@ export async function createFixture({ schema = 'current', workspace = false } = 
     run('initdb', ['-D', data, '--username', role, '--auth-local=trust', '--auth-host=reject', '--no-locale', '--encoding=UTF8']);
     startAttempted = true;
     run('pg_ctl', ['-D', data, '-l', path.join(directory, 'postgres.log'), '-o',
-      `-c listen_addresses='' -c unix_socket_directories=${directory} -p ${port} -c shared_buffers=32MB -c max_connections=10`, '-w', 'start']);
+      `-c listen_addresses='' -c unix_socket_directories=${directory} -p ${port} -c shared_buffers=32MB -c max_connections=${maxConnections}`, '-w', 'start']);
     pool = new Pool({
       host: directory, port, user: role, database: 'postgres', password: '', ssl: false,
       max: 4, connectionTimeoutMillis: 5000, statement_timeout: 5000, query_timeout: 10000,

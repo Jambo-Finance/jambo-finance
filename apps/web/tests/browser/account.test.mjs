@@ -66,6 +66,31 @@ async function loadGuidedIntakeModels() {
   return modules;
 }
 
+async function loadIntakeClientFixture(ts, compilerOptions) {
+  async function compile(name) {
+    const filename = new URL(`../../src/features/${name}.ts`, import.meta.url);
+    return ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions }).outputText;
+  }
+  const [source, dependencies] = await Promise.all([compile('client-account/intake-client'), Promise.all([
+    ['../staff-session/http-client', 'staff-session/http-client'], ['./account-client', 'client-account/account-client'],
+    ['./intake-contracts', 'client-account/intake-contracts'],
+  ].map(async ([request, name]) => {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', await compile(name))(loaded, loaded.exports);
+    return [request, loaded.exports];
+  }))]);
+  const clientDependencies = new Map(dependencies);
+  function loadIntakeClient(fetch = globalThis.fetch) {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'fetch', 'require', source)(loaded, loaded.exports, fetch, request => {
+      assert.ok(clientDependencies.has(request), 'Unexpected Intake client import: ' + request);
+      return clientDependencies.get(request);
+    });
+    return loaded.exports;
+  }
+  return { loadIntakeClient, clientDependencies };
+}
+
 async function runAccountPageChecks() {
   const require = createRequire(import.meta.url);
   const ts = require('typescript');
@@ -82,7 +107,7 @@ async function runAccountPageChecks() {
       const names = ['client-account/controller', 'client-account/account-client', 'client-account/intake-client',
         'client-account/intake-controller', 'client-account/intake-contracts', 'staff-session/controller', 'authentication/reauthentication-state',
         'authentication/continuation', 'authentication/client-session-recovery',
-        'tax-filing-cases/client-routes', '../lib/route-identifiers'];
+        'tax-filing-cases/client-routes', '../lib/route-identifiers', '../localization/routing'];
       const compiled = new Map(await Promise.all(names.map(async name => {
         const filename = path.join(app, 'src/features', name + '.ts');
         if (name === 'client-account/account-client') return [filename, accountClientSource];
@@ -90,6 +115,7 @@ async function runAccountPageChecks() {
           compilerOptions,
         }).outputText];
       })));
+      const nodeRequire = require;
       function load(ports) {
         const cache = new Map();
         function read(filename) {
@@ -97,6 +123,7 @@ async function runAccountPageChecks() {
           assert.ok(compiled.has(filename), 'Unexpected account fixture import: ' + filename);
           const entry = { exports: {} }; cache.set(filename, entry);
           function require(name) {
+            if (name === 'next-intl/routing') return nodeRequire(name);
             if (name.endsWith('authentication/authentication-client')) return { createAuthenticationClient(origin) {
               assert.equal(origin, 'https://account.example.invalid'); return { signOut: ports.signOut };
             } };
@@ -187,6 +214,336 @@ async function runAccountPageChecks() {
         const intake = controller.intake.getSnapshot();
         assert.equal(intake.viewerUserId, null); assert.equal(intake.intake, null); assert.equal(intake.answers, null); assert.deepEqual(intake.drafts, []);
       }
+
+      test('receipt continuation keeps exactly one saved submission on its case address', () => {
+        const { authenticationContinuationForLocation, readAuthenticationContinuation } = load({})('authentication/continuation');
+        const intakePath = `/dashboard/tax-filing-cases/${groups.a}/intake`;
+        const receiptQuery = `receiptId=${groups.b}`;
+        const receiptPath = `${intakePath}?${receiptQuery}`;
+        const readNext = pathname => readAuthenticationContinuation(new URLSearchParams([['next', pathname]]));
+        assert.equal(authenticationContinuationForLocation(intakePath, new URLSearchParams(receiptQuery)), receiptPath);
+        assert.equal(readNext(receiptPath), receiptPath);
+        for (const query of ['receiptId=', 'receiptId=not-an-id', `${receiptQuery}&${receiptQuery}`,
+          `${receiptQuery}&w2=${groups.b}`, `replacementRequestId=current&${receiptQuery}`]) {
+          assert.equal(authenticationContinuationForLocation(intakePath, new URLSearchParams(query)), null, query);
+          assert.equal(readNext(`${intakePath}?${query}`), null, query);
+        }
+        assert.equal(readNext(`${receiptPath}#edit`), null);
+        assert.equal(authenticationContinuationForLocation(intakePath, new URLSearchParams()), intakePath);
+      });
+
+      const pickerSource = ts.transpileModule(await readFile(path.join(app, 'src/features/client-account/context.tsx'), 'utf8'), {
+        compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX },
+      }).outputText;
+      async function pickerFixture({ replacement = false } = {}) {
+        let admissionGate = null, time = Date.now();
+        const record = { taxFilingCaseId: groups.a, taxYear: 2026, revision: 1, updatedAt: new Date().toISOString(),
+          answers: { filingStatus: 'single', residenceState: 'TX', dependentCount: 0 } };
+        const f = fixture({ view: replacement ? 'summary' : 'intake', caseId: groups.a,
+          pathname: `/dashboard/tax-filing-cases/${groups.a}/intake`,
+          async profile(_signal, _count, server) {
+            if (replacement && admissionGate) await admissionGate.promise;
+            return profile(server.viewer, policy({ policy: server.policy, signInId: server.signInId }), server.nativeSession);
+          },
+          async intakeAdmission(_input, _signal, admission) {
+            if (admissionGate) await admissionGate.promise;
+            return { ...admission, draft: { kind: 'selected', viewerUserId: f.server.viewer, intake: structuredClone(record) } };
+          } });
+        if (replacement) f.controller.setIntakeView(null);
+        await ready(f.controller);
+        const timers = new Map(); let timerId = 0;
+        class Clock extends Date { static now() { return time; } }
+        class Input extends globalThis.EventTarget {
+          files = []; attributes = new Map(); isConnected = false; clicks = 0;
+          set value(value) { assert.equal(value, ''); this.files = []; }
+          get value() { return ''; }
+          nativeChanges = new Map();
+          addEventListener(type, listener, options) {
+            if (type !== 'change') return super.addEventListener(type, listener, options);
+            if (this.nativeChanges.has(listener)) return;
+            const once = typeof options === 'object' && options?.once;
+            const wrapped = event => {
+              if (once) this.removeEventListener(type, listener);
+              listener.call(this, event);
+            };
+            this.nativeChanges.set(listener, wrapped);
+            super.addEventListener(type, wrapped, options);
+          }
+          removeEventListener(type, listener, options) {
+            const wrapped = type === 'change' ? this.nativeChanges.get(listener) : undefined;
+            if (wrapped) this.nativeChanges.delete(listener);
+            return super.removeEventListener(type, wrapped ?? listener, options);
+          }
+          nativeChange() {
+            // This simulated native boundary is local to the unit fixture.
+            // Ordinary dispatchEvent still supplies an untrusted browser event.
+            for (const listener of [...this.nativeChanges.values()]) listener({ isTrusted: true, currentTarget: this });
+          }
+          setAttribute(name, value) { this.attributes.set(name, value); }
+          click() { this.clicks++; }
+          remove() { this.isConnected = false; host.children = host.children.filter(node => node !== this); }
+        }
+        const doc = new globalThis.EventTarget(); doc.visibilityState = 'visible';
+        doc.createElement = tag => { assert.equal(tag, 'input'); return new Input(); };
+        const browserWindow = new globalThis.EventTarget();
+        browserWindow.location = new URL(`https://account.example.invalid/dashboard/tax-filing-cases/${groups.a}/intake`);
+        const host = { isConnected: true, children: [], getAttribute: name => name === 'aria-label' ? 'Choose a document' : null,
+          append(input) { this.children.push(input); input.isConnected = true; } };
+        const entry = { exports: {} }, pickerModules = load({});
+        const dependencies = new Map([['./intake-contracts', 'client-account/intake-contracts'],
+          ['../../lib/route-identifiers', '../lib/route-identifiers'], ['../tax-filing-cases/client-routes', 'tax-filing-cases/client-routes'],
+          ['@/localization/routing', '../localization/routing']]);
+        new Function('require', 'module', 'exports', 'document', 'window', 'Date', 'setTimeout', 'clearTimeout',
+          'crypto', 'HTMLInputElement', pickerSource)(name => {
+          if (dependencies.has(name)) return pickerModules(dependencies.get(name));
+          if (name === 'react' || name === 'react/jsx-runtime') return require(name);
+          // These imports belong to the unrendered Provider. The constructor
+          // below receives the same real controller used by the existing suite.
+          if (['next/navigation', '@/localization/navigation', '../client-dashboard/dashboard-client', './controller', './intake-client'].includes(name)) {
+            return new Proxy({}, { get() { return () => assert.fail('The store check must not render a Provider or replace a guard.'); } });
+          }
+          assert.fail('Unexpected picker fixture import: ' + name);
+        }, entry, entry.exports, doc, browserWindow, Clock,
+        (callback, milliseconds) => { timers.set(++timerId, { callback, milliseconds }); return timerId; },
+        id => timers.delete(id), { randomUUID }, Input);
+        assert.equal(typeof entry.exports.createIntakeFilePicker, 'function');
+        const picker = entry.exports.createIntakeFilePicker(f.controller), stop = picker.start();
+        picker.attachHost(host);
+        const target = { caseId: groups.a, apiPath: '/api/account/intake/documents',
+          target: { kind: 'w2', owner: 'primary', formNumber: 1, part: 'whole',
+            source: { type: 'employer', id: groups.b, record: 'w2' } },
+          caption: '', fromChecklist: 'upload', replacesVersionId: null, step: 'confirm', accept: 'image/jpeg', photoOnly: false };
+        const file = new globalThis.File(['Fictional local chooser bytes'], 'fictional.jpg', { type: 'image/jpeg' });
+        function choose(input, chosen = file) { input.files = [chosen]; input.dispatchEvent(new globalThis.Event('change')); }
+        function chooseTrusted(input, chosen = file) { input.files = chosen ? [chosen] : []; input.nativeChange(); }
+        function conceal() {
+          doc.visibilityState = 'hidden'; doc.dispatchEvent(new globalThis.Event('visibilitychange'));
+          f.controller.session.conceal();
+        }
+        return { ...f, picker, doc, browserWindow, host, target, file, choose, chooseTrusted, conceal,
+          holdAdmission() { admissionGate = deferred(); return admissionGate; },
+          show() { doc.visibilityState = 'visible'; doc.dispatchEvent(new globalThis.Event('visibilitychange')); },
+          expire() { time += 90_001; for (const { callback } of [...timers.values()]) callback(); },
+          close() { stop(); f.controller.dispose(); assert.equal(host.children.length, 0); assert.equal(timers.size, 0); } };
+      }
+
+      test('native picker keeps a hidden File private until the real controller finishes fresh admission', async () => {
+        const f = await pickerFixture();
+        try {
+          const id = f.picker.open(f.target), input = f.host.children[0];
+          assert.ok(id); assert.equal(input.clicks, 1);
+          f.conceal(); f.choose(input);
+          assert.equal(input.isConnected, true); assert.equal(input.files.length, 0);
+          assert.equal(f.picker.getChoice(), null);
+          const gate = f.holdAdmission(); f.show();
+          const refreshing = f.controller.session.resume(); await settle();
+          assert.equal(f.calls.intakeAdmissions.length, 2); assert.equal(f.picker.getChoice(), null);
+          gate.resolve(); await refreshing; await settle();
+          const restored = f.picker.getChoice();
+          assert.equal(restored.id, id); assert.equal(restored.file, f.file);
+          assert.deepEqual(restored.context.target, f.target.target); assert.equal(f.picker.isCurrent(restored), true);
+          assert.equal(f.calls.intakeSaves.length, 0);
+        } finally { f.close(); }
+      });
+
+      test('requested-page picker retains one file through Account admission with ordinary Intake closed', async () => {
+        const f = await pickerFixture({ replacement: true });
+        try {
+          const route = `https://account.example.invalid/sw/dashboard/tax-filing-cases/${groups.a}/intake`;
+          f.browserWindow.location = new URL(route + '?replacementRequestId=' + groups.b);
+          const exact = { ...f.target, replacementRequestId: groups.b, fromChecklist: 'replacement',
+            apiPath: `/api/account/intake/documents?caseId=${groups.a}&replacementRequestId=${groups.b}`, replacesVersionId: revision };
+          assert.notEqual(f.controller.intake.getSnapshot().phase, 'editing');
+          assert.equal(f.picker.open(f.target), null);
+          assert.equal(f.picker.open({ ...exact, apiPath: exact.apiPath + '&unexpected=1' }), null);
+          assert.equal(f.picker.open({ ...exact, replacementRequestId: groups.a }), null);
+          const id = f.picker.open(exact);
+          assert.ok(id);
+          f.conceal(); f.choose(f.host.children[0]);
+          assert.equal(f.picker.getChoice(), null);
+          const gate = f.holdAdmission(); f.show();
+          const refresh = f.controller.session.resume(); await settle();
+          assert.equal(f.picker.getChoice(), null);
+          gate.resolve(); await refresh; await settle();
+          assert.equal(f.picker.getChoice()?.file, f.file);
+          assert.equal(f.picker.getChoice()?.id, id);
+          assert.equal(f.picker.claimAutoUpload(id), false);
+          assert.equal(f.calls.intakeAdmissions.length, 0);
+          assert.equal(f.calls.intakeSaves.length, 0);
+          f.browserWindow.location = new URL(route + '?replacementRequestId=' + revision);
+          f.browserWindow.dispatchEvent(new globalThis.Event('popstate'));
+          assert.equal(f.picker.getChoice(), null);
+        } finally { f.close(); }
+      });
+
+      test('visible chooser return starts real readmission before exposing a File', async () => {
+        const f = await pickerFixture();
+        try {
+          f.picker.open(f.target); const input = f.host.children[0], gate = f.holdAdmission();
+          f.choose(input); await settle();
+          assert.equal(f.calls.intakeAdmissions.length, 2); assert.equal(f.picker.getChoice(), null);
+          gate.resolve(); await settle(); await settle();
+          assert.equal(f.picker.getChoice()?.file, f.file); assert.equal(f.calls.intakeSaves.length, 0);
+        } finally { f.close(); }
+      });
+
+      test('trusted picker selection renews once only after matching fresh visible admission', async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        for (const hiddenReturn of [false, true]) {
+          const f = await pickerFixture();
+          try {
+            const id = f.picker.open(f.target), input = f.host.children[0], gate = f.holdAdmission();
+            if (hiddenReturn) f.conceal();
+            f.chooseTrusted(input);
+            assert.equal(input.files.length, 0);
+            if (hiddenReturn) { f.show(); void f.controller.session.resume(); }
+            await settle();
+            t.mock.timers.tick(250); await settle();
+            assert.equal(f.calls.activity.length, 0, 'A selected File cannot renew before current admission completes.');
+            assert.equal(f.picker.getChoice(), null);
+            gate.resolve(); await settle(); await settle();
+            t.mock.timers.tick(250); await settle();
+            assert.equal(f.picker.getChoice()?.id, id);
+            assert.equal(f.calls.activity.length, 1, 'One genuine selection reaches the existing activity path once.');
+            f.picker.updateStep(id, 'confirm'); f.picker.reconcile(); input.nativeChange();
+            f.conceal(); f.show(); await f.controller.session.resume(); await settle();
+            t.mock.timers.tick(250); await settle();
+            assert.equal(f.calls.activity.length, 1, 'Preview return, duplicate events and lifecycle updates are not new input.');
+            assert.equal(f.calls.intakeSaves.length, 0);
+          } finally { f.close(); }
+        }
+        for (const outcome of ['synthetic', 'cancel', 'empty', 'stale']) {
+          const f = await pickerFixture();
+          try {
+            f.picker.open(f.target); const input = f.host.children[0];
+            if (outcome === 'synthetic') { f.choose(input); await settle(); await settle(); }
+            else if (outcome === 'cancel') input.dispatchEvent(new globalThis.Event('cancel'));
+            else if (outcome === 'empty') f.chooseTrusted(input, null);
+            else { f.picker.clear(); f.chooseTrusted(input); }
+            t.mock.timers.tick(250); await settle();
+            assert.equal(f.calls.activity.length, 0, outcome);
+            assert.equal(f.calls.intakeSaves.length, 0, outcome);
+          } finally { f.close(); }
+        }
+      });
+
+      test('only an admitted Upload choice can be claimed once while preserving its File for an exact retry', async () => {
+        for (const purpose of [undefined, 'upload']) {
+          const f = await pickerFixture();
+          try {
+            const id = f.picker.open({ ...f.target, ...(purpose ? { purpose } : {}) });
+            const input = f.host.children[0];
+            assert.equal(f.picker.claimAutoUpload(id), false, 'An empty chooser has no uploadable bytes.');
+            f.conceal(); f.choose(input);
+            assert.equal(f.picker.claimAutoUpload(id), false, 'A hidden choice has no current admission.');
+            f.show(); await f.controller.session.resume(); await settle(); await settle();
+            assert.equal(f.picker.getChoice()?.file, f.file);
+            let reentrantClaim = null;
+            const stop = f.picker.subscribe(choice => {
+              if (choice?.uploadStarted) reentrantClaim = f.picker.claimAutoUpload(id);
+            });
+            try {
+              assert.equal(f.picker.claimAutoUpload(id), purpose === 'upload');
+              assert.equal(f.picker.claimAutoUpload(id), false);
+              assert.equal(reentrantClaim, purpose === 'upload' ? false : null);
+              assert.equal(f.picker.getChoice().file, f.file, 'The one-time claim keeps the original File available for transport retry.');
+              assert.equal(f.picker.getChoice().uploadStarted, purpose === 'upload' ? true : undefined);
+              assert.equal(f.calls.intakeSaves.length, 0);
+            } finally { stop(); }
+          } finally { f.close(); }
+        }
+      });
+
+      test('Android can return to the page before delivering the chosen PDF', async () => {
+        const f = await pickerFixture();
+        try {
+          const target = { ...f.target, accept: 'application/pdf' };
+          const id = f.picker.open(target), input = f.host.children[0];
+          assert.ok(id); assert.equal(input.clicks, 1);
+          f.conceal(); f.show();
+          await f.controller.session.resume(); await settle();
+          assert.equal(f.calls.intakeAdmissions.length, 2);
+          assert.equal(input.isConnected, true);
+          assert.equal(f.picker.getChoice()?.id, id);
+          assert.equal(f.picker.getChoice()?.file, null);
+
+          const gate = f.holdAdmission();
+          const pdf = new globalThis.File(['%PDF-1.7\nFictional chooser test'], 'practice.pdf', { type: 'application/pdf' });
+          f.choose(input, pdf); await settle();
+          assert.equal(f.calls.intakeAdmissions.length, 3);
+          assert.equal(f.picker.getChoice(), null);
+          gate.resolve(); await settle(); await settle();
+          const restored = f.picker.getChoice();
+          assert.equal(restored?.id, id);
+          assert.equal(restored?.file, pdf);
+          assert.deepEqual(restored?.context.target, target.target);
+          assert.equal(f.calls.intakeSaves.length, 0);
+        } finally { f.close(); }
+      });
+
+      test('picker expiry, changed identity and changed address discard returned bytes and stale callbacks', async () => {
+        for (const change of ['expiry', 'viewer', 'native-session', 'sign-in', 'policy', 'address']) {
+          const f = await pickerFixture();
+          try {
+            f.picker.open(f.target); const old = f.host.children[0];
+            f.conceal(); f.chooseTrusted(old);
+            if (change === 'expiry') f.expire();
+            else if (change === 'address') { f.browserWindow.location.href += '?another=route'; f.picker.reconcile(); }
+            else {
+              if (change === 'viewer') f.server.viewer = 'client-b';
+              if (change === 'native-session') f.server.nativeSession = 'replacement-native-session';
+              if (change === 'sign-in') f.server.signInId = groups.b;
+              if (change === 'policy') f.server.policy = 'staff';
+              f.show(); await ready(f.controller);
+            }
+            assert.equal(f.picker.getChoice(), null, change); assert.equal(old.isConnected, false, change);
+            f.choose(old); assert.equal(old.files.length, 0, change);
+            assert.equal(f.picker.getChoice(), null, change); assert.equal(f.calls.intakeSaves.length, 0, change);
+            assert.equal(f.calls.activity.length, 0, change);
+          } finally { f.close(); }
+        }
+      });
+
+      test('a new tap can retry a chooser that returned without a file or cancel event', async () => {
+        const f = await pickerFixture();
+        try {
+          const first = f.picker.open(f.target), old = f.host.children[0];
+          assert.ok(first);
+          f.conceal(); f.show(); await f.controller.session.resume(); await settle();
+          assert.equal(f.picker.getChoice()?.id, first);
+          assert.equal(f.picker.getChoice()?.file, null);
+
+          const retry = f.picker.open(f.target), current = f.host.children[0];
+          assert.ok(retry); assert.notEqual(retry, first);
+          assert.equal(old.isConnected, false); assert.equal(current.clicks, 1);
+          f.choose(old); old.dispatchEvent(new globalThis.Event('cancel'));
+          assert.equal(f.picker.getChoice()?.id, retry);
+          assert.equal(f.picker.getChoice()?.file, null);
+          assert.equal(old.files.length, 0);
+          f.choose(current); await settle(); await settle();
+          assert.equal(f.picker.getChoice()?.id, retry);
+          assert.equal(f.picker.getChoice()?.file, f.file);
+          assert.equal(f.calls.intakeSaves.length, 0);
+        } finally { f.close(); }
+      });
+
+      test('simulated native cancel and late events from an earlier chooser cannot affect the next exact target', async () => {
+        const f = await pickerFixture();
+        try {
+          const first = f.picker.open(f.target), old = f.host.children[0];
+          old.dispatchEvent(new globalThis.Event('cancel'));
+          assert.equal(f.picker.getChoice(), null); assert.equal(old.isConnected, false);
+          const nextTarget = { ...f.target, target: { kind: 'support', owner: 'primary', formNumber: 1, part: 'whole',
+            source: { type: 'business', id: groups.b, record: 'income' } }, caption: 'Synthetic income', step: 'file' };
+          const second = f.picker.open(nextTarget), current = f.host.children[0];
+          assert.notEqual(second, first); assert.notEqual(current, old);
+          f.choose(old); old.dispatchEvent(new globalThis.Event('cancel'));
+          assert.equal(old.files.length, 0); assert.equal(f.picker.getChoice().id, second);
+          assert.equal(f.picker.getChoice().file, null); assert.deepEqual(f.picker.getChoice().context.target, nextTarget.target);
+          current.files = []; current.dispatchEvent(new globalThis.Event('change'));
+          assert.equal(f.picker.getChoice(), null); assert.equal(f.calls.intakeSaves.length, 0);
+        } finally { f.close(); }
+      });
 
       test('client and stricter staff policy admit the same own-account feature without roles', async () => {
         for (const selection of ['client', 'staff', 'admin']) {
@@ -440,6 +797,12 @@ async function runAccountPageChecks() {
         assert.deepEqual(after.intake.documentReceipts, [documentReceipt]);
         assert.equal(f.controller.intake.acknowledgeDocumentReceipt(ack), true);
         assert.equal(f.controller.intake.getSnapshot(), after, 'An exact receipt replay publishes no duplicate state.');
+        for (const receipt of [{ ...documentReceipt.receipt, documentId: randomUUID() },
+          { ...documentReceipt.receipt, sha256: 'b'.repeat(64) }, { ...documentReceipt.receipt, sizeBytes: 13 }]) {
+          assert.equal(f.controller.intake.acknowledgeDocumentReceipt({ ...ack,
+            documentReceipt: { ...documentReceipt, receipt } }), false);
+          assert.equal(f.controller.intake.getSnapshot(), after, 'A reused version cannot change its received identity.');
+        }
         for (const invalid of [null, { ...ack, viewerUserId: 'client-b' }, { ...ack, taxFilingCaseId: groups.b },
           { ...ack, documentReceipt: { ...documentReceipt, receipt: { ...documentReceipt.receipt, sha256: 'bad' } } }]) {
           assert.equal(f.controller.intake.acknowledgeDocumentReceipt(invalid), false);
@@ -626,6 +989,33 @@ async function runAccountPageChecks() {
         unavailable = false; await ready(f.controller);
         assert.equal(f.calls.status.length, 3); assert.equal(f.calls.profiles.length, 2);
         assert.equal(f.controller.getSnapshot().phase, 'active'); f.controller.dispose();
+      });
+
+      test('a returned file on a dedicated page waits for fresh account admission', async () => {
+        for (const denied of [false, true]) {
+          const gate = deferred();
+          const f = fixture({ profile: async (_signal, count) => count === 1 ? profile() : gate.promise });
+          f.controller.setIntakeView(null);
+          await ready(f.controller);
+          assert.equal(f.controller.getSnapshot().phase, 'active');
+          const returning = f.controller.refreshAccess();
+          await settle();
+          assert.equal(f.controller.getSnapshot().profile, null);
+          if (denied) gate.reject(new f.AccountRequestError('SESSION_REQUIRED', 401));
+          else gate.resolve(profile());
+          await returning;
+          if (denied) {
+            hidden(f.controller, 'unavailable');
+            assert.equal(f.controller.getSnapshot().error, 'ACCOUNT_UNAVAILABLE');
+          } else {
+            assert.equal(f.controller.getSnapshot().phase, 'active');
+            assert.equal(f.controller.getSnapshot().profile.viewer.userId, 'client-a');
+          }
+          assert.equal(f.calls.status.length, 2);
+          assert.equal(f.calls.profiles.length, 2);
+          assert.equal(f.calls.intake.length, 0);
+          f.controller.dispose();
+        }
       });
 
       test('a concealed pending profile read cannot publish identity or start intake', async () => {
@@ -1815,30 +2205,122 @@ async function runAccountPageChecks() {
   describe('Account intake', async () => {
     const setImmediate = scheduleImmediate;
 
-    const intakeClientSource = ts.transpileModule(
-      await readFile(new URL('../../src/features/client-account/intake-client.ts', import.meta.url), 'utf8'),
-      { compilerOptions },
-    ).outputText;
-    const clientDependencies = new Map(await Promise.all([
-      ['../staff-session/http-client', 'staff-session/http-client'], ['./account-client', 'client-account/account-client'],
-      ['./intake-contracts', 'client-account/intake-contracts'],
-    ].map(async ([request, name]) => {
-      const filename = new URL(`../../src/features/${name}.ts`, import.meta.url);
-      const source = ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions }).outputText;
-      const loaded = { exports: {} };
-      new Function('module', 'exports', source)(loaded, loaded.exports);
-      return [request, loaded.exports];
-    })));
-    function loadIntakeClient(fetch = globalThis.fetch) {
-      const loaded = { exports: {} };
-      new Function('module', 'exports', 'fetch', 'require', intakeClientSource)(loaded, loaded.exports, fetch, request => {
-        assert.ok(clientDependencies.has(request), 'Unexpected Intake client import: ' + request);
-        return clientDependencies.get(request);
-      });
-      return loaded.exports;
-    }
+    test('Group applicable phone questions without dropping, mixing, or adding answers', async () => {
+      const { intakePresentationGroups } = (await loadGuidedIntakeModels())['intake-flow-model'];
+      const flow = ['filing', 'dependents', 'dependent-count', 'dependent-name:0', 'dependent-self-support:0',
+        'dependent-name:1', 'dependent-other-claimant:1', 'residence', 'wages', 'business', 'business-name:0',
+        'business-expenses', 'business-name:1', 'business-expenses:1', 'forms-1099', 'form-1099-type:0',
+        'form-1099-payer:0', 'form-1099-type:1', 'form-1099-business:1', 'spouse-business-name:0',
+        'spouse-business-expenses', 'documents', 'review'];
+      const groups = intakePresentationGroups(flow, true);
+      assert.deepEqual(groups[0].steps, ['filing', 'residence']);
+      assert.deepEqual(groups[1].steps, ['dependents', 'dependent-count']);
+      const byKey = new Map(groups.map(group => [group.key, group.steps]));
+      assert.deepEqual(byKey.get('dependent:1'), ['dependent-name:1', 'dependent-other-claimant:1']);
+      assert.deepEqual(byKey.get('business:1'), ['business-name:1', 'business-expenses:1']);
+      assert.deepEqual(byKey.get('form-1099:0'), ['form-1099-type:0', 'form-1099-payer:0']);
+      assert.deepEqual(byKey.get('spouse-business:0'), ['spouse-business-name:0', 'spouse-business-expenses']);
+      const grouped = groups.flatMap(group => group.steps);
+      assert.equal(grouped.length, flow.length);
+      assert.deepEqual(new Set(grouped), new Set(flow));
+      assert.deepEqual(intakePresentationGroups(flow, false).map(group => group.steps), flow.map(step => [step]));
+    });
 
-    test('the spouse editor reads and writes only the exact current participant section', async () => {
+    test('Keep Household choices before person cards without inferring or dropping required answers', async () => {
+      const { answered, dependentChoice, intakeSteps, intakePresentationGroups } = (await loadGuidedIntakeModels())['intake-flow-model'];
+      const child = { id: randomUUID(), name: 'Fictional child', relationship: 'child', birthDate: '2015-06-20' };
+      const answers = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1,
+        guided: { questionnaireVersion: 3, hasDependents: 'yes', dependents: [child], qualifyingPerson: 'child' } };
+      const original = structuredClone(answers);
+      const grouped = value => {
+        const raw = intakeSteps(value, 2026);
+        const groups = intakePresentationGroups(raw, true, true);
+        assert.equal(groups.flatMap(group => group.steps).length, raw.length);
+        assert.deepEqual(new Set(groups.flatMap(group => group.steps)), new Set(raw));
+        return groups;
+      };
+      const single = grouped(answers);
+      const card = single.find(group => group.steps.includes('dependent-name:0'));
+      const opening = single.find(group => group.key === 'dependents');
+      assert.deepEqual(opening.steps, ['dependents', 'dependent-count', 'qualifying-person', 'home-costs']);
+      assert.ok(single.indexOf(opening) < single.indexOf(card));
+      assert.ok(card.steps.includes('dependent-birth-date:0'));
+      assert.equal(card.steps.some(step => step === 'qualifying-person' || step === 'home-costs'), false);
+      assert.equal(answered('qualifying-person', answers), true);
+      assert.equal(answered('home-costs', answers), false);
+      assert.equal(answered('dependent-months:0', answers), false);
+      assert.equal(single.filter(group => group.steps.includes('qualifying-person')).length, 1);
+      const second = { id: randomUUID(), name: 'Another fictional person' };
+      const twoAnswers = { ...answers, dependentCount: 2, guided: { ...answers.guided, dependents: [child, second] } };
+      const two = grouped(twoAnswers), twoOpening = two.find(group => group.key === 'dependents');
+      assert.deepEqual(twoOpening.steps, opening.steps);
+      assert.ok(two.filter(group => group.key.startsWith('dependent:')).every(group => two.indexOf(group) > two.indexOf(twoOpening)));
+      assert.equal(two.filter(group => group.key.startsWith('dependent:')).length, 2);
+      assert.deepEqual(twoAnswers.guided.dependents.map(row => row.id), [child.id, second.id]);
+      const noneKnown = { ...answers, dependentCount: null, guided: { ...answers.guided,
+        hasDependents: 'unsure', qualifyingPerson: undefined } };
+      assert.deepEqual(grouped(noneKnown).find(group => group.key === 'dependents')?.steps, ['dependents', 'qualifying-person']);
+      assert.equal(answered('qualifying-person', noneKnown), false);
+      assert.equal(answered('dependent-count', noneKnown), false);
+      assert.equal(noneKnown.guided.qualifyingPerson, undefined, 'A listed child does not supply a qualifying-person choice.');
+      const noDependents = { ...answers, dependentCount: 0, guided: { ...answers.guided,
+        hasDependents: 'no', qualifyingPerson: 'parent' } };
+      const zero = grouped(noDependents);
+      assert.deepEqual(zero.find(group => group.key === 'dependents')?.steps, ['dependents', 'qualifying-person', 'home-costs']);
+      assert.equal(zero.some(group => group.key.startsWith('dependent:')), false);
+      assert.equal(answered('home-costs', noDependents), false, 'A separate parent path keeps its own home-cost answer.');
+      for (const [value, expected] of [[answers, 'yes'], [noDependents, 'no'], [noneKnown, 'unsure']]) {
+        assert.equal(dependentChoice(value), expected);
+        assert.equal(answered('dependents', value), true);
+        assert.equal(value.guided.dependents[0].id, child.id, 'Grouping preserves the retained person identity.');
+      }
+      assert.deepEqual(answers, original);
+      const ungrouped = intakePresentationGroups(intakeSteps(answers, 2026), true);
+      assert.deepEqual(ungrouped.find(group => group.step === 'home-costs')?.steps, ['home-costs']);
+      assert.deepEqual(intakePresentationGroups(intakeSteps(answers, 2026), false, true).map(group => group.steps),
+        intakeSteps(answers, 2026).map(step => [step]));
+    });
+
+    test('An explicit 1099 file choice skips printed answers and keeps job and payment purpose questions', async () => {
+      const { answered, intakeSteps } = (await loadGuidedIntakeModels())['intake-flow-model'];
+      const job = { id: randomUUID(), name: 'Fictional job' };
+      const form = { id: randomUUID(), businessId: job.id, staffReadPrintedDetailsVersionId: randomUUID() };
+      const saved = { filingStatus: 'single', residenceState: 'CA', dependentCount: 0, guided: { questionnaireVersion: 3,
+        business: 'yes', businesses: [job], has1099Forms: 'yes', forms1099: [form] } };
+      assert.equal(answered('form-1099-type:0', saved), true);
+      assert.equal(answered('form-1099-payer:0', saved), true);
+      assert.equal(answered('form-1099-business:0', saved), true);
+      assert.ok(intakeSteps(saved).includes('form-1099-purpose:0'));
+      assert.equal(answered('form-1099-purpose:0', saved), false);
+      const manuallyEntered = { ...saved, guided: { ...saved.guided,
+        forms1099: [{ id: form.id, type: 'unsure', payer: null, businessId: 'unsure' }] } };
+      assert.equal(answered('form-1099-type:0', manuallyEntered), true, 'Keep the existing meaning of an explicit Not sure answer.');
+      assert.equal(answered('form-1099-payer:0', manuallyEntered), true);
+      assert.equal(intakeSteps(manuallyEntered).includes('form-1099-purpose:0'), false, 'The legacy path remains unchanged.');
+      const withoutChoice = { ...saved, guided: { ...saved.guided, forms1099: [{ id: form.id, businessId: job.id }] } };
+      assert.equal(answered('form-1099-type:0', withoutChoice), false);
+      assert.equal(answered('form-1099-payer:0', withoutChoice), false);
+    });
+
+    test('Keep the five shorter Intake progress labels in English and Swahili', async () => {
+      const source = await readFile(new URL('../../src/features/client-account/guided-intake.tsx', import.meta.url), 'utf8');
+      const marker = source.split('earlyDocuments ? [[\'filing\', copy.sections.filing]')[1]?.split(' : Object.entries(copy.sections)')[0] ?? '';
+      const sections = ['filing', ...Array.from(marker.matchAll(/\['(\w+)', copy\.sections\.\1\]/g), match => match[1])];
+      assert.deepEqual(sections, ['filing', 'household', 'income', 'followups', 'review']);
+      const expected = {
+        en: ['Intake sections', 'Filing basics', 'Household', 'Income and documents', 'Relevant follow-ups', 'Review and Send'],
+        sw: ['Sehemu za fomu', 'Taarifa za msingi', 'Kaya', 'Mapato na nyaraka', 'Maswali ya ziada yanayokuhusu', 'Kagua na utume'],
+      };
+      for (const [locale, labels] of Object.entries(expected)) {
+        const file = new URL(`../../message-catalogs/account/intake/${locale}.json`, import.meta.url);
+        const { guided } = JSON.parse(await readFile(file, 'utf8'));
+        assert.deepEqual([guided.sectionsLabel, ...sections.map(section => guided.sections[section])], labels);
+      }
+    });
+
+    const { loadIntakeClient, clientDependencies } = await loadIntakeClientFixture(ts, compilerOptions);
+
+test('the spouse editor reads and writes only the exact current participant section', async () => {
       const caseId = randomUUID(), spousePersonId = randomUUID(), invitationId = randomUUID(), requestId = randomUUID();
       const viewer = { userId: 'fictional-spouse', sessionId: 'fictional-session' };
       const section = { viewer, taxFilingCaseId: caseId, spousePersonId, invitationId, revision: 4,
@@ -1879,6 +2361,7 @@ async function runAccountPageChecks() {
       await assert.rejects(save(), refuses);
     });
 
+
     const guidedIds = {
       dependent: '11111111-1111-4111-8111-111111111111', employer: '22222222-2222-4222-8222-222222222222',
       business: '33333333-3333-4333-8333-333333333333', form: '44444444-4444-4444-8444-444444444444',
@@ -1906,6 +2389,187 @@ async function runAccountPageChecks() {
       return { viewerUserId, taxFilingCaseId: intake.taxFilingCaseId, revision: intake.revision,
         actor: 'primary', onBehalfAllowed, items: globalThis.structuredClone(intake.documentReceipts ?? []), failedUpload: null };
     }
+    function mockDocumentSafety(file = mockGuidedReceipt(), patch = {}) {
+      return { versionId: file.versionId, documentId: file.receipt.documentId, sha256: file.receipt.sha256,
+        sizeBytes: file.receipt.sizeBytes, current: true, status: 'pending', reason: null, checkedAt: null, preview: null,
+        ...globalThis.structuredClone(patch) };
+    }
+
+    test('document safety projections bind processing states to exact immutable receipts', () => {
+      const { isIntakeDocumentSafety, isGuidedDocumentReceipts, isIntakeDocumentSnapshot } = clientDependencies.get('./intake-contracts');
+      const file = mockGuidedReceipt(), files = [file], checkedAt = '2026-11-25T10:00:00.000Z';
+      const preview = { id: guidedIds.form, pageCount: 2, contentType: 'image/png' };
+      const pending = mockDocumentSafety(file);
+      // These are DTO-shape checks; no client state establishes processor proof.
+      for (const row of [pending, mockDocumentSafety(file, { status: 'processing' }),
+        mockDocumentSafety(file, { status: 'safe', checkedAt, preview }),
+        ...['unsupported', 'encrypted', 'malware'].map(reason => mockDocumentSafety(file, { status: 'blocked', checkedAt, reason })),
+        ...['timeout', 'unavailable', 'integrity'].map(reason => mockDocumentSafety(file, { status: 'failed', checkedAt, reason }))]) {
+        assert.equal(isIntakeDocumentSafety([row], files), true);
+      }
+      assert.equal(isIntakeDocumentSafety([], files), true, 'Missing per-version evidence remains pending.');
+      assert.equal(isIntakeDocumentSafety(undefined, files), false);
+      const legacyPending = { ...pending }; delete legacyPending.current;
+      assert.equal(isIntakeDocumentSafety([legacyPending], files), true);
+      assert.equal(isIntakeDocumentSafety([{ ...pending, current: false }], files), true);
+      const intake = { taxFilingCaseId: guidedIds.business, revision: 2, questionnaireMode: 'questions-only',
+        documentReceipts: files };
+      const documents = mockIntakeDocuments(intake);
+      assert.equal(isIntakeDocumentSnapshot(documents, { viewerUserId: 'client-a', intake }), true);
+      assert.equal(Object.hasOwn(documents, 'safety'), false, 'A received receipt does not manufacture safe evidence.');
+      assert.equal(isGuidedDocumentReceipts([{ ...file, safe: true }]), false);
+      const safe = mockDocumentSafety(file, { status: 'safe', checkedAt, preview });
+      const invalid = [
+        { ...pending, versionId: guidedIds.form }, { ...pending, documentId: randomUUID() },
+        { ...pending, sha256: 'c'.repeat(64) }, { ...pending, sizeBytes: pending.sizeBytes + 1 },
+        { ...pending, clean: true }, { ...pending, status: 'available' }, { ...pending, current: 'yes' },
+        { ...pending, checkedAt }, { ...pending, preview }, { ...pending, reason: 'unavailable' },
+        { ...safe, checkedAt: 'yesterday' }, { ...safe, checkedAt: null }, { ...safe, reason: 'malware' },
+        { ...safe, current: false }, { ...safe, current: undefined },
+        { ...safe, preview: null }, { ...safe, preview: { ...preview, id: 'not-an-id' } },
+        { ...safe, preview: { ...preview, pageCount: 0 } }, { ...safe, preview: { ...preview, pageCount: 21 } },
+        { ...safe, preview: { ...preview, contentType: 'application/pdf' } },
+        { ...safe, preview: { ...preview, url: '/private-original' } },
+        mockDocumentSafety(file, { status: 'blocked', reason: 'timeout', checkedAt }),
+        mockDocumentSafety(file, { status: 'failed', reason: 'malware', checkedAt }),
+        mockDocumentSafety(file, { status: 'failed', reason: 'timeout', checkedAt, preview }),
+      ];
+      for (const row of invalid) assert.equal(isIntakeDocumentSafety([row], files), false);
+      const legacySafe = { ...safe }; delete legacySafe.current;
+      assert.equal(isIntakeDocumentSafety([legacySafe], files), false, 'Safe preview requires an explicit current-version decision.');
+      const second = { ...file, versionId: guidedIds.form, receipt: { ...file.receipt, versionId: guidedIds.form } };
+      assert.equal(isIntakeDocumentSafety([pending, pending], [file, second]), false);
+      assert.deepEqual(file, mockGuidedReceipt(), 'Validation never rewrites the immutable received record.');
+    });
+
+    test('a record receipt answers availability only for the exact current business and record', async () => {
+      const { receivedBusinessRecordForStep } = (await loadGuidedIntakeModels())['intake-review-model'];
+      const answers = expandedAnswers();
+      answers.guided.questionnaireVersion = 3;
+      answers.guided.businesses.push({ ...answers.guided.businesses[0], id: guidedIds.employer });
+      const file = { ...mockGuidedReceipt(), kind: 'support', part: 'whole',
+        source: { type: 'business', id: guidedIds.business, record: 'income' } };
+      const current = new Set([file.versionId]);
+      const received = (step, receipt = file, versions = current) =>
+        receivedBusinessRecordForStep(step, answers, [receipt], versions);
+      assert.equal(received('business-income-records'), 'income');
+      assert.equal(received('business-income-records:1'), undefined);
+      assert.equal(received('business-expense-records'), undefined);
+      assert.equal(received('business-income-records', file, new Set([guidedIds.form])), undefined);
+      assert.equal(received('business-income-records', { ...file, owner: 'spouse' }), undefined);
+      assert.equal(received('business-income-records', { ...file, source: { type: 'form1099', id: guidedIds.business, record: '1099' } }), undefined);
+      assert.equal(received('business-expense-records', { ...file, source: { ...file.source, record: 'expenses' } }), 'expenses');
+    });
+
+    test('review safety requires current-version proof and retains separate interrupted-upload gates', async () => {
+      const { resolveGuidedIntakeReview } = (await loadGuidedIntakeModels())['intake-review-model'];
+      const answers = { filingStatus: 'single', residenceState: 'CA', dependentCount: 0,
+        guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'yes',
+          employers: [{ id: guidedIds.employer, name: 'Example Employer' }], business: 'no', has1099Forms: 'no' } };
+      const original = mockGuidedReceipt();
+      const checks = { identityApproved: true, consentAccepted: true, failedUpload: false, fileChecks: {} };
+      const review = (files, fileChecks = {}, extra = {}) => resolveGuidedIntakeReview({ intake: { answers }, files,
+        checks: { ...checks, fileChecks, ...extra } });
+      const gate = (value, id) => value.gates.find(item => item.id === id).status;
+      const received = review([original]);
+      assert.equal(received.requirements[0].status, 'received');
+      assert.equal(gate(received, 'file-safety'), 'pending', 'Received bytes alone never imply trusted safety.');
+      const pending = review([original], { [original.versionId]: 'pending' });
+      assert.equal(pending.requirements[0].status, 'checking');
+      assert.equal(gate(pending, 'file-safety'), 'pending');
+      for (const status of ['safe', 'simulated-safe']) {
+        const checked = review([original], { [original.versionId]: status });
+        assert.equal(checked.requirements[0].status, 'complete');
+        assert.equal(gate(checked, 'file-safety'), 'ready');
+      }
+      const blocked = review([original], { [original.versionId]: 'blocked' });
+      assert.equal(blocked.requirements[0].status, 'blocked');
+      assert.deepEqual(blocked.requirements[0].versionIds, [original.versionId]);
+      assert.equal(gate(blocked, 'file-safety'), 'blocked');
+      const interrupted = review([original], { [original.versionId]: 'safe' }, { failedUpload: true });
+      assert.equal(gate(interrupted, 'file-safety'), 'ready');
+      assert.equal(gate(interrupted, 'failed-upload'), 'blocked', 'A trusted earlier file does not clear an interrupted upload.');
+      const replacement = { ...original, versionId: guidedIds.form, receipt: { ...original.receipt,
+        versionId: guidedIds.form, documentId: 'c'.repeat(64), sha256: 'd'.repeat(64) } };
+      const files = [original, replacement], retained = globalThis.structuredClone(files);
+      const waiting = review(files, { [original.versionId]: 'safe' });
+      assert.deepEqual(waiting.requirements[0].versionIds, [replacement.versionId]);
+      assert.equal(gate(waiting, 'file-safety'), 'pending', 'Earlier-version proof cannot approve its replacement.');
+      const replaced = review(files, { [original.versionId]: 'safe', [replacement.versionId]: 'safe' });
+      assert.equal(replaced.requirements[0].status, 'complete');
+      assert.equal(gate(replaced, 'file-safety'), 'ready');
+      assert.deepEqual(files, retained, 'Review keeps both immutable receipt versions.');
+    });
+
+    test('one employer can use the name on the W-2 while missing answers and each requested W-2 remain required', async () => {
+      const models = await loadGuidedIntakeModels();
+      const { isGuidedIntakeAnswers } = models['intake-contracts'];
+      const { answered, nextIntakeStep } = models['intake-flow-model'];
+      const { getGuidedDocumentRequirements, resolveGuidedIntakeReview } = models['intake-review-model'];
+      const employer = { id: guidedIds.employer, name: null };
+      const answers = { filingStatus: 'single', residenceState: 'TX', dependentCount: 0,
+        guided: { questionnaireVersion: 3, wages: 'yes', employers: [employer] } };
+      assert.equal(isGuidedIntakeAnswers(answers.guided), true);
+      assert.equal(answered('employer-name:0', answers), true);
+      assert.equal(nextIntakeStep('wages', answers, 2026, true), 'business');
+      assert.equal(nextIntakeStep('wages', answers, 2026, false), 'employer-count');
+      assert.equal(answered('residence', { ...answers, residenceState: null }), false);
+      assert.equal(answered('employer-name:1', answers), false);
+      const second = { id: guidedIds.form, name: '' };
+      const two = { ...answers, guided: { ...answers.guided, employers: [employer, second] } };
+      assert.equal(answered('employer-name:1', two), false, 'An unfinished name still needs an answer.');
+      assert.equal(nextIntakeStep('wages', two, 2026, true), 'employer-count');
+      assert.deepEqual(getGuidedDocumentRequirements(two).map(req => req.source.id), [employer.id, second.id]);
+      const joint = { ...answers, filingStatus: 'marriedFilingJointly', guided: { ...answers.guided,
+        joint: { spouseId: guidedIds.dependent, agreement: 'yes', spouseIncome: { wages: 'yes', employers: [second] } } } };
+      assert.equal(nextIntakeStep('spouse-wages', joint, 2026, true), 'spouse-employer-count');
+      assert.equal(answered('spouse-employer-name:0', joint), false);
+      joint.guided.joint.spouseIncome.employers[0] = { ...second, name: null };
+      assert.equal(nextIntakeStep('spouse-wages', joint, 2026, true), 'spouse-business');
+
+      answers.guided.business = 'no';
+      assert.equal(nextIntakeStep('wages', answers, 2026, true), 'forms-1099');
+      answers.guided.has1099Forms = 'no';
+      assert.equal(nextIntakeStep('wages', answers, 2026, true), 'documents');
+      const checks = { identityApproved: false, consentAccepted: false, failedUpload: false, fileChecks: {} };
+      const review = files => resolveGuidedIntakeReview({ intake: { answers }, files, checks });
+      const gate = (result, id) => result.gates.find(item => item.id === id).status;
+      const missing = review([]);
+      assert.equal(missing.requirements[0].status, 'missing');
+      assert.equal(gate(missing, 'documents'), 'blocked');
+      const received = review([mockGuidedReceipt()]);
+      assert.equal(gate(received, 'file-safety'), 'pending');
+      assert.notEqual(gate(received, 'identity'), 'ready');
+      assert.notEqual(gate(received, 'consent'), 'ready');
+
+      const first = mockGuidedReceipt();
+      const caseId = randomUUID();
+      const part = (formNumber, slot) => {
+        const versionId = randomUUID();
+        return { ...first, versionId, formNumber, part: slot,
+          receipt: { ...first.receipt, versionId, documentId: randomUUID() } };
+      };
+      const secondForm = part(2, 'whole'), pageTwo = part(2, 'page-2'), retired = part(2, 'whole');
+      const optional = { ...part(1, 'whole'), kind: 'support', source: undefined, caption: 'Optional note' };
+      const files = [first, retired, pageTwo, optional, secondForm];
+      const listing = { answers, files, taxFilingCaseId: caseId, viewerUserId: 'client-a', revision: 4,
+        ...resolveGuidedIntakeReview({ intake: { answers }, files, checks: { ...checks,
+          currentVersionIds: [first.versionId, pageTwo.versionId, secondForm.versionId, optional.versionId],
+          inactiveVersionIds: [retired.versionId] } }) };
+      const choose = models['intake-review-model'].getIntakeReviewFileChoices;
+      assert.deepEqual(choose(listing).map(choice => choice.files.map(file => file.versionId)),
+        [[first.versionId], [secondForm.versionId, pageTwo.versionId]], 'Form 2 contains all its current pages in slot order.');
+      assert.deepEqual(models['intake-contracts'].orderSubmittedFiles([pageTwo, secondForm]), [secondForm, pageTwo],
+        'A first page received after its second page is sent first. Draft receipt order is preserved.');
+      const evidence = { taxFilingCaseId: caseId, viewerUserId: 'client-a', revision: 4,
+        safety: [mockDocumentSafety(optional, { status: 'safe', preview: { id: randomUUID(), pageCount: 1, contentType: 'image/png' } })] };
+      assert.deepEqual(choose(listing, evidence).at(-1).files, [optional]);
+      assert.equal(choose(listing, { ...evidence, viewerUserId: 'another-client' }).length, 2);
+      assert.equal(choose(listing, { ...evidence, safety: [{ ...evidence.safety[0], sha256: '0'.repeat(64) }] }).length, 2);
+      const missingFirst = { ...listing, requirements: [{ ...listing.requirements[0],
+        versionIds: [first.versionId, pageTwo.versionId] }] };
+      assert.deepEqual(choose(missingFirst).map(choice => choice.files), [[first]], 'An incomplete multipart form has no partial selection.');
+    });
 
     test('questionnaire versions retain v1 behavior and require only applicable v2 vehicle answers', async () => {
       const models = await loadGuidedIntakeModels();
@@ -2124,9 +2788,14 @@ async function runAccountPageChecks() {
       });
 
       test('prepared document access is private, copied and replaced after concealment or a saved revision', async () => {
-        let allowed = true;
-        const incoming = () => ({ viewerUserId: 'client-a', kind: 'selected', intake: clone(f.server.intake),
-          documents: mockIntakeDocuments(f.server.intake, 'client-a', allowed) });
+        let allowed = true, returnedDocuments, includeSafety = true;
+        let safety = { status: 'safe', checkedAt: '2026-11-25T10:00:00.000Z',
+          preview: { id: guidedIds.form, pageCount: 1, contentType: 'image/png' } };
+        const incoming = () => {
+          returnedDocuments = { ...mockIntakeDocuments(f.server.intake, 'client-a', allowed),
+            ...(includeSafety ? { safety: [mockDocumentSafety(f.server.intake.documentReceipts[0], safety)] } : {}) };
+          return { viewerUserId: 'client-a', kind: 'selected', intake: clone(f.server.intake), documents: returnedDocuments };
+        };
         const f = fixture({ open: async () => incoming() });
         f.server.intake = { ...record(caseA, 3, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: 0,
           guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'yes',
@@ -2135,12 +2804,29 @@ async function runAccountPageChecks() {
           documentReceipts: [mockGuidedReceipt()] };
         await f.controller.open('client-a');
         const first = f.controller.getSnapshot().documents;
-        assert.deepEqual(first, mockIntakeDocuments(f.server.intake, 'client-a', true));
+        assert.deepEqual(first, { ...mockIntakeDocuments(f.server.intake, 'client-a', true),
+          safety: [mockDocumentSafety(mockGuidedReceipt(), safety)] });
         assert.ok(Object.isFrozen(first) && Object.isFrozen(first.items)
-          && Object.isFrozen(first.items[0].receipt) && Object.isFrozen(first.items[0].source));
+          && Object.isFrozen(first.items[0].receipt) && Object.isFrozen(first.items[0].source)
+          && Object.isFrozen(first.safety) && Object.isFrozen(first.safety[0]) && Object.isFrozen(first.safety[0].preview));
+        returnedDocuments.safety[0].status = 'blocked';
+        returnedDocuments.safety[0].preview.id = guidedIds.business;
+        assert.equal(first.safety[0].status, 'safe');
+        assert.equal(first.safety[0].preview.id, guidedIds.form, 'Later mutation of a response cannot alter admitted safety.');
+        f.controller.consumeDocumentSnapshot(first);
+        assert.equal(f.controller.getSnapshot().documents, null, 'Consuming the admitted seed removes its safety projection.');
+        await f.controller.open('client-a');
+        const second = f.controller.getSnapshot().documents;
+        f.controller.consumeDocumentSnapshot(first);
+        assert.equal(f.controller.getSnapshot().documents, second, 'A consumed older seed cannot clear a newer admission.');
+        assert.equal(f.controller.acknowledgeDocumentReceipt({ viewerUserId: 'client-a', taxFilingCaseId: caseA,
+          documentReceipt: mockGuidedReceipt() }), true);
+        assert.equal(f.controller.getSnapshot().documents, null, 'Even an exact receipt acknowledgement requires fresh safety admission.');
+        assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt()]);
         f.controller.conceal();
         assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'Concealment removes prepared private files and authority.');
         allowed = false;
+        safety = { status: 'blocked', reason: 'malware', checkedAt: '2026-11-25T10:01:00.000Z', preview: null };
         f.server.intake.revision++;
         f.server.intake.answers.guided.joint.spouseName = 'Synthetic Spouse Updated';
         await f.controller.open('client-a');
@@ -2148,12 +2834,57 @@ async function runAccountPageChecks() {
           'Readmission replaces an earlier upload grant with the current decision.');
         assert.equal(f.controller.getSnapshot().answers.guided.joint.spouseName, 'Synthetic Spouse Updated');
         assert.deepEqual(f.controller.getSnapshot().documents.items, f.server.intake.documentReceipts);
+        assert.equal(f.controller.getSnapshot().documents.safety[0].status, 'blocked', 'Readmission cannot reuse earlier safe evidence.');
+        assert.equal(f.controller.getSnapshot().documents.safety[0].preview, null);
+        f.controller.conceal(); includeSafety = false;
+        await f.controller.open('client-a');
+        const legacyDocuments = f.controller.getSnapshot().documents;
+        assert.ok(legacyDocuments, 'The current legacy readmission supplies its exact receipt projection.');
+        assert.equal(Object.hasOwn(legacyDocuments, 'safety'), false,
+          'An admitted legacy snapshot does not retain an earlier safety or preview decision.');
+        assert.deepEqual(legacyDocuments.items, f.server.intake.documentReceipts);
         f.controller.edit({ residenceState: 'NY' });
         assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'An edited answer cannot reuse a prepared document view.');
         await f.controller.save();
         assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'Save acknowledgement without a projection leaves no old authority.');
         f.controller.invalidate();
         assert.equal(Boolean(f.controller.getSnapshot().documents), false);
+        f.controller.dispose();
+      });
+
+      test('Readmission keeps the joint W-2 and unsaved edits after Review readiness changes', async () => {
+        const { initialTexasReviewSendProof2026: example } = await import('../tax-practice.test.mjs');
+        const f = fixture();
+        const w2 = { ...mockGuidedReceipt(), source: example.documentBinding.source };
+        const saved = { ...record(caseA, 5, clone(example.answers)), questionnaireMode: 'questions-only',
+          checkedDocumentsEnabled: true, documentReceipts: [w2] };
+        f.server.intake = { ...saved, ordinaryReviewEnabled: true };
+        await f.controller.open('client-a', undefined, caseA);
+        assert.equal(f.controller.getSnapshot().intake.ordinaryReviewEnabled, true);
+        const edited = clone(saved.answers.guided);
+        edited.joint.spouseName = 'Fictional Edit';
+        f.controller.edit({ guided: edited });
+        f.controller.conceal(); concealed(f.controller);
+
+        f.server.intake = saved;
+        await f.controller.open('client-a', undefined, caseA);
+        const reopened = f.controller.getSnapshot();
+        assert.equal(reopened.phase, 'editing');
+        assert.deepEqual(reopened.intake, saved);
+        assert.deepEqual(reopened.answers, { ...saved.answers, guided: edited });
+        assert.equal(reopened.dirty, true);
+        assert.equal(reopened.saveState, 'idle');
+
+        f.controller.conceal();
+        f.server.intake = { ...saved, revision: saved.revision + 1 };
+        await f.controller.open('client-a', undefined, caseA);
+        const changed = f.controller.getSnapshot();
+        assert.equal(changed.saveState, 'conflict');
+        assert.equal(changed.intake.ordinaryReviewEnabled, undefined);
+        assert.equal(changed.intake.checkedDocumentsEnabled, true);
+        assert.deepEqual(changed.intake.documentReceipts, [w2]);
+        assert.deepEqual(changed.answers, reopened.answers);
+        assert.equal(f.calls.save.length, 0);
         f.controller.dispose();
       });
 
@@ -2738,6 +3469,8 @@ async function runAccountPageChecks() {
       const intake = () => ({ taxFilingCaseId: caseId, taxYear: 2026, revision: 0, answers: answers(), updatedAt: '2026-11-09T12:00:00.000Z' });
       const result = () => ({ viewerUserId: 'client-a', intake: intake() });
       const list = () => ({ viewerUserId: 'client-a', drafts: [{ taxFilingCaseId: caseId, taxYear: 2026, revision: 0, updatedAt: intake().updatedAt }] });
+      const previewInput = { caseId, versionId: requestId, previewId: guidedIds.version, page: 1 };
+      const previewPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6p9K0AAAAASUVORK5CYII=', 'base64');
       const response = (data, options = {}) => Response.json({ data }, options);
       const fixture = loadIntakeClient;
       function safeFailure(statusCode, code) {
@@ -2897,7 +3630,7 @@ async function runAccountPageChecks() {
       test('prepared documents must match the admitted viewer, case, revision and exact receipt bindings', async () => {
         const value = { viewerUserId: 'client-a', intake: { ...intake(), revision: 2,
           questionnaireMode: 'questions-only', answers: expandedAnswers(), documentReceipts: [mockGuidedReceipt()] } };
-        const documents = mockIntakeDocuments(value.intake);
+        const documents = { ...mockIntakeDocuments(value.intake), safety: [mockDocumentSafety()] };
         let incoming = { ...value, documents };
         const client = fixture(async () => response(incoming)).createIntakeClient(undefined, { allowGuidedAnswers: true });
         assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), incoming);
@@ -2910,6 +3643,9 @@ async function runAccountPageChecks() {
           { items: [mismatched] }, { items: [documents.items[0], documents.items[0]] },
           { items: [{ ...documents.items[0], source: { ...documents.items[0].source, id: guidedIds.form } }] },
           { items: [{ ...documents.items[0], receipt: { ...documents.items[0].receipt, versionId: guidedIds.form } }] },
+          { safety: [{ ...documents.safety[0], sha256: 'c'.repeat(64) }] },
+          { safety: [{ ...documents.safety[0], preview: { id: guidedIds.form, pageCount: 1, contentType: 'image/png' } }] },
+          { safety: [documents.safety[0], documents.safety[0]] },
           { privateBytes: 'PRIVATE' }]) {
           incoming = { ...value, documents: { ...documents, ...patch } };
           await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
@@ -2917,6 +3653,14 @@ async function runAccountPageChecks() {
         incoming = value;
         assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), value,
           'Omitting the optional projection keeps the ordinary document recovery route available.');
+        for (const sidecar of [{}, { safety: [] }]) {
+          incoming = { ...value, documents: { ...mockIntakeDocuments(value.intake), ...sidecar } };
+          const result = await client.read({ taxFilingCaseId: caseId }, signal());
+          assert.deepEqual(result.documents, incoming.documents);
+          assert.equal(Object.hasOwn(result.documents, 'safety'), Object.hasOwn(sidecar, 'safety'),
+            'Absent legacy composition and present-empty processing evidence remain distinct.');
+          assert.deepEqual(result.documents.items, documents.items);
+        }
       });
 
       test('configured version adoption projects only the acknowledged case and sends no rule or mapping IDs', async () => {
@@ -2949,6 +3693,46 @@ async function runAccountPageChecks() {
         assert.throws(() => client.upgradeConfiguredVersions({ ...input, expectedSelectionId: 'wrong' }, signal()), safeFailure(400));
       });
 
+      test('Client receipt reads validate the original saved acknowledgment and send only the exact case and submission', async () => {
+        const input = { taxFilingCaseId: caseId, submissionId: guidedIds.dependent };
+        const confirmation = { id: input.submissionId, taxFilingCaseId: caseId, revision: 1, sentAt: intake().updatedAt };
+        const saved = { viewerUserId: 'client-a', confirmation, receivedFileCount: 1 };
+        const calls = [];
+        let incoming = saved;
+        const { readIntakeSubmissionReceipt } = fixture(async (endpoint, options) => {
+          calls.push({ endpoint, options });
+          return response(incoming);
+        });
+        const read = () => readIntakeSubmissionReceipt(input, signal());
+        assert.deepEqual(await read(), saved);
+        assert.equal(calls.length, 1);
+        const { endpoint, options } = calls[0];
+        assert.equal(endpoint, '/api/account/intake');
+        assert.equal(options.method, 'POST');
+        assert.equal(options.credentials, 'same-origin');
+        assert.equal(options.cache, 'no-store');
+        assert.equal(options.redirect, 'error');
+        assert.deepEqual(JSON.parse(options.body), { operation: 'read-submission-receipt', input });
+
+        for (const invalid of [{ ...input, taxFilingCaseId: 'wrong' }, { ...input, submissionId: 'wrong' }]) {
+          await assert.rejects(async () => readIntakeSubmissionReceipt(invalid, signal()), safeFailure(400));
+        }
+        assert.equal(calls.length, 1, 'Invalid receipt identifiers do not reach transport.');
+        for (const changed of [
+          { ...saved, viewerUserId: '' }, { ...saved, receivedFileCount: -1 }, { ...saved, receivedFileCount: 1.5 },
+          { ...saved, receivedFileCount: '1' }, { ...saved, review: { privateData: 'PRIVATE' } },
+          { ...saved, confirmation: null },
+          { ...saved, confirmation: { ...confirmation, taxFilingCaseId: guidedIds.form } },
+          { ...saved, confirmation: { ...confirmation, id: guidedIds.form } },
+          { ...saved, confirmation: { ...confirmation, sentAt: 'invalid' } },
+          { ...saved, confirmation: { ...confirmation, revision: -1 } },
+          { ...saved, confirmation: { ...confirmation, requestId } },
+        ]) {
+          incoming = changed;
+          await assert.rejects(read(), safeFailure(502));
+        }
+      });
+
       test('local Review and send binds acknowledgements to the exact saved intent and rejects malformed review', async () => {
         const file = mockGuidedReceipt();
         const confirmation = { id: guidedIds.dependent, requestId, taxFilingCaseId: caseId, revision: 1,
@@ -2976,6 +3760,26 @@ async function runAccountPageChecks() {
         assert.deepEqual(calls.at(-1), calls.at(-2));
         assert.throws(() => createIntakeReviewClient().read({ taxFilingCaseId: caseId }, signal()), safeFailure(400));
         assert.throws(() => client.send({ ...intent, confirmed: false }, signal()), safeFailure(400));
+
+        const selectedVersionIds = [file.versionId];
+        incoming = { ...review, draftFilesHash: 'a'.repeat(64) };
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId, selectedVersionIds }, signal()), incoming);
+        assert.deepEqual(calls.at(-1).input, { taxFilingCaseId: caseId, selectedVersionIds });
+        await assert.rejects(client.read({ taxFilingCaseId: caseId, selectedVersionIds: [guidedIds.form] }, signal()), safeFailure(502));
+        await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        incoming = { ...review, draftFilesHash: 'wrong' };
+        await assert.rejects(client.read({ taxFilingCaseId: caseId, selectedVersionIds }, signal()), safeFailure(502));
+        incoming = review;
+        await assert.rejects(client.read({ taxFilingCaseId: caseId, selectedVersionIds }, signal()), safeFailure(502));
+        for (const ids of [[], [file.versionId, file.versionId], ['bad']]) {
+          assert.throws(() => client.read({ taxFilingCaseId: caseId, selectedVersionIds: ids }, signal()), safeFailure(400));
+          assert.throws(() => client.send({ ...intent, selectedVersionIds: ids }, signal()), safeFailure(400));
+        }
+        incoming = { viewerUserId: 'client-a', confirmation };
+        await client.send({ ...intent, selectedVersionIds }, signal());
+        await client.send({ ...intent, selectedVersionIds }, signal());
+        assert.deepEqual(calls.at(-1).input, { ...intent, selectedVersionIds });
+        assert.deepEqual(calls.at(-1), calls.at(-2), 'An uncertain send reuses the exact selected package intent.');
 
         for (const patch of [{ requestId: guidedIds.form }, { taxFilingCaseId: guidedIds.business },
           { revision: 2 }, { reviewToken: 'different-review' }, { caseStatus: 'READY_FOR_STAFF' }]) {
@@ -3009,6 +3813,174 @@ async function runAccountPageChecks() {
           incoming = { ...review, ...patch };
           await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
         }
+      });
+
+      describe('requested-page transport', () => {
+        const scope = { taxFilingCaseId: caseId, replacementRequestId: guidedIds.dependent };
+        const uploadRequestId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+        const bytes = Buffer.from('%PDF-1.4\nSynthetic requested page\n%%EOF');
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        const file = () => ({ ...mockGuidedReceipt(), receipt: { ...mockGuidedReceipt().receipt,
+          sizeBytes: bytes.length, sha256 } });
+        const serialized = () => ({ requestId: uploadRequestId, kind: 'w2', owner: 'primary', caption: null,
+          formNumber: 1, part: 'whole', source: { ...file().source }, replacesVersionId: requestId,
+          contentType: 'application/pdf', sizeBytes: bytes.length, sha256, fileData: bytes.toString('base64') });
+        const confirmation = () => ({ id: guidedIds.business, requestId, taxFilingCaseId: caseId, revision: 2,
+          reviewToken: 'a'.repeat(64), sentAt: intake().updatedAt, mode: 'local-rehearsal', caseStatus: 'PREP_IN_PROGRESS' });
+        const requested = () => ({ viewerUserId: 'client-a', ...scope, submissionId: guidedIds.form,
+          sourceId: guidedIds.employer, formNumber: 1, part: 'whole', pageDocumentVersionId: requestId,
+          documentId: file().receipt.documentId, instruction: 'Please replace this exact page.', requestedAt: intake().updatedAt,
+          status: 'requested', replacementFile: null, safety: null, confirmation: null });
+        const safe = () => mockDocumentSafety(file(), { status: 'safe', checkedAt: intake().updatedAt,
+          preview: { id: guidedIds.form, pageCount: 1, contentType: 'image/png' } });
+        const reviewed = () => ({ viewerUserId: 'client-a', ...scope, taxYear: 2026, revision: 2,
+          answers: expandedAnswers(), reviewToken: confirmation().reviewToken, checklistVersion: 'guided-local-v1',
+          files: [file()], draftFilesHash: 'd'.repeat(64),
+          requirements: [{ id: 'w2-' + guidedIds.employer, kind: 'w2', sourceId: guidedIds.employer,
+            source: file().source, status: 'complete', versionIds: [file().versionId] }], questions: [],
+          gates: ['identity', 'consent', 'file-safety', 'failed-upload', 'documents'].map(id => ({ id, status: 'ready' })),
+          confirmation: null });
+        const acknowledged = () => ({ replacementRequestId: scope.replacementRequestId, receipt: file().receipt,
+          receiptAcknowledgement: { viewerUserId: 'client-a', taxFilingCaseId: caseId, documentReceipt: file() } });
+
+        test('read and Review require the exact request and keep ordinary draft decoders closed', async () => {
+          const calls = []; let incoming = requested();
+          const ports = fixture(async (endpoint, options) => {
+            calls.push({ endpoint, options, body: JSON.parse(options.body) }); return response(incoming);
+          });
+          const client = ports.createIntakeReplacementClient();
+          assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), requested());
+          assert.deepEqual(calls.at(-1).body, { operation: 'read-replacement', input: { taxFilingCaseId: caseId } });
+          assert.deepEqual(await client.read(scope, signal()), requested());
+          assert.deepEqual(calls.at(-1).body, { operation: 'read-replacement', input: scope });
+          incoming = { ...requested(), status: 'received', replacementFile: file(), safety: safe() };
+          assert.deepEqual(await client.read(scope, signal()), incoming);
+          incoming = { ...incoming, status: 'sent', confirmation: confirmation() };
+          assert.deepEqual(await client.read(scope, signal()), incoming);
+          const sentStatus = incoming;
+          for (const patch of [{ taxFilingCaseId: guidedIds.form }, { replacementRequestId: guidedIds.form },
+            { sourceId: guidedIds.form }, { pageDocumentVersionId: file().versionId },
+            { safety: { ...safe(), sha256: 'f'.repeat(64) } },
+            { safety: { ...safe(), current: false } },
+            { confirmation: { ...confirmation(), caseStatus: 'DRAFT' } }, { privateSource: 'PRIVATE' }]) {
+            incoming = { ...sentStatus, ...patch };
+            await assert.rejects(client.read(scope, signal()), safeFailure(502));
+          }
+          incoming = reviewed();
+          assert.deepEqual(await client.review(scope, signal()), incoming);
+          assert.deepEqual(calls.at(-1).body, { operation: 'review-replacement', input: scope });
+          assert.equal(ports.isIntakeReview(incoming), false, 'Ordinary Review does not accept a replacement request field.');
+          await assert.rejects(ports.createIntakeReviewClient(undefined, { allowGuidedAnswers: true })
+            .read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+          for (const patch of [{ taxFilingCaseId: guidedIds.form }, { replacementRequestId: guidedIds.form },
+            { confirmation: confirmation() }, { reviewToken: 'not-a-requested-page-token' }]) {
+            incoming = { ...reviewed(), ...patch };
+            await assert.rejects(client.review(scope, signal()), safeFailure(502));
+          }
+          const beforeInvalid = calls.length;
+          for (const input of [null, {}, { ...scope, replacementRequestId: 'wrong' },
+            { ...scope, actorUserId: 'PRIVATE' }]) await assert.rejects(client.read(input, signal()), safeFailure(400));
+          assert.equal(calls.length, beforeInvalid);
+          for (const { endpoint, options } of calls) {
+            assert.equal(endpoint, '/api/account/intake'); assert.equal(options.method, 'POST');
+            assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store');
+            assert.equal(options.redirect, 'error'); assert.ok(options.signal instanceof AbortSignal);
+          }
+        });
+
+        test('Send retries retain the captured command and reject another case, request or receipt intent', async () => {
+          const calls = []; const valid = { viewerUserId: 'client-a', replacementRequestId: scope.replacementRequestId,
+            confirmation: confirmation() }; let incoming = valid, loseResponse = true;
+          const ports = fixture(async (_endpoint, options) => {
+            calls.push(JSON.parse(options.body));
+            if (loseResponse) { loseResponse = false; throw new TypeError('Response lost after the mocked command.'); }
+            return response(incoming);
+          });
+          const client = ports.createIntakeReplacementClient();
+          const intent = { ...scope, expectedRevision: 2, reviewToken: confirmation().reviewToken, requestId, confirmed: true };
+          await assert.rejects(client.send(intent, signal()), safeFailure(503));
+          assert.deepEqual(await client.send(intent, signal()), valid);
+          assert.deepEqual(await client.send(intent, signal()), valid);
+          assert.deepEqual(calls, Array.from({ length: 3 }, () => ({ operation: 'send-replacement', input: intent })),
+            'A lost HTTP response does not change the original explicit Send command.');
+          for (const patch of [{ taxFilingCaseId: guidedIds.form }, { requestId: guidedIds.form },
+            { revision: 3 }, { reviewToken: 'b'.repeat(64) }, { caseStatus: 'DRAFT' }]) {
+            incoming = { ...valid, confirmation: { ...confirmation(), ...patch } };
+            await assert.rejects(client.send(intent, signal()), safeFailure(502));
+          }
+          incoming = { ...valid, replacementRequestId: guidedIds.form };
+          await assert.rejects(client.send(intent, signal()), safeFailure(502));
+          incoming = { viewerUserId: 'client-a', confirmation: confirmation() };
+          await assert.rejects(ports.createIntakeReviewClient(undefined, { allowGuidedAnswers: true }).send({
+            taxFilingCaseId: caseId, expectedRevision: 2, reviewToken: confirmation().reviewToken, requestId, confirmed: true,
+          }, signal()), safeFailure(502), 'Ordinary Send remains DRAFT-only.');
+          const beforeInvalid = calls.length;
+          for (const patch of [{ confirmed: false }, { expectedRevision: 0 }, { reviewToken: 'bad' },
+            { selectedVersionIds: [file().versionId] }, { requestId: 'wrong' }]) {
+            await assert.rejects(client.send({ ...intent, ...patch }, signal()), safeFailure(400));
+          }
+          assert.equal(calls.length, beforeInvalid, 'The replacement client cannot choose a different page set.');
+        });
+
+        test('upload and receipt retry keep one original key and validate the bare document acknowledgement', async () => {
+          const calls = []; let incoming = acknowledged(), loseResponse = true;
+          const client = fixture(async (endpoint, options) => {
+            const body = JSON.parse(options.body); calls.push({ endpoint, options, body });
+            if (loseResponse) { loseResponse = false; throw new TypeError('Response lost after the mocked upload.'); }
+            return Response.json(incoming);
+          }).createIntakeReplacementClient();
+          const payload = serialized();
+          await assert.rejects(client.upload(scope, payload, signal()), safeFailure(503));
+          assert.deepEqual(await client.upload(scope, payload, signal()), acknowledged());
+          assert.deepEqual(calls[0].body, calls[1].body, 'Unknown transport outcome retains bytes, predecessor and upload key.');
+          assert.deepEqual(calls[1].body, { operation: 'upload-replacement', replacementRequestId: scope.replacementRequestId, ...payload });
+          assert.deepEqual(await client.retry(scope, uploadRequestId, signal()), acknowledged());
+          assert.deepEqual(calls.at(-1).body, { operation: 'retry-replacement', replacementRequestId: scope.replacementRequestId,
+            requestId: uploadRequestId }, 'Known receipt recovery sends no new file bytes.');
+          for (const { endpoint, options } of calls) {
+            assert.equal(endpoint, '/api/account/intake/documents?caseId=' + caseId + '&replacementRequestId=' + scope.replacementRequestId);
+            assert.equal(options.method, 'POST'); assert.equal(options.credentials, 'same-origin');
+            assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
+          }
+          for (const changed of [
+            { ...acknowledged(), replacementRequestId: guidedIds.form },
+            { ...acknowledged(), receiptAcknowledgement: { ...acknowledged().receiptAcknowledgement, taxFilingCaseId: guidedIds.form } },
+            { ...acknowledged(), receipt: { ...file().receipt, sha256: 'c'.repeat(64) } },
+            { ...acknowledged(), receiptAcknowledgement: { ...acknowledged().receiptAcknowledgement,
+              documentReceipt: { ...file(), formNumber: 2 } } },
+            { data: acknowledged() },
+          ]) { incoming = changed; await assert.rejects(client.upload(scope, payload, signal()), safeFailure(502)); }
+          const beforeInvalid = calls.length;
+          for (const patch of [{ contentType: 'image/webp' }, { caption: 'Not a W-2 caption' },
+            { owner: 'spouse' }, { source: { ...payload.source, personId: guidedIds.form } },
+            { replacesVersionId: 'wrong' }, { sizeBytes: bytes.length + 1 }, { fileData: '' }, { documentId: 'PRIVATE' }]) {
+            await assert.rejects(client.upload(scope, { ...payload, ...patch }, signal()), safeFailure(400));
+          }
+          await assert.rejects(client.retry({ ...scope, taxFilingCaseId: 'wrong' }, uploadRequestId, signal()), safeFailure(400));
+          assert.equal(calls.length, beforeInvalid);
+        });
+
+        test('replacement preview reuses the bounded PNG reader and keeps normal preview unchanged', async () => {
+          const calls = []; const ports = fixture(async (endpoint, options) => {
+            calls.push({ endpoint, body: JSON.parse(options.body) });
+            return new Response(previewPng, { headers: { 'content-type': 'image/png' } });
+          });
+          const client = ports.createIntakeReplacementClient();
+          const preview = await client.preview(scope, file().versionId, guidedIds.form, 1, signal());
+          assert.deepEqual(Buffer.from(await preview.arrayBuffer()), previewPng);
+          assert.deepEqual(calls[0], {
+            endpoint: '/api/account/intake/documents?caseId=' + caseId + '&replacementRequestId=' + scope.replacementRequestId,
+            body: { operation: 'preview-replacement', replacementRequestId: scope.replacementRequestId,
+              versionId: file().versionId, previewId: guidedIds.form, page: 1 },
+          });
+          await ports.fetchIntakeDocumentPreview({ ...previewInput, replacementRequestId: undefined }, signal());
+          assert.equal(calls[1].endpoint, '/api/account/intake/documents?caseId=' + caseId);
+          assert.equal(calls[1].body.operation, 'preview');
+          await assert.rejects(ports.fetchIntakeDocumentPreview({ ...previewInput, replacementRequestId: 'wrong' }, signal()), safeFailure(400));
+          assert.equal(calls.length, 2);
+          const denied = fixture(async () => new Response('PRIVATE', { status: 403 })).createIntakeReplacementClient();
+          await assert.rejects(denied.preview(scope, file().versionId, guidedIds.form, 1, signal()), safeFailure(403, 'FORBIDDEN'));
+        });
       });
 
       test('local v2 transport preserves vehicle answers and rejects mismatched questionnaire checklists', async () => {
@@ -3062,6 +4034,108 @@ async function runAccountPageChecks() {
         }
         const client = fixture(async () => Response.json({ code: 'INTAKE_SELECTION_REQUIRED', detail: 'PRIVATE' }, { status: 409 })).createIntakeClient();
         await assert.rejects(client.createOrResume({ taxYear: 2026, requestId }, signal()), safeFailure(409, 'INTAKE_SELECTION_REQUIRED'));
+      });
+
+      test('document preview requests bind exact versions and return only bounded PNG bytes', async () => {
+        const calls = [];
+        const { fetchIntakeDocumentPreview } = fixture(async (endpoint, options) => {
+          calls.push({ endpoint, options });
+          return new Response(previewPng, { headers: { 'content-type': 'image/png', 'content-length': String(previewPng.byteLength) } });
+        });
+        const image = await fetchIntakeDocumentPreview(previewInput, signal());
+        assert.ok(image instanceof globalThis.Blob); assert.equal(image.type, 'image/png');
+        assert.deepEqual(Buffer.from(await image.arrayBuffer()), previewPng);
+        assert.equal(calls.length, 1);
+        const { endpoint, options } = calls[0];
+        assert.equal(endpoint, '/api/account/intake/documents?caseId=' + caseId);
+        assert.equal(options.method, 'POST'); assert.equal(options.credentials, 'same-origin');
+        assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
+        assert.deepEqual(options.headers, { accept: 'image/png', 'content-type': 'application/json' });
+        assert.deepEqual(JSON.parse(options.body), { operation: 'preview', versionId: requestId,
+          previewId: guidedIds.version, page: 1 });
+        assert.ok(options.signal instanceof AbortSignal);
+        for (const input of [null, {}, { ...previewInput, caseId: 'invalid' },
+          { ...previewInput, versionId: 'invalid' }, { ...previewInput, previewId: 'invalid' },
+          { ...previewInput, page: 0 }, { ...previewInput, page: 21 }, { ...previewInput, page: 1.5 },
+          { ...previewInput, page: '1' }, { ...previewInput, requestId },
+          { ...previewInput, actorUserId: 'PRIVATE_ACTOR' }]) {
+          await assert.rejects(fetchIntakeDocumentPreview(input, signal()), safeFailure(400, 'INVALID_REQUEST'));
+        }
+        const parent = new AbortController(); parent.abort();
+        await assert.rejects(fetchIntakeDocumentPreview(previewInput, parent.signal), { name: 'AbortError' });
+        assert.equal(calls.length, 1, 'Invalid or already-aborted preview requests never fetch');
+      });
+
+      test('document previews reject denied, redirected, malformed and oversized bodies without disclosure', async () => {
+        for (const statusCode of [401, 403]) {
+          const { fetchIntakeDocumentPreview } = fixture(async () => new Response('PRIVATE_PREVIEW_ERROR', { status: statusCode }));
+          await assert.rejects(fetchIntakeDocumentPreview(previewInput, signal()),
+            safeFailure(statusCode, statusCode === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN'));
+        }
+        const redirected = new Response(previewPng, { headers: { 'content-type': 'image/png' } });
+        Object.defineProperty(redirected, 'redirected', { value: true });
+        for (const value of [redirected, new Response(null, { status: 204 }),
+          new Response(null, { headers: { 'content-type': 'image/png' } }),
+          new Response(previewPng, { headers: { 'content-type': 'application/pdf' } }),
+          new Response('PRIVATE_NOT_PNG', { headers: { 'content-type': 'image/png' } }),
+          new Response(new Uint8Array([137, 80, 78]), { headers: { 'content-type': 'image/png' } })]) {
+          await assert.rejects(fixture(async () => value).fetchIntakeDocumentPreview(previewInput, signal()), safeFailure(502));
+        }
+        for (const length of ['PRIVATE_LENGTH', '-1', '4194305']) {
+          let cancelled = false;
+          const body = new ReadableStream({ cancel() { cancelled = true; } });
+          const { fetchIntakeDocumentPreview } = fixture(async () => new Response(body,
+            { headers: { 'content-type': 'image/png', 'content-length': length } }));
+          await assert.rejects(fetchIntakeDocumentPreview(previewInput, signal()), safeFailure(502));
+          assert.equal(cancelled, true, 'Invalid advertised preview lengths cancel the unread body');
+        }
+        let cancelled = false;
+        const oversized = new ReadableStream({
+          start(controller) { controller.enqueue(previewPng); controller.enqueue(new Uint8Array(4 * 1024 * 1024)); },
+          cancel() { cancelled = true; },
+        });
+        await assert.rejects(fixture(async () => new Response(oversized, { headers: { 'content-type': 'image/png' } }))
+          .fetchIntakeDocumentPreview(previewInput, signal()), safeFailure(502));
+        assert.equal(cancelled, true, 'The byte limit also cancels an oversized stream without a content length');
+      });
+
+      test('document preview parent abort cancels late headers and an active response body', async () => {
+        const parent = new AbortController(); let deliverHeaders; let lateCancelled = false;
+        const headers = new Promise(resolve => { deliverHeaders = resolve; });
+        const pending = fixture(() => headers).fetchIntakeDocumentPreview(previewInput, parent.signal);
+        parent.abort(); await assert.rejects(pending, { name: 'AbortError' });
+        deliverHeaders(new Response(new ReadableStream({ cancel() { lateCancelled = true; } }),
+          { headers: { 'content-type': 'image/png' } }));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(lateCancelled, true, 'A response arriving after cancellation is never admitted or left open');
+
+        const active = new AbortController(); let bodyCancelled = false;
+        const body = new ReadableStream({ cancel() { bodyCancelled = true; } });
+        const reading = fixture(async () => new Response(body, { headers: { 'content-type': 'image/png' } }))
+          .fetchIntakeDocumentPreview(previewInput, active.signal);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(body.locked, true, 'The preview reader is active before cancellation');
+        active.abort(); await assert.rejects(reading, { name: 'AbortError' });
+        assert.equal(bodyCancelled, true);
+      });
+
+      test('document preview fifteen-second deadline bounds ignored headers and unfinished bodies', async () => {
+        const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
+        const nativeTimeout = AbortSignal.timeout; const deadlines = [];
+        const keepAlive = setTimeout(() => {}, 1_000);
+        try {
+          Object.defineProperty(AbortSignal, 'timeout', { ...descriptor, value(milliseconds) {
+            deadlines.push(milliseconds); return nativeTimeout.call(AbortSignal, 5);
+          } });
+          const noHeaders = fixture(() => new Promise(() => {})).fetchIntakeDocumentPreview(previewInput, signal());
+          await assert.rejects(noHeaders, safeFailure(503));
+          let cancelled = false;
+          const body = new ReadableStream({ cancel() { cancelled = true; } });
+          const reading = fixture(async () => new Response(body, { headers: { 'content-type': 'image/png' } }))
+            .fetchIntakeDocumentPreview(previewInput, signal());
+          await assert.rejects(reading, safeFailure(503)); assert.equal(cancelled, true);
+          assert.deepEqual(deadlines, [15_000, 15_000]);
+        } finally { Object.defineProperty(AbortSignal, 'timeout', descriptor); clearTimeout(keepAlive); }
       });
 
       test('HTML, redirected, invalid UTF-8/JSON, oversized and unexpected envelopes fail closed', async () => {
@@ -3125,12 +4199,14 @@ async function runAccountPageChecks() {
     });
 
     const modules = {};
-    for (const name of ['http-client', 'controller']) {
+    for (const name of ['practice-authorization-contracts', 'http-client', 'controller']) {
       const source = await readFile(new URL(`../../src/features/client-identity/${name}.ts`, import.meta.url), 'utf8');
       const compiled = ts.transpileModule(source, { compilerOptions }).outputText;
       const loadedModule = { exports: {} };
       new Function('module', 'exports', 'require', compiled)(loadedModule, loadedModule.exports, path => {
-        assert.equal(path, './http-client'); return modules['http-client'];
+        const dependency = path.slice(2);
+        assert.ok(path.startsWith('./') && Object.hasOwn(modules, dependency), `Unexpected Account Identity import: ${path}`);
+        return modules[dependency];
       });
       modules[name] = loadedModule.exports;
     }
@@ -4008,7 +5084,11 @@ async function runAccountPageChecks() {
         assert.equal(name, '@/server/identity-review/handler');
         return { createIdentityRequestHandler(input) { options = input; return async () => { throw new Error('Synthetic private configuration'); }; } };
       });
-      const response = await route.GET(request()); assert.deepEqual(options, { origin, audience: 'client' });
+      const response = await route.GET(request());
+      assert.deepEqual(new Set(Reflect.ownKeys(options)), new Set(['origin', 'audience', 'getPracticeServices']));
+      assert.equal(options.origin, origin);
+      assert.equal(options.audience, 'client');
+      assert.equal(typeof options.getPracticeServices, 'function');
       assert.equal(response.status, 503); assert.deepEqual(await response.json(), { code: 'IDENTITY_UNAVAILABLE' }); privateResponse(response);
     });
   });
@@ -4285,6 +5365,7 @@ async function runAccountProfileChecks() {
 
 async function runAccountRouteChecks() {
   const require = createRequire(import.meta.url), ts = require('typescript');
+  const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
   const { APIError, isAPIError } = require('better-auth/api');
   const { AbortController, Headers, Request, Response } = globalThis;
   const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
@@ -4307,15 +5388,18 @@ async function runAccountRouteChecks() {
   };
   const names = ['configuration/authentication-access', 'server/authentication/account-handler',
     'server/authentication/session-policy-handler', 'app/api/account/intake/route', 'app/api/account/dashboard/route',
+    'app/api/account/intake/documents/route',
+    'features/client-account/intake-contracts', 'server/tax-filing-cases/intake-handler', 'server/tax-filing-cases/request',
     ...Object.keys(operations).map(path => `app/api/account/${path}/route`)];
   const sources = Object.fromEntries(await Promise.all(names.map(async name => [name,
     ts.transpileModule(await readFile(new URL(`../../src/${name}.ts`, import.meta.url), 'utf8'), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      compilerOptions,
     }).outputText,
   ])));
-  function evaluate(name, settings, load) {
+  function evaluate(name, settings, load, clock = globalThis.performance) {
     const loaded = { exports: {} };
-    new Function('require', 'module', 'exports', 'process', sources[name])(load, loaded, loaded.exports, { env: settings });
+    new Function('require', 'module', 'exports', 'process', 'performance', sources[name])(
+      load, loaded, loaded.exports, { env: settings }, clock);
     return loaded.exports;
   }
   const status = { state: 'active', policy: 'client', reason: null, ...intent,
@@ -4369,7 +5453,7 @@ async function runAccountRouteChecks() {
         assert.fail(`Unexpected account route dependency ${name}`);
       }),
     ]));
-    return { routes, state, facade, boundary, settings };
+    return { routes, state, facade, boundary, settings, transport };
   }
   function request(profile = 'local', path = 'profile', options = {}) {
     const selected = profiles[profile], method = options.method ?? operations[path];
@@ -4391,7 +5475,7 @@ async function runAccountRouteChecks() {
   }
 
   function intakeTimingFixture(profile, options = {}) {
-    const f = fixture(profile), calls = [], traces = [], imports = [], timings = [];
+    const f = fixture(profile, { settings: options.settings }), calls = [], traces = [], imports = [], timings = [];
     const response = new Response('synthetic intake response', { headers: { 'Cache-Control': 'private, no-store' } });
     const route = evaluate(`app/api/account/${options.dashboard ? 'dashboard' : 'intake'}/route`, f.settings, name => {
       if (name === '@/configuration/authentication-access') return f.boundary;
@@ -4419,6 +5503,32 @@ async function runAccountRouteChecks() {
       assert.fail(`Unexpected Intake timing dependency ${name}`);
     });
     return { route, response, calls, traces, imports, timings };
+  }
+
+  function mountedIntakeRoute(f, intake, { handlerImports = {}, routeImports = {} } = {}) {
+    const handlerModules = {
+      'server-only': {}, 'better-auth/api': { APIError, isAPIError },
+      '../../features/client-account/intake-contracts': evaluate('features/client-account/intake-contracts', f.settings, require),
+      '../authentication/session-policy-handler': f.transport, './intake-admission': {},
+      './intake-guided': { mockIntakeDocuments: () => undefined }, './intake': intake,
+      './request': evaluate('server/tax-filing-cases/request', f.settings, name => {
+        assert.equal(name, 'server-only'); return {};
+      }),
+      ...handlerImports,
+    };
+    const routeModules = {
+      '@/configuration/authentication-access': f.boundary,
+      '@/server/authentication/database-trace': { traceAuthRequest: (_operation, run) => run() },
+      '@/server/tax-filing-cases/intake-handler': evaluate('server/tax-filing-cases/intake-handler', f.settings, name => {
+        assert.ok(Object.hasOwn(handlerModules, name), `Unexpected Intake handler dependency ${name}`);
+        return handlerModules[name];
+      }),
+      ...routeImports,
+    };
+    return evaluate('app/api/account/intake/route', f.settings, name => {
+      assert.ok(Object.hasOwn(routeModules, name), `Unexpected Intake route dependency ${name}`);
+      return routeModules[name];
+    });
   }
 
   for (const profile of Object.keys(profiles)) {
@@ -4452,6 +5562,247 @@ async function runAccountRouteChecks() {
       }
     });
   }
+
+  test('A scanner profile alone leaves saved Intake receipt and draft reads available', async () => {
+    const taxFilingCaseId = randomUUID(), submissionId = randomUUID();
+    for (const profile of ['local', 'deployed']) {
+      const f = intakeTimingFixture(profile, { settings: { JAMBO_DOCUMENT_PROCESSOR_PROFILE: '/fixture/scanner-profile.json' } });
+      const commands = [
+        { operation: 'read-submission-receipt', input: { taxFilingCaseId, submissionId } },
+        { operation: 'read', input: { taxFilingCaseId } },
+      ];
+      for (const body of commands) {
+        const response = await f.route.POST(request(profile, 'intake', { method: 'POST', body }));
+        assert.equal(response.status, 200);
+        assert.equal(response, f.response);
+        privateResponse(response);
+      }
+      assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), commands);
+      assert.ok(!f.imports.includes('@/server/tax-filing-cases/intake-document-runtime'));
+      assert.deepEqual(f.traces, profile === 'local' ? ['intake', 'intake'] : []);
+    }
+  });
+
+  test('An exact draft can reopen its W-2 while ordinary joint readiness changes', async () => {
+    const { initialTexasReviewSendProof2026: example } = await import('../tax-practice.test.mjs');
+    const f = fixture('local');
+    const taxFilingCaseId = randomUUID(), versionId = randomUUID(), viewerUserId = profileDTO.viewer.userId;
+    const { source, owner, formNumber, part } = example.documentBinding;
+    const file = { source, owner, formNumber, part, kind: 'w2', uploadedBy: 'primary', caption: null, contentType: 'application/pdf',
+      versionId, receipt: { documentId: 'a'.repeat(64), versionId, sizeBytes: 128, sha256: 'b'.repeat(64), state: 'received' } };
+    const saved = { viewerUserId, intake: { taxFilingCaseId, taxYear: 2026, updatedAt: status.serverNow,
+      questionnaireMode: 'questions-only', revision: 5, answers: example.answers, documentReceipts: [file] } };
+    const ordinaryReview = {};
+    let storageReads = 0, reviewReads = 0, readinessReads = 0, readiness = null;
+    function exactOwner(headers, caseId, signal) {
+      assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+      assert.equal(caseId, taxFilingCaseId); assert.equal(signal.aborted, false);
+    }
+    const route = mountedIntakeRoute(f, {
+      async readOwnIntake(headers, input) {
+        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+        assert.deepEqual(input, { taxFilingCaseId });
+        return saved;
+      },
+      async reviewOwnGuidedIntake(headers, input, policy) {
+        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+        assert.deepEqual(input, { taxFilingCaseId, selectedVersionIds: [versionId] });
+        assert.equal(policy.ordinaryReview, ordinaryReview);
+        reviewReads++;
+        // The Case preflight still owns authority, including each adult's evidence.
+        throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+      },
+    }, { routeImports: {
+      '@/server/tax-filing-cases/intake-document-runtime': { async getOrdinaryIntakeDocumentRuntime(origin) {
+        assert.equal(origin, localOrigin);
+        return { async forOwnDraft(headers, caseId, signal) {
+          exactOwner(headers, caseId, signal); storageReads++;
+          return { viewerUserId };
+        } };
+      } },
+      '@/server/tax-filing-cases/ordinary-intake-review-runtime': { async getOrdinaryIntakeReviewRuntime(origin) {
+        assert.equal(origin, localOrigin);
+        return {
+          async forOwnReview(headers, caseId, signal) {
+            exactOwner(headers, caseId, signal);
+            return { viewerUserId, guided: {}, ordinaryReview };
+          },
+          async readOwnJointReadiness(headers, caseId, signal) {
+            exactOwner(headers, caseId, signal);
+            readinessReads++;
+            return readiness;
+          },
+        };
+      } },
+    } });
+    async function post(operation, input, expectedStatus = 200) {
+      const response = await route.POST(request('local', 'intake', { method: 'POST', body: { operation, input } }));
+      privateResponse(response);
+      assert.equal(response.status, expectedStatus);
+      return response.json();
+    }
+    const { loadIntakeClient } = await loadIntakeClientFixture(ts, compilerOptions);
+    const { createIntakeClient, readOrdinaryJointReadiness } = loadIntakeClient(async (endpoint, options) => {
+      assert.equal(endpoint, '/api/account/intake'); assert.equal(options.credentials, 'same-origin');
+      const response = await route.POST(request('local', 'intake', options));
+      privateResponse(response);
+      return response;
+    });
+    const client = createIntakeClient(undefined, { allowGuidedAnswers: true });
+    const signal = new AbortController().signal;
+    const read = () => client.read({ taxFilingCaseId }, signal);
+    const readReadiness = () => readOrdinaryJointReadiness(saved.intake, viewerUserId, signal);
+    const selected = { taxFilingCaseId, selectedVersionIds: [versionId] };
+    assert.deepEqual(await read(), saved);
+    f.settings.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT = 'fictional storage profile';
+    const uploadOnly = { ...saved.intake, checkedDocumentsEnabled: true };
+    assert.deepEqual(await read(), { ...saved, intake: uploadOnly });
+    assert.deepEqual(await post('review', selected, 400), { code: 'INVALID_REQUEST' });
+    await assert.rejects(readReadiness(), { statusCode: 403, code: 'FORBIDDEN' });
+    assert.equal(storageReads, 1); assert.equal(reviewReads, 0);
+
+    f.settings.JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID = randomUUID();
+    const draftWithReviewPolicy = { ...saved, intake: { ...uploadOnly, ordinaryReviewEnabled: true } };
+    assert.deepEqual(await read(), draftWithReviewPolicy);
+    assert.deepEqual(await post('read-ordinary-joint-readiness', { taxFilingCaseId, ready: true }, 400), { code: 'INVALID_REQUEST' });
+    assert.equal(readinessReads, 0);
+    assert.equal(await readReadiness(), false);
+    const approved = { viewerUserId, taxFilingCaseId, revision: saved.intake.revision, ready: true };
+    readiness = approved;
+    assert.equal(await readReadiness(), true);
+    readiness = { ...approved, ready: false };
+    assert.equal(await readReadiness(), false, 'Withdrawn evidence closes readiness at the same saved revision.');
+    readiness = { ...approved, revision: approved.revision + 1 };
+    assert.equal(await readReadiness(), false, 'A newer answer cannot grant readiness to the older draft.');
+    readiness = { ...approved, viewerUserId: 'another-viewer' };
+    await assert.rejects(readReadiness(), { statusCode: 502, code: 'INTAKE_UNAVAILABLE' });
+    readiness = { ...approved, taxFilingCaseId: randomUUID() };
+    await assert.rejects(readReadiness(), { statusCode: 502, code: 'INTAKE_UNAVAILABLE' });
+    assert.equal(readinessReads, 6);
+    assert.deepEqual(await read(), draftWithReviewPolicy, 'The read-only checks preserve the saved W-2 and draft.');
+    assert.equal(reviewReads, 0, 'Reading readiness never starts Review.');
+    assert.deepEqual(await post('review', selected, 409), { code: 'INTAKE_CHANGED' });
+    assert.equal(reviewReads, 1);
+  });
+
+  test('The named Client can read and accept an offer from the exact saved Send through the Account route', async () => {
+    const f = fixture('local', { settings: { JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: randomUUID() } });
+    const { viewer } = profileDTO;
+    const taxFilingCaseId = randomUUID(), submissionId = randomUUID();
+    const receiptInput = { taxFilingCaseId, submissionId };
+    const receipt = { viewerUserId: viewer.userId, receivedFileCount: 1,
+      confirmation: { taxFilingCaseId, id: submissionId, revision: 9, sentAt: status.serverNow, mode: 'ordinary' } };
+    const termsText = 'Prepare the fictional 2026 return from the saved package.';
+    const reference = { quoteId: randomUUID(), revision: 2, amountCents: 15000, currency: 'USD',
+      termsId: randomUUID(), termsSha256: createHash('sha256').update(termsText).digest('hex') };
+    const offer = { reference, state: 'approved', termsText };
+    const acceptance = { eventId: randomUUID(), kind: 'acceptance', quoteRevision: reference.revision, recordedAt: status.serverNow };
+    const expectedRead = { ...receiptInput, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+    const command = { quote: reference, requestId: randomUUID(), confirmed: true };
+    const policy = { caseId: taxFilingCaseId }, pickup = {};
+    const calls = [];
+    let quoteReply = null, acceptanceReply = acceptance;
+    let quoteChanged = false;
+    const quotes = {
+      getOrdinaryPreparationQuotePolicy(ordinary, caseId) {
+        assert.equal(ordinary, pickup); assert.equal(caseId, taxFilingCaseId);
+        return policy;
+      },
+      async readOwnPreparationQuote(headers, input, admitted) {
+        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+        assert.equal(admitted, policy); assert.deepEqual(input, expectedRead);
+        calls.push('read');
+        return quoteReply;
+      },
+      async acceptOwnPreparationQuote(headers, input, admitted) {
+        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+        assert.equal(admitted, policy); assert.deepEqual(input, { ...expectedRead, ...command });
+        calls.push('accept');
+        if (quoteChanged) throw new APIError('CONFLICT', { code: 'PREPARATION_QUOTE_CHANGED' });
+        return acceptanceReply;
+      },
+    };
+    const route = mountedIntakeRoute(f, { async readOwnIntakeSubmissionReceipt(headers, input) {
+      assert.equal(headers.get('cookie'), 'synthetic-private-cookie'); assert.deepEqual(input, receiptInput);
+      return receipt;
+    } }, {
+      handlerImports: { './preparation-quote': quotes },
+      routeImports: {
+        '@/server/tax-filing-cases/preparation-quote': quotes,
+        '@/server/tax-filing-cases/ordinary-intake-review-runtime': {
+          getOrdinaryIntakeReviewRuntime(origin) { assert.equal(origin, localOrigin); return {}; },
+          getOrdinaryPreparationPickupPolicy(origin) { assert.equal(origin, localOrigin); return pickup; },
+        },
+      },
+    });
+    const { loadIntakeClient: loadClient } = await loadIntakeClientFixture(ts, compilerOptions);
+    const { readIntakeSubmissionReceipt, createIntakePreparationQuoteClient } = loadClient(async (endpoint, options) => {
+      assert.equal(endpoint, '/api/account/intake'); assert.equal(options.credentials, 'same-origin');
+      const response = await route.POST(request('local', 'intake', options));
+      privateResponse(response);
+      return response;
+    });
+    const signal = new AbortController().signal;
+    const reopened = await readIntakeSubmissionReceipt(receiptInput, signal);
+    assert.deepEqual(reopened, receipt);
+    const client = createIntakePreparationQuoteClient(reopened.confirmation, viewer);
+    await assert.rejects(client.read(signal), { statusCode: 403 });
+    assert.deepEqual(calls, []);
+    f.settings.JAMBO_PREPARATION_QUOTE_DEPLOYMENT = 'fictional profile';
+    assert.equal(await client.read(signal), null);
+    quoteReply = { ...offer, approvalId: randomUUID() };
+    const ready = await client.read(signal);
+    assert.deepEqual(ready, offer);
+    const accept = extra => client.accept({ ...command, quote: ready.reference, ...extra }, signal);
+    await assert.rejects(accept({ confirmed: false }), { statusCode: 400 });
+    assert.deepEqual(calls, ['read', 'read']);
+    quoteChanged = true;
+    await assert.rejects(accept(), { statusCode: 409, code: 'PREPARATION_QUOTE_CHANGED' });
+    quoteChanged = false;
+    assert.deepEqual(await accept(), acceptance);
+    acceptanceReply = { ...acceptance, quoteRevision: reference.revision + 1 };
+    await assert.rejects(accept(), { statusCode: 502 });
+    quoteReply = { ...quoteReply, state: 'proposed' };
+    await assert.rejects(client.read(signal), { statusCode: 502 });
+  });
+
+  test('A committed joint replacement wakes only its admitted fixture worker', async () => {
+    const deploymentSocket = '/run/jambo-finance-document/worker.sock';
+    const fixtureSocket = '/tmp/fictional-joint-replacement/doc-wake.sock';
+    const scheduled = [], wakes = [];
+    let now = 0, wakeAfterUpload;
+    evaluate('app/api/account/intake/documents/route', profiles.local.settings, name => {
+      if (name === 'next/server') return { after: work => scheduled.push(work) };
+      if (name === '@jambo-finance/mail/wake') return { async sendMailWorkerArm(socket) { wakes.push(socket); } };
+      if (name === '@/configuration/intake-document-deployment') return { documentWakeSocketPath: deploymentSocket };
+      if (name === '@/server/tax-filing-cases/intake-documents-handler') return { createIntakeDocumentsHandler(options) {
+        wakeAfterUpload = options.wakeAfterUpload;
+        return () => assert.fail('This mounted-route check does not open an Intake request');
+      } };
+      if (name === '@/configuration/authentication-access' || name === '@/server/tax-filing-cases/intake-mock-runtime'
+        || name === '@/server/tax-filing-cases/intake-document-runtime') return {};
+      assert.fail(`Unexpected Intake documents route dependency ${name}`);
+    }, { now: () => now });
+
+    wakeAfterUpload('saved', 'joint-replacement');
+    assert.deepEqual(scheduled, []);
+    wakeAfterUpload('saved', 'joint-replacement', fixtureSocket);
+    assert.equal(scheduled.length, 1);
+    assert.deepEqual(wakes, []);
+    await scheduled.shift()();
+    assert.deepEqual(wakes, [fixtureSocket]);
+
+    wakeAfterUpload('pending');
+    await scheduled.shift()();
+    assert.deepEqual(wakes, [fixtureSocket, deploymentSocket]);
+    now = 4999;
+    wakeAfterUpload('pending');
+    await scheduled.shift()();
+    assert.deepEqual(wakes, [fixtureSocket, deploymentSocket]);
+    wakeAfterUpload('saved');
+    await scheduled.shift()();
+    assert.deepEqual(wakes, [fixtureSocket, deploymentSocket, deploymentSocket]);
+  });
 
   test('Intake timing failures never replay work or reveal private diagnostics', async () => {
     for (const options of [{ traceError: new Error('private trace failure') },
@@ -5404,7 +6755,7 @@ async function runIntakeDatabaseChecks() {
       await assert.rejects(access(root), { code: 'ENOENT' });
       t.diagnostic(JSON.stringify({ ...proof, checkpoint, ownedDatabaseStopped: true, mockFilesRemoved: true }));
     });
-    fixture = await createSubmissionIntakeFixture({ spousePermissions: true, beforeMigration: async owner => {
+    fixture = await createSubmissionIntakeFixture({ spousePermissions: true, documentSafety: true, beforeMigration: async owner => {
       const previous = await createIntakeRuntime(owner, { fixtureOwnerPool: owner });
       try {
         legacyPerson = await previous.seed();
@@ -5492,6 +6843,10 @@ async function runIntakeDatabaseChecks() {
           await runtime.assertMockSpouseUploadPermission(transaction, intake, userId, {
             spousePersonId: record.documentReceipt.source.personId, personBindingHash: record.spousePersonBindingHash });
         }
+        await runtime.registerDocumentVersion(transaction, { taxFilingCaseId, uploaderUserId: userId, uploadRequestId,
+          documentReceipt: record.documentReceipt,
+          ...(record.spousePersonBindingHash ? { spousePersonBindingHash: record.spousePersonBindingHash } : {}),
+          ...(record.replacesVersionId ? { replacesVersionId: record.replacesVersionId } : {}) });
         return record.documentReceipt;
       },
       async readDocuments(context) {
@@ -5524,7 +6879,8 @@ async function runIntakeDatabaseChecks() {
     const reopen = async features => {
       runtime?.close();
       runtime = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, normalMock,
-        normalDocuments: { configuration: documentConfiguration, storage: documents }, ...(features ? { features } : {}) });
+        normalDocuments: { configuration: documentConfiguration, storage: documents, documentSafety: true },
+        ...(features ? { features } : {}) });
     };
     const http = async (handler, person, path, method, input, status = 200, overrides = {}) => {
       const origin = runtime.caseRequestOrigin, headers = new Headers(person?.headers);
@@ -5539,8 +6895,12 @@ async function runIntakeDatabaseChecks() {
       assert.equal(response.headers.get('cache-control'), 'private, no-store');
       return JSON.parse(body);
     };
-    const documentsHttp = (person, method, input, status, overrides, path = `/api/account/intake/documents?caseId=${caseId}`) =>
-      http(runtime.intakeDocumentsHandler, person, path, method, input, status, overrides);
+    let currentDocumentState = null;
+    const documentsHttp = async (person, method, input, status, overrides, path = `/api/account/intake/documents?caseId=${caseId}`) => {
+      const data = await http(runtime.intakeDocumentsHandler, person, path, method, input, status, overrides);
+      if ((status ?? 200) === 200 && Array.isArray(data.items) && Array.isArray(data.safety)) currentDocumentState = data;
+      return data;
+    };
     const staffHttp = (person, operation, input, status, overrides) => http(runtime.staffIntakeSubmissionsHandler,
       person, '/api/staff/intake-submissions', 'POST', { operation, input }, status, overrides);
     const permissionHttp = (person, operation, input, status, overrides) => http(runtime.staffIntakeSpousePermissionsHandler,
@@ -5633,12 +6993,20 @@ async function runIntakeDatabaseChecks() {
     for (const { kind, source } of requirements) {
       const requestId = randomUUID(), data = kind === 'w2' ? pagePhoto
         : Buffer.from('%PDF-1.4\nSYNTHETIC NORMAL SUBMISSION ' + source.record + '\n%%EOF');
-      const result = await documentsHttp(client, 'POST', { operation: 'upload', requestId, source,
+      const input = { operation: 'upload', requestId, source,
         kind: kind === 'w2' ? 'w2' : 'support', owner: 'primary', caption: kind === 'w2' ? null : 'Synthetic ' + source.record,
         formNumber: 1, part: kind === 'w2' ? 'page-1' : 'whole', contentType: kind === 'w2' ? 'image/png' : 'application/pdf', sizeBytes: data.length,
-        sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64') });
+        sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64') };
+      const result = await documentsHttp(client, 'POST', input);
       assert.equal(result.receiptAcknowledgement.taxFilingCaseId, caseId);
       assert.equal(result.receiptAcknowledgement.documentReceipt.receipt.sha256, createHash('sha256').update(data).digest('hex'));
+      if (kind === 'w2') {
+        const conflict = { ...input, requestId: randomUUID() };
+        await documentsHttp(client, 'POST', conflict, 409);
+        const currentFiles = await documentsHttp(client, 'GET');
+        assert.deepEqual(byVersion(currentFiles.items), byVersion(result.items));
+        await assert.rejects(() => documents.read(conflict.requestId, binding()), { code: 'ENOENT' });
+      }
       bytes.push({ requestId, data, record: await documents.read(requestId, binding()) });
     }
     const preparedBeforePageTwo = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
@@ -5846,6 +7214,56 @@ async function runIntakeDatabaseChecks() {
     assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, { taxFilingCaseId: caseId }, staffPolicy)).submission,
       { confirmation: third.confirmation, review: { ...thirdReview, confirmation: third.confirmation } });
     assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    await t.test('staff submission pages preserve exact microsecond cursors and native access', async () => {
+      const ids = Array.from({ length: 26 }, () => randomUUID());
+      const requests = ids.map(() => randomUUID()), tokens = ids.map(() => randomBytes(32).toString('hex'));
+      try {
+        await owner.query(`INSERT INTO tax_filing_case_guided_intake_handoff
+          (id,actor_user_id,actor_session_id,request_id,tax_filing_case_id,revision,review_token,snapshot,created_at)
+          SELECT seed.id,h.actor_user_id,h.actor_session_id,seed.request_id,h.tax_filing_case_id,h.revision,seed.token,
+            jsonb_set(h.snapshot,'{reviewToken}',to_jsonb(seed.token)),
+            date_trunc('second',h.created_at)+interval '1 day 0.123450 seconds'+seed.ordinality*interval '1 microsecond'
+          FROM tax_filing_case_guided_intake_handoff h
+          CROSS JOIN unnest($1::uuid[],$2::uuid[],$3::text[]) WITH ORDINALITY AS seed(id,request_id,token,ordinality)
+          WHERE h.id=$4`, [ids, requests, tokens, third.confirmation.id]);
+        await owner.query(`INSERT INTO tax_filing_case_intake_submission_versions
+          (handoff_id,tax_filing_case_id,rule_selection_id,rule_set_version_id,tax_slayer_mapping_version_id,version_snapshot)
+          SELECT seed.id,v.tax_filing_case_id,v.rule_selection_id,v.rule_set_version_id,v.tax_slayer_mapping_version_id,v.version_snapshot
+          FROM tax_filing_case_intake_submission_versions v CROSS JOIN unnest($1::uuid[]) AS seed(id)
+          WHERE v.handoff_id=$2`, [ids, third.confirmation.id]);
+        const expected = (await owner.query(`SELECT id FROM tax_filing_case_guided_intake_handoff
+          WHERE tax_filing_case_id=$1 ORDER BY created_at DESC,id DESC`, [caseId])).rows.map(row => row.id);
+        const defaultPage = (await staffHttp(operations, 'listPage', {})).data;
+        assert.equal(defaultPage.submissions.length, 25);
+        assert.match(defaultPage.nextCursor.createdAt, /\.\d{6}Z$/);
+        assert.deepEqual(Object.keys((await staffHttp(operations, 'list', {})).data).sort(), ['submissions', 'viewer']);
+        let cursor, found = [], pages = 0;
+        do {
+          const page = (await staffHttp(operations, 'listPage', { limit: 5, ...(cursor ? { cursor } : {}) })).data;
+          assert.deepEqual(page.viewer, defaultPage.viewer);
+          found.push(...page.submissions.map(row => row.id));
+          cursor = page.nextCursor;
+          assert.ok(++pages <= 6, 'A finite snapshot must reach its last page.');
+        } while (cursor);
+        assert.deepEqual(found, expected);
+        assert.equal(new Set(found).size, expected.length);
+        const firstPage = (await staffHttp(operations, 'listPage', { limit: 1 })).data;
+        const secondPage = (await staffHttp(operations, 'listPage', { limit: 1, cursor: firstPage.nextCursor })).data;
+        assert.equal(firstPage.submissions[0].sentAt, secondPage.submissions[0].sentAt,
+          'Adjacent rows share a millisecond and still appear on separate pages.');
+        assert.notEqual(firstPage.nextCursor.createdAt, secondPage.nextCursor.createdAt);
+        assert.deepEqual((await staffHttp(unrelated, 'listPage', { cursor: firstPage.nextCursor })).data.submissions, []);
+        for (const input of [{ limit: 0 }, { limit: 26 }, { cursor: null }, { cursor: { ...firstPage.nextCursor, createdAt: firstPage.submissions[0].sentAt } },
+          { cursor: { ...firstPage.nextCursor, id: 'wrong-case' } }, { actor: operations.userId }]) {
+          await staffHttp(operations, 'listPage', input, 400);
+        }
+        await staffHttp(undefined, 'listPage', {}, 401);
+      } finally {
+        await owner.query('DELETE FROM tax_filing_case_intake_submission_versions WHERE handoff_id=ANY($1::uuid[])', [ids]);
+        await owner.query('DELETE FROM tax_filing_case_guided_intake_handoff WHERE id=ANY($1::uuid[])', [ids]);
+      }
+      assert.deepEqual(await count(), { handoffs: 3, versions: 3 });
+    });
     const firstRetained = (await owner.query('SELECT row_to_json(v) AS value FROM tax_filing_case_intake_submission_versions v WHERE handoff_id=$1',
       [first.confirmation.id])).rows[0].value;
     assert.deepEqual(firstRetained, firstVersionRow);
@@ -6297,6 +7715,58 @@ async function runIntakeDatabaseChecks() {
       assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1', [caseId])).rows[0].count, 0);
       assert.equal((await permissionHttp(jointReviewer, 'list', {})).data.requests.length, 1,
         'The Admin can find a draft permission request before the client can Send.');
+      await t.test('spouse permission pages skip ineligible drafts and retain Admin-only scope', async () => {
+        const ids = Array.from({ length: 3 }, () => randomUUID()).sort();
+        const configuredIds = [...documentConfiguration.caseIds];
+        try {
+          await owner.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id)
+            SELECT seed.id,c.tax_year,c.created_by_user_id,seed.request_id FROM tax_filing_case c
+            CROSS JOIN unnest($1::uuid[],$2::uuid[]) AS seed(id,request_id) WHERE c.id=$3`,
+          [ids, ids.map(() => randomUUID()), caseId]);
+          await owner.query(`INSERT INTO tax_filing_case_intake
+            (tax_filing_case_id,filing_status,residence_state,dependent_count,revision)
+            SELECT seed.id,i.filing_status,i.residence_state,i.dependent_count,i.revision FROM tax_filing_case_intake i
+            CROSS JOIN unnest($1::uuid[]) AS seed(id) WHERE i.tax_filing_case_id=$2`, [ids, caseId]);
+          await owner.query(`INSERT INTO tax_filing_case_guided_intake(tax_filing_case_id,guided_answers,document_receipts)
+            SELECT seed.id,CASE WHEN seed.id=$3 THEN jsonb_set(g.guided_answers,'{joint,uploadChoice}','"spouse"'::jsonb)
+              ELSE g.guided_answers END,g.document_receipts FROM tax_filing_case_guided_intake g
+            CROSS JOIN unnest($1::uuid[]) AS seed(id) WHERE g.tax_filing_case_id=$2`, [ids, caseId, ids[1]]);
+          await owner.query(`INSERT INTO tax_filing_case_intake_review_grant
+            (tax_filing_case_id,reviewer_user_id,membership_revision,granted_by_user_id,grant_reason)
+            SELECT seed.id,$2,1,$3,'Synthetic paged spouse review' FROM unnest($1::uuid[]) AS seed(id)`,
+          [ids, jointReviewer.userId, operations.userId]);
+          documentConfiguration.caseIds.splice(0, documentConfiguration.caseIds.length, caseId, ...ids);
+          await reopen();
+          const legacy = (await permissionHttp(jointReviewer, 'list', {})).data;
+          assert.deepEqual(Object.keys(legacy).sort(), ['requests', 'viewer']);
+          assert.deepEqual(legacy.requests.map(row => row.taxFilingCaseId), [caseId, ids[0], ids[2]].sort());
+          let cursor, found = [], pages = 0;
+          do {
+            const page = (await permissionHttp(jointReviewer, 'listPage', { limit: 1, ...(cursor ? { cursor } : {}) })).data;
+            assert.deepEqual(page.viewer, legacy.viewer);
+            found.push(...page.requests.map(row => row.taxFilingCaseId));
+            cursor = page.nextCursor;
+            assert.ok(++pages <= 3, 'Skipped drafts do not create an endless empty page.');
+          } while (cursor);
+          assert.deepEqual(found, legacy.requests.map(row => row.taxFilingCaseId));
+          assert.equal(new Set(found).size, 3);
+          assert.deepEqual((await permissionHttp(unrelated, 'listPage', {})).data.requests, []);
+          for (const person of [client, support]) await permissionHttp(person, 'listPage', {}, 403);
+          await permissionHttp(undefined, 'listPage', {}, 401);
+          for (const input of [{ limit: 0 }, { limit: 11 }, { cursor: null }, { cursor: { id: 'wrong-case' } },
+            { cursor: { id: caseId, extra: true } }, { actor: jointReviewer.userId }]) {
+            await permissionHttp(jointReviewer, 'listPage', input, 400);
+          }
+        } finally {
+          documentConfiguration.caseIds.splice(0, documentConfiguration.caseIds.length, ...configuredIds);
+          await reopen();
+          await owner.query('DELETE FROM tax_filing_case_intake_review_grant WHERE tax_filing_case_id=ANY($1::uuid[])', [ids]);
+          await owner.query('DELETE FROM tax_filing_case_guided_intake WHERE tax_filing_case_id=ANY($1::uuid[])', [ids]);
+          await owner.query('DELETE FROM tax_filing_case_intake WHERE tax_filing_case_id=ANY($1::uuid[])', [ids]);
+          await owner.query('DELETE FROM tax_filing_case WHERE id=ANY($1::uuid[])', [ids]);
+        }
+        assert.equal((await permissionHttp(jointReviewer, 'list', {})).data.requests.length, 1);
+      });
       jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
         requestId: randomUUID(), answers: jointAnswers })).intake;
       const jointReview = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
@@ -6336,10 +7806,16 @@ async function runIntakeDatabaseChecks() {
         const required = getGuidedDocumentRequirements(uploadAnswers), spouseSource = required.find(row => row.kind === 'w2').source;
         const payload = (source, part = 'whole', requestId = randomUUID()) => {
           const photo = source.record === 'w2', data = photo ? pagePhoto : Buffer.from('%PDF-1.4\nSYNTHETIC SPOUSE RECORD\n%%EOF');
+          const selected = photo ? (currentDocumentState?.items ?? []).filter(file => file.owner === 'spouse'
+            && file.kind === 'w2' && file.part === part && file.source?.type === source.type
+            && file.source?.id === source.id && file.source?.record === source.record && file.source?.personId === source.personId
+            && currentDocumentState.safety.some(state => state.versionId === file.versionId && state.current === true)) : [];
+          assert.ok(selected.length <= 1, 'Only the explicit server current pointer selects a replacement.');
           return { operation: 'upload', requestId, source, owner: 'spouse', kind: photo ? 'w2' : 'support',
             caption: photo ? null : 'Synthetic ' + source.record, formNumber: 1, part,
             contentType: photo ? 'image/png' : 'application/pdf', sizeBytes: data.length,
-            sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64') };
+            sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64'),
+            ...(selected[0] ? { replacesVersionId: selected[0].versionId } : {}) };
         };
         const firstRequest = await readPermission(), firstGrantIntent = intent(firstRequest, 'grant');
         await permissionHttp(undefined, 'record', firstGrantIntent, 401);
@@ -6353,7 +7829,7 @@ async function runIntakeDatabaseChecks() {
         assert.equal(await permissionRows(), 0);
         const realReceive = documents.receive.bind(documents), realRetry = documents.retry.bind(documents);
         let receiveCalls = 0, retryCalls = 0;
-        documents.receive = async input => { receiveCalls++; return realReceive(input); };
+        documents.receive = async (...args) => { receiveCalls++; return realReceive(...args); };
         documents.retry = async (...args) => { retryCalls++; return realRetry(...args); };
         try {
           await documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403);
@@ -6384,13 +7860,33 @@ async function runIntakeDatabaseChecks() {
           const { operation: orphanOperation, ...orphanFile } = orphanInput;
           assert.equal(orphanOperation, 'upload');
           const orphan = await realReceive({ ...orphanFile, ...binding(), sessionId: client.sessionId,
-            spousePersonBindingHash: runtime.mockSpousePersonBinding(jointIntake).personBindingHash });
+            spousePersonBindingHash: runtime.mockSpousePersonBinding(jointIntake).personBindingHash },
+          orphanFile.replacesVersionId ? currentDocumentState.items.find(file => file.versionId === orphanFile.replacesVersionId) : undefined);
           const earlier = structuredClone(retry.items), beforeRevokeReceive = receiveCalls;
+          // Custody survived an interrupted write. A temporary failure to
+          // register this version must leave all earlier pages accessible.
+          await owner.query(`ALTER TABLE tax_filing_case_document_version ADD CONSTRAINT fixture_hold_registration
+            CHECK (id <> '${orphan.documentReceipt.versionId}'::uuid) NOT VALID`);
+          try {
+            const interrupted = await documentsHttp(client, 'GET');
+            assert.deepEqual(byVersion(interrupted.items), byVersion(earlier));
+            assert.deepEqual(interrupted.receiptAcknowledgements, []);
+            assert.equal(interrupted.failedUpload.requestId, orphanInput.requestId);
+            assert.equal(interrupted.failedUpload.part, 'page-2');
+            assert.ok(interrupted.safety.every(row => row.versionId !== orphan.documentReceipt.versionId));
+            const stillPending = await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: orphanInput.requestId }, 503);
+            assert.deepEqual(stillPending.failedUpload, interrupted.failedUpload);
+            assert.deepEqual(byVersion(stillPending.items), byVersion(earlier));
+            assert.equal(stillPending.receiptAcknowledgement, undefined);
+          } finally {
+            await owner.query('ALTER TABLE tax_filing_case_document_version DROP CONSTRAINT fixture_hold_registration');
+          }
           const revokeIntent = intent(await readPermission(), 'revoke');
           await decision(revokeIntent);
           const visible = await documentsHttp(client, 'GET');
           assert.equal(visible.onBehalfAllowed, false); assert.deepEqual(byVersion(visible.items), byVersion(earlier));
           assert.equal(visible.receiptAcknowledgements.length, 0);
+          assert.equal(visible.failedUpload, null, 'A revoked spouse upload cannot be offered for retry.');
           assert.equal(visible.items.some(row => row.versionId === orphan.documentReceipt.versionId), false,
             'GET must not reconcile an unacknowledged spouse file after revocation.');
           const revokedDocuments = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
@@ -6443,14 +7939,18 @@ async function runIntakeDatabaseChecks() {
             'Revocation after a real lock wait denies new custody and exact retry.');
 
           await decision(intent(await readPermission(), 'grant'));
+          const recoveredOrphan = await documentsHttp(client, 'GET');
+          assert.equal(recoveredOrphan.items.filter(file => file.versionId === orphan.documentReceipt.versionId).length, 1,
+            'Fresh admission recovers the held original receipt before issuing another replacement.');
+          const beforeRacingFiles = recoveredOrphan.items;
           const duringRevokeIntent = intent(await readPermission(), 'revoke'), racingInput = payload(spouseSource, 'page-2');
           let enterCustody, releaseCustody;
           const entered = new Promise(resolve => { enterCustody = resolve; });
           const released = new Promise(resolve => { releaseCustody = resolve; });
-          documents.receive = async input => {
+          documents.receive = async (input, replacement, beforeCreate) => {
             receiveCalls++;
             if (input.requestId === racingInput.requestId) { enterCustody(); await released; }
-            return realReceive(input);
+            return realReceive(input, replacement, beforeCreate);
           };
           const custodyUpload = runtime.observe(() => documentsHttp(client, 'POST', racingInput));
           let duringRevoke;
@@ -6461,13 +7961,14 @@ async function runIntakeDatabaseChecks() {
             assert.equal(await permissionRows(), 5, 'Revoke cannot commit while the native upload holds custody and receipt admission.');
           } finally { releaseCustody(); }
           const custodyResult = await custodyUpload.done, duringResult = await duringRevoke.done;
-          assert.equal(custodyResult.ok, true); assert.equal(duringResult.ok, true);
+          assert.equal(custodyResult.ok, true, custodyResult.error?.message ?? 'Custody should complete before the waiting revoke');
+          assert.equal(duringResult.ok, true, duringResult.error?.message ?? 'The waiting revoke should complete afterwards');
           assert.equal(await permissionRows(), 6);
           const afterCustody = await documentsHttp(client, 'GET');
           assert.equal(afterCustody.onBehalfAllowed, false);
           const racingReceipt = custodyResult.value.receiptAcknowledgement.documentReceipt;
           assert.equal(afterCustody.items.filter(row => row.versionId === racingReceipt.versionId).length, 1);
-          assert.equal(afterCustody.items.length, earlier.length + 1);
+          assert.equal(afterCustody.items.length, beforeRacingFiles.length + 1);
           const callsAfterRevoke = receiveCalls;
           await documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403);
           await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: racingInput.requestId }, 403);
@@ -7610,11 +9111,90 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const { resolveGuidedIntakeReview, hasActiveGuidedUploadFailure } = guidedRuntime['intake-review-model'];
   const practiceIntakeReviewPath = '/api/account/practice-intake-review';
   const intakeDocumentsPath = '/api/account/intake/documents';
+  const reviewedReturnPath = '/api/tax-filing-cases/reviewed-return';
+  const ordinaryStaffInApp = process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === 'in-app';
+  const ordinaryStaffHandoffSelected = ordinaryStaffInApp || process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === '1';
+  const freshCustomerLockReturn = process.env.JAMBO_ACCOUNT_FRESH_CUSTOMER === 'lock-return';
+  const freshCustomerSelected = process.env.JAMBO_ACCOUNT_FRESH_CUSTOMER === '1' || freshCustomerLockReturn || ordinaryStaffHandoffSelected;
+  const reviewReadyInApp = process.env.JAMBO_ACCOUNT_REVIEW_READY_MAIL === 'in-app';
+  const filingUpdateInApp = process.env.JAMBO_ACCOUNT_FILING_UPDATE_MAIL === 'in-app';
+  const filingUpdateMailSelected = filingUpdateInApp || process.env.JAMBO_ACCOUNT_FILING_UPDATE_MAIL === '1';
+  const returnCorrectionSelected = process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'correction';
+  const returnTimingSelected = process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'timing';
+  const documentRequestMailSelected = process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'document-request-mail';
+  const privateFileReturnSelected = documentRequestMailSelected || process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'private-file-return';
+  const practiceSigningInvitationInApp = process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'signing-invitation';
+  const jointPracticeReturnSelected = practiceSigningInvitationInApp || process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === 'joint';
+  const californiaFilingReplacementSelected = process.env.JAMBO_ACCOUNT_PRACTICE_FILING === 'replacement';
+  const staffPreparationPath = '/api/staff-workspace/preparation';
+  const filingUpdateMailLocale = process.env.JAMBO_ACCOUNT_FILING_UPDATE_MAIL_LOCALE ?? 'en';
+  if (filingUpdateMailSelected) assert.ok(['en', 'sw'].includes(filingUpdateMailLocale),
+    'Choose en or sw for the captured filing notice Client.');
+  const replacementNoticeInApp = process.env.JAMBO_ACCOUNT_REPLACEMENT_NOTICE === 'in-app';
+  const identityPracticePath = '/api/account/identity-review';
   const repository = path.resolve(app, '../..');
   const fixtureFile = fileURLToPath(new URL('./client-account-fixture.tsx', import.meta.url));
   const outputRoot = path.join(repository, 'docs/output/.tmp/account-browser');
   const scannerDemo = path.join(repository, 'docs/output/.tmp/w2-scan-demo-2026-11-15/site');
   const scannerAssetPath = '/practice-w2-scanner/';
+  function assertExactReceiptMembers(actual, expected) {
+    for (const files of [actual, expected]) {
+      assert.ok(Array.isArray(files));
+      assert.equal(new Set(files.map(file => file.versionId)).size, files.length);
+    }
+    const byVersion = files => files.toSorted((first, second) => first.versionId.localeCompare(second.versionId));
+    // SQL acknowledgement order and private-directory enumeration order differ.
+    // Compare every immutable field without rewriting either retained ordering.
+    assert.deepEqual(byVersion(actual), byVersion(expected));
+  }
+  function businessRecordPdf(title, rows) {
+    const content = ['BT', '/F1 12 Tf', '50 740 Td',
+      ...['SAMPLE RECORD - NOT FOR FILING', title, ...rows]
+        .flatMap(line => ['(' + line + ') Tj', '0 -22 Td']), 'ET'].join('\n');
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+      '<< /Length ' + Buffer.byteLength(content) + ' >>\nstream\n' + content + '\nendstream',
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = [0];
+    for (const [index, object] of objects.entries()) {
+      offsets.push(Buffer.byteLength(pdf));
+      pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+    }
+    const xref = Buffer.byteLength(pdf);
+    pdf += 'xref\n0 6\n0000000000 65535 f \n'
+      + offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')
+      + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+    return Buffer.from(pdf);
+  }
+  function browserReplyBytes(result) {
+    const binary = result.pdf ?? result.png;
+    if (!binary) return Buffer.from(JSON.stringify(result.value));
+    assert.equal(result.status, 200);
+    assert.equal(Object.hasOwn(result, 'value'), false, 'Binary preview must not contain an original/JSON fallback.');
+    const limit = result.pdf ? 256 * 1024 : 4 * 1024 * 1024;
+    assert.equal(typeof binary.base64, 'string');
+    assert.ok(binary.base64.length <= Math.ceil(limit / 3) * 4);
+    const bytes = Buffer.from(binary.base64, 'base64');
+    assert.ok(bytes.length > 8 && bytes.length <= limit);
+    assert.equal(bytes.toString('base64'), binary.base64);
+    assert.equal(bytes.length, binary.sizeBytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), binary.sha256);
+    const header = name => result.headers.find(item => item.name.toLowerCase() === name)?.value ?? '';
+    if (result.pdf) {
+      assert.equal(bytes.subarray(0, 5).toString('ascii'), '%PDF-');
+      assert.match(header('content-type'), /^application\/pdf(?:;|$)/i);
+      assert.match(header('content-disposition'), /^attachment(?:;|$)/i);
+      assert.equal(header('cache-control'), 'private, no-store');
+    } else {
+      assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+      assert.match(header('content-type'), /^image\/png(?:;|$)/i);
+    }
+    return bytes;
+  }
   const jointPhotoSource = 'tests/browser/practice-joint-photos';
   const jointPhotoAssetPath = '/practice-joint-photos/';
   const jointViewportEvidence = `${jointPhotoAssetPath}viewport-evidence`;
@@ -7625,6 +9205,7 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const selfEmploymentCaseId = '77777777-7777-4777-8777-777777777777';
   let guidedIntakeCaseId = '99999999-9999-4999-8999-999999999999';
   let databaseRun = null;
+  let ordinaryReceiptReplay = null;
   const jointChecklistCaseId = '88888888-8888-4888-8888-888888888888';
   const jointIntakeCaseId = '66666666-6666-4666-8666-666666666666';
   const jointCorrectionCaseId = '55555555-5555-4555-8555-555555555555';
@@ -7703,10 +9284,54 @@ async function runAccountBrowser(args, startWorkspaceHost) {
         'creation'].map(name => 'src/server/tax-filing-cases/' + name + '.ts'),
       ...['current-session', 'session-access', 'options', 'session-references', 'transaction-scope', 'logout',
         'session-policy', 'account-session-policy', 'own-account'].map(name => 'src/server/authentication/' + name + '.ts'));
+    if (databaseRun?.rehearseReviewedReturn) {
+      names.push('src/features/tax-filing-cases/reviewed-return-contract.ts',
+        'src/server/tax-filing-cases/reviewed-return.ts', 'src/server/tax-filing-cases/reviewed-return-handler.ts',
+        'src/server/identity-review/handler.ts', 'src/server/identity-review/practice-authorization.ts',
+        'src/server/identity-review/practice-reviewed-return.ts', 'tests/database/identity-review-fixture.mjs',
+        'tests/tax-practice.test.mjs', 'migrations/0029_tax_filing_case_reviewed_returns.sql',
+        'migrations/0030_identity_review.sql', 'migrations/0031_identity_practice_authorizations.sql',
+        'src/database/tax-filing-case-filing.ts', 'migrations/0033_tax_filing_case_practice_filing.sql',
+        'scripts/neon-runtime-profile.mjs');
+      if (returnTimingSelected) names.push('src/server/authentication/database-trace.ts', 'src/server/staff-workspace/access.ts',
+        ...['document-safety', 'intake-submissions', 'preparation-facts', 'preparation-handler', 'preparation-pickup']
+          .map(name => 'src/server/tax-filing-cases/' + name + '.ts'));
+    }
+    if (databaseRun?.rehearseReviewedReturn || databaseRun?.jointWorksheet || ordinaryStaffInApp) {
+      names.push('message-catalogs/staff-workspace/en.json');
+      for (const name of await readdir(path.join(app, 'src/features/staff-workspace'), { recursive: true })) {
+        if (/\.(?:tsx?|css)$/.test(name)) names.push(path.join('src/features/staff-workspace', name));
+      }
+    }
+    if (ordinaryStaffInApp) names.push('src/app/api/staff-workspace/preparation/route.ts',
+      'src/app/api/staff/intake-submissions/route.ts', 'src/app/api/account/intake/route.ts',
+      ...['ordinary-intake-review-runtime', 'ordinary-intake-authority', 'preparation-handler', 'preparation-pickup', 'intake-submissions']
+        .map(name => 'src/server/tax-filing-cases/' + name + '.ts'));
+    if (databaseRun?.reviewReadyMail || databaseRun?.filingUpdateMail) names.push('tests/database/client-case-conversation-runtime.mjs',
+      'src/app/api/tax-filing-cases/conversation/route.ts', 'src/server/tax-filing-cases/client-conversation-route.ts',
+      'src/server/tax-filing-cases/client-conversation-handler.ts', 'src/server/tax-filing-cases/client-conversation.ts',
+      'migrations/0032_review_ready_mail.sql');
+    if (databaseRun?.filingUpdateMail) names.push('tests/database/case-notification-runtime.mjs',
+      'src/server/tax-filing-cases/replacement-notices.ts', 'migrations/0035_replacement_needed_mail.sql',
+      'migrations/0036_filing_update_mail.sql');
+    if (databaseRun?.practiceFiling) names.push('src/features/tax-filing-cases/filing-attempt-contract.ts',
+      'src/server/tax-filing-cases/filing-attempts.ts');
+    if (databaseRun?.privateFileReturn) names.push(
+      'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/requested-files/[requestId]/page.tsx',
+      'src/server/authentication/own-dashboard.ts',
+      'src/server/tax-filing-cases/private-file-requests.ts',
+      'src/database/tax-filing-case-file-requests.ts',
+      'migrations/0039_tax_filing_case_file_requests.sql',
+      'migrations/0040_tax_filing_case_file_request_instruction.sql',
+    );
+    if (databaseRun?.documentRequestMail) names.push('migrations/0041_document_request_mail.sql',
+      'tests/database/case-notification-runtime.mjs');
     for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
       if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
     }
     if (includeScanner) {
+      names.push('public/document-capture/detect-worker.mjs', 'public/document-capture/enhance-worker.js',
+        'public/document-capture/assets/scanic/1.7.1/scanic.js');
       for (const name of await readdir(path.join(app, jointPhotoSource))) names.push(path.join(jointPhotoSource, name));
       for (const name of await readdir(scannerDemo, { recursive: true })) {
         if (/\.(?:m?js|wasm|ort|jpg)$/.test(name)) names.push(path.relative(app, path.join(scannerDemo, name)));
@@ -7762,6 +9387,12 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     await mkdir(conversation);
     const casePage = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx');
     await writeFile(path.join(conversation, 'page.tsx'), `export {default,generateMetadata,viewport} from ${JSON.stringify(casePage)};\n`);
+    if (databaseRun?.privateFileReturn) {
+      const folder = path.join(dashboard, 'tax-filing-cases', '[caseId]', 'requested-files', '[requestId]');
+      const page = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/requested-files/[requestId]/page.tsx');
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, 'page.tsx'), `export { default, generateMetadata } from ${JSON.stringify(page)};\n`);
+    }
     if (useRecoverySignIn) {
       const legacy = path.join(account, 'tax-filing-cases', '[caseId]', 'conversation');
       await mkdir(legacy, { recursive: true });
@@ -7806,6 +9437,93 @@ export { ClientAccountHome as default } from ${source('features/client-account/h
 `);
     await writeFile(path.join(client, 'dashboard', 'page.tsx'),
       `export { ClientDashboard as default } from ${source('features/client-dashboard/dashboard')};\n`);
+    if (databaseRun?.rehearseReviewedReturn || databaseRun?.compactWorksheetPreview || databaseRun?.jointWorksheet
+      || databaseRun?.replacementNotice || databaseRun?.ordinaryStaffHandoff) {
+      const ordinary = databaseRun.ordinaryStaffHandoff === true;
+      const staffList = path.join(appDirectory, '[locale]', '(reviewed-return)', 'staff', 'work', 'intake');
+      const staffPage = path.join(staffList, ordinary ? '[caseId]' : guidedIntakeCaseId);
+      const preparedReturn = databaseRun.rehearseReviewedReturn;
+      const { LocaleNavigation: navigation, ThemeSwitch: theme } = await readJson('message-catalogs/en.json');
+      const navigationLabels = { home: navigation.home, language: navigation.label, toNight: theme.toNight, toDay: theme.toDay };
+      await mkdir(staffPage, { recursive: true });
+      await writeFile(path.join(staffList, '..', 'fixture-frame.tsx'), `import type { ReactNode } from 'react';
+import { AuthSessionRoot } from ${JSON.stringify(path.join(app, 'tests/browser/auth-session-fixture.tsx'))};
+import { getAuthenticationMessages } from ${source('features/authentication/messages')};
+import { getNotificationMessages } from ${source('features/notifications/messages')};
+import { WorkspaceProvider } from ${source('features/staff-workspace/context')};
+import { WorkspaceFrame } from ${source('features/staff-workspace/frame')};
+import { workspaceLabels } from ${source('features/staff-workspace/labels')};
+import { StaffIntakeSubmissionsProvider } from ${source('features/staff-workspace/intake-submissions')};
+export default async function StaffFrame({ children }: { children: ReactNode }) {
+  const locale = 'en';
+  const [authenticationMessages, notifications] = await Promise.all([getAuthenticationMessages(locale), getNotificationMessages(locale)]);
+  return <AuthSessionRoot locale={locale} notifications={notifications}>
+    <WorkspaceProvider locale={locale} labels={workspaceLabels[locale]} origin=${JSON.stringify(publicOrigin)}>
+      <StaffIntakeSubmissionsProvider rehearsalEnabled={${!ordinary}} ordinaryEnabled={${ordinary}}>
+        <WorkspaceFrame navigationLabels={${JSON.stringify(navigationLabels)}}
+          authenticationMessages={authenticationMessages} preparationEnabled={${preparedReturn || ordinaryStaffInApp}}>
+          {children}
+        </WorkspaceFrame>
+      </StaffIntakeSubmissionsProvider>
+    </WorkspaceProvider>
+  </AuthSessionRoot>;
+}
+`);
+      await writeFile(path.join(staffPage, 'page.tsx'), `import { notFound } from 'next/navigation';
+import { isUuidV4 } from ${source('lib/route-identifiers')};
+import { WorkspaceIntakeSubmissionsPage } from ${source('features/staff-workspace/intake-submissions')};
+import StaffFrame from '../../fixture-frame';
+export default async function ReviewedReturnPage({ params, searchParams }: {
+  params: Promise<{ locale: string; caseId?: string }>; searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const [{ locale, caseId }, query] = await Promise.all([params, searchParams]);
+  const { submissionId } = query;
+  if (locale !== 'en' || (${ordinary} && caseId === undefined
+    ? Object.keys(query).length !== 0
+    : Object.keys(query).length !== 1 || typeof submissionId !== 'string' || !isUuidV4(submissionId)
+      || (${ordinary} && (!caseId || !isUuidV4(caseId))))) notFound();
+  return <StaffFrame><WorkspaceIntakeSubmissionsPage caseId={${ordinary ? 'caseId' : JSON.stringify(guidedIntakeCaseId)}}
+    submissionId={typeof submissionId === 'string' ? submissionId : undefined}
+    preparedReturnEnabled={${preparedReturn}} practiceFilingEnabled={${databaseRun.practiceFiling === true}} /></StaffFrame>;
+}
+`);
+      if (ordinary) await writeFile(path.join(staffList, 'page.tsx'), "export { default } from './[caseId]/page';\n");
+      if (ordinaryStaffInApp) {
+        const work = path.dirname(staffList), preparation = path.join(work, 'preparation');
+        await mkdir(preparation);
+        for (const [page, frame, component, feature] of [
+          [work, './fixture-frame', 'WorkspaceWorkPage', 'work'],
+          [preparation, '../fixture-frame', 'WorkspacePreparationPage', 'preparation'],
+        ]) await writeFile(path.join(page, 'page.tsx'), `import { notFound } from 'next/navigation';
+import StaffFrame from '${frame}';
+import { ${component} } from ${source('features/staff-workspace/' + feature)};
+export default async function StaffPage({ params }: { params: Promise<{ locale: string }> }) {
+  if ((await params).locale !== 'en') notFound();
+  return <StaffFrame><${component} /></StaffFrame>;
+}
+`);
+        const { pathname, bridgeOrigin, capability } = databaseRun.staffBrowser;
+        const entry = path.join(appDirectory, pathname.slice(1));
+        await mkdir(entry, { recursive: true });
+        await writeFile(path.join(entry, 'route.ts'), `export const dynamic = 'force-dynamic';
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const headers = new Headers({ 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex' });
+  const origin = ${JSON.stringify(publicOrigin)};
+  if (request.headers.get('host') !== new URL(origin).host || (url.search && url.search !== '?done=1')) {
+    return new Response(null, { status: 404, headers });
+  }
+  const upstream = await fetch(${JSON.stringify(bridgeOrigin + pathname)} + url.search, { cache: 'no-store',
+    headers: { 'x-jambo-local-capability': ${JSON.stringify(capability)}, cookie: request.headers.get('cookie') ?? '' } });
+  if (upstream.status !== 204) return new Response(null, { status: upstream.status, headers });
+  for (const cookie of upstream.headers.getSetCookie()) headers.append('set-cookie', cookie);
+  if (url.search) return new Response(null, { status: 204, headers });
+  headers.set('location', '/en/staff/work/preparation');
+  return new Response(null, { status: 303, headers });
+}
+`);
+      }
+    }
     await writeFile(path.join(account, 'intake', 'page.tsx'), `import { redirect } from 'next/navigation';
 import { clientIntakePath } from ${source('features/tax-filing-cases/client-routes')};
 export default async function LegacyIntake({params}:{params:Promise<{locale:string}>}){
@@ -7983,24 +9701,39 @@ ${jointShell} .account-main > .account-heading { display: none; }
     const fixtureIntake = withPractice => `import { notFound } from 'next/navigation';
 import { ClientIntakePage } from ${source('features/client-account/intake-page')};
 import { intakeLabels } from ${source('features/client-account/labels')};
-${withPractice ? `import CaseIntakePage from ${JSON.stringify(path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page'))};
-import { IntakeDocumentsProvider, JointCaseDocumentsProvider } from ${source('features/client-account/case-intake-content')};` : ''}
+${(withPractice || databaseRun?.shorterPhone || ordinaryReceiptReplay) ? `import CaseIntakePage${databaseRun?.shorterPhone ? ', { generateMetadata as caseIntakeMetadata }' : ''} from ${JSON.stringify(path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page'))};
+import { IntakeDocumentsProvider, JointCaseDocumentsProvider, NormalIntakeEntryContent, NormalIntakeMockProvider } from ${source('features/client-account/case-intake-content')};` : ''}
 ${withPractice ? `import { PracticeW2Fixture } from ${fixtureImport};` : ''}
 ${withPractice ? `import { AdmittedPracticeJointCaseFixture, PracticeGuidedIntakeProvider } from ${JSON.stringify(path.join(app, 'tests/browser/practice-joint-case-fixture.tsx'))};` : ''}
 ${withPractice ? `import { PracticeSelfEmploymentFixture } from ${JSON.stringify(path.join(app, 'tests/browser/practice-self-employment-fixture.tsx'))};` : ''}
 ${withPractice && (withScannerObserver || withJointViewportCheck) ? "import Script from 'next/script';" : ''}
-export async function generateMetadata({params}:{params:Promise<{locale:string;caseId?:string}>}) {
+export async function generateMetadata({params,searchParams}:{params:Promise<{locale:string;caseId?:string}>;searchParams:Promise<Record<string,string|string[]|undefined>>}) {
   const {locale,caseId}=await params;
   if(locale!=='en'&&locale!=='sw') notFound();
+  ${databaseRun?.shorterPhone ? 'if (caseId) return caseIntakeMetadata({params:Promise.resolve({locale,caseId}),searchParams});' : ''}
   return {...intakeLabels[locale].Metadata,
     ${withPractice ? `...(${JSON.stringify([jointChecklistCaseId, ...jointCaseIds])}.includes(caseId ?? '') ? {title:locale === 'en' ? 'Document checklist | Jambo Finance' : 'Orodha ya nyaraka | Jambo Finance'} : {}),` : ''}
     robots:{index:false,follow:false}};
 }
-export default async function Page({params,searchParams}:{params:Promise<{caseId?:string;locale:'en'|'sw'}>;searchParams:Promise<{identityReview?:string;practiceW2?:string;practiceViewport?:string}>}){
+export default async function Page({params,searchParams}:{params:Promise<{caseId?:string;locale:'en'|'sw'}>;searchParams:Promise<{identityReview?:string;practiceW2?:string;practiceViewport?:string;packageReview?:string}>}){
   const query = await searchParams;
+  ${ordinaryReceiptReplay ? `const {caseId} = await params;
+  if (caseId !== ${JSON.stringify(ordinaryReceiptReplay.taxFilingCaseId)}) notFound();
+  return <CaseIntakePage params={Promise.resolve({caseId})} />;` : ''}
+  ${databaseRun?.shorterPhone ? `const requested = await params;
+  ${databaseRun.freshCustomer ? `if (!requested.caseId) return <NormalIntakeEntryContent caseIds={[]} />;
+  return <CaseIntakePage params={Promise.resolve({ locale: requested.locale, caseId: requested.caseId })} />;` : `
+  if (!requested.caseId) return <NormalIntakeEntryContent caseIds={${JSON.stringify([guidedIntakeCaseId])}} />;
+  if (requested.caseId !== ${JSON.stringify(guidedIntakeCaseId)}) notFound();
+  return <NormalIntakeMockProvider enabled><CaseIntakePage params={Promise.resolve({
+    locale: requested.locale, caseId: requested.caseId,
+  })} /></NormalIntakeMockProvider>;`}` : ''}
   ${withPractice ? `const location = await params;
   if (location.caseId === ${JSON.stringify(guidedIntakeCaseId)}) {
-    ${databaseRun?.automaticReceipts ? `return <IntakeDocumentsProvider apiPath=${JSON.stringify(intakeDocumentsPath)} practiceControls>
+    ${databaseRun?.realDocuments ? `if (query.packageReview === '1' || ${JSON.stringify(process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1')}) return <NormalIntakeMockProvider enabled>
+      <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />
+    </NormalIntakeMockProvider>;` : ''}
+    ${databaseRun?.automaticReceipts ? `return <IntakeDocumentsProvider apiPath=${JSON.stringify(intakeDocumentsPath)} phoneOrigin='https://handoff.example' practiceControls>
       <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />
     </IntakeDocumentsProvider>;` : databaseRun?.questionsOnly ? 'return <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />;' : ''}
     return <PracticeGuidedIntakeProvider apiPath=${JSON.stringify(practiceJointCasePath)} reviewPath=${JSON.stringify(practiceIntakeReviewPath)}
@@ -8074,7 +9807,11 @@ export default async function Layout({children,params}:{children:ReactNode;param
   </AuthSessionAuthentication></AuthSessionRoot></Suspense>;
 }
 `);
-      for (const destination of ['sign-in', 'challenge']) {
+      const destinations = ['sign-in', 'challenge'];
+      if (databaseRun?.freshCustomer) {
+        destinations.push('register', 'verify-email', 'setup-authenticator', 'recovery-codes', 'setup-passkey', 'setup-complete');
+      }
+      for (const destination of destinations) {
         const folder = path.join(auth, destination);
         await mkdir(folder);
         await writeFile(path.join(folder, 'page.tsx'), `import {AuthenticationRouteContent} from ${source('features/authentication/route-content')};
@@ -8094,7 +9831,7 @@ export default function Page(){return <SyntheticDestination destination='public-
   }
 
   function backend({ recoverySignIn = false, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor,
-    jointSessionId } = {}) {
+    jointSessionId, reviewedReturnRole } = {}) {
     const started = Date.now();
     const guidedCase = jointCase?.caseId === guidedIntakeCaseId;
     const jointCorrection = jointCase?.caseId === jointCorrectionCaseId;
@@ -8171,12 +9908,209 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (!currentDrafts.some(draft => draft.taxFilingCaseId === selected)) return { kind: 'unavailable', code: 'FORBIDDEN' };
       return { viewerUserId: state.viewer, intake: intake(selected), kind: 'selected' };
     }
+    async function handleReviewedReturn(url, request, input, call) {
+      const context = databaseRun, scope = context?.returnRehearsal;
+      const deny = (status = 403) => ({ status, value: { code: 'FORBIDDEN' } });
+      const headers = new Map(Object.entries(request.headers).map(([name, value]) => [name.toLowerCase(), value]));
+      const { method } = request;
+      const filingRole = context?.practiceFiling && ['release', 'reconcile'].includes(reviewedReturnRole);
+      const mailClient = (context?.reviewReadyMail || context?.filingUpdateMail) && reviewedReturnRole === 'review-ready-client';
+      const spouseClient = context?.jointPracticeReturn && reviewedReturnRole === 'practice-spouse';
+      const privateFileClient = context?.privateFileReturn && ['review-ready-client', 'request-other-client'].includes(reviewedReturnRole);
+      const nativeClient = mailClient || spouseClient || privateFileClient;
+      if (!(context?.rehearseReviewedReturn || context?.compactWorksheetPreview || context?.jointWorksheet || context?.replacementNotice) || !scope
+        || !filingRole && !nativeClient && !['staff', 'client'].includes(reviewedReturnRole)
+        || url.origin !== context.publicOrigin || url.hash || !['GET', 'POST'].includes(method)
+        || headers.has('origin') && headers.get('origin') !== context.publicOrigin
+        || headers.has('sec-fetch-site') && headers.get('sec-fetch-site') !== 'same-origin'
+        || method === 'POST' && (headers.get('origin') !== context.publicOrigin
+          || headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')) return deny();
+      const { pathname, search, searchParams } = url;
+      const { operation, input: payload } = input ?? {};
+      const envelope = input && Object.keys(input).sort().join(',') === 'input,operation'
+        && payload && typeof payload === 'object' && !Array.isArray(payload);
+      const fixture = context.backend;
+      const caseId = guidedIntakeCaseId;
+      const staff = !nativeClient && reviewedReturnRole !== 'client';
+      const viewer = filingRole ? scope.filingViewers[reviewedReturnRole] : scope.viewer;
+      const staffAdmission = (operation, payload) => fixture.reviewedReturnAdmission(reviewedReturnRole, operation, payload);
+      const browserCookie = headers.get('cookie') ?? '';
+      const clientAdmission = (operation, payload) => nativeClient
+        ? fixture.reviewedReturnAdmission('client', operation, payload, browserCookie)
+        : fixture.reviewedReturnAdmission('client', operation, payload);
+      const raw = { method, headers: request.headers,
+        ...(request.postData === undefined || request.postData === null ? {} : { body: request.postData }) };
+      let result;
+      if (nativeClient && !search && ((method === 'GET' && ['/api/auth/get-session', '/api/onboarding/status'].includes(pathname))
+        || (method === 'POST' && ['/api/auth/sign-in/email', '/api/auth/two-factor/verify-totp'].includes(pathname)))) {
+        const audience = reviewedReturnRole === 'request-other-client' ? 'other-client' : 'client';
+        result = privateFileClient ? await fixture.reviewReadyAuthRequest({ pathname, ...raw }, audience)
+          : await fixture.reviewReadyAuthRequest({ pathname, ...raw });
+        if (privateFileClient && pathname === '/api/auth/get-session' && result.status === 200) {
+          call.nativeViewer = result.value?.user?.id && result.value?.session?.id
+            ? { userId: result.value.user.id, sessionId: result.value.session.id } : null;
+        }
+        if (spouseClient && pathname === '/api/onboarding/status') {
+          call.setup = { state: result.value?.state ?? null, code: result.value?.code ?? null,
+            exactOrigin: headers.get('origin') === context.publicOrigin, sameOrigin: headers.get('sec-fetch-site') === 'same-origin' };
+        }
+      } else if (mailClient && pathname === '/api/tax-filing-cases/conversation' && method === 'POST' && !search
+        && envelope && operation === 'read' && payload.taxFilingCaseId === caseId) {
+        result = await fixture.reviewReadyConversationRequest(raw);
+        if (result.status === 200) call.conversation = { viewerUserId: result.value?.viewerUserId,
+          viewerSessionId: result.value?.viewerSessionId, caseId: result.value?.workspace?.taxFilingCase?.id };
+      } else if (context.rehearseReviewedReturn && pathname === reviewedReturnPath && staff && method === 'POST' && !search && envelope
+        && ['staffRead', ...(filingRole ? ['filingStaffRead', 'filingStaffWrite'] : ['staffWrite'])].includes(operation)
+        && payload.taxFilingCaseId === caseId && payload.expectedViewerUserId === viewer.userId
+        && payload.expectedViewerSessionId === viewer.sessionId) {
+        result = await fixture.reviewedReturnRequest(reviewedReturnRole, method, input);
+        if (operation === 'staffWrite') {
+          call.action = payload.action;
+          call.reviewReceipt = result.value?.data?.receipt;
+        }
+        if (operation === 'filingStaffRead') call.filingHistory = result.value?.data;
+        if (operation === 'filingStaffWrite') {
+          call.filingCommand = payload;
+          call.filingReceipt = result.value?.data;
+          if (result.status === 200 && scope.dropFilingReplyFor === reviewedReturnRole) {
+            scope.dropFilingReplyFor = null;
+            call.status = result.status;
+            call.responseDropped = true;
+            return { fail: true };
+          }
+        }
+      } else if (context.returnCorrection && reviewedReturnRole === 'client' && pathname === reviewedReturnPath
+        && method === 'POST' && !search && envelope && operation === 'clientRespond'
+        && payload.action === 'request-changes' && payload.taxFilingCaseId === caseId
+        && payload.expectedViewerUserId === fixture.userId && payload.expectedViewerSessionId === fixture.sessionId) {
+        result = await fixture.reviewedReturnRequest('client', method, input);
+        call.correctionCommand = payload;
+        call.correctionAcknowledgment = result.value?.data;
+        if (result.status === 200 && scope.dropCorrectionResponse) {
+          scope.dropCorrectionResponse = false;
+          call.status = result.status;
+          call.responseDropped = true;
+          return { fail: true };
+        }
+      } else if (pathname === reviewedReturnPath && !staff && method === 'GET') {
+        const practice = spouseClient || context.jointPracticeReturn && searchParams.has('practice');
+        const artifact = practice
+          ? [scope.returnCopy, scope.form8879].find(copy => copy.artifactVersionId === searchParams.get('artifactVersionId'))
+          : scope.returnCopy;
+        const expected = scope.approval && { taxFilingCaseId: caseId, returnVersionId: scope.approval.returnVersionId,
+          reviewRevision: String(scope.approval.reviewRevision), artifactVersionId: artifact?.artifactVersionId,
+          ...(practice ? { practice: '1' } : {}) };
+        if (!expected || [...searchParams].length !== Object.keys(expected).length
+          || !Object.entries(expected).every(([key, value]) => searchParams.getAll(key).length === 1 && searchParams.get(key) === value)) return deny();
+        result = nativeClient ? await fixture.reviewedReturnRequest('client', method, expected, browserCookie)
+          : await fixture.reviewedReturnRequest('client', method, expected);
+        if (result.status === 200) {
+          assert.equal(result.pdf?.sizeBytes, artifact.sizeBytes);
+          assert.equal(result.pdf.sha256, artifact.sha256);
+          call.protectedCopy = { sizeBytes: result.pdf.sizeBytes, sha256: result.pdf.sha256 };
+        }
+      } else if (spouseClient && pathname === identityPracticePath && method === 'POST' && search === '?practice=authorization'
+        && envelope && ['read', 'confirm'].includes(operation) && payload.taxFilingCaseId === caseId) {
+        result = await fixture.practiceAuthorization(operation, payload, browserCookie);
+        call.practiceViewer = payload.expectedViewer;
+        call.practiceReceipt = result.value?.data?.receipt ?? result.value?.data?.currentReceipt;
+      } else if (pathname === identityPracticePath && !staff && !nativeClient && method === 'POST' && search === '?practice=authorization'
+        && envelope && ['read', 'confirm'].includes(operation) && payload.taxFilingCaseId === caseId
+        && payload.expectedViewer?.userId === fixture.userId && payload.expectedViewer?.sessionId === fixture.sessionId) {
+        const expected = operation === 'confirm' ? payload.expected : payload;
+        if (!scope.signer || !scope.approval || expected?.returnVersionId !== scope.approval.returnVersionId
+          || expected.reviewRevision !== scope.approval.reviewRevision
+          || operation === 'confirm' && payload.taxpayerSubjectId !== scope.signer.taxpayerSubjectId) return deny();
+        result = await fixture.practiceAuthorization(operation, payload);
+        if (operation === 'confirm') {
+          call.requestId = payload.requestId;
+          call.practiceReceipt = result.value?.data?.receipt;
+        } else call.practiceReceipt = result.value?.data?.currentReceipt;
+      } else if (context.privateFileReturn && reviewedReturnRole === 'staff' && pathname === staffPreparationPath
+        && method === 'POST' && !search && envelope && ['listAttachments', 'requestFiles', 'previewAttachment'].includes(operation)
+        && payload.expectedViewerUserId === viewer.userId && payload.expectedViewerSessionId === viewer.sessionId
+        && payload.taxFilingCaseId === caseId && payload.submissionId === scope.selection.submissionId) {
+        result = await fixture.staffPreparation(operation, payload);
+        if (operation === 'requestFiles' && result.status === 200) {
+          call.savedFileRequest = result.value?.data?.request;
+          context.privateFileRequest = call.savedFileRequest;
+        }
+        if (operation === 'previewAttachment' && result.png) call.checkedImage = result.png.sha256;
+      } else if (privateFileClient && pathname === intakeDocumentsPath && searchParams.size === 2
+        && searchParams.get('caseId') === caseId && searchParams.get('fileRequestId') === context.privateFileRequest?.requestId
+        && (method === 'GET' || ['upload-requested-file', 'preview-requested-file'].includes(operation))) {
+        result = await fixture.requestedFiles(method, context.privateFileRequest.requestId, input ?? undefined, caseId, browserCookie);
+        if (result.status === 200) {
+          if (result.png) call.checkedImage = result.png.sha256;
+          else if (method === 'GET') call.fileRequest = result.value;
+          else if (operation === 'upload-requested-file') call.fileReceipt = result.value?.receipt;
+        }
+      } else if (returnTimingSelected && reviewedReturnRole === 'staff' && pathname === staffPreparationPath
+        && method === 'POST' && !search && envelope && ['readFactsAdmission', 'readFacts', 'previewDocument'].includes(operation)
+        && payload.expectedViewerUserId === viewer.userId && payload.expectedViewerSessionId === viewer.sessionId
+        && payload.taxFilingCaseId === caseId && payload.submissionId === scope.selection.submissionId
+        && scope.selection.documentVersionIds.includes(payload.documentVersionId)) {
+        result = await fixture.staffPreparation(operation, payload);
+        if (result.png) call.checkedImage = result.png.sha256;
+      } else if (staff && pathname === '/api/staff/intake-submissions' && method === 'POST' && !search && envelope) {
+        if (operation === 'read' && Object.keys(payload).sort().join(',') === 'submissionId,taxFilingCaseId'
+          && payload.taxFilingCaseId === caseId && payload.submissionId === scope.selection.submissionId) {
+          result = filingRole ? await staffAdmission(operation, payload) : await fixture.staffIntakeSubmission(payload);
+          call.documentVersionIds = result.value?.data?.submission?.review.files.map(file => file.versionId);
+        } else if (context.rehearseReviewedReturn && operation === 'listPage' && Object.keys(payload).length === 0) {
+          result = await staffAdmission(operation, payload);
+        } else return deny(403);
+      } else if (filingRole && pathname === '/api/staff/intake-spouse-permissions' && method === 'POST' && !search && envelope
+        && operation === 'listPage' && Object.keys(payload).length === 0) {
+        result = await staffAdmission('listSpousePermissions');
+      } else if (staff && pathname === '/api/staff-workspace' && method === 'POST' && !search && envelope
+        && ['entry', 'admission'].includes(operation) && Object.keys(payload).length === 0) {
+        result = filingRole ? await staffAdmission(operation) : await fixture.staffWorkspace(operation);
+      } else if (!staff && pathname === '/api/account/dashboard' && method === 'GET' && !search) {
+        result = await clientAdmission('dashboard');
+        if (nativeClient && result.status === 200) call.dashboardViewer = result.value?.profile?.viewer;
+        if (privateFileClient && result.status === 200) call.dashboardApprovedCase = result.value?.caseView;
+        if (mailClient && context.filingUpdateMail && result.status === 200) {
+          const dashboard = result.value?.caseView;
+          call.filingDashboard = { receiptHref: dashboard?.savedSubmission?.receiptHref,
+            filingMode: dashboard?.filingMode, filingUpdates: dashboard?.filingUpdates };
+        }
+      } else if (!staff && pathname === '/api/account/profile' && method === 'GET' && !search) {
+        if (nativeClient) result = await clientAdmission('profile');
+        else {
+          const dashboard = await clientAdmission('dashboard');
+          if (dashboard.status !== 200) result = dashboard;
+          else if (dashboard.value?.profile?.viewer?.userId === fixture.userId
+            && dashboard.value.profile.viewer.sessionId === fixture.sessionId) {
+            result = { ...dashboard, value: dashboard.value.profile };
+          } else return deny(401);
+        }
+      } else if (!search && pathname === (staff ? '/api/staff-workspace/session/status' : '/api/account/session/status') && method === 'GET') {
+        result = nativeClient ? await clientAdmission('status')
+          : filingRole ? await staffAdmission('status') : staff ? await fixture.staffWorkspace('status') : await fixture.session('status');
+      } else if (!search && pathname === (staff ? '/api/staff-workspace/session/activity' : '/api/account/session/activity') && method === 'POST') {
+        result = nativeClient ? await clientAdmission('activity', input) : filingRole ? await staffAdmission('activity', input)
+          : staff ? await fixture.staffWorkspace('activity', input) : await fixture.session('activity', input);
+      } else return deny(404);
+      call.status = result.status;
+      if (returnTimingSelected && result.timing) call.protectedFileTiming = result.timing;
+      const forwarded = Array.isArray(result.headers) ? result.headers : Object.entries(result.headers ?? {})
+        .map(([name, value]) => ({ name, value }));
+      // Existing roles retain fixture sessions. The signed-in Client receives real
+      // browser cookies, including the native challenge and rotated session.
+      return { ...result, headers: forwarded.filter(({ name }) => name.toLowerCase() !== 'content-length'
+        && (nativeClient || name.toLowerCase() !== 'set-cookie')) };
+    }
     async function handle(request) {
       const url = new URL(request.url);
+      if (reviewedReturnRole && request.postData && Buffer.byteLength(request.postData, 'utf8') > 32_768) {
+        return { status: 413, value: { code: 'INVALID_REQUEST' } };
+      }
       const input = request.postData ? JSON.parse(request.postData) : null;
       const call = { path: url.pathname, method: request.method, operation: input?.operation ?? null };
       calls.push(call);
       const reply = (value, status = 200) => ({ value, status });
+      if (reviewedReturnRole) return handleReviewedReturn(url, request, input, call);
       if (databaseRun && guidedCase) {
         const action = { '/api/account/session/status': 'status', '/api/account/session/activity': 'activity',
           '/api/account/session/lock': 'lock' }[url.pathname];
@@ -8194,6 +10128,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (databaseRun && guidedCase && ['/api/account/intake', practiceIntakeReviewPath].includes(url.pathname)) {
         const operation = input?.operation;
         if (operation === 'complete-practice-checks' && url.pathname === practiceIntakeReviewPath) {
+          if (databaseRun.realDocuments) return reply({ code: 'FORBIDDEN' }, 403);
           if (request.method !== 'POST' || input?.input?.taxFilingCaseId !== guidedIntakeCaseId
             || Object.keys(input).length !== 2 || Object.keys(input.input).length !== 1) return reply({ code: 'INVALID_REQUEST' }, 400);
           const review = await databaseRun.backend.request('review', input.input);
@@ -8214,7 +10149,17 @@ export default function Page(){return <SyntheticDestination destination='public-
             databaseRun.documents.caseId = guidedIntakeCaseId;
           }
         }
-        databaseRun.requests.push({ operation, input: globalThis.structuredClone(input?.input), status: result.status });
+        databaseRun.requests.push({ operation, input: globalThis.structuredClone(input?.input), status: result.status,
+          ...(databaseRun.shorterPhone && operation === 'send-review' && result.status === 200
+            ? { confirmation: structuredClone(result.value.data.confirmation) } : {}),
+          ...(databaseRun.shorterPhone && operation === 'save' && saved ? { acknowledgedRevision: saved.revision } : {}) });
+        // The real native admission above still runs. This gate holds only its
+        // delivery, so picker tests can observe concealed state while waiting.
+        if ((process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1') && operation === 'admit' && state.draftOpenGate) {
+          const gate = state.draftOpenGate;
+          gate.entered.resolve({ status: result.status });
+          await gate.promise;
+        }
         if (operation === 'save') {
           saveBodies.push(request.postData);
           if (databaseRun.dropNextSave && result.status === 200) {
@@ -8339,6 +10284,34 @@ export default function Page(){return <SyntheticDestination destination='public-
         if (jointCorrection && !staff && (jointViewer !== 'primary' || input?.operation !== 'handoff')) return unavailable();
         return jointCase.walkthrough(jointViewer, input);
       }
+      if (databaseRun?.realDocuments && guidedCase && url.pathname === intakeDocumentsPath) {
+        if (url.searchParams.getAll('caseId').length !== 1 || url.searchParams.get('caseId') !== guidedIntakeCaseId
+          || [...url.searchParams.keys()].some(key => key !== 'caseId')) return reply({ code: 'INVALID_REQUEST' }, 400);
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        if (request.method === 'POST' && origin !== url.origin) return reply({ code: 'FORBIDDEN' }, 403);
+        if (!['GET', 'POST'].includes(request.method)) return reply({ code: 'INVALID_REQUEST' }, 405);
+        if (request.method === 'GET' && state.jointSnapshotGate) await state.jointSnapshotGate.promise;
+        if (input?.operation === 'upload' && state.practiceUploadGate) await state.practiceUploadGate.promise;
+        const result = await databaseRun.backend.documents(request.method, input ?? undefined);
+        call.status = result.status;
+        if (input?.operation === 'upload') {
+          call.jointUpload = { requestId: input.requestId, sha256: input.sha256, sizeBytes: input.sizeBytes,
+            formNumber: input.formNumber, part: input.part, ...(input.source ? { source: structuredClone(input.source) } : {}),
+            ...(input.replacesVersionId ? { replacesVersionId: input.replacesVersionId } : {}) };
+          if (result.status === 200) call.documentUploadAcknowledgement = structuredClone(result.value?.receiptAcknowledgement?.documentReceipt);
+        }
+        if (input?.operation === 'retry-upload') call.jointRetry = { requestId: input.requestId };
+        if (input?.operation === 'preview') call.documentPreview = { versionId: input.versionId, previewId: input.previewId,
+          page: input.page, ...(result.png ? { sizeBytes: result.png.sizeBytes, sha256: result.png.sha256 } : {}) };
+        if (result.status === 200 && Array.isArray(result.value?.items)) databaseRun.acceptDocumentSnapshot(result.value);
+        if (process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1' && input?.operation === 'upload'
+          && result.status === 200 && databaseRun.dropNextDocumentUploadResponse) {
+          databaseRun.dropNextDocumentUploadResponse = false;
+          call.transportResponseDropped = true;
+          return { fail: true };
+        }
+        return { ...result, headers: Object.entries(result.headers).map(([name, value]) => ({ name, value })) };
+      }
       if (url.pathname === (databaseRun?.automaticReceipts ? intakeDocumentsPath : practiceJointCasePath)) {
         if (!jointCase) return reply({ code: 'NOT_FOUND' }, 404);
         const unavailable = () => reply({ code: 'JOINT_PRACTICE_UNAVAILABLE' }, 403);
@@ -8404,7 +10377,9 @@ export default function Page(){return <SyntheticDestination destination='public-
             return unavailable();
           }
         }
-        let result = await jointCase.handle(input, binding);
+        const injectStorageFailure = input?.operation === 'upload' && state.failNextW2Storage;
+        if (injectStorageFailure) state.failNextW2Storage = false;
+        let result = await jointCase.handle(injectStorageFailure ? { ...input, failOnce: true } : input, binding);
         if (databaseRun?.automaticReceipts && result.status === 200 && ['upload', 'retry-upload'].includes(input?.operation)) {
           if (databaseRun.failNextReceiptRecord) {
             databaseRun.failNextReceiptRecord = false;
@@ -8418,7 +10393,8 @@ export default function Page(){return <SyntheticDestination destination='public-
         }
         if (input?.operation === 'upload' && [200, 503].includes(result.status)) {
           call.jointUpload = { requestId: input.requestId, sha256: input.sha256, sizeBytes: input.sizeBytes,
-            ...(input.source ? { source: { ...input.source } } : {}) };
+            ...(input.source ? { source: { ...input.source } } : {}),
+            ...(Object.hasOwn(input, 'replacesVersionId') ? { replacesVersionId: input.replacesVersionId } : {}) };
         }
         if (jointCorrection && result.status === 200 && result.value.receipt) {
           const receipt = result.value.receipt;
@@ -8583,6 +10559,12 @@ export default function Page(){return <SyntheticDestination destination='public-
             })) } });
       }
       if (url.pathname !== '/api/account/intake') return reply({ code: 'FIXTURE_CLOSED' }, 503);
+      if (ordinaryReceiptReplay && input.operation === 'read-submission-receipt') {
+        const { taxFilingCaseId, submissionId, revision, sentAt, receivedFileCount } = ordinaryReceiptReplay;
+        assert.deepEqual(input.input, { taxFilingCaseId, submissionId });
+        return reply({ data: { viewerUserId: state.viewer, receivedFileCount,
+          confirmation: { id: submissionId, taxFilingCaseId, revision, sentAt, mode: 'ordinary' } } });
+      }
       const envelope = (taxFilingCaseId = caseId) => ({ data: { viewerUserId: state.viewer, intake: intake(taxFilingCaseId) } });
       if (input.operation === 'list') return reply({ data: { viewerUserId: state.viewer, drafts: drafts() } });
       if (input.operation === 'open') {
@@ -8737,8 +10719,11 @@ export default function Page(){return <SyntheticDestination destination='public-
           && x + width <= viewport.x + viewport.width + 1 && y + height <= viewport.y + viewport.height + 1 }];
       }));
       const links = [...document.querySelectorAll('.client-account-navigation a')];
-      const navLabels = links.map(link => link.textContent.trim());
-      const navVisible = links.length === 5 && links.every(link => link.getBoundingClientRect().height >= 43);
+      const visibleLinks = links.filter(link => link.getClientRects().length > 0);
+      const phoneBackdrop = window.matchMedia('(max-width:42rem)').matches;
+      const navLabels = visibleLinks.map(link => link.textContent.trim());
+      const navVisible = links.length === 5 && visibleLinks.length === (phoneBackdrop ? 3 : 5)
+        && visibleLinks.every(link => link.getBoundingClientRect().height >= 43);
       const expanded = document.querySelector(guide).open;
       const scroll = [window.scrollX, window.scrollY];
       const fullChecklist = expanded && navVisible && scroll.every(value => value === 0)
@@ -9007,9 +10992,9 @@ export default function Page(){return <SyntheticDestination destination='public-
           const result = await track(model.handle({ url: origin + url.pathname + url.search, method: request.method, postData,
             headers: request.headers }));
           if (result.fail) { response.destroy(); return; }
-          response.writeHead(result.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+          response.writeHead(result.status, { ...(!result.png ? { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } : {}),
             ...Object.fromEntries((result.headers ?? []).map(({ name, value }) => [name, value])) });
-          response.end(JSON.stringify(result.value));
+          response.end(browserReplyBytes(result));
           return;
         }
         const modelAsset = !interactivePreview && url.pathname.startsWith(`${scannerAssetPath}assets/scanic-ml/`);
@@ -9140,8 +11125,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (await page.eval(fn, argument)) return;
       await delay(60);
     }
-    const observed = await page.eval(() => ({ path: location.pathname, visibility: document.visibilityState,
-      content: document.querySelector('main')?.innerText.slice(0, 600) }));
+    const observed = await page.eval(redact => ({ path: location.pathname, visibility: document.visibilityState,
+      ...(redact ? {} : { content: document.querySelector('main')?.innerText.slice(0, 600) }) }), freshCustomerSelected);
     throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}\n${JSON.stringify(observed)}`);
   }
 
@@ -9167,7 +11152,7 @@ export default function Page(){return <SyntheticDestination destination='public-
     const box = await page.eval(async selector => {
       const node = document.querySelector(selector);
       if (!node || node.disabled || !node.checkVisibility()) return null;
-      const withinJointOverlay = node.closest('[data-joint-composer], [data-joint-preview-dialog]');
+      const withinJointOverlay = node.closest('[data-joint-composer], [data-joint-preview-dialog], [data-intake-camera-dialog]');
       if (withinJointOverlay) {
         // Let the fixed panel finish positioning before sending pointer input.
         node.scrollIntoView({ block: 'nearest' });
@@ -9301,6 +11286,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           return {text:node.textContent.trim(),opacity:Number(style.opacity),worstContrast:Math.min(ratio(0),ratio(255))};
         }) : [];
       const links = [...document.querySelectorAll('.client-account-navigation a')];
+      const visibleLinks = links.filter(link => link.getClientRects().length > 0);
+      const phoneBackdrop = window.matchMedia('(max-width:42rem)').matches;
       return {
         photoVisible: Boolean(pictureStyle && pictureStyle.display !== 'none' && pictureStyle.visibility !== 'hidden'
           && Number(pictureStyle.opacity) > 0 && photoBox.width > 0 && photoBox.height > 0),
@@ -9308,7 +11295,7 @@ export default function Page(){return <SyntheticDestination destination='public-
         photoSource: image?.currentSrc, photoLayers: picture?.querySelectorAll('img').length,
         photoCoversScene: Boolean(sceneBox && photoBox && photoBox.top <= sceneBox.top + 1
           && photoBox.left <= sceneBox.left + 1 && photoBox.right >= sceneBox.right - 1 && photoBox.bottom >= sceneBox.bottom - 1),
-        phoneBackdrop: window.matchMedia('(max-width:42rem)').matches,
+        phoneBackdrop,
         photoLeftFraction: sceneBox && photoBox ? (photoBox.left - sceneBox.left) / sceneBox.width : null,
         photoRightGap: sceneBox && photoBox ? sceneBox.right-photoBox.right : null,
         photoMask: image && getComputedStyle(image).maskImage,
@@ -9317,7 +11304,9 @@ export default function Page(){return <SyntheticDestination destination='public-
         glassVisible: Boolean(glassStyle && glassStyle.display !== 'none' && glassStyle.visibility !== 'hidden'),
         glassFilter: glassStyle?.backdropFilter, glassAlpha: glassStyle ? Math.round(rgba(glassStyle.backgroundColor)[3]*255) : null,
         glassOpacity: glassStyle?.getPropertyValue('--support-glass-opacity').trim(),
-        navigationLinks: links.length, navigationRows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
+        navigationLinks: links.length,
+        visibleNavigationLinks: visibleLinks.length,
+        navigationRows: new Set(visibleLinks.map(link => Math.round(link.getBoundingClientRect().top))).size,
         navigationLabels: links.map(link => link.textContent.trim()),
         forcedColors: window.matchMedia('(forced-colors: active)').matches,
         reducedTransparency: window.matchMedia('(prefers-reduced-transparency: reduce)').matches,
@@ -9327,7 +11316,8 @@ export default function Page(){return <SyntheticDestination destination='public-
   function assertGuidedWorkspaceSurface(surface) {
     assert.equal(surface.glassVisible, true, 'The workspace keeps its readable panel.');
     assert.equal(surface.navigationLinks, 5, 'The original navigation links remain.');
-    assert.equal(surface.navigationRows, 1, 'The original navigation stays on one row.');
+    assert.equal(surface.visibleNavigationLinks, surface.phoneBackdrop ? 3 : 5);
+    assert.equal(surface.navigationRows, 1, 'The visible navigation stays on one row.');
     assert.ok(surface.photoLayers<=2,'The chapter photo retains at most the current and incoming image.');
     if (surface.forcedColors || surface.reducedTransparency) {
       assert.equal(surface.glassFilter, 'none', 'Accessibility modes remove the glass filter.');
@@ -9477,14 +11467,29 @@ export default function Page(){return <SyntheticDestination destination='public-
     await mkdir(outputRoot, { recursive: true });
     const output = await mkdtemp(path.join(outputRoot, 'run-'));
     process.stdout.write(`Account browser evidence: ${output}\n`);
-    const recoverySignIn = ['intake-recovery', 'guided-intake', 'guided-loading'].includes(selection);
+    const recoverySignIn = ['intake-recovery', 'guided-intake', 'guided-loading', 'review-checks'].includes(selection);
     const before = await hashes(recoverySignIn);
     const receipt = { selection,
-      scope: databaseRun ? 'Actual Intake UI and native signed session with an owned socket PostgreSQL fixture.'
+      scope: databaseRun?.ordinaryStaffHandoff ? 'Fresh Texas joint Intake through ordinary Send and assigned Staff pickup.'
+        : databaseRun?.californiaTiming ? 'Standard local app routes, native sign-in and automatic file checks in the California rehearsal.'
+        : databaseRun ? 'Actual Intake UI and native signed session with an owned socket PostgreSQL fixture.'
         : 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
-      limits: [databaseRun ? 'Made-up accounts, owner-simulated factor assurance and mock document custody. No retained database or live service.'
+      limits: databaseRun?.ordinaryStaffHandoff
+        ? [ordinaryStaffInApp
+          ? 'The automated Client seeds one ordinary Send. A separate native Staff session uses the Codex in-app browser for the queue, Pick up and Work.'
+          : 'The Client completes native signup and signs in. Staff uses a separate seeded native session for the pickup request and opens the worksheet in the browser.',
+          'The real local scanner reads exact versions from a fictional S3 store. PostgreSQL and the browser host are disposable.',
+          'One controlled phone-sized Client run and one desktop Staff worksheet open. No physical-device, live service or warm p95 result.']
+        : databaseRun?.californiaTiming
+        ? ['One known-answer run at phone size. The Start-to-Send clock includes browser and test observation time. Sign-in, Staff work and replacement are measured separately. No physical-device or warm p95 result.']
+        : [databaseRun?.reviewReadyMail || databaseRun?.filingUpdateMail
+        ? 'Fictional accounts, a capture-only mail worker, exact private practice PDFs and a disposable database.'
+        : databaseRun?.rehearseReviewedReturn ? 'Fictional accounts, owner-simulated factor assurance, exact private practice PDFs and a disposable database.'
+        : databaseRun ? 'Made-up accounts, owner-simulated factor assurance and mock document custody. No retained database or live service.'
         : 'No real Auth, credentials, account, database, provider, mail or migration.',
-        databaseRun ? 'The seeded native signed session is verified by the real handler. The sign-in ceremony and factor enrollment are simulated.'
+        databaseRun?.reviewReadyMail || databaseRun?.filingUpdateMail
+          ? 'Staff use their seeded native session. The signed-out Client completes password and authenticator checks through native Auth.'
+          : databaseRun ? 'The seeded native signed session is verified by the real handler. The sign-in ceremony and factor enrollment are simulated.'
           : recoverySignIn ? 'Actual routed sign-in and authenticator forms use synthetic HTTP responses. No native cookie or database proof.'
           : 'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
         'Dashboard, Account access layout and Intake use actual Chromium tab visibility. Other focus and select changes can be synthetic.',
@@ -9492,6 +11497,94 @@ export default function Page(){return <SyntheticDestination destination='public-
       node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
       dialogs: [], canceledRequests: [], externalRequests: [], errors: [] };
     let browser;
+    const cameraMedia = path.join(output, 'camera-paper.y4m');
+    const cameraTarget = !databaseRun?.shorterPhone && !databaseRun?.householdConfirmation && databaseRun?.automaticReceipts && databaseRun.phase === 'before'
+      && process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN !== '1' && process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD !== '1';
+    // Fictional printed values, independent of the uploaded/processed image.
+    const w2Fields = [
+      ['1 Wages, tips, other compensation', '48,216.37'],
+      ['2 Federal income tax withheld', '5,283.91'],
+      ['3 Social security wages', '48,216.37'],
+      ['4 Social security tax withheld', '2,989.41'],
+      ['5 Medicare wages and tips', '48,216.37'],
+      ['6 Medicare tax withheld', '699.14'],
+      ['7 Social security tips', '0.00'], ['8 Allocated tips', '0.00'],
+      ['10 Dependent care benefits', '350.08'], ['11 Nonqualified plans', '0.00'],
+      ['12a Code / amount', 'D   1,742.63'], ['14 Other', 'Union dues   127.05'],
+      ['15 State', 'CA'], ['16 State wages, tips, etc.', '47,905.18'],
+      ['17 State income tax', '1,267.84'], ['18 Local wages, tips, etc.', '38,054.29'],
+      ['19 Local income tax', '213.06'], ['20 Locality name', 'SAMPLE CITY'],
+    ];
+    async function setCameraPaper(page, condition, portrait = false) {
+      // Chromium's file camera delivers these pixels as a native video track.
+      // Change the target only between independent camera openings.
+      const width = portrait ? 1200 : 1600, height = portrait ? 1600 : 1200;
+      const luminance = await page.eval(({ condition, fields, width, height, portrait }) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = '#353535'; ctx.fillRect(0, 0, width, height);
+        if (portrait) {
+          // A landscape page on a screen competes with the larger bezel rectangle.
+          ctx.fillStyle = '#171717'; ctx.fillRect(8, 225, width - 16, 1150);
+          ctx.fillStyle = '#707070'; ctx.fillRect(24, 247, width - 48, 1085);
+        }
+        ctx.filter = condition === 'blur' ? 'blur(7px)' : 'none';
+        const scale = condition === 'closer' ? 0.54 : portrait ? 0.80 : 1;
+        ctx.translate(condition === 'edges' ? -345 : (width - 1360 * scale) / 2, (height - 1040 * scale) / 2);
+        ctx.scale(scale, scale);
+        ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 1360, 1040);
+        function text(value, x, y, size, bold = false) {
+          ctx.save();
+          if (condition === 'soft-print') ctx.filter = 'blur(7px)';
+          ctx.font = (bold ? 'bold ' : '') + size + 'px Arial';
+          ctx.fillStyle = '#141414'; ctx.fillText(value, x, y);
+          ctx.restore();
+        }
+        function box(label, value, x, y, width, height) {
+          ctx.strokeStyle = '#3e3e3e'; ctx.lineWidth = 2; ctx.strokeRect(x, y, width, height);
+          const finePrint = label.startsWith('12a ') || label.startsWith('19 ');
+          text(label, x + 10, y + 25, finePrint ? 13 : 17);
+          text(value, x + 12, y + 56, finePrint ? 15 : 22);
+        }
+        text('Form W-2', 38, 78, 46, true);
+        text('Wage and Tax Statement', 276, 78, 34, true);
+        text('2026', 1200, 78, 32, true);
+        text('FICTIONAL SAMPLE  /  NOT FOR FILING', 40, 120, 18);
+        const identity = [['b Employer identification number', 'SAMPLE ONLY'],
+          ['c Employer name', 'Fictional Integration Company'], ['d Control number', 'SAMPLE-42'],
+          ['e Employee name', 'Sample Employee'], ['f Employee address', 'Fictional address']];
+        identity.forEach(([label, value], i) => box(label, value, 38, 158 + i * 91,
+          condition === 'blank-gutter' ? 365 : 510, 91));
+        fields.slice(0, 10).forEach(([label, value], i) =>
+          box(label, value, 548 + i % 2 * 387, 158 + Math.floor(i / 2) * 91, 387, 91));
+        fields.slice(10, 12).forEach(([label, value], i) => box(label, value, 38 + i * 642, 613, 642, 114));
+        fields.slice(12).forEach(([label, value], i) =>
+          box(label, value, 38 + i % 3 * 428, 727 + Math.floor(i / 3) * 92, 428, 92));
+        text('Employee copy', 40, 967, 21, true); text('Synthetic document for camera readability checks', 245, 967, 17);
+        if (condition === 'streak') {
+          // A local light veil crosses the first column of printed amounts.
+          // The rest of the type and the far side of each box stay sharp.
+          const veil = ctx.createLinearGradient(552, 534, 688, 506);
+          veil.addColorStop(0, 'rgba(255,255,255,0)');
+          veil.addColorStop(0.23, 'rgba(255,255,255,0.88)');
+          veil.addColorStop(0.77, 'rgba(255,255,255,0.88)');
+          veil.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = veil; ctx.fillRect(0, 0, 1360, 1040);
+        }
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const levels = new Uint8Array(width * height);
+        for (let i = 0; i < levels.length; i++) levels[i] = Math.round(16 + pixels[i * 4] * 219 / 255);
+        let data = '';
+        for (let i = 0; i < levels.length; i += 8192) data += String.fromCharCode(...levels.subarray(i, i + 8192));
+        return window.btoa(data);
+      }, { condition, fields: w2Fields, width, height, portrait });
+      const y = Buffer.from(luminance, 'base64');
+      assert.equal(y.length, width * height);
+      await writeFile(cameraMedia, Buffer.concat([
+        Buffer.from(`YUV4MPEG2 W${width} H${height} F15:1 Ip A1:1 C420jpeg\nFRAME\n`), y, Buffer.alloc(y.length / 2, 128),
+      ]));
+    }
     async function checkChapterPhotos(page, locale) {
       const art = '[data-intake-chapter-artwork]';
       const currentPhoto = () => page.eval(selector => document.querySelector(selector+' [data-photo-current="true"]')?.dataset.photoId, art);
@@ -9514,17 +11607,50 @@ export default function Page(){return <SyntheticDestination destination='public-
       }
       assert.equal(await page.eval(()=>document.documentElement.dataset.theme),initialTheme);
       assert.equal(await currentPhoto(),initial,'Changing the theme does not advance a still photo.');
-      const manual=[];
-      for(let attempt=0;attempt<20;attempt++) {
-        await settled();
-        const previous=await currentPhoto(), started=process.hrtime.bigint();
-        await click(page,'[data-photo-next]');
-        await waitFor(page,({art,previous})=>{
-          const layer=document.querySelector(art+' [data-photo-current="true"]'), image=layer?.querySelector('img');
-          return layer?.dataset.photoId!==previous && image?.complete && image.naturalWidth>0;
-        },{art,previous});
-        manual.push(Number(process.hrtime.bigint()-started)/1e6);
-        assert.ok(await page.eval(selector=>document.querySelector(selector).querySelectorAll('img').length<=2,art));
+      const controlsByViewport=[];
+      for (const [width,height] of [[320,699],[1440,900]]) {
+        await page.setViewport({width,height,mobile:width<700});
+        const disclosure='[data-photo-options]';
+        const before=await page.eval(selector=>{
+          const button=document.querySelector(selector);
+          return {label:button.innerText.trim(),expanded:button.getAttribute('aria-expanded'),
+            actions:[...button.parentElement.querySelectorAll('button')].filter(node=>node.checkVisibility()).length,
+            step:document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep,route:location.href};
+        },disclosure);
+        assert.equal(before.label,catalog[locale].intake.Chapters.controls);
+        assert.equal(before.expanded,'false'); assert.equal(before.actions,1);
+        await click(page,disclosure);
+        const bounds=await page.eval(selector=>{
+          const button=document.querySelector(selector), group=document.getElementById(button.getAttribute('aria-controls'));
+          return [button,...group.querySelectorAll('button')].map(control=>{
+            const {x,y,width,height,right,bottom}=control.getBoundingClientRect();
+            const card=document.querySelector('.guided-intake-card').getBoundingClientRect();
+            return {x,y,width,height,right,bottom,clearOfForm:bottom<=card.top || x>=card.right,
+              visible:control.checkVisibility() && control.contains(document.elementFromPoint(x+width/2,y+height/2))};
+          });
+        },disclosure);
+        assert.equal(bounds.length,4);
+        assert.ok(bounds.every(box=>box.visible && box.clearOfForm && box.x>=0 && box.right<=width
+          && box.width>=44 && box.height>=44),JSON.stringify({locale,width,bounds}));
+        const manual=[];
+        for(let attempt=0;attempt<20;attempt++) {
+          await settled();
+          const previous=await currentPhoto(), started=process.hrtime.bigint();
+          await click(page,'[data-photo-next]');
+          await waitFor(page,({art,previous})=>{
+            const layer=document.querySelector(art+' [data-photo-current="true"]'), image=layer?.querySelector('img');
+            return layer?.dataset.photoId!==previous && image?.complete && image.naturalWidth>0;
+          },{art,previous});
+          manual.push(Number(process.hrtime.bigint()-started)/1e6);
+          assert.ok(await page.eval(selector=>document.querySelector(selector).querySelectorAll('img').length<=2,art));
+        }
+        const timing=measurePracticeTiming(manual);
+        assert.equal(timing.attempts,20); assert.equal(timing.failures,0);
+        assert.ok(timing.p95Ms<2000,'Warm manual chapter-photo changes stay below two seconds at p95.');
+        assert.deepEqual(await page.eval(()=>[document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep,
+          location.href]),[before.step,before.route],'Photo controls keep the same form question and route.');
+        controlsByViewport.push({viewport:[width,height],label:before.label,bounds,timing});
+        if (width<700) await click(page,disclosure);
       }
       await settled();
       const beforeBack=await currentPhoto();
@@ -9555,6 +11681,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='true',art);
       await page.eval(()=>document.querySelector('input[name="filingStatus"]').focus());
       await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='false',art);
+      assert.equal(await page.eval(()=>document.querySelector('[data-photo-options]').getAttribute('aria-expanded')),'false');
+      await click(page,'[data-photo-options]');
       await page.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
       await waitFor(page,()=>document.querySelector('[data-photo-toggle]')?.disabled);
       assert.equal(await page.eval(()=>document.querySelector('[data-photo-next]').disabled),false,
@@ -9566,11 +11694,9 @@ export default function Page(){return <SyntheticDestination destination='public-
       await settled();
       await page.send('Emulation.setEmulatedMedia',{features:[]});
       await waitFor(page,()=>!document.querySelector('[data-photo-toggle]')?.disabled);
-      const timing=measurePracticeTiming(manual);
-      assert.equal(timing.attempts,20); assert.equal(timing.failures,0);
-      assert.ok(timing.p95Ms<2000,'Warm manual chapter-photo changes stay below two seconds at p95.');
-      (receipt.chapterPhotos??=[]).push({locale,viewport:[1440,900],initial,staticDefault:true,manualPrevious:true,
-        focusStopsPlayback:true,reducedMotionStopsAutoplay:true,manualUnderReducedMotion:true,maxImages:2,rapidChanges:burst,contrasts,timing});
+      await click(page,'[data-photo-options]');
+      (receipt.chapterPhotos??=[]).push({locale,initial,staticDefault:true,manualPrevious:true,
+        focusStopsPlayback:true,reducedMotionStopsAutoplay:true,manualUnderReducedMotion:true,maxImages:2,rapidChanges:burst,contrasts,controlsByViewport});
     }
     async function coverPage(page, selector) {
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
@@ -9587,9 +11713,27 @@ export default function Page(){return <SyntheticDestination destination='public-
       await page.screenshot({ path: path.join(output, file), format: 'png' });
       receipt.screenshots.push({ file });
     }
-    async function scenario(theme = 'light', width = 1440, height = 900, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor) {
-      const model = backend({ recoverySignIn, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor });
-      const page = await browser.newPage({ width, height });
+    async function scenario(theme = 'light', width = 1440, height = 900, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor,
+      reviewedReturnRole) {
+      const bridgeModel = databaseRun?.freshCustomer ? databaseRun.freshCustomerModel
+        : reviewedReturnRole === 'practice-spouse' ? databaseRun?.spouseClientModel
+        : reviewedReturnRole === 'request-other-client' ? databaseRun?.privateFileOtherClientModel
+          : reviewedReturnRole === 'review-ready-client'
+            ? databaseRun?.privateFileClientModel ?? (databaseRun?.filingUpdateMail ? databaseRun.mailClientModel : null)
+            : null;
+      const timedCalifornia = databaseRun?.californiaTiming;
+      if (databaseRun?.freshCustomer) assert.ok(bridgeModel, 'Fresh registration requires the native browser bridge.');
+      const model = bridgeModel ?? backend({ recoverySignIn, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor, reviewedReturnRole });
+      let browserContextId, page;
+      if (databaseRun?.freshCustomer || ['review-ready-client', 'practice-spouse', 'request-other-client'].includes(reviewedReturnRole)) {
+        ({ browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true }));
+        const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
+        const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+        page = new Page(browser, targetId, sessionId);
+        await page.send('Page.enable');
+        await page.send('Runtime.enable');
+        await page.setViewport({ width, height });
+      } else page = await browser.newPage({ width, height });
       await page.send('Page.bringToFront');
       const send = page.send.bind(page);
       page.send = (method, parameters = {}, timeout) => send(method, method === 'Page.handleJavaScriptDialog'
@@ -9601,76 +11745,230 @@ export default function Page(){return <SyntheticDestination destination='public-
         receipt.dialogs.push({ type: event.type, message: event.message, accepted: model.state.dialogDecision });
       });
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
-      await page.send('Network.enable', practiceStorage || jointCase ? { maxPostDataSize: 360_000 } : {});
+      await page.send('Network.enable', practiceStorage || jointCase || timedCalifornia ? { maxPostDataSize: 360_000 } : {});
       const canceled = new Set();
+      const pendingNavigationWork = new Set();
+      const cancellationWaiters = new Map();
+      const timedRequests = new Map();
+      const stopTimedResponse = timedCalifornia && browser.on(page.sessionId, 'Network.responseReceived', event => {
+        const tracked = timedRequests.get(event.requestId);
+        if (tracked) tracked.call.status = event.response.status;
+      });
+      const stopTimedLoad = timedCalifornia && browser.on(page.sessionId, 'Network.loadingFinished', event => {
+        const tracked = timedRequests.get(event.requestId);
+        if (!tracked) return;
+        timedRequests.delete(event.requestId);
+        const { call, input } = tracked;
+        const receivedAt = process.hrtime.bigint();
+        if (call.status !== 200) return;
+        const work = (async () => {
+          const body = await page.send('Network.getResponseBody', { requestId: event.requestId });
+          const value = JSON.parse(body.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : body.body);
+          if (call.path === intakeDocumentsPath) {
+            call.receivedAt = receivedAt;
+            call.documentUploadAcknowledgement = value.receiptAcknowledgement?.documentReceipt;
+            return;
+          }
+          const data = value.data;
+          const saved = data?.intake ?? data?.draft?.intake;
+          if (saved) databaseRun.saved = saved;
+          databaseRun.requests.push({ operation: call.operation, input, status: call.status,
+            ...(saved ? { acknowledgedRevision: saved.revision } : {}),
+            ...(call.operation === 'review' && data?.files?.length === 7 && data.gates?.every(gate => gate.status === 'ready')
+              ? { readyAt: receivedAt, readyReview: data } : {}),
+            ...(call.operation === 'send-review' ? { confirmation: data?.confirmation } : {}) });
+        })().catch(() => receipt.errors.push({ kind: 'native-timing-response', path: call.path, operation: call.operation }));
+        pendingNavigationWork.add(work);
+        void work.finally(() => pendingNavigationWork.delete(work));
+      });
       const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
-        if (event.canceled) canceled.add(event.requestId);
+        timedRequests.delete(event.requestId);
+        if (event.canceled) {
+          canceled.add(event.requestId);
+          cancellationWaiters.get(event.requestId)?.();
+        }
       });
       await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
       const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
-        void (async () => {
-          const url = new URL(event.request.url);
+        const url = new URL(event.request.url);
+        let intakeOperation, nativeRead = false;
+        const sessionActivity = databaseRun?.questionsOnly && !databaseRun.pageRetry
+          && url.origin === publicOrigin && url.pathname === '/api/account/session/activity' && event.request.method === 'POST';
+        const work = (async () => {
+          if (databaseRun?.pageRetry && (!databaseRun.realDocuments || process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1') && url.origin === publicOrigin && url.pathname === '/api/account/intake'
+            && event.request.method === 'POST' && event.request.postData) {
+            const { operation } = JSON.parse(event.request.postData);
+            nativeRead = ['admit', 'list', 'open', 'read', 'review'].includes(operation);
+            intakeOperation = nativeRead ? operation : 'other';
+          }
           if (url.origin !== publicOrigin) { receipt.externalRequests.push({ origin: url.origin });
             await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
-          if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
+          if (timedCalifornia) {
+            if (event.request.method === 'POST' && ['/api/account/intake', intakeDocumentsPath].includes(url.pathname) && event.networkId) {
+              const postData = event.request.postData ?? (await page.send('Network.getRequestPostData', { requestId: event.networkId })).postData;
+              const payload = JSON.parse(postData);
+              if (url.pathname !== intakeDocumentsPath || payload.operation === 'upload') {
+                const call = { path: url.pathname, operation: payload.operation };
+                if (url.pathname === intakeDocumentsPath) {
+                  const { requestId, sha256, sizeBytes, source } = payload;
+                  call.jointUpload = { requestId, sha256, sizeBytes, source };
+                }
+                model.calls.push(call);
+                timedRequests.set(event.networkId, { call, input: payload.input });
+              }
+            }
+            await page.send('Fetch.continueRequest', { requestId: event.requestId });
+            return;
+          }
+          if (bridgeModel || !url.pathname.startsWith('/api/')) {
+            await page.send('Fetch.continueRequest', { requestId: event.requestId });
+            return;
+          }
           const result = await model.handle(event.request);
           if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
+          const responseHeaders = result.headers ?? [];
+          const defaults = result.png || result.pdf ? [] : [
+            { name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' },
+          ].filter(header => !reviewedReturnRole || !responseHeaders.some(item => item.name.toLowerCase() === header.name));
           await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
-            responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' },
-              ...(result.headers ?? [])],
-            body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
+            responseHeaders: [...defaults, ...responseHeaders],
+            body: browserReplyBytes(result).toString('base64') });
         })().catch(async error => {
           // An Intake concealment can abort an intercepted request before the
           // synthetic handler replies. Match that cancellation to the same request.
           if (error.message === 'Invalid InterceptionId.') {
-            await delay(0);
-            const url = new URL(event.request.url);
+            if (nativeRead && event.networkId && !canceled.has(event.networkId)) {
+              // Brave can deliver loadingFailed after the rejected CDP command.
+              // An elapsed deadline alone never acknowledges a cancellation.
+              await new Promise(resolve => {
+                const timer = setTimeout(resolve, 1000);
+                cancellationWaiters.set(event.networkId, () => { clearTimeout(timer); resolve(); });
+              });
+              cancellationWaiters.delete(event.networkId);
+            } else await delay(0);
             const releasedScanner = event.request.method === 'GET' && url.origin === publicOrigin
               && url.pathname.startsWith(scannerAssetPath);
-            if (canceled.has(event.networkId) || releasedScanner) {
+            if (!sessionActivity && (canceled.has(event.networkId) || releasedScanner)) {
               receipt.canceledRequests.push(url.pathname);
               return;
             }
           }
           receipt.errors.push({ kind: 'fixture-handler', message: error.message,
-            method: event.request.method, path: new URL(event.request.url).pathname });
+            method: event.request.method, path: url.pathname, operation: intakeOperation,
+            networkId: event.networkId, interceptionId: event.requestId });
         });
+        if (nativeRead || sessionActivity || reviewedReturnRole && url.origin === publicOrigin && url.pathname.startsWith('/api/')) {
+          pendingNavigationWork.add(work);
+          void work.finally(() => pendingNavigationWork.delete(work));
+        }
       });
       async function goto(pathname) {
+        // Deliver each in-flight native read or activity response before replacing the document.
+        await Promise.all([...pendingNavigationWork]);
         await page.goto(publicOrigin + pathname, { settleMs: 100 });
-        await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-account-skeleton],[data-fixture-destination],.staff-session-panel,.client-dashboard,[data-conversation-slot],[data-joint-case],[data-guided-intake-step]'));
+        if (reviewedReturnRole && !['client', 'review-ready-client', 'practice-spouse', 'request-other-client'].includes(reviewedReturnRole)) {
+          await waitFor(page, () => Boolean(document.querySelector('[data-staff-intake-submissions]')));
+        } else await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-account-skeleton],[data-fixture-destination],.staff-session-panel,.client-dashboard,[data-conversation-slot],[data-joint-case],[data-guided-intake-step]'));
       }
-      return { page, model, goto, async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
-        stopFetch(); stopDialog(); await page.close(); stopNetwork(); } };
+      return { page, model, goto, browserContextId, async close() {
+        await Promise.all([...pendingNavigationWork]);
+        receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
+        stopFetch(); stopDialog(); stopTimedResponse?.(); stopTimedLoad?.(); await page.close(); stopNetwork();
+        if (browserContextId) await browser.send('Target.disposeBrowserContext', { browserContextId });
+      } };
     }
 
-    async function completeRoutedSignIn(page, locale, viewer, { resume = null, next = null } = {}) {
+    async function typeRoutedAuthInput(page, selector, value) {
+      await waitFor(page, selector => {
+        const field = document.querySelector(selector);
+        if (!field || field.disabled) return false;
+        field.focus();
+        field.select();
+        return document.activeElement === field;
+      }, selector);
+      await page.send('Input.insertText', { text: value });
+      assert.equal(await page.eval(({ selector, value }) => document.querySelector(selector)?.value === value,
+        { selector, value }), true, `Synthetic input accepted: ${selector}`);
+    }
+
+    async function completeRoutedSignIn(page, locale, viewer, { resume = null, next = null,
+      credentials = { email: intakeViewers[viewer], password: fixturePassword }, readCode = () => fixtureTotp } = {}) {
       const atForm = (pathname, selector) => waitFor(page, ({ pathname, selector, resume, next }) => {
         const query = new URLSearchParams(location.search);
         const input = document.querySelector(selector);
         return location.pathname === pathname && query.get('resume') === resume && query.get('next') === next
           && !query.has('notice') && input !== null && !input.disabled;
       }, { pathname: `/${locale}/${pathname}`, selector, resume, next });
-      const type = async (selector, value) => {
-        await waitFor(page, selector => {
-          const field = document.querySelector(selector);
-          if (!field || field.disabled) return false;
-          field.focus();
-          field.select();
-          return document.activeElement === field;
-        }, selector);
-        await page.send('Input.insertText', { text: value });
-        assert.equal(await page.eval(({ selector, value }) => document.querySelector(selector)?.value === value,
-          { selector, value }), true, `Synthetic input accepted: ${selector}`);
-      };
       await atForm('sign-in', 'input[name="email"]');
-      await type('input[name="email"]', intakeViewers[viewer]);
-      await type('input[name="currentPassword"]', fixturePassword);
+      await typeRoutedAuthInput(page, 'input[name="email"]', credentials.email);
+      await typeRoutedAuthInput(page, 'input[name="currentPassword"]', credentials.password);
       await click(page, '.authentication-form button[type="submit"]');
       await atForm('challenge', 'input[name="signInCode"]');
       assert.equal(await page.eval(() => Boolean(document.querySelector('.account-intake-form,.client-conversation-composer textarea'))), false);
-      await type('input[name="signInCode"]', fixtureTotp);
+      await typeRoutedAuthInput(page, 'input[name="signInCode"]', await readCode());
       await click(page, '.authentication-form button[type="submit"]');
+    }
+
+    async function completeFreshCustomerSetup(page, context) {
+      const { backend: fixture, publicOrigin: origin } = context;
+      const options = { urls: [origin] };
+      const { cookies: initialCookies } = await page.send('Network.getCookies', options);
+      assert.equal(initialCookies.length, 0, 'Registration begins without any existing browser session.');
+      const { email, password } = await fixture.freshCustomerCredentials();
+      const at = (path, selector) => waitFor(page, ({ path, selector }) => {
+        const input = document.querySelector(selector);
+        return location.pathname === '/en/' + path && input?.checkVisibility() && !input.matches(':disabled');
+      }, { path, selector }, 45_000);
+      async function submit(field) {
+        await click(page, `form.authentication-form:has(${field}) button[type="submit"]`);
+      }
+      const name = 'input[name="name"]';
+      const emailInput = 'input[name="email"]';
+      const currentPassword = 'input[name="currentPassword"]';
+      const verificationCode = 'input[name="emailVerificationCode"]';
+      const authenticatorCode = 'input[name="authenticatorCode"]';
+      const acknowledgement = '.authentication-checkbox input[type="checkbox"]';
+      const skip = '.authentication-passkey-actions button[type="button"]';
+
+      await page.goto(origin + '/en/register');
+      await at('register', name);
+      await typeRoutedAuthInput(page, name, 'Fictional Texas Client');
+      await typeRoutedAuthInput(page, emailInput, email);
+      await typeRoutedAuthInput(page, 'input[name="password"]', password);
+      await typeRoutedAuthInput(page, 'input[name="confirmPassword"]', password);
+      await submit(name);
+      await at('verify-email', verificationCode);
+      if (await page.eval(selector => document.querySelector(selector)?.checkVisibility() === true, emailInput)) {
+        await typeRoutedAuthInput(page, emailInput, email);
+      }
+      await typeRoutedAuthInput(page, verificationCode, (await fixture.freshCustomerCode('email')).code);
+      await submit(verificationCode);
+      await at('sign-in', currentPassword);
+      const { cookies: verifiedCookies } = await page.send('Network.getCookies', options);
+      assert.equal(verifiedCookies.some(cookie => cookie.name.endsWith('.session_token')), false,
+        'Email verification leaves the newly registered customer signed out.');
+      await typeRoutedAuthInput(page, emailInput, email);
+      await typeRoutedAuthInput(page, currentPassword, password);
+      await submit(currentPassword);
+      await at('setup-authenticator', currentPassword);
+      await typeRoutedAuthInput(page, currentPassword, password);
+      await submit(currentPassword);
+      await at('setup-authenticator', '.authentication-qr');
+      await typeRoutedAuthInput(page, authenticatorCode, (await fixture.freshCustomerCode('totp')).code);
+      await submit(authenticatorCode);
+      await at('recovery-codes', acknowledgement);
+      assert.ok(await page.eval(() => document.querySelectorAll('.authentication-code-list li').length > 0),
+        'Only the presence of current recovery codes is recorded.');
+      await click(page, acknowledgement);
+      await submit(acknowledgement);
+      await at('setup-passkey', skip);
+      await click(page, skip);
+      await waitFor(page, () => location.pathname === '/en/dashboard'
+        && document.querySelector('.dashboard-hero-actions button.dashboard-action')?.matches(':enabled'), undefined, 45_000);
+      const { cookies } = await page.send('Network.getCookies', options);
+      assert.ok(cookies.some(cookie => cookie.httpOnly && cookie.name.endsWith('.session_token')),
+        'The native setup supplies the browser’s protected session cookie.');
+      return fixture.freshCustomerReady(cookies.map(({ name, value }) => `${name}=${value}`).join('; '));
     }
 
     async function caseLinkSignIn() {
@@ -9760,9 +12058,8 @@ export default function Page(){return <SyntheticDestination destination='public-
             `/${locale}${exactIntakePath(secondCaseId)}`);
           await choose(page, '#intake-filing-status', 'single');
           await choose(page, '#intake-residence-state', 'CA');
-          await typeNumber(page, 2);
           model.state.nextSave = 'commit-unconfirmed';
-          await clickText(page, catalog[locale].intake.save);
+          await typeNumber(page, 2);
           await waitFor(page, message => document.querySelector('.account-status')?.textContent === message, catalog[locale].intake.saveUnconfirmed);
           assert.equal(await page.eval(saved => document.querySelector('.account-status')?.textContent === saved, catalog[locale].intake.saved), false);
           await click(page, '.account-intake-form .account-action-row button');
@@ -10282,9 +12579,41 @@ export default function Page(){return <SyntheticDestination destination='public-
       assert.deepEqual(await accessGeometry(page, checklist), before, 'Opening the file preview must not move the checklist.');
     }
 
+    const w2Options = '[data-w2-add-options]';
+    const w2File = w2Options + ' [data-joint-file]';
+    const w2Scan = w2Options + ' [data-w2-scan]';
+    const w2Handoff = w2Options + ' [data-w2-phone-handoff]';
+
+    async function openW2Options(page, add) {
+      await openGuidedReceiptDetails(page, add);
+      await click(page, add);
+      await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Options);
+      assert.equal(await page.eval(selector => {
+        const panel = document.querySelector(selector);
+        return Boolean(panel.closest('[role="dialog"]') || panel.querySelector('[data-joint-part],[data-joint-file-next]'));
+      }, w2Options), false, 'Adding a W-2 stays in the checklist and requires no part or Next selection.');
+    }
+
     async function sendGuidedPhotoPage(page, model, employerId, part, failOnce = false, expectUnconfirmed = false) {
+      if (databaseRun?.automaticReceipts) {
+        const add = `[data-guided-add-employer="${employerId}"]`;
+        await openW2Options(page, add);
+        const filename = { whole: 'medium.jpg', 'page-2': 'challenge.jpg', 'page-3': 'shadowed.jpg' }[part];
+        assert.ok(filename);
+        const fullPath = path.join(scannerDemo, 'photos', filename);
+        const bytes = await readFile(fullPath);
+        await selectJointNativeFile(page, fullPath, w2File);
+        await waitForJointStep(page, 'confirm', jointSubmit);
+        await waitFor(page, () => {
+          const dialog = document.querySelector('[data-joint-preview-dialog]');
+          const stage = dialog?.querySelector('[data-practice-scan]')?.dataset.practiceScan;
+          return dialog?.querySelector('[data-joint-photo-preview]')?.naturalWidth > 0 && ['kept', 'unavailable', 'ready'].includes(stage);
+        });
+        if (failOnce) model.state.failNextW2Storage = true;
+        const photo = { name: filename, contentType: 'image/jpeg', sizeBytes: bytes.length };
+        return submitGuidedPhoto(page, model, employerId, part, photo, bytes, add, failOnce, expectUnconfirmed);
+      }
       const add = `[data-guided-add-employer="${employerId}"]`;
-      const source = { type: 'employer', id: employerId, record: 'w2' };
       await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
         && document.querySelector(selector).checkVisibility(), add);
       await moveJointStep(page, add, 'part', jointPart);
@@ -10308,9 +12637,15 @@ export default function Page(){return <SyntheticDestination destination='public-
         await click(page, '[data-joint-fail-once]');
       }
       await confirmGuidedFile(page);
+      return submitGuidedPhoto(page, model, employerId, part, photo, bytes, add, failOnce, expectUnconfirmed);
+    }
+
+    async function submitGuidedPhoto(page, model, employerId, part, photo, bytes, add, failOnce, expectUnconfirmed, whileSending) {
+      const source = { type: 'employer', id: employerId, record: 'w2' };
       const count = model.calls.filter(call => call.jointUpload).length;
       const started = process.hrtime.bigint();
       await click(page, jointSubmit);
+      if (whileSending) await whileSending();
       if (expectUnconfirmed) await waitFor(page, () => document.querySelector('[data-joint-error]')?.checkVisibility()
         && document.querySelector('[data-joint-preview-dialog]')?.checkVisibility());
       else await waitForJointStep(page, 'review', failOnce ? `[data-joint-failed][data-source-id="${employerId}"] [data-joint-retry]` : add);
@@ -10776,6 +13111,231 @@ export default function Page(){return <SyntheticDestination destination='public-
       }
     }
 
+
+    async function nativeNamedHouseholdConfirmation() {
+      const context = databaseRun;
+      const current = await scenario('light', 390, 699, undefined, context.documents);
+      const { page } = current;
+      const ready = step => waitFor(page, step => document.querySelector('[data-guided-intake-step]')?.getAttribute('data-guided-intake-step') === step
+        && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false', step);
+      const submit = () => click(page, '[data-guided-continue]');
+      const back = () => click(page, '[data-guided-intake-step] .guided-intake-card form > .account-action-row button:first-child');
+      const selectDecision = value => click(page, 'label:has(input[name="householdConfirmation"][value="' + value + '"])');
+      const read = async () => {
+        const response = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+        assert.equal(response.status, 200);
+        return response.value.data.intake;
+      };
+      const resume = async (locale = 'en') => {
+        await current.goto('/' + locale + '/dashboard');
+        const action = 'button[data-dashboard-draft="' + guidedIntakeCaseId + '"]';
+        await waitFor(page, selector => document.querySelector(selector)?.checkVisibility() && !document.querySelector(selector).disabled, action);
+        await click(page, action);
+      };
+      const confirmationText = catalog.en.intake.guided.householdConfirmation;
+      const chooseIssue = '[data-household-choose-issue]';
+      try {
+
+        if (context.householdWording) {
+          const sw = catalog.sw.intake.guided.householdConfirmation;
+          async function readPanel() {
+            return page.eval(() => {
+              const panel = document.querySelector('[data-household-confirmation]');
+              const question = panel.closest('[data-guided-question]');
+              return {
+                heading: document.querySelector('#guided-intake-question').textContent.trim(),
+                prompt: question.querySelector(':scope > legend').textContent.trim(),
+                people: [...panel.querySelectorAll(':scope > ul:first-child li')].map(item => item.textContent.trim()),
+                topics: [...panel.querySelectorAll(':scope > ul:nth-of-type(2) li')].map(item => item.textContent.trim()),
+                choices: [...panel.querySelectorAll('input[name="householdConfirmation"]')].map(input =>
+                  ({ text: input.closest('label').textContent.trim(), checked: input.checked })),
+                notes: [...panel.querySelectorAll(':scope > p')].map(note => note.textContent.trim()),
+                chooserLabel: panel.querySelector('[data-household-choose-issue]')?.getAttribute('aria-label') ?? null,
+                horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+              };
+            });
+          }
+          async function admittedIntake() {
+            const response = await context.backend.request('admit', {
+              open: { exactTaxFilingCaseId: guidedIntakeCaseId }, expectedViewerUserId: context.backend.userId,
+            });
+            assert.equal(response.status, 200);
+            const draft = response.value.data.draft;
+            assert.equal(draft.kind, 'selected');
+            assert.equal(draft.viewerUserId, context.backend.userId);
+            return draft.intake;
+          }
+          async function save(intake, answers, householdConfirmation) {
+            const reply = await context.backend.request('save', { taxFilingCaseId: intake.taxFilingCaseId, expectedRevision: intake.revision,
+              requestId: randomUUID(), answers, ...(householdConfirmation ? { householdConfirmation } : {}) });
+            assert.equal(reply.status, 200);
+            return reply.value.data.intake;
+          }
+          await resume('sw');
+          await ready('household-confirmation');
+          const initial = await read();
+          assert.equal(initial.answers.guided.householdConfirmation, undefined);
+          assert.deepEqual(await admittedIntake(), initial);
+          const firstPanel = await readPanel();
+          assert.deepEqual(firstPanel, {
+            heading: sw.heading.replace('{year}', '2026'), prompt: sw.prompt,
+            people: ['Fictional Alex', 'Fictional Taylor'], topics: [sw.claim, sw.custody, sw.jointReturn],
+            choices: [sw.none, sw.applies, catalog.sw.intake.guided.choices.unsure].map(text => ({ text, checked: false })),
+            notes: new Date().getFullYear() <= initial.taxYear ? [sw.provisional] : [], chooserLabel: null, horizontalOverflow: false,
+          });
+          await selectDecision('unsure');
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), chooseIssue);
+          assert.equal((await readPanel()).chooserLabel, sw.chooseIssue);
+          await page.eval(selector => document.querySelector(selector).scrollIntoView({ block: 'nearest' }), chooseIssue);
+          await captureAccess(page, 'native-named-household-swahili');
+          assert.deepEqual(await read(), initial, 'Opening the exception selector does not write answers.');
+          const people = initial.answers.guided.dependents;
+          const confirmed = await save(initial, initial.answers, {
+            scopePersonIds: people.map(person => person.id),
+            answers: people.map(({ id: personId }) => ({ personId, otherClaimant: 'no', custodyOrRelease: 'no', jointReturn: 'no' })),
+          });
+          const { householdConfirmation: prior, ...answersWithoutServerStamps } = confirmed.answers.guided;
+          assert.equal(prior.people.length, people.length);
+          const names = ['Fictional Alex Rivera', 'Fictional Taylor Rivera'];
+          const changed = await save(confirmed, { ...confirmed.answers, guided: { ...answersWithoutServerStamps,
+            dependents: answersWithoutServerStamps.dependents.map((person, index) => ({ ...person, name: names[index] })),
+          } });
+          assert.deepEqual(changed.answers.guided.householdConfirmation, { taxYear: 2026, questionVersion: 1, people: [] });
+          assert.deepEqual(await admittedIntake(), changed);
+          const renewal = {};
+          for (const locale of ['sw', 'en']) {
+            await resume(locale);
+            await ready('household-confirmation');
+            const panel = await readPanel();
+            const words = catalog[locale].intake.guided.householdConfirmation;
+            assert.deepEqual(panel.people, names);
+            assert.ok(panel.notes.includes(words.reviewAgain));
+            assert.ok(panel.choices.every(choice => choice.checked === false));
+            assert.equal(panel.chooserLabel, null);
+            assert.equal(panel.horizontalOverflow, false);
+            renewal[locale] = { heading: panel.heading, message: words.reviewAgain, names: panel.people, preselected: false };
+            await captureAccess(page, 'native-named-household-renewal-' + locale);
+          }
+          assert.deepEqual(await read(), changed, 'Reading the renewed scope in either language keeps the saved revision.');
+          context.householdProof = { viewport: [390, 699], swahili: { ...firstPanel, chooserLabel: sw.chooseIssue },
+            renewal, originalScopeRevision: confirmed.revision, changedScopeRevision: changed.revision,
+            allStampsExpired: true, nativeAdmissionMatchedBothStates: true, initialRenewalHidden: true, noUploadOrSend: true };
+          receipt.flows.push({ name: 'Named Household wording and renewed confirmation', ...context.householdProof });
+          return;
+        }
+        if (context.phase === 'after') {
+          await resume();
+          await ready('wages');
+          await back();
+          await ready('household-confirmation');
+          const currentAnswers = await read();
+          assert.deepEqual(currentAnswers, context.householdAfterException);
+          const shown = await page.eval(() => {
+            const field = document.querySelector('[data-household-topic]');
+            return { topic: field?.dataset.householdTopic, person: field?.querySelector('legend span')?.textContent,
+              selected: field?.querySelector('input:checked')?.value };
+          });
+          assert.deepEqual(shown, { topic: 'custodyOrRelease', person: 'Fictional Taylor', selected: 'unsure' });
+          context.householdProof.restoredAfterRestart = true;
+          receipt.flows.push({ name: 'Named Household confirmation and exact exception retry', ...context.householdProof });
+          await captureAccess(page, 'native-named-household-after-restart');
+          return;
+        }
+        await resume();
+        await ready('household-confirmation');
+        const original = await read();
+        assert.equal(original.householdConfirmationEnabled, true);
+        assert.equal(original.answers.guided.householdConfirmation, undefined);
+        const originalPeople = original.answers.guided.dependents;
+        const topics = ['otherClaimant', 'custodyOrRelease', 'jointReturn'];
+        const layout = await page.eval(() => {
+          const panel = document.querySelector('[data-household-confirmation]');
+          const heading = document.querySelector('#guided-intake-question');
+          const action = document.querySelector('[data-guided-continue]');
+          const { width, height } = action.getBoundingClientRect();
+          return { heading: heading?.textContent?.trim(), people: [...panel.querySelectorAll('ul:first-child li')].map(item => item.textContent),
+            decisions: [...panel.querySelectorAll('input[name="householdConfirmation"]')].map(input => [input.value, input.checked]),
+            issueFields: panel.querySelectorAll('[data-household-topic]').length,
+            horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+            continueTarget: [width, height] };
+        });
+        assert.equal(layout.heading, confirmationText.heading.replace('{year}', '2026'));
+        assert.deepEqual(layout.people, ['Fictional Alex', 'Fictional Taylor']);
+        assert.deepEqual(layout.decisions, [['no', false], ['yes', false], ['unsure', false]]);
+        assert.equal(layout.issueFields, 0);
+        assert.equal(layout.horizontalOverflow, false);
+        assert.ok(layout.continueTarget.every(value => value >= 44));
+        await submit();
+        await waitFor(page, () => document.activeElement?.getAttribute('name') === 'householdConfirmation');
+        assert.deepEqual(await read(), original, 'Continue before an active answer leaves the saved draft unchanged.');
+        await captureAccess(page, 'native-named-household-before-confirmation');
+
+        await selectDecision('no');
+        await submit();
+        await ready('wages');
+        const confirmed = await read();
+        assert.equal(confirmed.revision, original.revision + 1);
+        const stamps = confirmed.answers.guided.householdConfirmation;
+        assert.equal(stamps.taxYear, 2026);
+        assert.equal(stamps.questionVersion, 1);
+        assert.deepEqual(stamps.people.map(person => person.personId), originalPeople.map(person => person.id));
+        for (const person of stamps.people) for (const topic of topics) {
+          assert.equal(person[topic].answer, 'no');
+          assert.equal(person[topic].scopeRevision, confirmed.revision);
+          assert.equal(person[topic].actorUserId, context.backend.userId);
+          assert.ok(Number.isFinite(Date.parse(person[topic].confirmedAtUtc)));
+        }
+
+        await back();
+        await ready('household-confirmation');
+        await selectDecision('unsure');
+        const affected = originalPeople[1];
+        await choose(page, chooseIssue, affected.id + ':custodyOrRelease', '');
+        const exceptions = await page.eval(() => [...document.querySelectorAll('[data-household-topic]')].map(field => ({
+          topic: field.dataset.householdTopic, person: field.querySelector('legend span')?.textContent,
+          selected: field.querySelector('input:checked')?.value,
+        })));
+        assert.deepEqual(exceptions, [{ topic: 'custodyOrRelease', person: 'Fictional Taylor', selected: 'unsure' }]);
+        await captureAccess(page, 'native-named-household-one-exception');
+
+        const firstRequest = context.requests.length;
+        context.dropNextSave = true;
+        await submit();
+        await waitFor(page, text => document.querySelector('#guided-intake-error')?.textContent?.trim() === text, catalog.en.intake.saveUnconfirmed);
+        const savedButUnconfirmed = await read();
+        assert.equal(savedButUnconfirmed.revision, confirmed.revision + 1);
+        const counts = await context.backend.counts();
+        await submit();
+        await ready('wages');
+        const attempts = context.requests.slice(firstRequest).filter(call => call.operation === 'save');
+        assert.equal(attempts.length, 2);
+        assert.deepEqual(attempts[1].input, attempts[0].input);
+        assert.deepEqual(attempts[0].input.householdConfirmation, { scopePersonIds: originalPeople.map(person => person.id),
+          answers: [{ personId: affected.id, custodyOrRelease: 'unsure' }] });
+        assert.equal(Object.hasOwn(attempts[0].input.answers.guided, 'householdConfirmation'), false,
+          'The client never writes the server-owned stamps.');
+        assert.deepEqual(await context.backend.counts(), counts);
+        const saved = await read();
+        assert.deepEqual(saved, savedButUnconfirmed);
+        assert.deepEqual(saved.answers.guided.householdConfirmation.people[0], stamps.people[0]);
+        const afterAffected = saved.answers.guided.householdConfirmation.people[1];
+        for (const topic of ['otherClaimant', 'jointReturn']) assert.deepEqual(afterAffected[topic], stamps.people[1][topic]);
+        assert.equal(afterAffected.custodyOrRelease.answer, 'unsure');
+        assert.equal(afterAffected.custodyOrRelease.actorUserId, context.backend.userId);
+        assert.equal(afterAffected.custodyOrRelease.scopeRevision, saved.revision);
+        assert.deepEqual(saved.answers.guided.dependents.map(person => ({
+          id: person.id, name: person.name, relationship: person.relationship, birthDate: person.birthDate, monthsAtHome: person.monthsAtHome,
+        })), originalPeople.map(({ id, name, relationship, birthDate, monthsAtHome }) => ({ id, name, relationship, birthDate, monthsAtHome })));
+        assert.deepEqual(saved.documentReceipts, []);
+        context.householdAfterException = saved;
+        context.householdProof = { viewport: [390, 699], layout, priorRevision: original.revision, firstRevision: confirmed.revision,
+          exceptionRevision: saved.revision, exception: exceptions[0], unchangedOtherTopics: true, sentIdenticalRetry: true,
+          didNotUpload: true, restoredAfterRestart: false };
+      } finally {
+        await current.close();
+      }
+    }
+
     async function nativeQuestionsOnlyReview() {
       const context = databaseRun;
       if (context.phase === 'before' && !context.saved) {
@@ -10839,10 +13399,11 @@ export default function Page(){return <SyntheticDestination destination='public-
           await ready('filing');
           await choice('filingStatus', 'marriedFilingJointly');
           await choice('filingStatus', 'single');
-          assert.deepEqual(context.saved, created, 'Changing the initial choice does not save or strip the acknowledged v2 metadata.');
-          await choice('filingStatus', 'marriedFilingJointly');
+          assert.deepEqual(context.saved, created, 'Changes within the debounce window retain the acknowledged creation metadata.');
+          assert.equal(created.answers.guided.questionnaireVersion, 3);
           context.dropNextSave = true;
           const firstSave = context.requests.length;
+          await choice('filingStatus', 'marriedFilingSeparately');
           await click(page, '[data-guided-continue]');
           await waitFor(page, text => document.querySelector('#guided-intake-error')?.textContent === text, catalog.en.intake.saveUnconfirmed);
           const committed = await context.backend.counts();
@@ -10852,11 +13413,10 @@ export default function Page(){return <SyntheticDestination destination='public-
           const classified = context.requests.slice(firstSave).filter(request => request.operation === 'save');
           assert.equal(classified.length, 2); assert.deepEqual(classified[0].input, classified[1].input);
           assert.equal(Object.hasOwn(classified[0].input.answers, 'guided'), false);
-          assert.equal(context.saved.answers.filingStatus, 'marriedFilingJointly');
+          assert.equal(context.saved.answers.filingStatus, 'marriedFilingSeparately');
           assert.equal(context.saved.questionnaireMode, undefined);
           assert.equal(context.saved.answers.guided, undefined);
           await choose(page, '#intake-filing-status', 'single');
-          await click(page, '.account-intake-form button[type="submit"]');
           await ready('dependents');
           assert.equal(context.saved.answers.guided?.questionnaireVersion, undefined, 'Changing a basic draft to Single does not silently upgrade it.');
           const beforeUpgrade = structuredClone(context.saved.answers);
@@ -10885,7 +13445,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(incomplete.status, 200);
           context.saved = structuredClone(incomplete.value.data.intake);
           context.freshStart = { actualBrowserCreate: true, allFiveInitialChoices: true, startMs,
-            initialJointUsesBasicIntake: true, initialSaveExactRetry: true, createExactReplay: true,
+            initialMarriedFilingSeparatelyUsesBasicIntake: true, initialSaveExactRetry: true, createExactReplay: true,
             supportedChangePreservesLegacyVersion: true, explicitV1Upgrade: true, freshStartLayouts };
           receipt.flows.push({ name: 'Fresh normal Intake Start and initial filing-route choice', ...context.freshStart });
         } finally { await current.close(); }
@@ -10915,6 +13475,15 @@ export default function Page(){return <SyntheticDestination destination='public-
           await waitFor(current.page, selector => document.querySelector(selector)?.checkVisibility(), resume);
           await click(current.page, resume);
           await waitFor(current.page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'dependent-student:1');
+          // Resume runs the owning compatible-upgrade transaction for this
+          // supported 2026 Single draft. It preserves every existing answer.
+          const reopened = context.saved, beforeResume = stored.value.data.intake;
+          const previousVersion = context.phase === 'before' ? 2 : 3;
+          assert.equal(beforeResume.answers.guided.questionnaireVersion, previousVersion);
+          assert.equal(reopened.revision, beforeResume.revision + (previousVersion === 2 ? 1 : 0));
+          assert.deepEqual(reopened.answers, { ...beforeResume.answers,
+            guided: { ...beforeResume.answers.guided, questionnaireVersion: 3 } });
+          assert.deepEqual(reopened.documentReceipts, beforeResume.documentReceipts);
           const fit = await current.page.eval(() => {
             const box = selector => {
               const node = document.querySelector(selector); if (!node) return null;
@@ -10935,7 +13504,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(fit.noPreviewOverride, true); assert.equal(fit.horizontalOverflow, false);
           fit.navigationFocus = await phoneNavigationFocus(current.page);
           await click(current.page, 'label:has(input[name="dependentStudent"][value="yes"])');
-          await click(current.page, '[data-guided-save]');
+          assert.equal(await current.page.eval(() => Boolean(document.querySelector('[data-guided-save]'))), false);
           await waitFor(current.page, text => document.querySelector('[data-guided-save-status]')?.textContent.trim() === text,
             catalog.sw.intake.saved);
           assert.deepEqual(context.saved.answers.guided.dependents.map(row => row.id), ids);
@@ -10980,7 +13549,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           const button = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
           await waitFor(page, button => document.querySelector(button)?.checkVisibility() && !document.querySelector(button).disabled, button);
           const navigation = await page.eval(() => {
-            const links = [...document.querySelectorAll('.client-account-navigation a')];
+            const links = [...document.querySelectorAll('.client-account-navigation a')].filter(link => link.getClientRects().length > 0);
             return { count: links.length, rows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
               horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
           });
@@ -11049,14 +13618,13 @@ export default function Page(){return <SyntheticDestination destination='public-
           const initialQuestion = context.saved.answers.guided.businesses[0].vehicleUse ? 'documents' : 'business-vehicle-use';
           const entryMs = await resume(initialQuestion);
           assert.equal(context.saved.questionnaireMode, 'questions-only');
-          assert.equal(context.saved.answers.guided.questionnaireVersion, 2);
+          assert.equal(context.saved.answers.guided.questionnaireVersion, 3);
           await noCollection();
           if (context.phase === 'before') {
             await vehicle();
             await click(page, 'label:has(input[name="businessVehicleUse"][value="unsure"])');
-            await click(page, '[data-guided-save]');
             await saved();
-            assert.equal(await step(), 'business-vehicle-use', 'Partial Save keeps the current question open.');
+            assert.equal(await step(), 'business-vehicle-use', 'Autosave keeps the current question open.');
             assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, 'unsure');
             await click(page, '[data-guided-summary]');
             await ready('review');
@@ -11065,9 +13633,8 @@ export default function Page(){return <SyntheticDestination destination='public-
             for (let attempt = -2; attempt < 20; attempt++) {
               const value = ['yes', 'no', 'unsure'][(attempt + 3) % 3];
               const previous = context.saved.revision;
-              await click(page, `label:has(input[name="businessVehicleUse"][value="${value}"])`);
               const started = process.hrtime.bigint();
-              await click(page, '[data-guided-save]');
+              await click(page, `label:has(input[name="businessVehicleUse"][value="${value}"])`);
               await saved();
               assert.equal(context.saved.revision, previous + 1);
               assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, value);
@@ -11077,13 +13644,11 @@ export default function Page(){return <SyntheticDestination destination='public-
             await ready('business-name:0');
             const original = context.saved.answers.guided.businesses[0].name;
             await writeName('');
-            await click(page, '[data-guided-save]');
             await saved();
             assert.equal(context.saved.answers.guided.businesses[0].name, '', 'An incomplete answer remains a resumable draft.');
             await resume('business-name:0');
             assert.equal(await page.eval(() => document.querySelector('#intake-business-name').value), '');
             await writeName(original);
-            await click(page, '[data-guided-save]');
             await saved();
             await documents();
           } else {
@@ -11140,7 +13705,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           await captureAccess(page, `native-questions-${context.phase}-${locale}-${width}`);
           receipt.flows.push({ name: 'Normal questions-only Intake on the actual native route', phase: context.phase,
             locale, viewport: [width, height], freshStartVerifiedSeparately: Boolean(context.freshStart), entryMs,
-            normalRoute: '/api/account/intake', questionnaireVersion: 2, partialDraftResumed: context.phase === 'before',
+            normalRoute: '/api/account/intake', questionnaireVersion: context.saved.answers.guided.questionnaireVersion, partialDraftResumed: context.phase === 'before',
             savedSummary: true, v2VehicleAnswerRetained: true, documentCollectionUnavailable: true,
             privatePracticeActionsAbsentAndDenied: true, retainedReceiptHash: createHash('sha256').update(expectedReceipts).digest('hex'),
             nativeBackendGenerations: context.backend.generations.length, layouts: { documents: documentsLayout, review: reviewLayout, cls,
@@ -11150,7 +13715,3886 @@ export default function Page(){return <SyntheticDestination destination='public-
       context.expected = structuredClone(context.saved);
     }
 
+    function businessRecordPdf(title, rows) {
+      const content = ['BT', '/F1 12 Tf', '50 740 Td',
+        ...['SAMPLE RECORD - NOT FOR FILING', title, ...rows]
+          .flatMap(line => ['(' + line + ') Tj', '0 -22 Td']), 'ET'].join('\n');
+      const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+        '<< /Length ' + Buffer.byteLength(content) + ' >>\nstream\n' + content + '\nendstream',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      ];
+      let pdf = '%PDF-1.4\n';
+      const offsets = [0];
+      for (const [index, object] of objects.entries()) {
+        offsets.push(Buffer.byteLength(pdf));
+        pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+      }
+      const xref = Buffer.byteLength(pdf);
+      pdf += 'xref\n0 6\n0000000000 65535 f \n'
+        + offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')
+        + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+      return Buffer.from(pdf);
+    }
+
+    async function nativeFilePickerReturnReview() {
+      const context = databaseRun;
+      assert.equal(context.realDocuments, true);
+      assert.equal(typeof context.backend.documentCounts, 'function');
+      const current = await scenario('light', 390, 699, undefined, context.documents);
+      const { page, model } = current;
+      const hostInput = '[data-intake-native-file-picker]';
+      const privateDocuments = '[data-joint-case],[data-joint-file],[data-joint-preview-dialog],[data-joint-checked-preview]';
+      const preview = '[data-joint-preview-dialog],[data-joint-checked-preview],[src^="blob:"],[href^="blob:"]';
+      const filename = path.join(output, `direct-file-upload-${context.phase}.pdf`);
+      const bytes = businessRecordPdf('Fictional document picker return', ['Sample amount: 100.00']);
+      await writeFile(filename, bytes, { flag: 'wx', mode: 0o600 });
+      const sha256 = createHash('sha256').update(bytes).digest('hex'), observations = [];
+      const posts = () => model.calls.filter(call => call.path === intakeDocumentsPath && call.method === 'POST');
+      const flow = { name: 'Named file Upload survives concealment and adds one exact receipt without a review dialog',
+        phase: context.phase, viewport: [390, 699], observations, realReceiver: true,
+        androidDeviceAcceptance: false, nativeCancelCoveredBySimulatedUnitEventOnly: true,
+        rowActionConsentsBeforeChooser: true, noManualProcessingOrFinalSend: true,
+        timingQualification: 'Diagnostic spans include held admission and fixture observations; these are not warm percentile samples.' };
+      receipt.flows.push(flow);
+      let covering, delivery, chooserCount = 0;
+      const stopChooserCount = browser.on(page.sessionId, 'Page.fileChooserOpened', () => { chooserCount++; });
+      async function noFileReview() {
+        assert.equal(await page.eval(() => Boolean(document.querySelector(
+          '[data-joint-preview-dialog],[data-joint-checked-preview],[data-joint-photo-preview],[data-joint-open-pdf],[data-document-camera]'))), false,
+        'Ordinary Upload stays on its checklist and does not mount photo, PDF or camera review tools.');
+      }
+      async function ready() {
+        await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+          && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false'
+          && Boolean(document.querySelector('[data-joint-case]')));
+      }
+      async function waitForDocumentReads() {
+        await waitFor(page, async () => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return (window.directUploadDocumentReads ?? 0) === 0;
+        });
+      }
+      async function resume() {
+        await waitForDocumentReads();
+        const action = `[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+        await current.goto('/en/dashboard');
+        await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), action);
+        await click(page, action);
+        const reviewDocuments = '[data-review-documents]';
+        await waitFor(page, selector => {
+          const stage = document.querySelector('[data-guided-intake-step]');
+          return (stage?.dataset.guidedIntakeStep === 'documents' && stage.getAttribute('aria-busy') === 'false')
+            || document.querySelector(selector)?.matches(':enabled');
+        }, reviewDocuments);
+        if (await page.eval(selector => document.querySelector(selector)?.matches(':enabled') ?? false, reviewDocuments)) {
+          await click(page, reviewDocuments);
+        }
+        await ready();
+      }
+      async function snapshot() {
+        await context.refreshDocuments();
+        return structuredClone(context.documents.snapshot());
+      }
+      async function openTarget(kind) {
+        if (kind === 'w2') {
+          const employer = context.saved.answers.guided.employers[0];
+          const existing = context.documents.snapshot().items.filter(file => file.kind === 'w2'
+            && file.source?.type === 'employer' && file.source.id === employer.id);
+          const latest = Math.max(1, ...existing.map(file => file.formNumber));
+          const card = `[data-w2-source="${employer.id}"][data-form-number="${latest}"]`;
+          const formNumber = existing.length ? latest + 1 : 1;
+          if (existing.length) {
+            const start = card + ' [data-w2-new-form]';
+            await openGuidedReceiptDetails(page, start); await click(page, start);
+          }
+          const selector = card + ` [data-joint-upload-file][data-w2-form="${formNumber}"]`;
+          await openGuidedReceiptDetails(page, selector);
+          return { kind: 'w2', owner: 'primary', formNumber, part: 'whole',
+            source: { type: 'employer', id: employer.id, record: 'w2' }, selector };
+        }
+        const business = context.saved.answers.guided.businesses[0];
+        const selector = `[data-source-id="${business.id}"][data-source-type="business"][data-record="income"][data-form-number="1"] [data-joint-upload-file]`;
+        await openGuidedReceiptDetails(page, selector);
+        return { kind: 'support', owner: 'primary', formNumber: 1, part: 'whole',
+          source: { type: 'business', id: business.id, record: 'income' }, selector };
+      }
+      async function concealChoice(target) {
+        const opened = deferred();
+        const stop = browser.on(page.sessionId, 'Page.fileChooserOpened', event => opened.resolve(event));
+        const timer = setTimeout(() => opened.resolve(null), 6000);
+        let chosen;
+        try { await click(page, target.selector); chosen = await opened.promise; }
+        finally { clearTimeout(timer); stop(); }
+        assert.ok(chosen?.backendNodeId, 'A genuine input activation reaches the intercepted native chooser.');
+        const counts = await context.backend.documentCounts(), postCount = posts().length, callStart = model.calls.length;
+        delivery = { ...deferred(), entered: deferred() }; model.state.draftOpenGate = delivery;
+        covering = await coverPage(page, privateDocuments);
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), privateDocuments), false);
+        const { root } = await page.send('DOM.getDocument');
+        const { nodeId } = await page.send('DOM.querySelector', { nodeId: root.nodeId, selector: hostInput });
+        assert.ok(nodeId, 'The Provider input survives while the original private control is unmounted.');
+        assert.equal((await page.send('DOM.describeNode', { nodeId })).node.backendNodeId, chosen.backendNodeId);
+        await selectJointNativeFile(page, filename, hostInput);
+        await waitFor(page, selector => document.querySelector(selector)?.files.length === 0, hostInput);
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), preview), false);
+        assert.equal(posts().length, postCount, 'Hidden file selection does not upload bytes or request a preview.');
+        assert.deepEqual(await context.backend.documentCounts(), counts);
+        return { counts, postCount, chooserCount, callStart };
+      }
+      async function revealChoice(held, target) {
+        await page.send('Page.bringToFront');
+        const timer = setTimeout(() => delivery.entered.resolve(null), 6000);
+        let admitted;
+        try { admitted = await delivery.entered.promise; } finally { clearTimeout(timer); }
+        assert.equal(admitted?.status, 200, 'The server executes a fresh current admission on return.');
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), privateDocuments), false);
+        assert.equal(posts().length, held.postCount);
+        assert.deepEqual(await context.backend.documentCounts(), held.counts);
+        model.state.draftOpenGate = null; delivery.resolve(); delivery = null;
+        await covering.close(); covering = null; await ready();
+        if (!target) {
+          await waitFor(page, ({ hostInput, preview }) => !document.querySelector(hostInput)
+            && !document.querySelector(preview), { hostInput, preview });
+          return;
+        }
+        await noFileReview();
+      }
+      async function exactUpload(kind, loseResponse = false) {
+        const before = await snapshot(), answers = structuredClone(context.saved.answers);
+        const target = await openTarget(kind), held = await concealChoice(target);
+        if (loseResponse) context.dropNextDocumentUploadResponse = true;
+        const started = process.hrtime.bigint();
+        await revealChoice(held, target);
+        if (loseResponse) {
+          await waitFor(page, () => document.querySelector('[data-direct-upload-retry]')?.matches(':enabled'));
+          const committed = await context.backend.documentCounts(), first = posts().slice(held.postCount);
+          assert.equal(first.length, 1); assert.equal(first[0].transportResponseDropped, true);
+          assert.deepEqual(committed, { versions: held.counts.versions + 1, currentReceipts: held.counts.currentReceipts + 1,
+            processingJobs: held.counts.processingJobs + 1 });
+          await noFileReview();
+          assert.equal(chooserCount, held.chooserCount);
+          await click(page, '[data-direct-upload-retry]');
+          assert.equal(chooserCount, held.chooserCount, 'A transport retry does not open another chooser.');
+        }
+        await waitFor(page, count => document.querySelectorAll('[data-joint-item]').length === count, before.items.length + 1);
+        await noFileReview();
+        const after = await snapshot(), added = after.items.filter(item => !before.items.some(old => old.versionId === item.versionId));
+        assert.equal(added.length, 1);
+        const file = added[0], calls = posts().slice(held.postCount);
+        const returnedCalls = model.calls.slice(held.callStart);
+        const documentRead = returnedCalls.findIndex(call => call.path === intakeDocumentsPath && call.method === 'GET');
+        const uploaded = returnedCalls.findIndex(call => call.path === intakeDocumentsPath && call.operation === 'upload');
+        assert.ok(documentRead >= 0 && uploaded > documentRead, 'A fresh authorized document read precedes direct upload.');
+        assert.equal(returnedCalls[documentRead].status, 200);
+        assert.deepEqual([file.kind, file.owner, file.formNumber, file.part, file.source, file.receipt.sha256, file.receipt.sizeBytes],
+          [target.kind, target.owner, target.formNumber, target.part, target.source, sha256, bytes.length]);
+        for (const old of before.items) assert.deepEqual(after.items.find(item => item.versionId === old.versionId), old);
+        assert.equal(calls.length, loseResponse ? 2 : 1);
+        for (const call of calls) {
+          assert.equal(call.operation, 'upload');
+          assert.deepEqual(call.documentUploadAcknowledgement, file);
+          assert.deepEqual(call.jointUpload.source, target.source);
+        }
+        if (loseResponse) assert.deepEqual(calls[1].jointUpload, calls[0].jointUpload,
+          'Transport uncertainty reuses the original request ID, exact source, hash and byte count.');
+        const counts = await context.backend.documentCounts();
+        assert.deepEqual(counts, { versions: held.counts.versions + 1, currentReceipts: held.counts.currentReceipts + 1,
+          processingJobs: held.counts.processingJobs + 1 }, 'The named Upload action creates one exact receipt, version and atomic job, including after a lost response.');
+        const read = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+        assert.equal(read.status, 200); assert.deepEqual(read.value.data.intake.answers, answers);
+        assertExactReceiptMembers(read.value.data.intake.documentReceipts, after.items);
+        context.saved = structuredClone(read.value.data.intake); context.expected = structuredClone(context.saved);
+        assert.equal(model.saveBodies.length, 0);
+        observations.push({ kind, source: target.source, versionId: file.versionId, counts,
+          rowUploadReadyMs: Number(process.hrtime.bigint() - started) / 1e6,
+          hiddenPrivateInputRemoved: true, nativeHostPreserved: true, freshAdmissionRequired: true, noFileReview: true, transportRetry: loseResponse });
+        await resume();
+        assert.deepEqual(await context.backend.documentCounts(), counts, 'Resume cannot resend a retained choice.');
+        return file;
+      }
+      async function scanKeepsReview() {
+        const employer = context.saved.answers.guided.employers[0];
+        const scan = `[data-w2-source="${employer.id}"][data-form-number="2"] [data-joint-scan-page]`;
+        const counts = await context.backend.documentCounts(), postCount = posts().length;
+        await browser.send('Browser.setPermission', { origin: publicOrigin, permission: { name: 'camera' }, setting: 'denied' });
+        await openGuidedReceiptDetails(page, scan); await click(page, scan);
+        await waitFor(page, () => document.querySelector('[data-intake-camera-dialog] [data-document-camera="denied"] [data-camera-file]')?.matches(':enabled'));
+        assert.equal(posts().length, postCount);
+        await click(page, '[data-intake-camera-dialog] [data-camera-file]');
+        await selectJointNativeFile(page, path.join(app, jointPhotoSource, 'find-w2.jpg'), hostInput);
+        await waitForJointStep(page, 'confirm', jointSubmit);
+        await waitFor(page, () => {
+          const image = document.querySelector('[data-joint-preview-dialog] [data-joint-photo-preview]');
+          return image?.complete && image.naturalWidth > 0;
+        });
+        assert.equal(posts().length, postCount, 'The separate Scan fallback still requires review rather than direct upload.');
+        assert.deepEqual(await context.backend.documentCounts(), counts);
+        observations.push({ scanCameraPermissionDenied: true, scanFileFallbackRetainsReview: true,
+          noScanUploadWithoutReviewConsent: true, cameraShutterAcceptance: 'Not exercised by this focused run.' });
+        await click(page, '[data-joint-preview-dialog] [data-joint-back]');
+        await waitFor(page, () => !document.querySelector('[data-joint-preview-dialog]')
+          && !document.querySelector('[data-intake-native-file-picker]'));
+        await ready();
+        await waitForDocumentReads();
+        await noFileReview();
+      }
+      try {
+        await page.setViewport({ width: 390, height: 699, mobile: true });
+        await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+          const fetchDocument = window.fetch.bind(window);
+          const documentPath = ${JSON.stringify(intakeDocumentsPath)};
+          window.directUploadDocumentReads = 0;
+          window.fetch = async (input, options) => {
+            const url = new URL(input instanceof Request ? input.url : input, location.href);
+            const method = options?.method ?? (input instanceof Request ? input.method : 'GET');
+            if (url.origin !== location.origin || url.pathname !== documentPath || method !== 'GET') {
+              return fetchDocument(input, options);
+            }
+            window.directUploadDocumentReads++;
+            try { return await fetchDocument(input, options); }
+            finally { window.directUploadDocumentReads--; }
+          };
+        })();` });
+        await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
+        await resume();
+        if (context.phase === 'before') {
+          context.pickerReturn = { files: [await exactUpload('w2'), await exactUpload('w2'), await exactUpload('income', process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1')],
+            counts: await context.backend.documentCounts() };
+          assert.deepEqual(context.pickerReturn.files.slice(0, 2).map(file => file.formNumber), [1, 2]);
+          assert.notEqual(context.pickerReturn.files[0].receipt.documentId, context.pickerReturn.files[1].receipt.documentId,
+            'The next W-2 form returns to its own slot and never replaces the preceding form.');
+          await scanKeepsReview();
+          const original = structuredClone(context.saved.answers), target = await openTarget('income');
+          const held = await concealChoice(target), removed = structuredClone(original);
+          removed.guided.business = 'no'; delete removed.guided.businesses;
+          removed.guided.has1099Forms = 'no'; delete removed.guided.forms1099;
+          const changed = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: context.saved.revision, requestId: randomUUID(), answers: removed });
+          assert.equal(changed.status, 200); context.saved = structuredClone(changed.value.data.intake);
+          await revealChoice(held, null);
+          assert.equal(posts().length, held.postCount); assert.deepEqual(await context.backend.documentCounts(), held.counts);
+          const restored = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: context.saved.revision, requestId: randomUUID(), answers: original });
+          assert.equal(restored.status, 200); context.saved = structuredClone(restored.value.data.intake);
+          context.expected = structuredClone(context.saved);
+          observations.push({ removedSavedSourceDiscarded: true, noUploadOrPreview: true, originalAnswersRestored: true });
+        } else {
+          const fresh = await snapshot();
+          for (const old of context.pickerReturn.files) assert.deepEqual(fresh.items.find(item => item.versionId === old.versionId), old);
+          assert.deepEqual(await context.backend.documentCounts(), context.pickerReturn.counts);
+          const target = await openTarget('income'), held = await concealChoice(target);
+          const status = await context.backend.session('status'); assert.equal(status.status, 200);
+          const locked = await context.backend.session('lock', { signInId: status.value.signInId });
+          assert.equal(locked.status, 200); assert.equal(locked.value.reason, 'SESSION_LOCKED');
+          model.state.draftOpenGate = null; delivery.resolve(); delivery = null;
+          await page.send('Page.bringToFront');
+          await waitFor(page, ({ hostInput, privateDocuments, title }) => !document.querySelector(hostInput)
+            && !document.querySelector(privateDocuments) && document.body.innerText.includes(title),
+          { hostInput, privateDocuments, title: catalog.en.overview.session.lockedTitle });
+          await covering.close(); covering = null;
+          assert.equal(posts().length, held.postCount); assert.deepEqual(await context.backend.documentCounts(), held.counts);
+          assert.ok([401, 403].includes((await context.backend.documents('GET')).status));
+          observations.push({ actualNativeLockDiscardedChoice: true, currentDocumentReadDenied: true, noUploadOrPreview: true });
+        }
+        assert.equal(model.calls.some(call => ['send-review', 'send-replacement'].includes(call.operation)), false);
+        context.realDocumentsSummary = { filePickerReturn: true, observations, beforeAndAfterRestart: true,
+          changedIdentityExpiryAndSimulatedCancelCoveredSeparatelyByUnitChecks: true };
+      } finally {
+        model.state.draftOpenGate = null; delivery?.resolve(); await covering?.close(); stopChooserCount();
+        await waitForDocumentReads();
+        await page.send('Page.setInterceptFileChooserDialog', { enabled: false });
+        await current.close();
+      }
+    }
+
+    async function nativeShorterPhoneWording() {
+      const context = databaseRun;
+      const locale = context.shorterPhoneWordingLocale;
+      const taxFilingCaseId = context.backend.caseId;
+      const opened = await context.backend.request('read', { taxFilingCaseId });
+      assert.equal(opened.status, 200);
+      const saved = await context.backend.request('save', {
+        taxFilingCaseId, expectedRevision: opened.value.data.intake.revision, requestId: randomUUID(),
+        answers: { filingStatus: 'single', residenceState: 'TX', dependentCount: 0,
+          guided: { hasDependents: 'no', wages: 'no', business: 'yes', has1099Forms: 'no' } },
+      });
+      assert.equal(saved.status, 200);
+      assert.deepEqual(saved.value.data.intake.answers.guided.businesses ?? [], []);
+      context.saved = saved.value.data.intake;
+      const ordered = ['filing', 'household', 'income', 'followups', 'review'];
+      const current = await scenario('light', 390, 699, undefined, context.documents);
+      const { page, model } = current;
+      try {
+        const { sectionsLabel, sections, addSourceRequired } = catalog[locale].intake.guided;
+        const headings = ordered.map(key => sections[key]);
+        const addJob = '[data-guided-add-source="business"]';
+        const uploadSurface = '[data-guided-question-upload]';
+        const domainPostCount = () => model.calls.filter(call => call.method === 'POST'
+          && ['/api/account/intake', intakeDocumentsPath].includes(call.path)).length;
+        await page.setViewport({ width: 390, height: 699, mobile: true });
+        await current.goto(guidedIntakeRoute(locale));
+        await waitFor(page, selector => document.querySelector(selector)?.checkVisibility()
+          && !document.querySelector(selector).disabled, addJob);
+        const beforeHousehold = await context.backend.request('read', { taxFilingCaseId });
+        assert.equal(beforeHousehold.status, 200);
+        const acknowledgedHousehold = beforeHousehold.value.data.intake;
+        assert.equal(acknowledgedHousehold.answers.guided.hasDependents, 'no');
+        assert.equal(acknowledgedHousehold.answers.dependentCount, 0);
+        await clickText(page, catalog[locale].intake.guided.back);
+        await waitFor(page, () => document.querySelector('[data-guided-intake-step="dependents"]')
+          ?.getAttribute('aria-busy') === 'false');
+        const householdControls = await page.eval(() => {
+          const group = document.querySelector('[data-guided-intake-step="dependents"]');
+          const input = group.querySelector('#intake-dependents');
+          const uncertainty = group.querySelector('[data-guided-dependent-uncertain]');
+          return { numberInputs: [...group.querySelectorAll('input[type="number"]')].filter(node => node.checkVisibility()).length,
+            id: input?.id, value: input?.value, min: input?.min,
+            uncertaintyVisible: uncertainty?.checkVisibility(), uncertaintyEnabled: uncertainty?.matches(':enabled'),
+            uncertaintyPressed: uncertainty?.getAttribute('aria-pressed') };
+        });
+        assert.deepEqual(householdControls, { numberInputs: 1, id: 'intake-dependents', value: '0', min: '0',
+          uncertaintyVisible: true, uncertaintyEnabled: true, uncertaintyPressed: 'false' },
+        'The saved No answer appears as one explicit zero, alongside the separate Not sure action.');
+        await click(page, '[data-guided-dependent-uncertain]');
+        await waitFor(page, () => document.querySelector('[data-guided-intake-step="dependents"] #intake-dependents')?.value === ''
+          && document.querySelector('[data-guided-dependent-uncertain]')?.getAttribute('aria-pressed') === 'true');
+        await click(page, '[data-guided-continue]');
+        await waitFor(page, selector => document.querySelector('[data-guided-intake-step="wages"]')
+          ?.getAttribute('aria-busy') === 'false' && document.querySelector(selector)?.matches(':enabled'), addJob);
+        const afterHousehold = await context.backend.request('read', { taxFilingCaseId });
+        assert.equal(afterHousehold.status, 200);
+        const uncertaintySaved = afterHousehold.value.data.intake;
+        assert.ok(uncertaintySaved.revision > acknowledgedHousehold.revision);
+        assert.equal(uncertaintySaved.answers.guided.hasDependents, 'unsure');
+        assert.equal(uncertaintySaved.answers.dependentCount, null);
+        assert.deepEqual(uncertaintySaved.answers, { ...acknowledgedHousehold.answers, dependentCount: null,
+          guided: { ...acknowledgedHousehold.answers.guided, hasDependents: 'unsure' } },
+        'Continue saves the real uncertainty answer without changing other facts or fabricating people.');
+        const household = { ...householdControls, savedChoice: uncertaintySaved.answers.guided.hasDependents,
+          savedCount: uncertaintySaved.answers.dependentCount, returnedToIncome: true };
+        const progress = await page.eval(() => {
+          const list = document.querySelector('.guided-intake-sections');
+          return { label: list.getAttribute('aria-label'),
+            titles: [...list.querySelectorAll('li')].map(item => item.textContent.trim()),
+            current: [...list.querySelectorAll('[aria-current="step"]')].map(item => item.textContent.trim()) };
+        });
+        assert.deepEqual(progress, { label: sectionsLabel, titles: headings, current: [sections.income] });
+        await click(page, '[data-guided-continue]');
+        await waitFor(page, ({ addJob, addSourceRequired }) => {
+          const error = document.querySelector('#guided-intake-error');
+          const button = document.querySelector(addJob);
+          return error?.checkVisibility() && error.textContent.trim() === addSourceRequired
+            && document.activeElement === button && button.getAttribute('aria-describedby') === error.id;
+        }, { addJob, addSourceRequired });
+        assert.equal(model.calls.some(call => call.jointUpload), false);
+        await captureAccess(page, 'shorter-intake-wording-' + locale);
+        const saveCount = () => context.requests.filter(row => row.operation === 'save').length;
+        const beforeAdd = saveCount(), postsBeforeAdd = domainPostCount();
+        await click(page, addJob);
+        await waitFor(page, surface => document.querySelector('[data-guided-intake-step="wages"]')
+          ?.getAttribute('aria-busy') === 'false' && document.querySelector(surface)?.checkVisibility(), uploadSurface);
+        const action = context.requests.findLast(row => row.operation === 'save');
+        assert.equal(saveCount(), beforeAdd + 1);
+        assert.equal(action?.status, 200);
+        assert.equal(domainPostCount(), postsBeforeAdd + 1, 'Opening the upload surface sends only the acknowledged source Save.');
+        const resumed = await context.backend.request('read', { taxFilingCaseId });
+        assert.equal(resumed.status, 200);
+        const acknowledged = resumed.value.data.intake;
+        assert.equal(acknowledged.revision, action.acknowledgedRevision);
+        assert.equal(acknowledged.answers.guided.businesses.length, 1);
+        const [business] = acknowledged.answers.guided.businesses;
+        assert.equal(business.id, action.input.answers.guided.businesses[0].id);
+        const exactUploader = uploadSurface + ' [data-joint-upload-file][data-guided-source-action]'
+          + '[data-guided-add-record="' + business.id + '"][data-record="income"]';
+        await waitFor(page, selector => {
+          const button = document.querySelector(selector);
+          return button?.matches(':enabled') && document.activeElement === button;
+        }, exactUploader);
+        assert.equal(saveCount(), beforeAdd + 1);
+        assert.equal(model.calls.some(call => call.jointUpload), false);
+        assert.equal((await context.refreshDocuments()).items.length, 0);
+        assert.equal(context.requests.some(row => row.operation === 'send-review'), false);
+        const postsBeforeBack = domainPostCount();
+        const backSelector = await page.eval(({ surface, label }) => {
+          const buttons = [...document.querySelectorAll(surface + ' button')]
+            .filter(button => button.checkVisibility() && !button.disabled && button.textContent.trim() === label);
+          if (buttons.length !== 1) return null;
+          buttons[0].dataset.fixtureClick = 'target';
+          return surface + ' [data-fixture-click="target"]';
+        }, { surface: uploadSurface, label: catalog[locale].intake.Documents.back });
+        assert.ok(backSelector, 'The current-question upload surface has one visible Back action.');
+        try { await click(page, backSelector); }
+        finally { await page.eval(() => document.querySelectorAll('[data-fixture-click]').forEach(node => node.removeAttribute('data-fixture-click'))); }
+        await waitFor(page, ({ surface, addJob }) => !document.querySelector(surface)
+          && document.querySelector('[data-guided-intake-step="wages"]')?.getAttribute('aria-busy') === 'false'
+          && document.querySelector(addJob)?.checkVisibility()
+          && document.activeElement === document.querySelector(addJob), { surface: uploadSurface, addJob });
+        assert.equal(saveCount(), beforeAdd + 1, 'Closing an unused upload retains the acknowledged draft without another Save.');
+        assert.equal(domainPostCount(), postsBeforeBack, 'Back sends no Intake or document POST.');
+        assert.equal(model.calls.some(call => call.jointUpload), false);
+        assert.equal((await context.refreshDocuments()).items.length, 0);
+        assert.equal(context.requests.some(row => row.operation === 'send-review'), false);
+        let questionFile;
+        if (locale === 'en') {
+          const jobButton = '[data-guided-open-source="' + business.id + '"]';
+          await click(page, jobButton);
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step="business-name:0"]')
+            ?.getAttribute('aria-busy') === 'false');
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, () => document.activeElement?.id === 'intake-business-name'
+            && document.querySelector('#guided-intake-error')?.checkVisibility());
+          assert.equal(saveCount(), beforeAdd + 1, 'An incomplete job stays open without another Save.');
+          assert.equal(domainPostCount(), postsBeforeBack, 'Missing job answers do not send an Intake or document POST.');
+          await click(page, 'label:has(input[name="businessIncomeRecords"][value="unsure"])');
+          const incomeAction = '[data-guided-open-record="' + business.id + '"][data-record="income"]';
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), incomeAction);
+          await click(page, incomeAction);
+          await waitFor(page, surface => document.querySelector(surface)?.checkVisibility()
+            && document.querySelector('[data-guided-intake-step="business-name:0"]')?.getAttribute('aria-busy') === 'false', uploadSurface);
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+            && document.activeElement === document.querySelector(selector), exactUploader);
+          const before = await context.refreshDocuments();
+          const counts = await context.backend.documentCounts();
+          const beforeRead = await context.backend.request('read', { taxFilingCaseId });
+          assert.equal(beforeRead.status, 200);
+          const answers = structuredClone(beforeRead.value.data.intake.answers);
+          assert.equal(answers.guided.businesses.find(row => row.id === business.id)?.incomeRecords, 'unsure');
+          const savesBeforeUpload = saveCount();
+          const bytes = businessRecordPdf('Fictional current-question income record', ['SYNTHETIC ONLY', 'Sample amount: 100.00']);
+          const filename = path.join(output, 'question-upload-income.pdf');
+          await writeFile(filename, bytes, { flag: 'wx', mode: 0o600 });
+          const sha256 = createHash('sha256').update(bytes).digest('hex');
+          const documentPosts = () => model.calls.filter(call => call.path === intakeDocumentsPath && call.method === 'POST');
+          const beforePosts = documentPosts().length;
+          const opened = deferred();
+          const stop = browser.on(page.sessionId, 'Page.fileChooserOpened', event => opened.resolve(event));
+          const timer = setTimeout(() => opened.resolve(null), 6000);
+          let chosen;
+          try { await click(page, exactUploader); chosen = await opened.promise; }
+          finally { clearTimeout(timer); stop(); }
+          assert.ok(chosen?.backendNodeId, 'The exact current-question action opens the native file chooser.');
+          let covering;
+          const callStart = model.calls.length;
+          try {
+            covering = await coverPage(page, '[data-guided-grouped]');
+            await selectJointNativeFile(page, filename, '[data-intake-native-file-picker]');
+            await waitFor(page, () => document.querySelector('[data-intake-native-file-picker]')?.files.length === 0);
+            assert.equal(documentPosts().length, beforePosts, 'A concealed file selection does not upload bytes.');
+            assert.deepEqual(await context.backend.documentCounts(), counts);
+            await page.send('Page.bringToFront');
+            const receiptDeadline = Date.now() + 15_000;
+            while (!documentPosts().slice(beforePosts).some(call => call.documentUploadAcknowledgement)
+              && Date.now() < receiptDeadline) await delay(60);
+            assert.ok(documentPosts().slice(beforePosts).some(call => call.documentUploadAcknowledgement),
+              'The native upload returns its receipt before the scoped panel is considered complete.');
+            await waitFor(page, surface => !document.querySelector(surface)
+              && document.querySelector('[data-guided-intake-step="business-name:0"]')?.getAttribute('aria-busy') === 'false', uploadSurface);
+          } finally { await covering?.close(); }
+          const calls = model.calls.slice(callStart);
+          const admitted = calls.findIndex(call => call.path === '/api/account/intake' && call.operation === 'admit' && call.status === 200);
+          const documentRead = calls.findIndex(call => call.path === intakeDocumentsPath && call.method === 'GET' && call.status === 200);
+          const uploaded = calls.findIndex(call => call.path === intakeDocumentsPath && call.operation === 'upload');
+          assert.ok(admitted >= 0 && documentRead > admitted && uploaded > documentRead,
+            'Fresh native admission and the current document read precede the question upload.');
+          const uploads = documentPosts().slice(beforePosts);
+          assert.equal(uploads.length, 1);
+          const [upload] = uploads;
+          assert.equal(upload.status, 200);
+          const after = await context.refreshDocuments();
+          const added = after.items.filter(file => !before.items.some(old => old.versionId === file.versionId));
+          assert.equal(added.length, 1);
+          const [file] = added;
+          assert.deepEqual(file, upload.documentUploadAcknowledgement);
+          assert.deepEqual([file.kind, file.owner, file.formNumber, file.part, file.source, file.receipt.sha256, file.receipt.sizeBytes],
+            ['support', 'primary', 1, 'whole', { type: 'business', id: business.id, record: 'income' }, sha256, bytes.length]);
+          assert.deepEqual(upload.jointUpload.source, file.source);
+          for (const old of before.items) assert.deepEqual(after.items.find(file => file.versionId === old.versionId), old);
+          assert.deepEqual(await context.backend.documentCounts(), { versions: counts.versions + 1,
+            currentReceipts: counts.currentReceipts + 1, processingJobs: counts.processingJobs + 1 });
+          const savedAfterUpload = await context.backend.request('read', { taxFilingCaseId });
+          assert.equal(savedAfterUpload.status, 200);
+          assert.deepEqual(savedAfterUpload.value.data.intake.answers, answers);
+          await waitFor(page, () => document.querySelector('[data-guided-record-received="business-income-records"]')?.checkVisibility()
+            && !document.querySelector('[data-guided-question="business-income-records"] input'));
+          assertExactReceiptMembers(savedAfterUpload.value.data.intake.documentReceipts, after.items);
+          assert.equal(saveCount(), savesBeforeUpload, 'File receipt acknowledgement does not Save the incomplete job answers again.');
+          assert.equal(context.requests.some(row => row.operation === 'send-review'), false);
+          questionFile = { source: file.source, versionId: file.versionId, sha256,
+            stayedOnOriginatingQuestion: true, concealedUploadCount: 0, freshNativeAdmission: true, explicitSendCount: 0,
+            currentReceiptReplacedQuestion: true, earlierAvailabilityAnswerPreserved: true };
+        }
+        receipt.flows.push({ name: 'Shorter phone Intake wording, missing-source focus and acknowledged Add',
+          viewport: [390, 699], locale, progress, household, addSourceRequired, focusedMissingSource: 'business',
+          savedJobOpenedExactIncomeUpload: true, uploadKeptCurrentIncomeQuestion: true,
+          backReturnedFocusToOriginalAdd: true, noUploadOrSendOnBack: true, ...(questionFile ? { questionFile } : {}) });
+      } finally { await current.close(); }
+    }
+
+    async function nativeShorterPhoneCase() {
+      const context = databaseRun;
+      const timed = context.californiaTiming;
+      const fresh = context.freshCustomer;
+      const ordinaryHandoff = context.ordinaryStaffHandoff;
+      const california = context.shorterPhone === 'california-household';
+      const residence = california || context.practiceFiling ? 'CA' : 'TX';
+      const filingStatus = ordinaryHandoff ? 'marriedFilingJointly' : california ? 'headOfHousehold' : 'single';
+      const leavePrintedDetails = california && (Boolean(timed) || process.env.JAMBO_ACCOUNT_PRINTED_1099 === '1');
+      const current = await scenario('light', 390, 699, undefined, context.documents);
+      const { page, model } = current;
+      let begun;
+      const elapsed = () => Number(process.hrtime.bigint() - begun) / 1e6;
+      const proof = { name: ordinaryHandoff ? 'Ordinary Texas joint Intake, checked upload, Send and Staff pickup'
+        : freshCustomerLockReturn ? 'Native signup, Dashboard Start and return to the exact locked draft'
+        : fresh ? 'Native registration, first Intake and checked W-2' : 'Shorter phone Intake from empty answers to exact native Send',
+        case: ordinaryHandoff ? 'joint-tx' : context.shorterPhone, viewport: [390, 699], sections: [], uploads: [], timingsMs: {} };
+      receipt.flows.push(proof);
+      const continueButton = '[data-guided-continue]';
+      const shorter = '[data-guided-grouped][data-guided-intake-step]';
+      const uploadSurface = '[data-guided-question-upload]';
+      const root = await mkdtemp(path.join(output, 'shorter-phone-files-'));
+      let caseId = context.backend.caseId;
+      const expectedTotal = california ? 7 : 1;
+      const nativeRequest = (pathname, payload) => page.eval(async ({ pathname, payload }) => {
+        const response = await fetch(pathname, { credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          ...(payload ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) } : {}) });
+        return { status: response.status, value: await response.json() };
+      }, { pathname, payload });
+      const intakeRequest = timed || fresh ? (operation, input) => nativeRequest('/api/account/intake', { operation, input })
+        : (operation, input) => context.backend.request(operation, input);
+      const refreshDocuments = timed || fresh ? async () => {
+        const result = await nativeRequest(`${intakeDocumentsPath}?caseId=${caseId}`);
+        assert.equal(result.status, 200);
+        return context.acceptDocumentSnapshot(result.value);
+      } : () => context.refreshDocuments();
+
+      const ready = () => waitFor(page, selector => {
+        const group = document.querySelector(selector);
+        return group?.getAttribute('aria-busy') === 'false'
+          && !group.querySelector('[data-intake-progress]') && !!group.dataset.guidedIntakeStep;
+      }, shorter);
+      const steps = () => page.eval(() => ({
+        current: document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep,
+        fields: [...document.querySelectorAll('[data-guided-question]')].map(node => node.dataset.guidedQuestion),
+      }));
+      const visible = selector => page.eval(selector => Boolean(document.querySelector(selector)?.checkVisibility()), selector);
+      async function available(selector, timeout) {
+        await waitFor(page, selector => !!document.querySelector(selector)?.matches(':enabled'), selector, timeout);
+      }
+      async function observedReview(matches, waitMs) {
+        const deadline = Date.now() + waitMs;
+        do {
+          const ready = context.requests.find(row => row.readyAt && matches(row.readyReview));
+          if (ready) return ready;
+          await delay(50);
+        } while (Date.now() < deadline);
+        assert.fail('The ordinary Review did not acknowledge the seven checked versions.');
+      }
+      const field = (name, selector) => '[data-guided-question="' + name + '"] ' + selector;
+      async function radio(name, value) {
+        const selector = 'label:has(input[type="radio"][name="' + name + '"][value="' + value + '"])';
+        if (!await page.eval(selector => document.querySelector(selector)?.querySelector('input')?.checked, selector)) {
+          await click(page, selector);
+        }
+      }
+      async function setText(selector, value, type = 'text') {
+        if (await page.eval(selector => document.querySelector(selector)?.value, selector) === value) return;
+        if (type === 'date') {
+          assert.equal(await page.eval(({ selector, value }) => {
+            const input = document.querySelector(selector);
+            if (!input || input.disabled) return false;
+            input.focus();
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return input.value === value;
+          }, { selector, value }), true);
+        } else {
+          assert.equal(await page.eval(selector => {
+            const input = document.querySelector(selector);
+            if (!input || input.disabled) return false;
+            input.focus();
+            input.select();
+            return true;
+          }, selector), true);
+          await page.send('Input.insertText', { text: value });
+        }
+        await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value });
+      }
+      async function advance() {
+        const before = (await steps()).current;
+        await click(page, continueButton);
+        await waitFor(page, ({ selector, before }) => {
+          const group = document.querySelector(selector);
+          return !!group && group.dataset.guidedIntakeStep !== before
+            && group.getAttribute('aria-busy') === 'false' && !group.querySelector('[data-intake-progress]');
+        }, { selector: shorter, before });
+      }
+      async function readDraft() {
+        const result = await intakeRequest('read', { taxFilingCaseId: caseId });
+        assert.equal(result.status, 200);
+        return result.value.data.intake;
+      }
+      function savedSources(answers, type) {
+        const guided = answers.guided;
+        return (type === 'employer' ? guided?.employers
+          : type === 'business' ? guided?.businesses : guided?.forms1099) ?? [];
+      }
+      function expectSavedSource(answers, source) {
+        assert.ok(savedSources(answers, source.type).some(row => row.id === source.id),
+          'The browser can send only to the acknowledged source.');
+      }
+      function sourceUploader({ type, id, record }) {
+        const target = type === 'employer' ? '[data-guided-add-employer="' + id + '"]'
+          : type === 'business' ? '[data-guided-add-record="' + id + '"][data-record="' + record + '"]'
+          : '[data-guided-add-1099="' + id + '"]';
+        return '[data-joint-upload-file]' + target;
+      }
+
+      async function sendFile(source) {
+        const originatingStep = (await steps()).current;
+        const scoped = await visible(uploadSurface);
+        const { type, id, record } = source;
+        const saved = await readDraft();
+        expectSavedSource(saved.answers, source);
+        assert.ok(context.requests.some(row => row.operation === 'save'
+          && row.status === 200 && row.acknowledgedRevision <= saved.revision
+          && (row.input.answers.guided?.employers?.some(item => item.id === id)
+            || row.input.answers.guided?.businesses?.some(item => item.id === id)
+            || row.input.answers.guided?.forms1099?.some(item => item.id === id))),
+        'The browser receives a real Save acknowledgment for the source before sending a file.');
+        const printed = ['SYNTHETIC ONLY', 'Source ' + id, 'No actual taxpayer data.'];
+        if (context.rehearseReviewedReturn && !context.practiceFiling && type === 'employer') {
+          const { estimateExamples2026 } = await import('../tax-practice.test.mjs');
+          const texas = estimateExamples2026.fixtures.find(item => item.id === 'tx-private-rehearsal');
+          assert.ok(texas && texas.taxYear === 2026 && texas.state === 'TX');
+          const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+          printed.push('1 Wages, tips, other compensation: ' + money.format(texas.wages),
+            '2 Federal income tax withheld: ' + money.format(texas.federal.withholding));
+        }
+        const supplied = timed?.files[proof.uploads.length];
+        const filename = supplied?.path ?? path.join(root, record + '-' + proof.uploads.length + '.pdf');
+        const bytes = supplied ? await readFile(filename)
+          : businessRecordPdf(type === 'employer' ? 'Fictional 2026 Form W-2' : 'Fictional ' + record, printed);
+        if (!supplied) await writeFile(filename, bytes);
+        const previous = (await refreshDocuments()).items;
+        const attempted = model.calls.filter(call => call.jointUpload).length;
+        const uploader = (scoped ? uploadSurface + ' ' : '') + sourceUploader(source);
+        await openGuidedReceiptDetails(page, uploader);
+        await available(uploader);
+        const opened = deferred();
+        const stop = browser.on(page.sessionId, 'Page.fileChooserOpened', event => opened.resolve(event));
+        const timer = setTimeout(() => opened.resolve(null), 6000);
+        let chosen;
+        try {
+          await click(page, uploader);
+          chosen = await opened.promise;
+        } finally {
+          clearTimeout(timer);
+          stop();
+        }
+        assert.ok(chosen?.backendNodeId, 'The row opens the browser file chooser.');
+        proof.timingsMs.firstDocumentChooser ??= elapsed();
+        assert.equal(model.calls.filter(call => call.jointUpload).length, attempted, 'Opening the chooser sends no upload.');
+        if (ordinaryHandoff) {
+          const worker = await context.backend.parkOrdinaryDocumentWorker();
+          assert.equal(worker.phase, 'idle', 'The document-only Worker must be parked before the saved upload wakes it.');
+        }
+        const fileSelectedAt = performance.now();
+        await selectJointNativeFile(page, filename, '[data-intake-native-file-picker]');
+        if (scoped || timed || ordinaryHandoff) {
+          const receiptDeadline = Date.now() + 15_000;
+          while (!model.calls.filter(call => call.jointUpload).slice(attempted).some(call => call.documentUploadAcknowledgement)
+            && Date.now() < receiptDeadline) await delay(60);
+          assert.ok(model.calls.filter(call => call.jointUpload).slice(attempted).some(call => call.documentUploadAcknowledgement),
+            'A scoped upload returns its native receipt before the panel closes.');
+          if (scoped) await waitFor(page, ({ surface, originatingStep }) => !document.querySelector(surface)
+            && document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === originatingStep
+            && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false',
+          { surface: uploadSurface, originatingStep });
+        }
+        if (!scoped) await waitFor(page, count => document.querySelectorAll('[data-joint-item]').length === count, previous.length + 1);
+        assert.equal(await visible('[data-joint-preview-dialog]'), false);
+        assert.equal(model.calls.filter(call => call.jointUpload).length, attempted + 1);
+        const call = model.calls.findLast(call => call.jointUpload);
+        assert.equal(call.status, 200);
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        if (ordinaryHandoff) {
+          const versionId = call.documentUploadAcknowledgement.versionId;
+          await waitFor(page, ({ id, versionId }) => {
+            const card = document.querySelector(`[data-joint-form][data-source-id="${id}"]`);
+            return Boolean(card?.querySelector(`[data-joint-item][data-version-id="${versionId}"]`)
+              && card.querySelector('[data-joint-receipt-summary]')?.checkVisibility());
+          }, { id, versionId });
+          const receiptVisibleAt = performance.now();
+          assert.ok(call.uploadSavedAt >= fileSelectedAt && receiptVisibleAt >= call.uploadSavedAt);
+          proof.timingsMs.fileSelectionToSavedUpload = call.uploadSavedAt - fileSelectedAt;
+          proof.timingsMs.savedUploadToVisibleReceipt = receiptVisibleAt - call.uploadSavedAt;
+        }
+        if (timed) {
+          assert.equal(supplied.record, record);
+          assert.equal(supplied.sha256, sha256);
+          assert.ok(call.receivedAt >= begun);
+          proof.timingsMs.lastUpload = Number(call.receivedAt - begun) / 1e6;
+          proof.timingsMs.firstUpload ??= proof.timingsMs.lastUpload;
+        }
+        assert.deepEqual(call.jointUpload.source, source);
+        assert.equal(call.jointUpload.sha256, sha256);
+        const next = await refreshDocuments();
+        for (const old of previous) assert.deepEqual(next.items.find(item => item.versionId === old.versionId), old);
+        const added = next.items.filter(item => !previous.some(old => old.versionId === item.versionId));
+        assert.equal(added.length, 1);
+        assert.deepEqual(added[0], call.documentUploadAcknowledgement);
+        expectSavedSource((await readDraft()).answers, source);
+        if (!timed && !ordinaryHandoff) {
+          // Existing isolated cases process this increment before continuing.
+          const processing = await context.backend.processDocuments();
+          assert.ok(processing.results.some(result => result.versionId === added[0].versionId && result.outcome === 'safe'));
+          const processed = await refreshDocuments();
+          const safety = processed.safety.find(row => row.versionId === added[0].versionId);
+          assert.ok(safety?.current && safety.status === 'safe' && safety.preview);
+          assert.equal(safety.sha256, sha256);
+        }
+        proof.uploads.push({ source, versionId: added[0].versionId, uploadRequestId: call.jointUpload.requestId, sha256,
+          ...(timed ? { file: path.basename(filename), receiptAtMs: proof.timingsMs.lastUpload } : {}) });
+        proof.timingsMs.firstUpload ??= elapsed();
+        return added[0];
+      }
+      const early = { employers: [], jobs: [], forms: [] };
+      async function addEarly(type, record, existing) {
+        const action = '[data-guided-add-source="' + type + '"]';
+        await available(action);
+        assert.equal((await steps()).current, 'wages', 'Add is available on the income overview before the checklist.');
+        const prior = await readDraft();
+        assert.equal(savedSources(prior.answers, type).length, existing.length);
+        await click(page, action);
+        await waitFor(page, surface => document.querySelector('[data-guided-intake-step="wages"]')
+          ?.getAttribute('aria-busy') === 'false' && document.querySelector(surface)?.checkVisibility(), uploadSurface);
+        const acknowledged = await readDraft();
+        const entries = savedSources(acknowledged.answers, type);
+        const priorIds = savedSources(prior.answers, type).map(row => row.id);
+        assert.equal(entries.length, priorIds.length + 1);
+        assert.deepEqual(entries.slice(0, -1).map(row => row.id), priorIds);
+        const newEntry = entries.at(-1);
+        assert.ok(acknowledged.revision > prior.revision);
+        const uploader = uploadSurface + ' ' + sourceUploader({ type, id: newEntry.id, record });
+        await waitFor(page, selector => {
+          const button = document.querySelector(selector);
+          return button?.matches(':enabled') && document.activeElement === button;
+        }, uploader);
+        assert.equal(model.calls.filter(call => call.jointUpload).length, proof.uploads.length, 'Adding a source sends no upload.');
+        if (type === 'form1099') {
+          assert.ok(!newEntry.type || newEntry.type === 'unsure');
+          assert.ok(!newEntry.payer, 'An early upload does not require typing the printed payer.');
+        }
+        const file = await sendFile({ type, id: newEntry.id, record });
+        existing.push(file);
+        assert.equal((await steps()).current, 'wages', 'An acknowledged early upload keeps its originating Income question.');
+        assert.equal(await visible(uploadSurface), false);
+        await ready();
+      }
+
+      try {
+        await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
+        await page.setViewport({ width: 390, height: 699, mobile: true });
+        if (timed) {
+          await page.goto(publicOrigin + '/en/sign-in', { settleMs: 100 });
+          await completeRoutedSignIn(page, 'en', undefined, { credentials: timed.credentials, readCode: timed.readCode });
+          await waitFor(page, () => !/\/(sign-in|challenge)$/.test(location.pathname));
+        }
+        const signup = fresh ? await completeFreshCustomerSetup(page, context) : null;
+        if (signup) assert.equal(signup.caseCount, 0);
+        else await current.goto('/en/dashboard');
+        const start = '.dashboard-hero-actions button.dashboard-action';
+        await available(start);
+        const openCaseId = await page.eval(selector => document.querySelector(selector)?.dataset.dashboardDraft ?? null, start);
+        if (fresh) {
+          assert.equal(openCaseId, null, 'The new customer must open Start, before any owned case or draft exists.');
+          assert.equal(context.backend.caseId, null);
+          assert.equal(await page.eval(() => document.querySelectorAll('[data-dashboard-draft]').length), 0);
+        } else assert.ok(openCaseId === caseId || timed && openCaseId === null,
+          'The ordinary Dashboard offers Start or the exact allowed empty case.');
+        begun = process.hrtime.bigint();
+        await click(page, start);
+        await ready();
+        if (signup) {
+          const creates = context.requests.filter(call => call.operation === 'create-or-resume');
+          assert.equal(creates.length, 1);
+          const [created] = creates;
+          assert.equal(created.status, 200);
+          assert.equal(created.viewerUserId, signup.userId);
+          assert.equal(created.acknowledgedRevision, 1);
+          assert.match(created.caseId, /^[0-9a-f-]{36}$/);
+          caseId = created.caseId;
+          assert.equal(context.backend.caseId, caseId);
+          assert.equal(await page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
+          proof.registration = { verifiedEmail: true, authenticator: true, acknowledgedRecoveryCodes: true, passkeySkipped: true,
+            beforeStartCaseCount: signup.caseCount, caseId, startRequestId: created.input.requestId };
+        }
+        const first = await steps();
+        assert.equal(first.current, 'filing');
+        assert.ok(first.fields.includes('filing') && first.fields.includes('residence'),
+          'The phone starts with filing and state together.');
+        const narrowNavigation = await page.eval(() => ({
+          dashboards: [...document.querySelectorAll('a[href$="/dashboard"]')].filter(link => link.checkVisibility()).length,
+          locks: [...document.querySelectorAll('[data-client-session-lock]')].filter(button => button.checkVisibility()).length,
+          navigationLock: Boolean(document.querySelector('[data-intake-session-in-navigation] [data-client-session-lock]')?.checkVisibility()),
+          separateActions: [...document.querySelectorAll('.account-back-link, .account-main > .account-session')]
+            .filter(control => control.checkVisibility()).length,
+          horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+        }));
+        assert.deepEqual(narrowNavigation, { dashboards: 1, locks: 1, navigationLock: true, separateActions: 0, horizontalOverflow: false },
+          'The narrow screen retains one visible Dashboard link and one Lock now control.');
+        proof.narrowNavigation = narrowNavigation;
+        if (timed || fresh) {
+          context.saved = await readDraft();
+        } else {
+          const opening = context.requests.find(row => row.operation === 'read' && row.input.taxFilingCaseId === caseId);
+          assert.equal(opening?.status, 200, 'The Dashboard opens the existing empty case through the native read.');
+        }
+        assert.equal(context.requests.some(row => ['save', 'send-review'].includes(row.operation)), false);
+        const initialCreates = context.requests.filter(row => row.operation === 'create-or-resume');
+        if (!fresh) {
+          if (timed) assert.ok(initialCreates.length <= 1 && initialCreates.every(row => row.status === 200));
+          else assert.equal(initialCreates.length, 0);
+        }
+        assert.equal(context.saved.taxFilingCaseId, caseId);
+        assert.equal(context.saved.revision, fresh ? 1 : 0);
+        if (ordinaryHandoff) assert.equal(context.saved.ordinaryReviewEnabled, true, 'The approved release must be available on the first native draft read.');
+        assert.equal(context.saved.answers.filingStatus, null);
+        assert.equal(context.saved.answers.residenceState, null);
+        assert.equal(context.saved.answers.dependentCount, null);
+        if (freshCustomerLockReturn) {
+          const draftPath = `/en${exactIntakePath(caseId)}`;
+          const initialRevision = context.saved.revision;
+          const dialog = '.reauthentication-dialog';
+          const form = `${dialog} form.authentication-form`;
+          const emailInput = `${form} input[name="email"]`;
+          const codeInput = `${form} input[name="signInCode"]`;
+          await click(page, '[data-intake-session-in-navigation] [data-client-session-lock]');
+          await waitFor(page, selector => !document.querySelector(selector), shorter);
+          const locked = await nativeRequest('/api/account/session/status');
+          assert.equal(locked.status, 200);
+          assert.equal(locked.value.reason, 'SESSION_LOCKED');
+          const refusedDraft = await intakeRequest('read', { taxFilingCaseId: caseId });
+          assert.ok([401, 403].includes(refusedDraft.status), 'The locked session must not serve the private draft.');
+          await clickText(page, catalog.en.overview.session.signIn);
+          const { email, password } = await context.backend.freshCustomerCredentials();
+          await typeRoutedAuthInput(page, emailInput, email);
+          await typeRoutedAuthInput(page, `${form} input[name="currentPassword"]`, password);
+          await click(page, `${form} button[type="submit"]`);
+          await available(codeInput);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), shorter), false);
+          await typeRoutedAuthInput(page, codeInput, (await context.backend.freshCustomerCode('totp')).code);
+          await click(page, `${form} button[type="submit"]`);
+          await ready();
+          assert.equal(await page.eval(() => location.pathname), draftPath);
+          assert.equal(await visible(dialog), false);
+          const setup = await nativeRequest('/api/onboarding/status');
+          assert.equal(setup.status, 200);
+          const { account, session } = setup.value;
+          assert.equal(account?.id, signup.userId);
+          assert.ok(session?.id && session.id !== signup.sessionId);
+          assert.equal(session.factorMethod, 'totp');
+          const resumed = await readDraft();
+          assert.equal(resumed.taxFilingCaseId, caseId);
+          assert.equal(resumed.revision, initialRevision);
+          assert.equal(context.requests.filter(call => call.operation === 'create-or-resume').length, 1);
+          assert.equal(context.requests.some(call => call.operation === 'send-review'), false);
+          proof.lockReturn = { concealed: true, newNativeSession: true, sameDraft: true, caseId, revision: resumed.revision,
+            samePath: draftPath, uploadOrSend: false };
+          return;
+        }
+        if (!timed) {
+          const beforeEdits = await context.backend.retainedIntakeRows();
+          assert.deepEqual(beforeEdits.tax_filing_case_guided_intake_handoff, []);
+          assert.equal(beforeEdits.tax_filing_case_intake_command.length, fresh ? 1 : 0);
+          assert.equal(beforeEdits.tax_filing_case_guided_intake_command.length, fresh ? 1 : 0);
+        }
+        assert.equal((await refreshDocuments()).items.length, 0);
+        proof.opened = { existingEmptyCase: !fresh, revision: context.saved.revision, submissions: 0, ...(timed || fresh ? { caseId } : {}) };
+        await radio('filingStatus', filingStatus);
+        if (!ordinaryHandoff) {
+          await click(page, continueButton);
+          await waitFor(page, () => document.activeElement?.id === 'intake-residence-state'
+            && Boolean(document.querySelector('#guided-intake-error')?.checkVisibility()));
+        }
+        await choose(page, field('residence', 'select'), residence);
+        if (!ordinaryHandoff) await advance();
+        if (await visible('[data-guided-upgrade] > summary')) {
+          if (!await page.eval(() => document.querySelector('[data-guided-upgrade]')?.open)) {
+            await click(page, '[data-guided-upgrade] > summary');
+          }
+          await available('[data-guided-upgrade-action]');
+          await click(page, '[data-guided-upgrade-action]');
+          await ready();
+          assert.equal((await readDraft()).answers.guided.questionnaireVersion, 3);
+        }
+
+        const dependent = { dependentStudent: 'no', dependentDisability: 'no', dependentSelfSupport: 'no',
+          dependentFilerSupport: 'yes', dependentJointReturn: 'no', dependentOtherClaimant: 'no' };
+        const work = { businessPayment: 'cash', business1099: 'yes', businessIncomeRecords: 'yes',
+          businessExpenses: 'yes', businessExpenseRecords: 'yes', businessVehicleUse: 'no' };
+        const questions = {
+          filing: () => radio('filingStatus', filingStatus),
+          residence: () => choose(page, field('residence', 'select'), residence),
+          'joint-spouse-name': () => setText('#intake-spouse-name', 'Fictional Texas Spouse'),
+          'joint-agreement': () => radio('joint-agreement', 'yes'),
+          'joint-marital-change': () => radio('joint-marital-change', 'no'),
+          'joint-different-states': () => radio('joint-different-states', 'no'),
+          'joint-upload-choice': () => radio('jointUploadChoice', 'primary'),
+          'spouse-wages': () => radio('spouse-wages', 'no'),
+          'spouse-business': () => radio('spouse-business', 'no'),
+          'spouse-forms-1099': () => radio('spouse-forms1099', 'no'),
+          dependents: async () => {
+            const countControl = await page.eval(() => {
+              const input = document.querySelector('#intake-dependents');
+              const visibleCounts = [...document.querySelectorAll('#intake-dependents')].filter(node => node.checkVisibility());
+              const uncertainty = [...document.querySelectorAll('[data-guided-dependent-uncertain]')].filter(node => node.checkVisibility());
+              return { type: input?.type, min: input?.min, counts: visibleCounts.length,
+                uncertaintyButtons: uncertainty.length, uncertaintyEnabled: uncertainty[0]?.matches(':enabled'),
+                radioCount: document.querySelectorAll('input[name="dependents"]').length };
+            });
+            assert.deepEqual(countControl, { type: 'number', min: '0', counts: 1,
+              uncertaintyButtons: 1, uncertaintyEnabled: true, radioCount: 0 },
+            'Household uses one count, including zero, with a separate uncertainty action.');
+            proof.householdCount = countControl;
+            await setText('#intake-dependents', california ? '1' : '0');
+          },
+          'dependent-count': () => setText('#intake-dependents', california ? '1' : '0'),
+          'dependent-name': () => setText('#intake-dependent-name', 'Fictional Child'),
+          'dependent-relationship': () => choose(page, '#intake-dependent-relationship', 'child'),
+          'dependent-birth-date': () => setText('#intake-dependent-birth-date', '2015-06-20', 'date'),
+          'dependent-months': () => setText('#intake-dependent-months', '12'),
+          'dependent-student': () => radio('dependentStudent', dependent.dependentStudent),
+          'dependent-disability': () => radio('dependentDisability', dependent.dependentDisability),
+          'dependent-self-support': () => radio('dependentSelfSupport', dependent.dependentSelfSupport),
+          'dependent-filer-support': () => radio('dependentFilerSupport', dependent.dependentFilerSupport),
+          'dependent-joint-return': () => radio('dependentJointReturn', dependent.dependentJointReturn),
+          'dependent-other-claimant': () => radio('dependentOtherClaimant', dependent.dependentOtherClaimant),
+          'qualifying-person': () => radio('qualifyingPerson', 'child'),
+          'home-costs': () => radio('homeCosts', 'yes'),
+          wages: () => early.employers.length === 1 ? Promise.resolve() : radio('wages', ordinaryHandoff ? 'one-w2' : 'yes'),
+          business: () => radio('business', california ? 'yes' : 'no'),
+          'business-name': index => setText('#intake-business-name', 'Fictional work ' + (Number(index) + 1)),
+          'business-activity': () => setText('#intake-business-activity', 'Sample independent services'),
+          'business-payment': () => radio('businessPayment', work.businessPayment),
+          'business-1099': () => radio('business1099', work.business1099),
+          'business-income-records': () => radio('businessIncomeRecords', work.businessIncomeRecords),
+          'business-expenses': () => radio('businessExpenses', work.businessExpenses),
+          'business-expense-records': () => radio('businessExpenseRecords', work.businessExpenseRecords),
+          'business-vehicle-use': () => radio('businessVehicleUse', work.businessVehicleUse),
+          'forms-1099': () => radio('forms1099', california ? 'yes' : 'no'),
+          'form-1099-type': () => choose(page, '#intake-1099-type', '1099-nec'),
+          'form-1099-payer': index => setText('#intake-1099-payer', 'Fictional payer ' + (Number(index) + 1)),
+          'form-1099-purpose': () => choose(page, '#intake-1099-purpose', 'business'),
+          'form-1099-business': async index => {
+            const ids = await page.eval(() => [...document.querySelector('#intake-1099-business').options]
+              .map(option => option.value).filter(value => !['', 'unsure', 'not-business'].includes(value)));
+            assert.equal(ids.length, 2);
+            await choose(page, '#intake-1099-business', ids[Number(index)]);
+          },
+        };
+        let reachedDocuments = false;
+        for (let count = 0; count < 45; count++) {
+          const before = await steps();
+          proof.sections.push(before.current);
+          if (before.current === 'documents' || before.current === 'review') {
+            assert.equal(early.employers.length, ordinaryHandoff ? 0 : 1);
+            assert.equal(early.jobs.length, california ? 2 : 0);
+            assert.equal(early.forms.length, california ? 2 : 0);
+            proof.timingsMs.documents ??= elapsed();
+            const draft = await readDraft();
+            const formRows = draft.answers.guided.forms1099 ?? [];
+            if (leavePrintedDetails && !proof.printedDetails) {
+              const chooseDetails = '[data-guided-printed-1099="primary"] [data-guided-printed-1099-action]';
+              await available(chooseDetails);
+              assert.equal(await page.eval(() => document.querySelectorAll('[data-guided-printed-1099-action]').length), 1);
+              await click(page, chooseDetails);
+              await available('[data-guided-printed-1099-manual]');
+              const savedChoice = await readDraft();
+              const rows = savedChoice.answers.guided.forms1099;
+              assert.deepEqual(rows.map(row => [row.id, row.staffReadPrintedDetailsVersionId]), early.forms.map(file => [file.source.id, file.versionId]));
+              assert.deepEqual(rows.map(row => [row.type, row.payer, row.businessId]),
+                formRows.map(row => [row.type, row.payer, row.businessId]), 'The choice preserves all typed details and job matches.');
+              assert.equal(savedChoice.revision, draft.revision + 1);
+              proof.printedDetails = { oneChoice: true, revision: savedChoice.revision, forms: rows.map(row => row.id) };
+              continue;
+            }
+            const completed = !california || (draft.answers.guided.businesses?.every(job => job.hasExpenses === 'yes')
+              && formRows.every(form => (leavePrintedDetails ? form.staffReadPrintedDetailsVersionId && form.purpose === 'business'
+                : form.type === '1099-nec') && typeof form.businessId === 'string'));
+            if (completed) {
+              if (before.current === 'review') {
+                await available('[data-review-documents]');
+                await click(page, '[data-review-documents]');
+                await waitFor(page, () => document.querySelector('[data-guided-intake-step="documents"]') !== null);
+              }
+              reachedDocuments = true;
+              break;
+            }
+            assert.equal(before.current, 'documents', 'Unanswered source facts must remain visible before Review and Send.');
+            await available('[data-guided-review]');
+            await click(page, '[data-guided-review]');
+            await waitFor(page, () => {
+              const step = document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep;
+              return !!step && step !== 'documents';
+            });
+            await ready();
+            continue;
+          }
+          if (!ordinaryHandoff && !early.employers.length
+            && (before.fields.includes('wages') || await visible('[data-guided-add-source="employer"]'))) {
+            if (!await visible('[data-guided-add-source="employer"]') && before.fields.includes('wages')) await questions.wages();
+            await addEarly('employer', 'w2', early.employers);
+            continue;
+          }
+          if (california && early.jobs.length < 2 && (before.fields.includes('business') || await visible('[data-guided-add-source="business"]'))) {
+            if (before.fields.includes('business')) await questions.business();
+            await addEarly('business', 'income', early.jobs);
+            continue;
+          }
+          if (california && early.forms.length < 2 && (before.fields.includes('forms-1099') || await visible('[data-guided-add-source="form1099"]'))) {
+            if (before.fields.includes('forms-1099')) await questions['forms-1099']();
+            await addEarly('form1099', '1099', early.forms);
+            continue;
+          }
+          const answered = new Set();
+          for (let index = 0; index < 14; index++) {
+            const active = await steps();
+            const name = active.fields.find(name => !answered.has(name));
+            if (!name) break;
+            const [base, suffix = '0'] = name.split(':');
+            if (leavePrintedDetails) assert.ok(!['form-1099-type', 'form-1099-payer'].includes(base),
+              'An acknowledged choice removes both printed-detail inputs from follow-up.');
+            assert.ok(questions[base], 'Unexpected question in the shorter intake: ' + name);
+            await questions[base](suffix);
+            answered.add(name);
+          }
+          await advance();
+        }
+        assert.ok(reachedDocuments, 'The required questions were completed and the checklist is reachable.');
+        assert.equal((await steps()).current, 'documents');
+        const saved = await readDraft();
+        assert.equal(saved.answers.filingStatus, filingStatus);
+        assert.equal(saved.answers.residenceState, residence);
+        assert.equal(saved.answers.dependentCount, california ? 1 : 0);
+        assert.equal(saved.answers.guided.hasDependents, california ? 'yes' : 'no');
+        if (california) {
+          assert.ok(proof.sections.indexOf('dependents') < proof.sections.indexOf('dependent-name:0'),
+            'Household choices are completed before the individual person card.');
+          assert.ok(proof.sections.includes('dependent-name:0'), 'The existing person card still supplies the household facts.');
+          assert.equal(proof.sections.some(step => step === 'qualifying-person' || step === 'home-costs'), false,
+            'The category and home costs stay on the opening Household screen.');
+          assert.equal(saved.answers.guided.qualifyingPerson, 'child');
+          assert.equal(saved.answers.guided.homeCosts, 'yes');
+          assert.equal(saved.answers.guided.dependents[0].birthDate, '2015-06-20');
+        }
+        assert.equal(saved.answers.guided.employers.length, 1);
+        assert.equal(saved.answers.guided.employers[0].name, null, 'The W-2 name shortcut does not require transcribing the employer name.');
+        if (ordinaryHandoff) {
+          assert.deepEqual(saved.answers.guided.joint.spouseIncome, { wages: 'no', business: 'no', has1099Forms: 'no' });
+          const file = await sendFile({ type: 'employer', id: saved.answers.guided.employers[0].id, record: 'w2' });
+          early.employers.push(file);
+        }
+        const [w2] = early.employers;
+        assert.equal(w2?.source.id, saved.answers.guided.employers[0].id);
+        const forms = saved.answers.guided.forms1099 ?? [];
+        const jobs = saved.answers.guided.businesses ?? [];
+        assert.equal(forms.length, california ? 2 : 0);
+        assert.equal(jobs.length, california ? 2 : 0);
+        assert.deepEqual(early.forms.map(file => file.source.id), forms.map(form => form.id));
+        assert.deepEqual(early.jobs.map(file => file.source.id), jobs.map(job => job.id));
+        for (const job of jobs) {
+          await sendFile({ type: 'business', id: job.id, record: 'expenses' });
+        }
+        assert.equal(proof.uploads.length, expectedTotal);
+        const assertChecked = async () => {
+          const checked = await refreshDocuments();
+          for (const file of proof.uploads) {
+            const status = checked.safety.find(item => item.versionId === file.versionId);
+            assert.ok(status?.current && status.status === 'safe' && status.preview, 'The actual processor checked this exact file.');
+            assert.equal(status.sha256, file.sha256);
+          }
+          const latest = await readDraft();
+          assertExactReceiptMembers(latest.documentReceipts, checked.items);
+          return latest;
+        };
+        if (ordinaryHandoff) {
+          const deadline = performance.now() + 150_000;
+          let observed;
+          do {
+            observed = (await refreshDocuments()).safety.find(item => item.versionId === w2.versionId);
+            if (observed?.current && observed.status === 'safe' && observed.preview) break;
+            await delay(150);
+          } while (performance.now() < deadline);
+          assert.ok(observed?.status === 'safe' && observed.current && observed.preview, 'The worker must check the exact saved upload.');
+          const timing = await context.backend.ordinaryDocumentTiming(w2.versionId);
+          assert.equal(timing.versionId, w2.versionId);
+          assert.equal(timing.outcome, 'safe');
+          assert.equal(timing.armed, true, 'The saved upload must arm the parked Worker.');
+          const savedAt = Date.parse(timing.savedAt), claimedAt = Date.parse(timing.claimedAt), checkedAt = Date.parse(timing.checkedAt);
+          assert.ok(Number.isFinite(savedAt) && claimedAt >= savedAt && checkedAt >= claimedAt);
+          proof.worker = { versionId: timing.versionId, outcome: timing.outcome, savedWake: true, savedAt: timing.savedAt,
+            queuedAt: timing.queuedAt, claimedAt: timing.claimedAt, checkedAt: timing.checkedAt, completedAt: timing.completedAt };
+          proof.timingsMs.savedUploadToWorkerClaim = claimedAt - savedAt;
+          proof.timingsMs.workerClaimToCheckedResult = checkedAt - claimedAt;
+          await context.backend.admitOrdinaryReviewEvidence({ taxFilingCaseId: caseId, versionId: w2.versionId });
+          assert.equal((await readDraft()).ordinaryReviewEnabled, true, 'The saved case must use the admitted ordinary Review.');
+        }
+        const latest = timed ? null : await assertChecked();
+        if (signup && !ordinaryHandoff) {
+          await current.goto(`/en${exactIntakePath(caseId)}`);
+          await ready();
+          const reopened = await readDraft();
+          assert.equal(reopened.taxFilingCaseId, caseId);
+          assert.equal(reopened.revision, latest.revision);
+          const checked = await refreshDocuments();
+          assertExactReceiptMembers(reopened.documentReceipts, checked.items);
+          assert.ok(checked.safety.some(item => item.versionId === w2.versionId && item.current && item.status === 'safe'
+            && item.sha256 === w2.receipt.sha256 && item.preview));
+          const session = await nativeRequest('/api/onboarding/status');
+          assert.equal(session.status, 200);
+          assert.equal(session.value.state, 'authenticated');
+          assert.equal(session.value.setupComplete, true);
+          assert.equal(session.value.session.factorMethod, 'totp');
+          assert.equal(session.value.account.id, signup.userId);
+          assert.equal(session.value.session.id, signup.sessionId);
+          assert.equal(context.requests.some(call => call.operation === 'send-review'), false);
+          proof.checkedIntakeReopened = { caseId, revision: reopened.revision, versionId: w2.versionId, sameNativeSession: true };
+          proof.firstSend = 'Pending ordinary customer Send wiring';
+          return;
+        }
+        await available('[data-guided-review]');
+        await click(page, '[data-guided-review]');
+        await waitFor(page, () => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true');
+        if (ordinaryHandoff) assert.equal(await visible('[data-review-choose-files]'), false,
+          'Ordinary Review uses the server-selected checked versions.');
+        if (timed) {
+          const versions = new Set(proof.uploads.map(file => file.versionId));
+          const ready = await observedReview(review => !review.draftFilesHash
+            && isDeepStrictEqual(new Set(review.files.map(file => file.versionId)), versions), 150_000);
+          proof.timingsMs.allChecksObserved = Number(ready.readyAt - begun) / 1e6;
+        }
+        if (!ordinaryHandoff) {
+          await available('[data-review-choose-files]');
+          await click(page, '[data-review-choose-files]');
+          for (const file of proof.uploads) {
+            const choice = '[data-review-file-choice="' + file.versionId + '"]';
+            await available(choice);
+            if (!await page.eval(selector => document.querySelector(selector)?.checked, choice)) await click(page, choice);
+          }
+          await available('[data-review-apply-files]');
+          await click(page, '[data-review-apply-files]');
+        }
+        await available('[data-review-confirm]', timed ? 120_000 : undefined);
+        if (timed) proof.timingsMs.reviewReady = elapsed();
+        const selectedVersionIds = await page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+          .map(node => node.dataset.reviewFileVersion));
+        assert.equal(selectedVersionIds.length, expectedTotal);
+        assert.deepEqual(new Set(selectedVersionIds), new Set(proof.uploads.map(item => item.versionId)));
+        let observedReady;
+        if (timed || ordinaryHandoff) {
+          observedReady = await observedReview(review => Boolean(review.draftFilesHash)
+            && isDeepStrictEqual(review.files.map(file => file.versionId), selectedVersionIds), 4000);
+          if (timed) proof.timingsMs.readyResponse = Number(observedReady.readyAt - begun) / 1e6;
+        }
+        const selected = observedReady ? { status: observedReady.status, value: { data: observedReady.readyReview } }
+          : await intakeRequest('review', { taxFilingCaseId: caseId, selectedVersionIds });
+        assert.equal(selected.status, 200);
+        if (ordinaryHandoff) assert.equal(selected.value.data.checklistVersion, 'guided-office-v3');
+        assert.deepEqual(selected.value.data.files.map(file => file.versionId), selectedVersionIds);
+        assert.ok(selected.value.data.gates.every(gate => gate.status === 'ready'));
+        if (leavePrintedDetails) assert.deepEqual(selected.value.data.questions.filter(question => question.code === 'staff-read-1099-details')
+          .map(question => question.sourceId).sort(), forms.map(form => form.id).sort());
+        assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+        assert.equal(context.requests.filter(request => request.operation === 'send-review').length, 0);
+        await click(page, '[data-review-confirm]');
+        await available('[data-review-send]');
+        const sendStarted = performance.now();
+        await click(page, '[data-review-send]');
+        await waitFor(page, () => Boolean(document.querySelector('[data-review-confirmation]')?.checkVisibility()));
+        if (ordinaryHandoff) proof.timingsMs.sendToVisibleReceipt = performance.now() - sendStarted;
+        proof.timingsMs.send = elapsed();
+        if (timed) await assertChecked();
+        const sends = context.requests.filter(request => request.operation === 'send-review');
+        assert.equal(sends.length, 1);
+        const [sent] = sends;
+        assert.equal(sent.status, 200);
+        assert.deepEqual(sent.input.selectedVersionIds, selectedVersionIds);
+        assert.deepEqual([sent.input.expectedRevision, sent.input.reviewToken, sent.input.confirmed],
+          [selected.value.data.revision, selected.value.data.reviewToken, true]);
+        assert.equal(await page.eval(() => document.querySelector('[data-review-confirmation]').dataset.reviewConfirmation),
+          sent.confirmation.id);
+        const retained = timed ? null : await context.backend.retainedIntakeRows();
+        if (retained) assert.deepEqual(retained.tax_filing_case_guided_intake_handoff.map(row => row.value.id), [sent.confirmation.id]);
+        const replay = await intakeRequest('send-review', sent.input);
+        assert.equal(replay.status, 200);
+        assert.deepEqual(replay.value.data.confirmation, sent.confirmation);
+        if (retained) assert.deepEqual(await context.backend.retainedIntakeRows(), retained);
+        proof.submission = { id: sent.confirmation.id, revision: sent.confirmation.revision, selectedVersionIds,
+          exactRetryKeptOriginalReceipt: true };
+        if (ordinaryHandoff) {
+          assert.equal(sent.confirmation.mode, 'ordinary');
+          assert.equal(sent.confirmation.caseStatus, 'READY_FOR_STAFF');
+          const exact = { taxFilingCaseId: caseId, submissionId: sent.confirmation.id };
+          const reopened = await intakeRequest('read-submission-receipt', exact);
+          assert.equal(reopened.status, 200);
+          assert.equal(reopened.value.data.confirmation.id, exact.submissionId);
+          assert.equal(reopened.value.data.confirmation.mode, 'ordinary');
+          assert.equal(reopened.value.data.receivedFileCount, selectedVersionIds.length);
+          if (ordinaryStaffInApp) {
+            const staff = context.staffBrowser;
+            staff.expected = { ...exact, selectedVersionIds };
+            staff.admission = await context.backend.prepareOrdinaryStaffBrowser(staff.expected);
+            assert.ok(staff.admission.browserCookie);
+            process.stdout.write(JSON.stringify({ event: 'in-app-ordinary-staff-ready', url: context.publicOrigin + staff.pathname,
+              ...staff.expected }) + '\n');
+            const deadline = Date.now() + 360_000;
+            while (!staff.done && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(125);
+            assert.ok(staff.done && staff.assignment && staff.worksheet, 'Click Pick up and open the exact Work receipt in Codex.');
+            proof.assignedStaffRead = { ...staff.expected, assignmentId: staff.assignment.id, sameReceipt: true,
+              browser: 'Codex in-app', availableBeforePickup: staff.availableBeforePickup, queueConfirmedAssignment: staff.queueConfirmedAssignment };
+            return;
+          }
+          const setup = await context.backend.pickupOrdinarySubmission({ ...exact, selectedVersionIds });
+          assert.equal(setup.submissionId, exact.submissionId);
+          await openOrdinaryStaffWorksheet(exact, selectedVersionIds, setup, proof);
+          await openSavedOrdinaryReceipt(page, exact);
+          proof.submission.reopenedOriginalReceipt = true;
+          return;
+        }
+        if (timed) {
+          proof.targets = { underThreeMinutes: proof.timingsMs.send <= 180_000, underTwoMinutes: proof.timingsMs.send <= 120_000 };
+          proof.timingsMs.lastUploadToReady = proof.timingsMs.reviewReady - proof.timingsMs.lastUpload;
+          await current.goto(`/en/dashboard/tax-filing-cases/${caseId}/intake?receiptId=${sent.confirmation.id}`);
+          await waitFor(page, id => document.querySelector('[data-review-confirmation]')?.dataset.reviewConfirmation === id,
+            sent.confirmation.id);
+          proof.submission.reopenedOriginalReceipt = true;
+          return;
+        }
+        const sources = selectedVersionIds.map(id => early.forms.find(file => file.versionId === id)).filter(Boolean)
+          .map(file => ({ sourceId: file.source.id, documentVersionId: file.versionId }));
+        const selection = california
+          ? { kind: 'submitted1099', submissionId: sent.confirmation.id, documentVersionIds: selectedVersionIds, sources }
+          : { submissionId: sent.confirmation.id, sourceId: w2.source.id, formNumber: w2.formNumber, documentVersionIds: selectedVersionIds };
+        const setup = context.rehearseReviewedReturn ? await context.backend.prepareReviewedReturn(selection,
+          context.returnCorrection ? { correction: true } : undefined)
+          : await context.backend.prepareStaffFacts(selection);
+        const staff = await context.backend.staffIntakeSubmission({ taxFilingCaseId: caseId, submissionId: sent.confirmation.id });
+        assert.equal(staff.status, 200);
+        assert.deepEqual(staff.value.data.viewer, setup.viewer);
+        assert.deepEqual(staff.value.data.submission.review.files.map(file => file.versionId), selectedVersionIds);
+        assert.deepEqual(staff.value.data.submission.review.answers, latest.answers);
+        const previews = [];
+        for (const source of sources) {
+          const input = { taxFilingCaseId: caseId, submissionId: sent.confirmation.id, ...source,
+            expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+          const facts = await context.backend.staffPreparation('readSubmitted1099', input);
+          assert.equal(facts.status, 200);
+          assert.equal(facts.value.data.documentVersionId, source.documentVersionId);
+          const preview = await context.backend.staffPreparation('previewSubmitted1099',
+            { ...input, previewId: facts.value.data.safety.preview.id, page: 1 });
+          assert.equal(preview.status, 200);
+          assert.equal(preview.headers['content-type'], 'image/png');
+          assert.equal(preview.headers['cache-control'], 'private, no-store');
+          assert.deepEqual([...Buffer.from(preview.png.base64, 'base64').subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+          previews.push({ ...source, sha256: preview.png.sha256 });
+        }
+        proof.assignedStaffRead = { transport: 'native HTTP outside the Client browser', exactSubmittedVersions: true, previews };
+        if (context.rehearseReviewedReturn) {
+          context.returnRehearsal = { ...setup, selection };
+          await nativeReviewedReturn(root);
+        }
+      } finally {
+        await current.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+
+    async function openSavedOrdinaryReceipt(page, { taxFilingCaseId, submissionId }) {
+      await page.goto(`${publicOrigin}/en${exactIntakePath(taxFilingCaseId)}?receiptId=${submissionId}`, { settleMs: 100 });
+      await waitFor(page, id => document.querySelector(`[data-review-confirmation="${id}"]`)?.checkVisibility() === true,
+        submissionId);
+    }
+
+    async function verifyOrdinaryReceiptReplay() {
+      const current = await scenario('light', 390, 699);
+      try {
+        await openSavedOrdinaryReceipt(current.page, ordinaryReceiptReplay);
+        const requested = current.model.calls.filter(row => row.path === '/api/account/intake');
+        assert.ok(requested.length > 0 && requested.every(row => row.operation === 'read-submission-receipt'),
+          'Every request must only read the saved receipt.');
+        const { taxFilingCaseId, submissionId, receivedFileCount } = ordinaryReceiptReplay;
+        receipt.flows.push({ name: 'Ordinary saved receipt after reload', taxFilingCaseId, submissionId, receivedFileCount,
+          viewport: [390, 699], responseReplayed: true, readAttempts: requested.length });
+      } finally { await current.close(); }
+    }
+
+    async function openOrdinaryStaffWorksheet({ taxFilingCaseId, submissionId }, selectedVersionIds, setup, proof) {
+      const staff = await scenario('light', 1280, 900, undefined, databaseRun.documents, undefined, undefined, undefined, 'staff');
+      try {
+        assert.ok(typeof setup.browserCookie === 'string' && setup.browserCookie.length > 0, 'Staff needs its private native session.');
+        for (const cookie of setup.browserCookie.split('; ')) {
+          const separator = cookie.indexOf('=');
+          assert.ok(separator > 0);
+          const result = await staff.page.send('Network.setCookie', { name: cookie.slice(0, separator),
+            value: cookie.slice(separator + 1), url: publicOrigin, httpOnly: true });
+          assert.equal(result.success, true, 'The Staff worksheet must use the assigned native cookie.');
+        }
+        await staff.goto('/en/staff/work/intake');
+        const row = `[data-intake-submission="${submissionId}"] a.workspace-intake-card-link`;
+        await waitFor(staff.page, selector => document.querySelector(selector)?.checkVisibility() === true, row);
+        const started = performance.now();
+        await click(staff.page, row);
+        await waitFor(staff.page, ({ submissionId, selectedVersionIds }) => {
+          const worksheet = document.querySelector('[data-staff-intake-snapshot]');
+          const confirmation = worksheet?.querySelector(`[data-staff-intake-confirmation="${submissionId}"]`);
+          const files = [...(worksheet?.querySelectorAll('[data-review-file-version]') ?? [])];
+          return Boolean(confirmation?.checkVisibility() && files.length === selectedVersionIds.length
+            && files.every((file, index) => file.dataset.reviewFileVersion === selectedVersionIds[index]));
+        }, { submissionId, selectedVersionIds });
+        proof.timingsMs.staffWorkRowToExactWorksheet = performance.now() - started;
+        assert.equal(await staff.page.eval(() => location.pathname), `/en/staff/work/intake/${taxFilingCaseId}`);
+        const call = staff.model.calls.findLast(row => row.path === '/api/staff/intake-submissions' && row.operation === 'read');
+        assert.equal(call?.status, 200);
+        assert.deepEqual(call.viewer, setup.viewer);
+        assert.deepEqual(call.documentVersionIds, selectedVersionIds);
+        proof.assignedStaffRead = { submissionId, selectedVersionIds, assignmentId: setup.assignmentId, sameReceipt: true };
+      } finally { await staff.close(); }
+    }
+
+    async function nativeJointWorksheet() {
+      const context = databaseRun, fixture = context.backend;
+      const taxFilingCaseId = fixture.caseId;
+      const jointExample = context.jointPracticeReturn ? (await import('../tax-practice.test.mjs')).jointTexasExample2026 : null;
+      const checked = await seedWorksheetDraft(fixture, { joint: true, practiceW2: jointExample?.primaryW2 });
+      const documentVersionIds = [checked.versionId];
+      const selection = { taxFilingCaseId, selectedVersionIds: documentVersionIds };
+      const review = await fixture.request('review', selection);
+      assert.equal(review.status, 200);
+      assert.ok(review.value.data.gates.every(gate => gate.status === 'ready'));
+      const { revision, reviewToken, answers } = review.value.data;
+      assert.equal(answers.filingStatus, 'marriedFilingJointly');
+      assert.equal(answers.guided.wages, 'yes');
+      assert.deepEqual(answers.guided.joint.spouseIncome, { wages: 'no', business: 'no', has1099Forms: 'no' });
+      const input = { ...selection, expectedRevision: revision, reviewToken, requestId: randomUUID(), confirmed: true };
+      const sent = await fixture.request('send-review', input);
+      assert.equal(sent.status, 200);
+      const confirmation = sent.value.data.confirmation;
+      const { id: submissionId } = confirmation;
+      const replay = await fixture.request('send-review', input);
+      assert.equal(replay.status, 200);
+      assert.deepEqual(replay.value.data.confirmation, confirmation);
+      const saved = { submissionId, sourceId: answers.guided.employers[0].id, formNumber: 1, documentVersionIds };
+      if (context.jointPracticeReturn) {
+        const setup = await fixture.prepareReviewedReturn(saved);
+        context.returnRehearsal = { ...setup, selection: saved, jointPracticeResults: jointExample.recordValues.results };
+        await nativeReviewedReturn();
+        return;
+      }
+      const setup = await fixture.prepareStaffFacts(saved);
+      context.returnRehearsal = { ...setup, selection: saved };
+      assert.equal((await fixture.request('send-review', input)).status, 403, 'Staff assignment closes the original Send operation.');
+      const reopened = await fixture.request('read-submission-receipt', { taxFilingCaseId, submissionId });
+      assert.equal(reopened.status, 200);
+      assert.deepEqual(reopened.value.data.confirmation,
+        { id: submissionId, taxFilingCaseId, revision, sentAt: confirmation.sentAt });
+      assert.equal(reopened.value.data.receivedFileCount, documentVersionIds.length);
+      const retained = await fixture.retainedIntakeRows();
+      assert.deepEqual(retained.tax_filing_case_guided_intake_handoff.map(row => row.value.id), [submissionId]);
+      const staff = await scenario('light', 1280, 900, undefined, context.documents, undefined, undefined, undefined, 'staff');
+      try {
+        const started = performance.now();
+        await staff.goto(`/en/staff/work/intake/${taxFilingCaseId}?submissionId=${submissionId}`);
+        const selector = `[data-staff-intake-confirmation="${submissionId}"]`;
+        await waitFor(staff.page, selector => document.querySelector(selector)?.checkVisibility() === true, selector);
+        const openMs = performance.now() - started;
+        const worksheet = await staff.page.eval(() => {
+          const article = document.querySelector('[data-staff-intake-snapshot]');
+          const income = person => article?.querySelector(`section[id$="-${person}-income"]`)?.innerText ?? '';
+          return { primary: income('primary'), spouse: income('spouse'),
+            files: [...article.querySelectorAll('[data-review-file-version]')].map(node => node.dataset.reviewFileVersion) };
+        });
+        const labels = (await readJson('message-catalogs/account/intake/en.json')).Documents.people;
+        assert.ok(worksheet.primary.includes(labels.primary) && worksheet.primary.includes('Fictional joint employer'));
+        assert.ok(worksheet.spouse.includes(labels.spouse) && worksheet.spouse.includes('Fictional spouse'));
+        assert.ok(!worksheet.spouse.includes('Fictional joint employer'));
+        assert.deepEqual(worksheet.files, documentVersionIds);
+        const read = staff.model.calls.find(row => row.path === '/api/staff/intake-submissions' && row.operation === 'read');
+        assert.equal(read?.status, 200);
+        assert.deepEqual(read.documentVersionIds, documentVersionIds);
+        receipt.flows.push({ name: 'Exact joint Send receipt in the assigned Staff worksheet', taxFilingCaseId, submissionId,
+          documentVersionIds, exactRetryKeptOriginalReceipt: true, reopenedReceiptAfterAssignment: true, separateIncomeSections: true, openMs });
+      } finally { await staff.close(); }
+    }
+
+    async function nativeReviewReadyMail() {
+      const context = databaseRun;
+      const saved = await context.backend.prepareStaffFacts();
+      const { taxFilingCaseId, submissionId, sourceId, documentVersionId } = saved.selection;
+      assert.equal(taxFilingCaseId, guidedIntakeCaseId);
+      const selection = { submissionId, sourceId, formNumber: 1, documentVersionIds: [documentVersionId] };
+      const setup = await context.backend.prepareReviewedReturn(selection);
+      assert.deepEqual(setup.viewer, saved.viewer);
+      context.returnRehearsal = { ...setup, selection };
+      const downloadDirectory = await mkdtemp(path.join(output, 'review-ready-files-'));
+      try { await nativeReviewedReturn(downloadDirectory); }
+      finally { await rm(downloadDirectory, { recursive: true, force: true }); }
+    }
+
+    async function nativeCaliforniaReviewedPractice() {
+      const context = databaseRun, backend = context.backend;
+      const taxFilingCaseId = backend.caseId;
+      const { sourceId, review, selectedVersionIds } = await seedWorksheetDraft(backend, {
+        californiaFilingReplacement: context.californiaFilingReplacement, californiaPractice: context.privateFileReturn,
+      });
+      const result = await backend.request('send-review', { taxFilingCaseId, selectedVersionIds,
+        expectedRevision: review.revision, reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+      assert.equal(result.status, 200, JSON.stringify(result.value));
+      const originalReceipt = result.value.data.confirmation;
+      const selection = { submissionId: originalReceipt.id, sourceId, formNumber: 1, documentVersionIds: selectedVersionIds };
+      const setup = await backend.prepareReviewedReturn(selection);
+      context.returnRehearsal = { ...setup, selection, originalReceipt };
+      await nativeReviewedReturn();
+    }
+
+    async function joinRequestedFile(staff, client, openRole, waitForCall, proof) {
+      const context = databaseRun, fixture = context.backend;
+      const caseId = guidedIntakeCaseId;
+      const instruction = 'Please attach the fictional letter for this practice return.';
+      const intakeCopy = (await readJson('message-catalogs/account/intake/en.json'));
+      const form = '[data-staff-file-request-form]';
+      const input = '[data-staff-file-request-input]';
+      await waitFor(staff.page, () => document.querySelector('[data-staff-request-files]')?.matches(':enabled'));
+      await click(staff.page, '[data-staff-request-files]');
+      await choose(staff.page, form + ' select', 'supporting-document');
+      await waitFor(staff.page, selector => {
+        const field = document.querySelector(selector);
+        if (!field?.matches(':enabled')) return false;
+        field.focus();
+        return document.activeElement === field;
+      }, input);
+      await staff.page.send('Input.insertText', { text: instruction });
+      await waitFor(staff.page, ({ instruction, tag }) => {
+        const preview = document.querySelector('[data-staff-file-request-preview]');
+        return preview?.checkVisibility() && [instruction, tag, 'PDF', 'JPEG', 'PNG'].every(text => preview.innerText.includes(text));
+      }, { instruction, tag: intakeCopy.Review.support });
+      assert.equal(staff.model.calls.filter(call => call.operation === 'requestFiles').length, 0);
+      await click(staff.page, form + ' button[type="submit"]');
+      const { savedFileRequest: request } = await waitForCall(staff.model,
+        call => call.operation === 'requestFiles' && call.status === 200 && call.savedFileRequest);
+      assert.deepEqual({ status: request.status, requested: request.requestedFileCount, received: request.receivedFileCount,
+        instruction: request.instruction }, { status: 'awaiting-files', requested: 1, received: 0, instruction });
+      await waitFor(staff.page, instruction => document.querySelector('[data-staff-file-request-instruction]')?.textContent === instruction,
+        instruction);
+
+      const next = `/dashboard/tax-filing-cases/${caseId}/requested-files/${request.requestId}`;
+      const exactLink = `${context.publicOrigin}/en${next}`;
+      const capture = context.documentRequestMail ? await fixture.captureDocumentRequestMail(request.requestId) : null;
+      if (capture) {
+        assert.equal(capture.href, exactLink);
+        assert.equal(capture.count, 1);
+        assert.equal(capture.liveMail, false);
+        assert.ok(capture.publicationReads >= 2);
+      }
+      const link = capture?.href ?? exactLink;
+      const card = await fetch(link);
+      assert.equal(card.status, 200);
+      const html = await card.text();
+      const dashboardCopy = (await readJson('message-catalogs/dashboard/en.json')).caseView;
+      assert.ok(html.includes(dashboardCopy.fileRequest.upload + ' | Jambo Finance'));
+      assert.ok(html.includes(intakeCopy.Documents.requestedFiles.linkDescription));
+      assert.ok(!html.includes(instruction));
+      assert.doesNotMatch(html, /data-requested-file-(?:instruction|slot|receipt)=/);
+      const signIn = async (current, audience) => {
+        const { page, model } = current;
+        assert.equal((await page.send('Network.getCookies', { urls: [context.publicOrigin] })).cookies.length, 0);
+        await page.goto(link);
+        assert.equal(model.calls.filter(call => call.path === intakeDocumentsPath).length, 0);
+        try {
+          await completeRoutedSignIn(page, 'en', undefined, { next,
+            credentials: await fixture.reviewReadyBrowserCredentials(audience),
+            readCode: async () => (await fixture.reviewReadyBrowserCode(audience)).code });
+        } catch (error) {
+          proof.signInResponses = model.calls.filter(call => call.path.startsWith('/api/auth/') || call.path === '/api/onboarding/status')
+            .map(({ path, status }) => ({ path, status: status ?? null }));
+          throw error;
+        }
+        await waitFor(page, pathname => location.pathname === pathname, '/en' + next);
+        const viewer = await page.eval(async () => {
+          const response = await fetch('/api/auth/get-session', { cache: 'no-store' });
+          const session = response.ok && await response.json();
+          return { userId: session?.user?.id, sessionId: session?.session?.id };
+        });
+        assert.ok(viewer.userId && viewer.sessionId && viewer.sessionId !== fixture.sessionId);
+        assert.ok(model.calls.some(call => call.path === '/api/auth/two-factor/verify-totp' && call.status === 200));
+        return viewer;
+      };
+      const viewer = await signIn(client, 'client');
+      assert.equal(viewer.userId, fixture.userId);
+      const { page, model } = client;
+      await waitFor(page, instruction => document.querySelector('[data-requested-file-instruction]')?.textContent === instruction, instruction);
+      const { fileRequest: admitted } = await waitForCall(model, call => call.fileRequest?.requestId === request.requestId);
+      const [slot] = admitted.slots;
+      assert.deepEqual({ caseId: admitted.taxFilingCaseId, viewerUserId: admitted.viewerUserId, instruction: admitted.instruction,
+        tag: slot.tag, receipt: slot.receipt }, { caseId, viewerUserId: viewer.userId, instruction, tag: 'supporting-document', receipt: null });
+      if (capture) {
+        proof.documentRequestNotice = { deliveryId: capture.deliveryId, requestId: request.requestId,
+          capturedCount: capture.count, publicationReads: capture.publicationReads, liveMail: false,
+          genericSignedOutMetadata: true, nativeSignIn: true, exactNamedRequest: true };
+        return viewer;
+      }
+      const root = await mkdtemp(path.join(output, 'requested-file-'));
+      try {
+        const filename = path.join(root, 'fictional-supporting-letter.pdf');
+        const file = businessRecordPdf('Fictional supporting letter', ['Practice document only. No taxpayer information.']);
+        await writeFile(filename, file);
+        const button = '[data-requested-file-slot] .account-action-row button:first-of-type';
+        await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
+        try {
+          const opened = deferred();
+          const stop = browser.on(page.sessionId, 'Page.fileChooserOpened', opened.resolve);
+          const timer = setTimeout(() => opened.resolve(null), 6000);
+          try {
+            await click(page, button);
+            const chooser = await opened.promise;
+            assert.ok(chooser?.backendNodeId);
+            await page.send('DOM.setFileInputFiles', { backendNodeId: chooser.backendNodeId, files: [filename] });
+          } finally { clearTimeout(timer); stop(); }
+        } finally { await page.send('Page.setInterceptFileChooserDialog', { enabled: false }); }
+        await waitFor(page, ({ button, label }) => document.querySelector(button)?.textContent.trim() === label,
+          { button, label: intakeCopy.Documents.upload });
+        assert.equal(model.calls.filter(call => call.operation === 'upload-requested-file').length, 0);
+        await click(page, button);
+        await waitFor(page, () => document.querySelector('[data-requested-file-receipt]')?.checkVisibility());
+        const { fileReceipt: saved } = await waitForCall(model, call => call.operation === 'upload-requested-file' && call.fileReceipt);
+        assert.deepEqual([saved.sha256, saved.sizeBytes], [createHash('sha256').update(file).digest('hex'), file.length]);
+        assert.equal((await fixture.processDocuments(saved.versionId)).results.find(file => file.versionId === saved.versionId)?.outcome, 'safe');
+        const beforeReload = model.calls.length;
+        await page.goto(link);
+        const { fileRequest: reopened } = await waitForCall(model, call => call.fileRequest?.slots[0]?.safety?.status === 'safe', beforeReload);
+        assert.equal(reopened.status, 'files-received');
+        assert.deepEqual(reopened.slots[0].receipt, saved);
+        const { preview } = reopened.slots[0].safety;
+        assert.ok(preview && reopened.slots[0].safety.current);
+        const checked = async (current, selector, operation) => {
+          await waitFor(current.page, selector => {
+            const image = document.querySelector(selector);
+            return image?.checkVisibility() && image.complete && image.naturalWidth > 0;
+          }, selector);
+          const { checkedImage } = await waitForCall(current.model, call => call.operation === operation && call.checkedImage);
+          return checkedImage;
+        };
+        await waitFor(page, () => document.querySelector('[data-requested-file-preview]')?.matches(':enabled'));
+        await click(page, '[data-requested-file-preview]');
+        const clientImage = await checked(client, '[data-joint-checked-image]', 'preview-requested-file');
+
+        context.privateFileOtherActive = true;
+        try {
+          const other = await openRole('request-other-client');
+          try {
+            const otherViewer = await signIn(other, 'other-client');
+            assert.notEqual(otherViewer.userId, viewer.userId);
+            await waitFor(other.page, label => document.querySelector('[data-intake-requested-files] [role="alert"]')?.textContent === label,
+              intakeCopy.Documents.requestedFiles.unavailable);
+            assert.equal(await other.page.eval(() => document.querySelectorAll('[data-requested-file-slot], [data-requested-file-instruction], [data-requested-file-preview]').length), 0);
+            const reply = await other.page.eval(async ({ endpoint, slotId, versionId, previewId }) => {
+              const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ operation: 'preview-requested-file', slotId, versionId, previewId, page: 1 }) });
+              return { status: response.status, image: response.headers.get('content-type')?.startsWith('image/') ?? false };
+            }, { endpoint: `${intakeDocumentsPath}?caseId=${caseId}&fileRequestId=${request.requestId}`,
+              slotId: slot.slotId, versionId: saved.versionId, previewId: preview.id });
+            assert.deepEqual(reply, { status: 403, image: false });
+          } finally { await other.close(); }
+        } finally { context.privateFileOtherActive = false; }
+
+        assert.deepEqual(await fixture.grantRequestedFilePreview(request.requestId, saved.versionId), { versionId: saved.versionId });
+        await staff.page.send('Page.bringToFront');
+        await staff.goto(`/en/staff/work/intake/${caseId}?submissionId=${context.returnRehearsal.selection.submissionId}`);
+        const opener = `[data-staff-submitted-preview-open="${saved.versionId}"]`;
+        await waitFor(staff.page, selector => document.querySelector(selector)?.matches(':enabled'), opener);
+        await click(staff.page, opener);
+        const staffImage = await checked(staff, `[data-staff-submitted-preview="${saved.versionId}"] img`, 'previewAttachment');
+        assert.equal(staffImage, clientImage);
+        const escape = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+        await staff.page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...escape });
+        await staff.page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...escape });
+        await waitFor(staff.page, () => !document.querySelector('[data-staff-submitted-preview]'));
+        proof.privateFileRequest = { requestId: request.requestId, versionId: saved.versionId, slotId: slot.slotId,
+          checkedSha256: staffImage, genericSignedOutMetadata: true, exactNativeRecipient: true, otherClientDenied: true,
+          savedReceiptReopened: true, staffAndClientPreviewMatch: true };
+        return viewer;
+      } finally { await rm(root, { recursive: true, force: true }); }
+    }
+
+    async function waitForCapturedCaseReady(page, caseId, locale) {
+      await waitFor(page, ({ destination, locale, title, back }) => {
+        const composer = document.querySelector('.client-conversation-composer textarea');
+        const heading = document.querySelector('.client-conversation-title');
+        const link = document.querySelector('a.client-conversation-back:not([aria-disabled="true"])');
+        return location.pathname === destination && document.documentElement.lang.split('-')[0] === locale
+          && composer?.checkVisibility() && !composer.disabled && !composer.readOnly
+          && heading?.checkVisibility() && heading.textContent.trim() === title
+          && link?.checkVisibility() && link.textContent.trim() === back
+          && link.getAttribute('href') === `/${locale}/dashboard`;
+      }, { destination: `/${locale}${exactConversationPath(caseId)}`, locale,
+        title: catalog[locale].conversation.title, back: catalog[locale].dashboard.navigation.backToDashboard });
+    }
+
+    async function openCapturedCaseNotice(context, client, capture, caseId, waitForCall, locale = 'en') {
+      const { page, model } = client;
+      const next = exactConversationPath(caseId), destination = `/${locale}${next}`;
+      assert.equal(capture.href, context.publicOrigin + destination, 'The captured notice must point to the exact protected Case.');
+      const { cookies } = await page.send('Network.getCookies', { urls: [context.publicOrigin] });
+      assert.equal(cookies.length, 0, 'The notice must open in a fresh signed-out context.');
+      await page.goto(capture.href);
+      await completeRoutedSignIn(page, locale, undefined, { next,
+        credentials: await context.backend.reviewReadyBrowserCredentials(),
+        readCode: async () => (await context.backend.reviewReadyBrowserCode()).code });
+      await waitForCapturedCaseReady(page, caseId, locale);
+      const signedIn = await waitForCall(model, call => call.path === '/api/auth/sign-in/email' && call.status === 200);
+      const verified = await waitForCall(model, call => call.path === '/api/auth/two-factor/verify-totp' && call.status === 200);
+      const caseRead = await waitForCall(model, call => call.path === '/api/tax-filing-cases/conversation'
+        && call.operation === 'read' && call.status === 200 && call.conversation);
+      const { conversation } = caseRead;
+      assert.ok(model.calls.indexOf(signedIn) < model.calls.indexOf(verified)
+        && model.calls.indexOf(verified) < model.calls.indexOf(caseRead));
+      assert.equal(conversation.caseId, caseId);
+      assert.equal(conversation.viewerUserId, context.backend.userId);
+      assert.ok(conversation.viewerSessionId && conversation.viewerSessionId !== context.backend.sessionId,
+        'The Case must be admitted by the new browser session, not the seeded fixture session.');
+      const after = model.calls.length;
+      const back = 'a.client-conversation-back:not([aria-disabled="true"])';
+      await waitFor(page, selector => document.querySelector(selector)?.checkVisibility() === true, back);
+      await click(page, back);
+      await waitFor(page, destination => location.pathname === destination, `/${locale}/dashboard`);
+      const dashboard = await waitForCall(model, call => call.path === '/api/account/dashboard' && call.status === 200
+        && call.dashboardViewer, after);
+      assert.deepEqual(dashboard.dashboardViewer, { userId: conversation.viewerUserId, sessionId: conversation.viewerSessionId });
+      return dashboard;
+    }
+
+    async function nativeReviewedReturn(downloadDirectory) {
+      const context = databaseRun, scope = context.returnRehearsal;
+      const caseId = guidedIntakeCaseId;
+      const { submissionId, documentVersionIds } = scope.selection;
+      const { reviewedReturnInputs2026 } = await import('../tax-practice.test.mjs');
+      const texas = reviewedReturnInputs2026.contractAlignedInputs.find(input => input.scenarioId === 'practice:tx:return:v1');
+      assert.ok(texas);
+      const { results: texasResults, agreedPreparationFeeCents } = texas.recordValues;
+      const [federal] = texasResults;
+      assert.equal(agreedPreparationFeeCents, null);
+      const workspaceCopy = (await readJson('message-catalogs/staff-workspace/en.json')).preparedReturn;
+      const dashboardCopy = (await readJson('message-catalogs/dashboard/en.json')).caseView;
+      const panel = '[data-prepared-return]';
+      const openRole = role => scenario('light', ...(context.privateFileReturn && role !== 'staff' ? [390, 699] : [1280, 900]),
+        undefined, context.documents, undefined, undefined, undefined, role);
+      const waitForCall = async (model, match, after = 0) => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const call = model.calls.slice(after).findLast(match);
+          if (call) return call;
+          await delay(50);
+        }
+        assert.fail('The admitted browser did not complete the expected native request before its deadline.');
+      };
+      const proof = { name: 'Reviewed return from an exact saved Intake submission', caseId, submissionId,
+        documentVersionIds, oneDisposableCase: true,
+        ...(context.reviewReadyMail || context.returnCorrection ? {} : { confirmationMode: 'practice only' }) };
+      receipt.flows.push(proof);
+      const timing = returnTimingSelected ? proof.protectedFileTiming = { preview: [], download: [] } : null;
+
+      async function timeCheckedPage(page, model) {
+        assert.equal(documentVersionIds.length, 1);
+        const [version] = documentVersionIds;
+        const source = `[data-staff-w2-source="${version}"]`;
+        const opener = `[data-preparation-facts="${version}"] button[aria-controls][aria-expanded]`;
+        const image = `[data-preparation-preview="${version}"] img`;
+        await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), source);
+        await click(page, source);
+        await waitForCall(model, row => row.operation === 'readFactsAdmission' && row.status === 200);
+        await waitForCall(model, row => row.operation === 'readFacts' && row.status === 200);
+        await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), opener);
+        for (let attempt = 0; attempt <= 20; attempt++) {
+          const after = model.calls.length;
+          try {
+            const browserStarted = await page.eval(() => performance.now());
+            const started = performance.now();
+            await click(page, opener);
+            await waitFor(page, selector => {
+              const node = document.querySelector(selector);
+              return node?.checkVisibility() && node.complete && node.naturalWidth > 0;
+            }, image);
+            const responseToDecodedObservationMs = await page.eval(async ({ selector, path, since }) => {
+              const node = document.querySelector(selector);
+              await node.decode();
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              const response = performance.getEntriesByName(location.origin + path)
+                .findLast(entry => entry.entryType === 'resource' && entry.startTime >= since && entry.responseEnd > 0);
+              return response ? performance.now() - response.responseEnd : null;
+            }, { selector: image, path: staffPreparationPath, since: browserStarted });
+            const visibleMs = performance.now() - started;
+            const sha256 = await page.eval(async selector => {
+              const node = document.querySelector(selector);
+              const bytes = await (await fetch(node.src)).arrayBuffer();
+              const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+              return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+            }, image);
+            const result = await waitForCall(model, row => row.operation === 'previewDocument' && row.status === 200, after);
+            assert.equal(sha256, result.checkedImage);
+            assert.ok(result.protectedFileTiming);
+            if (attempt) timing.preview.push({ attempt, visibleMs, responseToDecodedObservationMs,
+              ...result.protectedFileTiming });
+          } catch (error) {
+            if (attempt) timing.preview.push({ attempt, failure: error.name });
+            else throw error;
+          } finally {
+            if (await page.eval(selector => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', opener)) {
+              await click(page, opener);
+            }
+            await waitFor(page, selector => !document.querySelector(selector), image);
+          }
+        }
+      }
+
+      async function approveReturn(pair, results, correction, beforeApproval) {
+        const selectedSubmission = scope.selection;
+        const staff = await openRole('staff');
+        try {
+          const { page, model } = staff;
+          await staff.goto(`/en/staff/work/intake/${caseId}?submissionId=${selectedSubmission.submissionId}`);
+          await waitFor(page, id => document.querySelector('[data-staff-intake-confirmation]')?.dataset.staffIntakeConfirmation === id,
+            selectedSubmission.submissionId);
+          const selected = await waitForCall(model, call => call.path === '/api/staff/intake-submissions'
+            && call.operation === 'read' && call.status === 200);
+          assert.deepEqual(selected.documentVersionIds, selectedSubmission.documentVersionIds);
+          if (timing) await timeCheckedPage(page, model);
+          if (beforeApproval) await beforeApproval(staff);
+          if (context.documentRequestMail) return;
+          const open = '#staff-prepared-return button';
+          await waitFor(page, ({ open, title }) => document.querySelector(open)?.textContent.trim() === title,
+            { open, title: workspaceCopy.title });
+          await click(page, open);
+          await waitFor(page, ({ panel, count }) => document.querySelector(panel + ' form')?.querySelectorAll('select').length === count,
+            { panel, count: results.length + 2 });
+          if (correction) {
+            await waitFor(page, ({ panel, correction, label }) => {
+              const review = document.querySelector(panel);
+              const reason = [...(review?.querySelectorAll('p') ?? [])]
+                .find(row => row.querySelector('strong')?.textContent === label);
+              return review?.dataset.preparedReturn === correction.returnVersionId && reason?.checkVisibility()
+                && reason.textContent.trim() === `${label} ${correction.reason}`
+                && review.querySelector('time')?.dateTime === correction.recordedAt;
+            }, { panel, correction, label: workspaceCopy.decisionReason });
+          }
+          const form = panel + ' form';
+          for (const [index, result] of results.entries()) {
+            const group = `${form} fieldset fieldset:nth-of-type(${index + 1})`;
+            await choose(page, group + ' select', result.outcome);
+            if (result.outcome !== 'refund' && result.outcome !== 'due') continue;
+            const selector = group + ' input[inputmode="decimal"]';
+            const amount = (result.amountCents / 100).toFixed(2);
+            await waitFor(page, selector => {
+              const field = document.querySelector(selector);
+              if (!field || field.disabled) return false;
+              field.focus(); field.select(); return document.activeElement === field;
+            }, selector);
+            await page.send('Input.insertText', { text: amount });
+            await waitFor(page, ({ selector, amount }) => document.querySelector(selector)?.value === amount, { selector, amount });
+          }
+          const fee = form + ' input[inputmode="decimal"]';
+          assert.equal(await page.eval(selector => [...document.querySelectorAll(selector)].at(-1)?.value, fee), '');
+          if (context.privateFileReturn) {
+            assert.equal(await page.eval(selector => {
+              const field = [...document.querySelectorAll(selector)].at(-1);
+              field.focus();
+              return document.activeElement === field;
+            }, fee), true);
+            await page.send('Input.insertText', { text: '150.00' });
+            await waitFor(page, selector => [...document.querySelectorAll(selector)].at(-1)?.value === '150.00', fee);
+          }
+          for (const [label, artifact] of [[workspaceCopy.returnCopy, pair.returnCopy], [workspaceCopy.authorizationForm, pair.form8879]]) {
+            const field = await page.eval(({ form, label }) => {
+              const row = [...document.querySelectorAll(form + ' label')].find(node => node.textContent.trim() === label);
+              return row?.htmlFor ? '#' + globalThis.CSS.escape(row.htmlFor) : null;
+            }, { form, label });
+            assert.ok(field);
+            await choose(page, field, JSON.stringify([artifact.artifactId, artifact.artifactVersionId]));
+          }
+          const action = async label => {
+            await waitFor(page, ({ panel, label }) => [...document.querySelectorAll(panel + ' button')]
+              .some(button => button.textContent.trim() === label && !button.disabled && button.checkVisibility()), { panel, label });
+            await clickText(page, label);
+          };
+          const written = async (action, phase) => {
+            const call = await waitForCall(model, row => row.action === action
+              && (context.reviewReadyMail ? typeof row.status === 'number' : row.status === 200 && row.reviewReceipt));
+            assert.equal(call.status, 200, `Staff ${action} must save successfully`);
+            assert.ok(call.reviewReceipt, `Staff ${action} must return a receipt`);
+            assert.equal(call.reviewReceipt.phase, phase);
+            assert.equal(call.reviewReceipt.taxFilingCaseId, caseId);
+            assert.equal(call.reviewReceipt.actorUserId, scope.viewer.userId);
+            return call.reviewReceipt;
+          };
+          await action(workspaceCopy.saveFigures);
+          const recorded = await written('record', 'draft');
+          await action(workspaceCopy.submitForReview);
+          const submitted = await written('submit-review', 'in-review');
+          await action(workspaceCopy.approve);
+          await waitFor(page, () => !!document.querySelector('[role="dialog"] form button[type="submit"]:not(:disabled)'));
+          await click(page, '[role="dialog"] form button[type="submit"]');
+          const approved = await written('approve', 'approved');
+          assert.deepEqual([submitted.returnVersionId, approved.returnVersionId], [recorded.returnVersionId, recorded.returnVersionId]);
+          assert.deepEqual([submitted.reviewRevision, approved.reviewRevision], [recorded.reviewRevision + 1, recorded.reviewRevision + 2]);
+          return approved;
+        } finally { await staff.close(); }
+      }
+
+      const results = context.jointPracticeReturn ? scope.jointPracticeResults : scope.filingResults ?? texasResults;
+      assert.ok(results?.length, 'Use the known fictional figures for the exact rehearsal profile.');
+      if (context.privateFileReturn) {
+        const client = await openRole('review-ready-client');
+        try {
+          let viewer;
+          const approval = await approveReturn(scope, results, undefined, async staff => {
+            viewer = await joinRequestedFile(staff, client, openRole, waitForCall, proof);
+          });
+          if (context.documentRequestMail) return;
+          scope.approval = approval;
+          const after = client.model.calls.length;
+          await client.page.send('Page.bringToFront');
+          await client.goto('/en/dashboard');
+          const { dashboardViewer, dashboardApprovedCase: record } = await waitForCall(client.model,
+            call => call.path === '/api/account/dashboard' && call.dashboardApprovedCase?.returnReview?.practiceNextSteps, after);
+          assert.deepEqual(dashboardViewer, viewer);
+          assert.deepEqual(record.returnReview.results.map(({ jurisdiction, stateName, outcome, amountCents }) =>
+            [jurisdiction, stateName ?? null, outcome, amountCents]),
+          [['federal', null, 'refund', 100000], ['state', 'California', 'due', 100000]]);
+          assert.equal(record.returnReview.agreedPreparationFeeCents, 15000);
+          assert.equal(record.privateFileRequest?.requestId, proof.privateFileRequest.requestId);
+          assert.ok(record.savedSubmission?.receiptHref?.includes(submissionId));
+          const copy = new URL(record.returnReview.protectedCopyHref, context.publicOrigin);
+          assert.equal(copy.pathname, reviewedReturnPath);
+          assert.deepEqual(Object.fromEntries(copy.searchParams), { taxFilingCaseId: caseId,
+            returnVersionId: approval.returnVersionId, reviewRevision: String(approval.reviewRevision),
+            artifactVersionId: scope.returnCopy.artifactVersionId });
+          await waitFor(client.page, ({ refund, due, fee }) => {
+            const rows = [...document.querySelectorAll('.dashboard-return-results .dashboard-result')];
+            const preview = document.querySelector('.dashboard-preparation-fee .dashboard-fee-preview');
+            const next = row => row.querySelector('.dashboard-result-next-step')?.textContent;
+            return rows.length === 2 && next(rows[0]) === refund && next(rows[1]) === due && preview?.checkVisibility()
+              && preview.innerText.includes(fee) && !preview.querySelector('a,button,form,input,iframe');
+          }, { refund: dashboardCopy.practiceNextSteps.refund, due: dashboardCopy.practiceNextSteps.stateDue,
+            fee: dashboardCopy.practiceNextSteps.feePreview });
+          proof.approvedPracticeResult = { taxFilingCaseId: caseId, returnVersionId: approval.returnVersionId,
+            reviewRevision: approval.reviewRevision, artifactVersionId: scope.returnCopy.artifactVersionId,
+            results: record.returnReview.results, agreedPreparationFeeCents: 15000, sameClientSession: true,
+            protectedCopyLinkMatched: true, checkoutPreviewOnly: true };
+        } finally { await client.close(); }
+        return;
+      }
+      scope.approval = await approveReturn(scope, results);
+      proof.staff = { exactSourceVisible: true, returnVersionId: scope.approval.returnVersionId,
+        approvalEventId: scope.approval.eventId, reviewRevision: scope.approval.reviewRevision };
+      if (context.practiceFiling) {
+        await nativePracticeFiling(context, scope, openRole, waitForCall, approveReturn);
+        return;
+      }
+      if (context.jointPracticeReturn) {
+        await nativeSpousePracticeReturn(context, scope, waitForCall, proof);
+        return;
+      }
+
+      const { returnVersionId, reviewRevision, eventId } = scope.approval;
+      const capture = context.reviewReadyMail
+        ? await context.backend.captureReviewReadyLink({ returnVersionId, reviewRevision, eventId }) : null;
+      if (context.reviewReadyMail) assert.equal(capture?.count, 1, 'Exactly one capture from the current synthetic approval.');
+      else if (!context.returnCorrection) scope.signer = await context.backend.preparePracticeSigner({ returnVersionId, reviewRevision });
+      if (reviewReadyInApp && capture) {
+        assert.equal(capture.href, context.publicOrigin + '/en' + exactConversationPath(caseId));
+        assert.ok(context.mailClientModel && context.mailInputsPath);
+        context.capturedMail = true;
+        process.stdout.write(JSON.stringify({ event: 'in-app-review-ready-capture', href: capture.href,
+          fictionalInputs: context.publicOrigin + context.mailInputsPath, caseId, returnVersionId, reviewRevision,
+          approvalEventId: eventId, artifactVersionId: scope.returnCopy.artifactVersionId,
+          sizeBytes: scope.returnCopy.sizeBytes, sha256: scope.returnCopy.sha256 }) + '\n');
+        const deadline = Date.now() + 480_000;
+        while (!context.browserPdfServed && child.exitCode === null && child.signalCode === null
+          && Date.now() < deadline) await delay(125);
+        assert.ok(context.browserPdfServed, 'The in-app browser did not request the exact approved PDF.');
+        const calls = context.mailClientModel.calls;
+        const position = (pathname, predicate = () => true) =>
+          calls.findIndex(call => call.path === pathname && call.status === 200 && predicate(call));
+        const signIn = position('/api/auth/sign-in/email');
+        const factor = position('/api/auth/two-factor/verify-totp');
+        const caseRead = position('/api/tax-filing-cases/conversation', call => call.conversation?.caseId === caseId);
+        const dashboard = position('/api/account/dashboard', call => Boolean(call.dashboardViewer));
+        const pdf = position(reviewedReturnPath, call => call.protectedCopy?.sha256 === scope.returnCopy.sha256);
+        assert.ok(signIn >= 0 && signIn < factor && factor < caseRead && caseRead < dashboard && dashboard < pdf);
+        const viewer = calls[caseRead].conversation;
+        assert.equal(viewer.viewerUserId, context.backend.userId);
+        assert.ok(viewer.viewerSessionId && viewer.viewerSessionId !== context.backend.sessionId);
+        assert.deepEqual(calls[dashboard].dashboardViewer, { userId: viewer.viewerUserId, sessionId: viewer.viewerSessionId });
+        proof.notice = { count: capture.count, browser: 'in-app', nativePasswordAndAuthenticator: true,
+          exactCaseAdmitted: true, sameSessionOnDashboard: true };
+        proof.protectedCopy = { served: true, ...calls[pdf].protectedCopy, artifactVersionId: scope.returnCopy.artifactVersionId };
+        process.stdout.write(JSON.stringify({ event: 'in-app-review-ready-verified', ...proof }) + '\n');
+        return;
+      }
+      const client = await openRole(capture ? 'review-ready-client' : 'client');
+      try {
+        const { page, model, browserContextId } = client;
+        if (capture) {
+          await openCapturedCaseNotice(context, client, capture, caseId, waitForCall);
+          proof.notice = { count: capture.count, startedSignedOut: true, nativePasswordAndAuthenticator: true,
+            exactCaseAdmitted: true, sameSessionOnDashboard: true };
+        } else await client.goto('/en/dashboard');
+        await waitFor(page, () => !!document.querySelector('[data-return-state="ready"]')?.checkVisibility());
+        const rendered = await page.eval(() => ({ result: document.querySelector('.dashboard-result-amount')?.innerText,
+          fee: document.querySelector('.dashboard-preparation-fee dd')?.innerText }));
+        assert.equal(rendered.result, new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(federal.amountCents / 100));
+        assert.equal(rendered.fee, dashboardCopy.unknown);
+        const copy = '.dashboard-copy-actions a[href^="' + reviewedReturnPath + '?"]';
+        const downloadCopy = async (approval, artifact) => {
+          const href = await page.eval(selector => document.querySelector(selector)?.href, copy);
+          const url = new URL(href);
+          assert.equal(url.origin, context.publicOrigin);
+          assert.equal(url.pathname, reviewedReturnPath);
+          assert.deepEqual(Object.fromEntries(url.searchParams), { taxFilingCaseId: caseId, returnVersionId: approval.returnVersionId,
+            reviewRevision: String(approval.reviewRevision), artifactVersionId: artifact.artifactVersionId });
+          const downloadContext = browserContextId ? { browserContextId } : {};
+          await browser.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', ...downloadContext,
+            downloadPath: downloadDirectory, eventsEnabled: true });
+          const download = deferred();
+          let guid;
+          const stopStart = browser.on(null, 'Browser.downloadWillBegin', event => { if (event.url === href) guid = event.guid; });
+          const stopProgress = browser.on(null, 'Browser.downloadProgress', event => {
+            if (event.guid === guid && ['completed', 'canceled'].includes(event.state)) download.resolve(event);
+          });
+          const timer = setTimeout(() => download.resolve(null), 15_000);
+          try {
+            const after = model.calls.length, started = performance.now();
+            await click(page, copy);
+            const done = await download.promise;
+            const downloadMs = performance.now() - started;
+            assert.equal(done?.state, 'completed');
+            assert.match(done.guid, /^[a-z\d-]{16,64}$/i);
+            const bytes = await readFile(path.join(downloadDirectory, done.guid));
+            assert.equal(bytes.length, artifact.sizeBytes);
+            assert.equal(createHash('sha256').update(bytes).digest('hex'), artifact.sha256);
+            const result = await waitForCall(model, row => row.path === reviewedReturnPath && row.protectedCopy?.sha256 === artifact.sha256, after);
+            if (timing) await rm(path.join(downloadDirectory, done.guid));
+            return { href, proof: { downloaded: true, sizeBytes: bytes.length, sha256: artifact.sha256 },
+              ...(timing ? { timing: { downloadMs, ...result.protectedFileTiming } } : {}) };
+          } finally {
+            clearTimeout(timer); stopStart(); stopProgress();
+            await browser.send('Browser.setDownloadBehavior', { behavior: 'default', ...downloadContext });
+          }
+        };
+        const original = await downloadCopy(scope.approval, scope.returnCopy);
+        proof.protectedCopy = original.proof;
+        if (timing) {
+          for (let attempt = 1; attempt <= 20; attempt++) {
+            try {
+              const sample = await downloadCopy(scope.approval, scope.returnCopy);
+              assert.ok(sample.timing?.phases.length === 3);
+              timing.download.push({ attempt, ...sample.timing });
+            } catch (error) { timing.download.push({ attempt, failure: error.name }); }
+          }
+          for (const rows of [timing.preview, timing.download]) {
+            assert.equal(rows.length, 20);
+            assert.ok(rows.every(row => row.phases?.length === 3 && row.omitted === 0));
+          }
+          timing.previewSummary = measurePracticeTiming(timing.preview.map(row => row.visibleMs));
+          timing.downloadSummary = measurePracticeTiming(timing.download.map(row => row.downloadMs));
+          assert.ok(timing.previewSummary.p95Ms < 2000 && timing.downloadSummary.p95Ms < 2000);
+          return;
+        }
+        if (capture) return;
+        if (context.returnCorrection) {
+          const reason = 'Please correct the spelling on the fictional return copy.';
+          const dialog = '.dashboard-correction-dialog';
+          const field = dialog + ' textarea';
+          const submit = dialog + ' button[type="submit"]';
+          await clickText(page, dashboardCopy.actions.change);
+          await waitFor(page, selector => document.querySelector(selector)?.disabled, submit);
+          await click(page, field);
+          await page.send('Input.insertText', { text: reason });
+          await waitFor(page, ({ field, reason }) => document.querySelector(field)?.value === reason, { field, reason });
+          scope.dropCorrectionResponse = true;
+          await click(page, submit);
+          const lost = await waitForCall(model, row => row.status === 200 && row.correctionCommand && row.responseDropped);
+          await waitFor(page, ({ dialog, label }) => document.querySelector(dialog + ' [role="alert"]')?.textContent === label,
+            { dialog, label: dashboardCopy.correction.uncertain });
+          await waitFor(page, ({ submit, label }) => document.querySelector(submit)?.textContent === label,
+            { submit, label: dashboardCopy.actions.retry });
+          const afterLost = model.calls.length;
+          await click(page, submit);
+          const replay = await waitForCall(model, row => row.status === 200 && row.correctionCommand, afterLost);
+          assert.deepEqual(replay.correctionCommand, lost.correctionCommand);
+          assert.deepEqual(replay.correctionAcknowledgment, lost.correctionAcknowledgment);
+          assert.equal(model.calls.filter(row => row.correctionCommand).length, 2);
+          const { receipt: correction, matchesCurrent } = replay.correctionAcknowledgment;
+          assert.equal(matchesCurrent, true);
+          assert.deepEqual({
+            caseId: correction.taxFilingCaseId, returnVersionId: correction.returnVersionId,
+            reviewRevision: correction.reviewRevision, requestId: correction.requestId, reason: correction.reason,
+            action: correction.action, phase: correction.phase, actor: correction.actorUserId,
+          }, {
+            caseId, returnVersionId, reviewRevision: reviewRevision + 1, requestId: replay.correctionCommand.requestId, reason,
+            action: 'request-changes', phase: 'changes-requested', actor: context.backend.userId,
+          });
+          const savedRequest = ({ copy }) => document.querySelector('[data-return-state="changed"]')?.checkVisibility()
+            && document.querySelector('#dashboard-correction-confirmation[role="status"]')?.checkVisibility()
+            && !document.querySelector(copy);
+          await waitFor(page, savedRequest, { copy });
+          await client.goto('/en/dashboard');
+          await waitFor(page, savedRequest, { copy });
+          const intakeReceipt = '/en/dashboard/tax-filing-cases/' + caseId + '/intake?receiptId=' + submissionId;
+          await waitFor(page, href => Boolean(document.querySelector('a[href="' + href + '"]')?.checkVisibility()), intakeReceipt);
+          const oldQuery = Object.fromEntries(new URL(original.href).searchParams);
+          const verifyOldCopyDenied = async () => {
+            const result = await context.backend.reviewedReturnRequest('client', 'GET', oldQuery);
+            assert.equal(result.status, 409);
+            assert.equal(result.value?.code, 'RETURN_CHANGED');
+            assert.equal(result.pdf, undefined);
+          };
+          await verifyOldCopyDenied();
+          const pair = scope.correctedPair;
+          assert.ok(pair);
+          assert.notEqual(pair.returnCopy.artifactVersionId, scope.returnCopy.artifactVersionId);
+          assert.notEqual(pair.returnCopy.sha256, scope.returnCopy.sha256);
+          assert.notEqual(pair.form8879.artifactVersionId, scope.form8879.artifactVersionId);
+          const corrected = await approveReturn(pair, texasResults, correction);
+          assert.notEqual(corrected.returnVersionId, returnVersionId);
+          assert.equal(corrected.reviewRevision, correction.reviewRevision + 3);
+          Object.assign(scope, pair, { approval: corrected });
+          await client.goto('/en/dashboard');
+          await waitFor(page, () => !!document.querySelector('[data-return-state="ready"]')?.checkVisibility());
+          assert.equal(await page.eval(() => Boolean(document.querySelector('#dashboard-correction-confirmation'))), false);
+          const revised = await downloadCopy(corrected, pair.returnCopy);
+          await verifyOldCopyDenied();
+          proof.correction = { reason, eventId: correction.eventId, requestId: correction.requestId, recordedAt: correction.recordedAt,
+            sameReceiptAfterLostResponse: true, confirmationAfterReload: true, originalIntakeReceiptPreserved: true,
+            sameReasonAndDateInStaff: true, correctedReturnVersionId: corrected.returnVersionId,
+            correctedReviewRevision: corrected.reviewRevision, correctedApprovalEventId: corrected.eventId,
+            correctedCopy: { ...revised.proof, artifactVersionId: pair.returnCopy.artifactVersionId },
+            originalCopyRefusedBeforeAndAfterReapproval: true };
+          return;
+        }
+        const practice = '[data-practice-authorization]';
+        const practiceSummary = '.dashboard-practice-authorization > summary';
+        const openPractice = async () => {
+          if (!await page.eval(selector => document.querySelector(selector)?.parentElement.open, practiceSummary)) {
+            await click(page, practiceSummary);
+          }
+        };
+        await openPractice();
+        const confirm = practice + ' form button[type="submit"]';
+        await waitFor(page, selector => document.querySelector(selector)?.disabled, confirm);
+        assert.equal(model.calls.filter(call => call.path === identityPracticePath && call.operation === 'confirm').length, 0);
+        await click(page, practice + ' form input[type="checkbox"]');
+        await waitFor(page, selector => document.querySelector(selector)?.disabled === false, confirm);
+        await click(page, confirm);
+        const acknowledgment = await waitForCall(model, call => call.path === identityPracticePath && call.operation === 'confirm'
+          && call.status === 200 && call.practiceReceipt);
+        const saved = acknowledgment.practiceReceipt;
+        assert.equal(saved.requestId, acknowledgment.requestId);
+        assert.equal(saved.kind, 'practice-only');
+        assert.equal(saved.signature, 'not-created');
+        assert.equal(saved.identityProofing, 'not-performed');
+        assert.equal(saved.expected.taxpayerSubjectId, scope.signer.taxpayerSubjectId);
+        assert.equal(saved.expected.signerGrantId, scope.signer.signerGrantId);
+        assert.equal(saved.expected.returnVersionId, returnVersionId);
+        assert.equal(saved.expected.reviewRevision, reviewRevision);
+        assert.deepEqual(saved.expected.source.sourceDocumentVersionIds, documentVersionIds);
+        const receiptOnScreen = date => document.querySelector('[data-practice-authorization] time')?.dateTime === date;
+        await waitFor(page, receiptOnScreen, saved.confirmedAt);
+        await client.goto('/en/dashboard');
+        await waitFor(page, () => !!document.querySelector('[data-return-state="ready"]')?.checkVisibility());
+        await openPractice();
+        await waitFor(page, receiptOnScreen, saved.confirmedAt);
+        const reopened = await waitForCall(model, call => call.path === identityPracticePath && call.operation === 'read'
+          && call.status === 200 && call.practiceReceipt);
+        assert.deepEqual(reopened.practiceReceipt, saved);
+        assert.equal(model.calls.filter(call => call.path === identityPracticePath && call.operation === 'confirm').length, 1);
+        proof.practiceReceipt = { id: saved.id, requestId: saved.requestId, returnVersionId, reviewRevision, exactAfterReload: true };
+      } finally { await client.close(); }
+    }
+
+    async function nativeSpousePracticeReturn(context, scope, waitForCall, proof) {
+      const caseId = guidedIntakeCaseId;
+      const { returnVersionId, reviewRevision, eventId } = scope.approval;
+      const selection = { returnVersionId, reviewRevision };
+      const signer = await context.backend.preparePracticeSigner(selection);
+      assert.ok(signer.userId && signer.userId !== context.backend.userId);
+      assert.ok(context.spouseClientModel, 'Use the existing local HTTP bridge for native browser Auth.');
+      if (context.practiceSigningInvitation) {
+        const capture = await context.backend.capturePracticeSigningInvitation(selection, signer.signerGrantId);
+        const { form8879 } = scope;
+        assert.deepEqual([capture.count, capture.liveMail, capture.href], [1, false,
+          `${context.publicOrigin}/sw/dashboard?practiceReturn=${caseId}&returnVersionId=${returnVersionId}&reviewRevision=${reviewRevision}`]);
+        assert.equal(typeof capture.html, 'string');
+        context.signingMailHtml = capture.html;
+        context.capturedMail = true;
+        process.stdout.write(JSON.stringify({ event: 'in-app-practice-signing-invitation', href: capture.href,
+          preview: `${context.publicOrigin}${context.mailInputsPath}?message=1`,
+          fictionalInputs: context.publicOrigin + context.mailInputsPath, artifactVersionId: form8879.artifactVersionId,
+          sha256: form8879.sha256, sizeBytes: form8879.sizeBytes }) + '\n');
+        const deadline = Date.now() + 480_000;
+        while (!context.browserPdfServed && child.exitCode === null && child.signalCode === null
+          && Date.now() < deadline) await delay(125);
+        assert.ok(context.signingMailPreviewServed && context.browserPdfServed,
+          'Open the captured email and its exact unsigned Form 8879 in the in-app browser.');
+        const calls = context.spouseClientModel.calls;
+        const index = condition => calls.findIndex(call => call.status === 200 && condition(call));
+        const signedOut = index(call => call.path === '/api/onboarding/status' && call.setup?.state === 'signed-out');
+        const password = index(call => call.path === '/api/auth/sign-in/email');
+        const factor = index(call => call.path === '/api/auth/two-factor/verify-totp');
+        const admitted = index(call => call.path === identityPracticePath && call.operation === 'read' && call.practiceViewer);
+        const form = index(call => call.path === reviewedReturnPath && call.protectedCopy?.sha256 === form8879.sha256);
+        assert.ok(signedOut >= 0 && signedOut < password && password < factor && factor < admitted && admitted < form);
+        const viewer = calls[admitted].practiceViewer;
+        assert.equal(viewer.userId, signer.userId);
+        assert.ok(viewer.sessionId && viewer.sessionId !== context.backend.sessionId);
+        assert.ok(calls.some(call => call.dashboardViewer?.userId === viewer.userId && call.dashboardViewer.sessionId === viewer.sessionId));
+        assert.equal(calls.some(call => call.path === identityPracticePath && call.operation === 'confirm'), false);
+        proof.signingInvitation = { capturedCount: 1, capturedHtmlOpened: true, eventId: capture.eventId, signedOut: true,
+          nativePasswordAndAuthenticator: true, exactSigner: true, sameSessionOnDashboard: true,
+          returnVersionId, reviewRevision, artifactVersionId: form8879.artifactVersionId,
+          ...calls[form].protectedCopy, practiceConfirmed: false };
+        process.stdout.write(JSON.stringify({ event: 'in-app-practice-signing-verified', ...proof.signingInvitation }) + '\n');
+        return;
+      }
+      const next = '/dashboard?' + new URLSearchParams({ practiceReturn: caseId, returnVersionId, reviewRevision });
+      const client = await scenario('light', 390, 699, undefined, context.documents, undefined, undefined, undefined, 'practice-spouse');
+      try {
+        const { page, model } = client;
+        const origin = context.publicOrigin;
+        assert.equal((await page.send('Network.getCookies', { urls: [origin] })).cookies.length, 0);
+        await page.goto(origin + '/en' + next);
+        const setup = await waitForCall(model, row => row.path === '/api/onboarding/status' && row.setup);
+        assert.equal(setup.status, 200, JSON.stringify(setup.setup));
+        assert.equal(setup.setup.state, 'signed-out');
+        await completeRoutedSignIn(page, 'en', undefined, { next,
+          credentials: await context.backend.reviewReadyBrowserCredentials(),
+          readCode: async () => (await context.backend.reviewReadyBrowserCode()).code });
+        const landing = '[data-practice-return-landing]';
+        await waitFor(page, ({ next, selector }) => location.pathname + location.search === '/en' + next
+          && document.querySelector(selector)?.checkVisibility(), { next, selector: landing });
+        const admitted = await waitForCall(model, row => row.path === identityPracticePath && row.operation === 'read' && row.status === 200);
+        const dashboard = await waitForCall(model, row => row.path === '/api/account/dashboard' && row.status === 200 && row.dashboardViewer);
+        const challenge = await waitForCall(model, row => row.path === '/api/auth/two-factor/verify-totp' && row.status === 200);
+        assert.ok(model.calls.indexOf(challenge) < model.calls.indexOf(admitted));
+        assert.deepEqual(admitted.practiceViewer, dashboard.dashboardViewer);
+        assert.equal(admitted.practiceViewer.userId, signer.userId);
+        assert.ok(admitted.practiceViewer.sessionId && admitted.practiceViewer.sessionId !== context.backend.sessionId);
+
+        await waitFor(page, ({ selector, path }) => [...document.querySelectorAll(selector + ' a')]
+          .filter(node => node.checkVisibility() && new URL(node.href).pathname === path).length === 2,
+        { selector: landing, path: reviewedReturnPath });
+        const copies = [];
+        for (const artifact of [scope.returnCopy, scope.form8879]) {
+          const query = { taxFilingCaseId: caseId, returnVersionId, reviewRevision: String(reviewRevision),
+            artifactVersionId: artifact.artifactVersionId, practice: '1' };
+          const result = await page.eval(async ({ selector, path, query }) => {
+            const link = [...document.querySelectorAll(selector + ' a')].find(node => node.checkVisibility()
+              && new URL(node.href).searchParams.get('artifactVersionId') === query.artifactVersionId);
+            const url = link && new URL(link.href);
+            if (!url || url.origin !== location.origin || url.pathname !== path || url.hash
+              || [...url.searchParams].length !== Object.keys(query).length
+              || !Object.entries(query).every(([key, value]) => url.searchParams.getAll(key).length === 1 && url.searchParams.get(key) === value)) return null;
+            const response = await fetch(url, { cache: 'no-store', redirect: 'error' });
+            if (!response.ok) return { status: response.status };
+            const bytes = await response.arrayBuffer();
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            return { status: response.status, sizeBytes: bytes.byteLength,
+              sha256: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('') };
+          }, { selector: landing, path: reviewedReturnPath, query });
+          assert.deepEqual(result, { status: 200, sizeBytes: artifact.sizeBytes, sha256: artifact.sha256 });
+          copies.push({ artifactVersionId: artifact.artifactVersionId, sizeBytes: result.sizeBytes, sha256: result.sha256 });
+        }
+        assert.notEqual(copies[0].artifactVersionId, copies[1].artifactVersionId);
+
+        const form = landing + ' [data-practice-authorization] form';
+        await click(page, form + ' input[type="checkbox"]');
+        await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), form + ' button[type="submit"]');
+        await click(page, form + ' button[type="submit"]');
+        const { practiceReceipt: saved } = await waitForCall(model, row => row.operation === 'confirm'
+          && row.path === identityPracticePath && row.status === 200 && row.practiceReceipt);
+        assert.deepEqual([saved.kind, saved.identityProofing, saved.signature], ['practice-only', 'not-performed', 'not-created']);
+        assert.equal(saved.expected.taxpayerSubjectId, signer.taxpayerSubjectId);
+        assert.equal(saved.expected.signerGrantId, signer.signerGrantId);
+        assert.equal(saved.expected.approvalEventId, eventId);
+        assert.equal(saved.expected.source.sourceSubmissionId, scope.selection.submissionId);
+        assert.deepEqual(saved.expected.source.sourceDocumentVersionIds, scope.selection.documentVersionIds);
+        assert.deepEqual([saved.expected.returnVersionId, saved.expected.reviewRevision], [returnVersionId, reviewRevision]);
+        assert.deepEqual([saved.expected.returnCopy, saved.expected.form8879], [scope.returnCopy, scope.form8879]);
+        const after = model.calls.length;
+        await client.goto('/en' + next);
+        const reopened = await waitForCall(model, row => row.operation === 'read' && row.path === identityPracticePath
+          && row.status === 200 && row.practiceReceipt, after);
+        assert.deepEqual(reopened.practiceReceipt, saved);
+        await waitFor(page, date => document.querySelector('[data-practice-return-landing] time')?.dateTime === date, saved.confirmedAt);
+
+        const denied = await context.backend.reviewedReturnRequest('client', 'GET', {
+          taxFilingCaseId: caseId, returnVersionId, reviewRevision, artifactVersionId: scope.form8879.artifactVersionId, practice: '1',
+        });
+        assert.equal(denied.status, 403, 'A native Client without the matching signer grant cannot read the unsigned form.');
+        assert.equal(denied.value?.code, 'TAX_FILING_CASE_ACCESS_DENIED');
+        assert.equal(denied.pdf, undefined);
+
+        const primary = await context.backend.preparePracticeSigner(selection, 'primary');
+        assert.equal(primary.userId, context.backend.userId);
+        assert.notEqual(primary.taxpayerSubjectId, signer.taxpayerSubjectId);
+        assert.notEqual(primary.signerGrantId, signer.signerGrantId);
+        const expectedViewer = { userId: primary.userId, sessionId: context.backend.sessionId };
+        const primaryRead = await context.backend.practiceAuthorization('read', { taxFilingCaseId: caseId, ...selection, expectedViewer });
+        assert.equal(primaryRead.status, 200);
+        const expected = primaryRead.value.data.expected;
+        assert.deepEqual([expected.approvalEventId, expected.returnCopy, expected.form8879],
+          [eventId, saved.expected.returnCopy, saved.expected.form8879]);
+        for (const artifact of copies) {
+          const primaryCopy = await context.backend.reviewedReturnRequest('client', 'GET', {
+            taxFilingCaseId: caseId, ...selection, artifactVersionId: artifact.artifactVersionId, practice: '1',
+          });
+          assert.equal(primaryCopy.status, 200);
+          assert.deepEqual([primaryCopy.pdf.sizeBytes, primaryCopy.pdf.sha256], [artifact.sizeBytes, artifact.sha256]);
+        }
+        const primaryIntent = { taxFilingCaseId: caseId, taxpayerSubjectId: primary.taxpayerSubjectId,
+          expectedViewer, expected, requestId: randomUUID(), confirmed: true };
+        const primarySaved = await context.backend.practiceAuthorization('confirm', primaryIntent);
+        assert.equal(primarySaved.status, 200);
+        const primaryReceipt = primarySaved.value.data.receipt;
+        assert.notEqual(primaryReceipt.id, saved.id);
+        assert.deepEqual(primaryReceipt.expected, expected);
+        const primaryReplay = await context.backend.practiceAuthorization('confirm', primaryIntent);
+        assert.equal(primaryReplay.status, 200);
+        assert.deepEqual(primaryReplay.value.data.receipt, primaryReceipt);
+        assert.equal(model.calls.filter(row => row.operation === 'confirm' && row.path === identityPracticePath).length, 1);
+        proof.secondSpouse = { signedOutEntry: true, newNativeSession: true, copies, receiptId: saved.id,
+          unchangedOnReload: true, ungrantedReadRefused: true, primaryReceiptId: primaryReceipt.id,
+          sameApprovalAndCopies: true, primaryExactRetryKeptReceipt: true };
+      } finally {
+        proof.accountSetup = client.model.calls.filter(row => row.setup).map(row => ({ status: row.status, ...row.setup }));
+        await client.close();
+      }
+    }
+
+    async function nativePracticeFiling(context, scope, openRole, waitForCall, approveReturn) {
+      const { practiceFiling: copy, common, preparedReturn } = await readJson('message-catalogs/staff-workspace/en.json');
+      const clientLocale = context.filingUpdateMail ? (context.filingUpdateMailLocale ?? 'en') : 'en';
+      const dashboardCopy = catalog[clientLocale].dashboard.caseView;
+      const caseId = guidedIntakeCaseId, submissionId = scope.selection.submissionId;
+      const panel = '#staff-practice-filing';
+      const filingForm = panel + ' form';
+      const rejectionReason = 'Recheck the fictional California amount.';
+      const proof = { name: context.filingUpdateMail ? 'Captured filing email through sign-in to federal acceptance'
+        : 'Staff practice filing rejection, correction and retained receipts', caseId, submissionId,
+        mode: 'fictional disposable browser rehearsal', viewport: [1280, 900], reads: [], writes: [], clientViews: [] };
+      receipt.flows.push(proof);
+      const isFilingRead = call => call.operation === 'filingStaffRead' && call.status === 200 && call.filingHistory;
+      const isFilingWrite = call => call.operation === 'filingStaffWrite' && call.status === 200 && call.filingReceipt;
+      const jurisdiction = value => value.kind === 'federal' ? 'federal' : value.stateCode;
+      const register = (stage, { returnVersionId, reviewRevision }) => context.backend.registerPracticeFilingArtifacts({ stage, returnVersionId, reviewRevision });
+
+      async function openHistory(current, role) {
+        const { page, model } = current;
+        const selection = scope.selection;
+        await current.goto(`/en/staff/work/intake/${caseId}?submissionId=${selection.submissionId}`);
+        await waitFor(page, id => document.querySelector('[data-staff-intake-confirmation]')?.dataset.staffIntakeConfirmation === id, selection.submissionId);
+        const selected = await waitForCall(model, call => call.path === '/api/staff/intake-submissions'
+          && call.operation === 'read' && call.status === 200);
+        assert.deepEqual(selected.documentVersionIds, selection.documentVersionIds);
+        const before = model.calls.length, started = performance.now();
+        await clickText(page, copy.open);
+        const { filingHistory: history } = await waitForCall(model, isFilingRead, before);
+        await waitFor(page, ({ panel, label }) => [...document.querySelectorAll(panel + ' button')]
+          .some(button => button.textContent.trim() === label && !button.disabled && button.checkVisibility()), { panel, label: common.refresh });
+        proof.reads.push({ role, clickToReadyMs: performance.now() - started,
+          requests: model.calls.slice(before).filter(isFilingRead).length });
+        assert.deepEqual(history.permissions, [role]);
+        return history;
+      }
+
+      const setDateTime = (page, name, instant, minuteOnly = false) => page.eval(({ filingForm, name, instant, minuteOnly }) => {
+        const field = document.querySelector(`${filingForm} input[name="${name}"]`);
+        if (!field || field.disabled) return false;
+        const actual = new Date(instant);
+        const local = new Date(actual.getTime() - actual.getTimezoneOffset() * 60_000);
+        field.value = local.toISOString().slice(0, minuteOnly ? 16 : 23);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+        return field.checkValidity() && (minuteOnly || new Date(field.value).toISOString() === instant);
+      }, { filingForm, name, instant, minuteOnly });
+
+      async function saveOutcome(role, target, expected, { drop = false } = {}) {
+        const current = await openRole(role);
+        try {
+          const { page, model } = current;
+          const history = await openHistory(current, role);
+          const release = role === 'release';
+          const option = release ? history.releaseOptions.find(row => row.artifactVersionId === target.artifactVersionId)
+            : history.observationOptions.find(row => row.attemptId === target.attemptId);
+          assert.ok(option, 'The filing action must come from the permitted options on the signed-in read.');
+          const targetValue = release ? `release:${target.artifactVersionId}` : `observe:${target.attemptId}`;
+          await choose(page, filingForm + ' select[id$="-target"]', targetValue);
+          await waitFor(page, selector => !!document.querySelector(selector), filingForm + ' select[id$="-outcome"]');
+          await choose(page, filingForm + ' select[id$="-outcome"]', release ? 'release' : expected);
+          if (!release) {
+            await waitFor(page, selector => !!document.querySelector(selector), filingForm + ' input[name="occurred"]');
+            assert.equal(await setDateTime(page, 'occurred', target.occurredAt), true);
+          }
+          if (expected === 'REJECTED_RETRYABLE') {
+            const reason = filingForm + ' input[name="reason"]';
+            await click(page, reason);
+            await page.send('Input.insertText', { text: rejectionReason });
+            await waitFor(page, ({ reason, rejectionReason }) => document.querySelector(reason)?.value === rejectionReason,
+              { reason, rejectionReason });
+            assert.equal(await setDateTime(page, 'due', new Date(Date.now() + 86_400_000).toISOString(), true), true);
+          }
+
+          const before = model.calls.length;
+          if (drop) scope.dropFilingReplyFor = role;
+          const started = performance.now();
+          await click(page, filingForm + ' button[type="submit"]');
+          const recorded = await waitForCall(model, isFilingWrite, before);
+          assert.equal(recorded.filingReceipt.status, expected);
+          assert.equal(recorded.filingReceipt.actorUserId, scope.filingViewers[role].userId);
+          assert.equal(recorded.filingReceipt.revision, history.revision + 1);
+          assert.equal(jurisdiction(recorded.filingReceipt.jurisdiction), jurisdiction(target.jurisdiction));
+          if (drop) {
+            assert.equal(recorded.responseDropped, true);
+            await waitFor(page, ({ panel, text }) => document.querySelector(panel + ' [role="alert"]')?.textContent.trim() === text,
+              { panel, text: copy.feedback.uncertain });
+            const retryStart = model.calls.length;
+            await clickText(page, preparedReturn.retry);
+            const retried = await waitForCall(model, isFilingWrite, retryStart);
+            assert.deepEqual(retried.filingCommand, recorded.filingCommand);
+            assert.deepEqual(retried.filingReceipt, recorded.filingReceipt);
+            proof.exactRetry = { requestId: retried.filingCommand.requestId, eventId: retried.filingReceipt.eventId };
+          }
+          const { filingHistory: updated } = await waitForCall(model, call => isFilingRead(call)
+            && call.filingHistory.entries.some(row => row.eventId === recorded.filingReceipt.eventId), before);
+          await waitFor(page, ({ panel, scope, expected, text }) => {
+            const surface = document.querySelector(panel);
+            const result = surface?.querySelector(`[data-filing-jurisdiction="${scope}"][data-filing-status="${expected}"]`);
+            return result?.checkVisibility() && [...surface.querySelectorAll('[role="status"]')].some(node => node.textContent.trim() === text);
+          }, { panel, scope: jurisdiction(target.jurisdiction), expected, text: copy.feedback.saved });
+          assert.deepEqual(updated.entries.find(row => row.eventId === recorded.filingReceipt.eventId), recorded.filingReceipt);
+          proof.writes.push({ role, status: expected, jurisdiction: jurisdiction(target.jurisdiction),
+            clickToReadyMs: performance.now() - started, droppedReply: drop,
+            reads: model.calls.slice(before).filter(isFilingRead).length, writes: model.calls.slice(before).filter(isFilingWrite).length,
+            receipt: recorded.filingReceipt });
+          return recorded.filingReceipt;
+        } finally { scope.dropFilingReplyFor = null; await current.close(); }
+      }
+
+      async function checkDashboard(expectedState) {
+        const current = await openRole('client');
+        try {
+          const started = performance.now();
+          await current.goto('/en/dashboard');
+          await waitFor(current.page, ({ federal, state, heading, correction, expectedState }) => {
+            const area = document.querySelector('[aria-labelledby="dashboard-filing-heading"]');
+            const rows = [...area?.querySelectorAll('dt') ?? []];
+            const value = name => rows.find(row => row.textContent === name)?.nextElementSibling;
+            return area?.querySelector('#dashboard-filing-heading')?.textContent === heading
+              && value(federal)?.dataset.filingStatus === 'accepted' && value(state)?.dataset.filingStatus === expectedState
+              && (expectedState !== 'rejected' || value(state)?.textContent.includes(correction));
+          }, { federal: dashboardCopy.federal, state: 'California', heading: dashboardCopy.practiceFilingTitle,
+            correction: dashboardCopy.correctionNeeded, expectedState });
+          proof.clientViews.push({ federal: 'accepted', california: expectedState, navigationToReadyMs: performance.now() - started });
+        } finally { await current.close(); }
+      }
+
+      const originalApproval = scope.approval;
+      const [federal, california] = await register('initial', originalApproval);
+      assert.deepEqual([jurisdiction(federal.jurisdiction), jurisdiction(california.jurisdiction)], ['federal', 'CA']);
+      const federalAttempt = await saveOutcome('release', federal, 'SUBMITTED');
+      const federalAcceptance = await saveOutcome('reconcile', federalAttempt, 'ACCEPTED', { drop: context.filingUpdateMail });
+      if (context.filingUpdateMail) {
+        assert.equal(federalAcceptance.attemptId, federalAttempt.attemptId);
+        assert.equal(proof.exactRetry.eventId, federalAcceptance.eventId);
+        const capture = await context.backend.captureFilingUpdateMail(federalAcceptance.eventId);
+        assert.equal(capture.count, 1);
+        const noticeCopy = await readJson(`../../packages/mail/src/message-catalogs/post-send/filing-update/${clientLocale}.json`);
+        assert.equal(capture.locale, clientLocale, 'The saved recipient preference selects the captured notice language.');
+        assert.equal(capture.subject, noticeCopy.subject);
+        for (const field of ['heading', 'intro', 'cta', 'advisory']) assert.ok(capture.text.includes(noticeCopy[field]),
+          `The captured ${clientLocale} notice retains its ${field}.`);
+        context.capturedMail = true;
+        const receiptPath = `/dashboard/tax-filing-cases/${caseId}/intake?receiptId=${submissionId}`;
+        const conversationPath = `/${clientLocale}${exactConversationPath(caseId)}`;
+        const dashboardPath = `/${clientLocale}/dashboard`;
+        const expectedDashboard = { receiptHref: receiptPath, filingMode: 'practice', filingUpdates: [
+          { jurisdiction: 'federal', status: 'accepted' },
+          { jurisdiction: 'state', stateName: 'California', status: 'notFiled' },
+        ] };
+        const waitForFilingDashboard = page => waitFor(page,
+          ({ destination, locale, heading, federalLabel, accepted, notFiled, receiptHref }) => {
+            const section = document.querySelector('[aria-labelledby="dashboard-filing-heading"]');
+            const rows = [...section?.querySelectorAll('dt') ?? []];
+            const outcome = label => rows.find(row => row.textContent.trim() === label)?.nextElementSibling;
+            const federal = outcome(federalLabel), california = outcome('California');
+            const receiptLink = [...document.querySelectorAll('.dashboard-submission-receipt a')].find(link =>
+              link.checkVisibility() && link.getAttribute('href') === receiptHref);
+            return location.pathname === destination && document.documentElement.lang.split('-')[0] === locale
+              && section?.querySelector('#dashboard-filing-heading')?.textContent.trim() === heading
+              && federal?.checkVisibility() && federal.dataset.filingStatus === 'accepted' && federal.textContent.trim() === accepted
+              && california?.checkVisibility() && california.dataset.filingStatus === 'notFiled'
+              && california.textContent.trim() === notFiled && !!receiptLink;
+          }, { destination: dashboardPath, locale: clientLocale, heading: dashboardCopy.practiceFilingTitle,
+            federalLabel: dashboardCopy.federal, accepted: dashboardCopy.statuses.accepted,
+            notFiled: dashboardCopy.statuses.notFiled, receiptHref: `/${clientLocale}${receiptPath}` });
+        if (filingUpdateInApp) {
+          assert.equal(capture.href, context.publicOrigin + conversationPath);
+          const observationFile = path.join(output, 'in-app-filing-observation.json');
+          process.stdout.write(JSON.stringify({ event: 'in-app-filing-update-capture', href: capture.href,
+            fictionalInputs: context.publicOrigin + context.mailInputsPath, observationFile,
+            caseId, filingEventId: federalAcceptance.eventId, receiptPath, locale: clientLocale }) + '\n');
+          const deadline = Date.now() + 480_000;
+          while (child.exitCode === null && child.signalCode === null && Date.now() < deadline
+            && !await access(observationFile).then(() => true, () => false)) await delay(125);
+          assert.ok(await access(observationFile).then(() => true, () => false), 'The in-app Dashboard observation did not arrive.');
+          const observation = JSON.parse(await readFile(observationFile, 'utf8'));
+          assert.deepEqual(observation, { signedOutPath: `/${clientLocale}/sign-in`, conversationPath, dashboardPath, locale: clientLocale,
+            heading: dashboardCopy.practiceFilingTitle, federal: dashboardCopy.statuses.accepted,
+            california: dashboardCopy.statuses.notFiled, receiptHref: `/${clientLocale}${receiptPath}` });
+          const calls = context.mailClientModel.calls;
+          const signIn = calls.findIndex(call => call.path === '/api/auth/sign-in/email' && call.status === 200);
+          const factor = calls.findIndex(call => call.path === '/api/auth/two-factor/verify-totp' && call.status === 200);
+          const caseRead = calls.findIndex(call => call.path === '/api/tax-filing-cases/conversation'
+            && call.status === 200 && call.conversation?.caseId === caseId);
+          const dashboard = calls.find((call, index) => index > caseRead && call.path === '/api/account/dashboard'
+            && call.status === 200 && call.filingDashboard?.receiptHref === receiptPath);
+          assert.ok(signIn >= 0 && signIn < factor && factor < caseRead && dashboard);
+          const { viewerUserId, viewerSessionId } = calls[caseRead].conversation;
+          assert.equal(viewerUserId, context.backend.userId);
+          assert.ok(viewerSessionId && viewerSessionId !== context.backend.sessionId);
+          assert.deepEqual(dashboard.dashboardViewer, { userId: viewerUserId, sessionId: viewerSessionId });
+          assert.deepEqual(dashboard.filingDashboard, expectedDashboard);
+          proof.notice = { count: capture.count, filingEventId: federalAcceptance.eventId, browser: 'in-app',
+            locale: clientLocale, actualLocalizedCopy: true,
+            startedSignedOut: true, nativePasswordAndAuthenticator: true, exactCaseAdmitted: true, sameSessionOnDashboard: true };
+          proof.clientViews.push(observation);
+          proof.timingScope = 'Functional in-app observation only; no warm p95, repeated Auth timing or receipt-opening claim.';
+          process.stdout.write(JSON.stringify({ event: 'in-app-filing-update-verified', caseId, filingEventId: federalAcceptance.eventId }) + '\n');
+          return;
+        }
+        const client = await openRole('review-ready-client');
+        try {
+          const started = performance.now();
+          const dashboard = await openCapturedCaseNotice(context, client, capture, caseId, waitForCall, clientLocale);
+          assert.deepEqual(dashboard.filingDashboard, expectedDashboard);
+          await waitForFilingDashboard(client.page);
+          const coldFunctionalMs = performance.now() - started;
+          proof.notice = { count: capture.count, filingEventId: federalAcceptance.eventId,
+            locale: clientLocale, actualLocalizedCopy: true,
+            startedSignedOut: true, nativePasswordAndAuthenticator: true, exactCaseAdmitted: true, sameSessionOnDashboard: true };
+          proof.clientViews.push({ federal: 'accepted', california: 'notFiled', locale: clientLocale,
+            receiptPath, linkToReadyMs: coldFunctionalMs });
+          const timing = proof.warmNavigation = {
+            profile: { locale: clientLocale, browser: 'controlled local Chromium', viewport: [1280, 900], theme: 'light',
+              cache: 'Same signed-in browser context and ordinary browser cache; no cache override.', sameNativeSession: true },
+            cold: { linkThroughNativeSignInToDashboardMs: coldFunctionalMs,
+              qualification: 'One fresh signed-out functional run, including scripted input and code retrieval; excluded from warm samples.' },
+            warmup: { attempts: 0, failures: [] },
+            actions: Object.fromEntries(['caseReopen', 'backToDashboard'].map(action =>
+              [action, { attempts: 0, failures: [], samplesMs: [] }])),
+            excluded: ['Repeated Auth timing', 'Saved receipt opening', 'Worker processing and mail capture', 'Filing mutations'],
+          };
+          const sameViewer = dashboard.dashboardViewer;
+          const sampleCallsStart = client.model.calls.length;
+          async function reopenCase() {
+            const after = client.model.calls.length;
+            // The native Page helper supports zero settling delay. Time actual
+            // document readiness, without its default artificial 1.5-second wait.
+            await client.page.goto(capture.href, { settleMs: 0 });
+            await waitForCapturedCaseReady(client.page, caseId, clientLocale);
+            const read = await waitForCall(client.model, call => call.path === '/api/tax-filing-cases/conversation'
+              && call.operation === 'read' && call.status === 200 && call.conversation, after);
+            assert.deepEqual(read.conversation, { caseId, viewerUserId: sameViewer.userId, viewerSessionId: sameViewer.sessionId });
+          }
+          async function backToDashboard() {
+            const after = client.model.calls.length;
+            await click(client.page, 'a.client-conversation-back:not([aria-disabled="true"])');
+            await waitForFilingDashboard(client.page);
+            const read = await waitForCall(client.model, call => call.path === '/api/account/dashboard'
+              && call.status === 200 && call.dashboardViewer, after);
+            assert.deepEqual(read.dashboardViewer, sameViewer);
+            assert.deepEqual(read.filingDashboard, expectedDashboard);
+          }
+          for (const [action, work] of [['caseReopen', reopenCase], ['backToDashboard', backToDashboard]]) {
+            const start = performance.now();
+            timing.warmup.attempts++;
+            try { await work(); timing.warmup[action + 'Ms'] = performance.now() - start; }
+            catch (error) {
+              timing.warmup.failures.push({ action, elapsedMs: performance.now() - start, name: error.name });
+              throw error;
+            }
+          }
+          for (let attempt = 1; attempt <= 20; attempt++) {
+            for (const [action, work] of [['caseReopen', reopenCase], ['backToDashboard', backToDashboard]]) {
+              const result = timing.actions[action], start = performance.now();
+              result.attempts++;
+              try { await work(); result.samplesMs.push(performance.now() - start); }
+              catch (error) {
+                result.failures.push({ attempt, elapsedMs: performance.now() - start, name: error.name });
+                throw error;
+              }
+            }
+          }
+          assert.ok(!client.model.calls.slice(sampleCallsStart).some(call => call.path === '/api/auth/sign-in/email'
+            || call.path === '/api/auth/two-factor/verify-totp' || call.operation === 'filingStaffWrite'),
+          'Warm navigation must preserve the admitted session without another sign-in or filing mutation.');
+          for (const [action, result] of Object.entries(timing.actions)) {
+            result.statistics = measurePracticeTiming(result.samplesMs);
+            assert.equal(result.attempts, 20); assert.equal(result.failures.length, 0);
+            assert.equal(result.statistics.attempts, 20);
+            assert.ok(result.statistics.p95Ms < 2000, `${clientLocale} ${action} warm p95 must stay below 2 seconds.`);
+          }
+        } finally { await client.close(); }
+        return;
+      }
+      const californiaAttempt = await saveOutcome('release', california, 'SUBMITTED');
+      const californiaRejection = await saveOutcome('reconcile', californiaAttempt, 'REJECTED_RETRYABLE', { drop: true });
+      assert.equal(californiaRejection.reason, rejectionReason);
+      await checkDashboard('rejected');
+
+      const beforeCorrection = await openRole('release');
+      try {
+        assert.deepEqual((await openHistory(beforeCorrection, 'release')).releaseOptions, [],
+          'The rejected state artifact cannot be released again before an approved correction.');
+      } finally { await beforeCorrection.close(); }
+
+      const replacement = context.californiaFilingReplacement ? await replaceCaliforniaFilingPage(context, scope, proof) : undefined;
+      const corrected = await context.backend.preparePracticeFilingCorrection(replacement);
+      if (replacement) scope.selection = replacement.selection;
+      scope.approval = await approveReturn(corrected, corrected.filingResults);
+      assert.notEqual(scope.approval.returnVersionId, originalApproval.returnVersionId);
+      assert.ok(scope.approval.reviewRevision > originalApproval.reviewRevision);
+      const [correctedCalifornia] = await register('corrected', scope.approval);
+      assert.equal(jurisdiction(correctedCalifornia.jurisdiction), 'CA');
+      assert.notEqual(correctedCalifornia.artifactVersionId, california.artifactVersionId);
+      assert.notEqual(correctedCalifornia.artifactSha256, california.artifactSha256);
+      const retry = await saveOutcome('release', correctedCalifornia, 'SUBMITTED');
+      assert.equal(retry.attemptNumber, 2);
+      assert.equal(retry.previousAttemptId, californiaAttempt.attemptId);
+      assert.equal(retry.artifactVersionId, correctedCalifornia.artifactVersionId);
+      assert.equal(retry.artifactSha256, correctedCalifornia.artifactSha256);
+      await checkDashboard('pending');
+      const californiaAcceptance = await saveOutcome('reconcile', retry, 'ACCEPTED');
+      assert.equal(californiaAcceptance.artifactVersionId, correctedCalifornia.artifactVersionId);
+      await checkDashboard('accepted');
+
+      const reopened = await openRole('reconcile');
+      try {
+        const history = await openHistory(reopened, 'reconcile');
+        assert.deepEqual(history.entries, [californiaAcceptance, retry, californiaRejection, californiaAttempt, federalAcceptance, federalAttempt]);
+        assert.equal(federalAcceptance.artifactVersionId, federal.artifactVersionId);
+        assert.equal(federalAcceptance.artifactSha256, federal.artifactSha256);
+        await click(reopened.page, panel + ' details > summary');
+        await waitFor(reopened.page, ({ panel, reason }) => {
+          const rows = [...document.querySelectorAll(panel + ' [data-filing-attempt]')].filter(node => node.checkVisibility());
+          return rows.some(row => row.dataset.filingAttempt === '1' && row.textContent.includes(reason))
+            && rows.some(row => row.dataset.filingAttempt === '2');
+        }, { panel, reason: rejectionReason });
+        proof.reload = { retainedEventIds: history.entries.map(row => row.eventId), originalFederalUnchanged: true, earlierStateRejectionVisible: true };
+      } finally { await reopened.close(); }
+      proof.timing = {
+        reads: measurePracticeTiming(proof.reads.map(row => row.clickToReadyMs)),
+        writes: measurePracticeTiming(proof.writes.filter(row => !row.droppedReply).map(row => row.clickToReadyMs)),
+        omittedFromNormalWriteTiming: 'The one intentionally dropped response and its exact retry are recorded separately.',
+      };
+    }
+
+    async function replaceCaliforniaFilingPage(context, scope, proof) {
+      const { backend } = context, taxFilingCaseId = backend.caseId;
+      const original = scope.selection;
+      const [firstPage, oldSecondPage] = original.documentVersionIds;
+      const common = { taxFilingCaseId, submissionId: original.submissionId, sourceId: original.sourceId, documentVersionId: firstPage,
+        expectedViewerUserId: scope.viewer.userId, expectedViewerSessionId: scope.viewer.sessionId };
+      const staff = async (operation, input) => {
+        const result = await backend.staffPreparation(operation, input);
+        assert.equal(result.status, 200, JSON.stringify(result.value));
+        return result;
+      };
+      const intake = async (operation, input) => {
+        const result = await backend.request(operation, { taxFilingCaseId, ...input });
+        assert.equal(result.status, 200, JSON.stringify(result.value));
+        return result.value.data;
+      };
+      const admission = (await staff('readFactsAdmission', common)).value.data;
+      assert.deepEqual(admission.viewer, scope.viewer);
+      assert.ok(admission.assignmentId);
+      assert.equal(admission.status, 'admitted');
+      assert.equal(admission.canAdmit, false);
+      const requested = (await staff('requestReplacement', { ...common, expectedSourceToken: admission.sourceToken,
+        pageDocumentVersionId: oldSecondPage, requestId: randomUUID(),
+        instruction: 'Please replace Page 2 with a clearer copy of the fictional W-2.' })).value.data;
+      assert.equal(requested.pageDocumentVersionId, oldSecondPage);
+      assert.equal(requested.submissionId, original.submissionId);
+      const { replacementRequestId } = requested;
+      const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAAAAAA+i0toAAAADElEQVR4nGMQcGgAAAE0ANFT5NTtAAAAAElFTkSuQmCC', 'base64');
+      const uploaded = await backend.documents('POST', { operation: 'upload-replacement', requestId: randomUUID(),
+        kind: 'w2', owner: 'primary', source: { type: 'employer', id: original.sourceId, record: 'w2' }, formNumber: 1,
+        part: 'page-2', caption: null, replacementRequestId, replacesVersionId: oldSecondPage, contentType: 'image/png',
+        sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), fileData: bytes.toString('base64') });
+      assert.equal(uploaded.status, 200, JSON.stringify(uploaded.value));
+      const { versionId } = uploaded.value.receiptAcknowledgement.documentReceipt;
+      assert.notEqual(versionId, oldSecondPage);
+      const processed = await backend.processDocuments(versionId);
+      assert.equal(processed.results.find(row => row.versionId === versionId)?.outcome, 'safe');
+      const ready = await intake('read-replacement', { replacementRequestId });
+      const clientPreview = await backend.documents('POST', { operation: 'preview-replacement', replacementRequestId,
+        versionId, previewId: ready.safety.preview.id, page: 1 });
+      assert.equal(clientPreview.status, 200);
+      assert.ok(clientPreview.png);
+      const review = await intake('review-replacement', { replacementRequestId });
+      const documentVersionIds = [firstPage, versionId];
+      assert.deepEqual(review.files.map(file => file.versionId), documentVersionIds);
+      const { confirmation } = await intake('send-replacement', { replacementRequestId, expectedRevision: review.revision,
+        reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+      assert.notEqual(confirmation.id, original.submissionId);
+      assert.equal(confirmation.caseStatus, 'PREP_IN_PROGRESS');
+      assert.equal(confirmation.revision, scope.originalReceipt.revision);
+      for (const expected of [scope.originalReceipt, confirmation]) {
+        const saved = await intake('read-submission-receipt', { submissionId: expected.id });
+        assert.deepEqual(saved.confirmation, { id: expected.id, taxFilingCaseId, revision: expected.revision, sentAt: expected.sentAt });
+      }
+      const grant = await backend.grantStaffReplacementPreview(replacementRequestId);
+      assert.equal(grant.versionId, versionId);
+      const current = { ...common, submissionId: confirmation.id };
+      const after = (await staff('readFactsAdmission', current)).value.data;
+      assert.deepEqual(after.viewer, admission.viewer);
+      assert.equal(after.assignmentId, admission.assignmentId);
+      assert.equal(after.status, 'admitted');
+      const facts = (await staff('readFacts', current)).value.data;
+      assert.deepEqual(facts.source.binding.pages.map(page => page.document.versionId), documentVersionIds);
+      const preview = await staff('previewDocument', { ...current, pageDocumentVersionId: versionId,
+        previewId: facts.source.binding.pages[1].safety.preview.id, page: 1 });
+      assert.equal(preview.png.sha256, clientPreview.png.sha256);
+      proof.replacement = { originalSubmissionId: original.submissionId, submissionId: confirmation.id,
+        documentVersionIds, assignmentId: admission.assignmentId, assignedStaffUserId: admission.viewer.userId,
+        checkedSha256: preview.png.sha256, bothReceiptsReopened: true };
+      return { replacementRequestId, selection: { ...original, submissionId: confirmation.id, documentVersionIds } };
+    }
+
+    async function nativeRealDocumentsDatabaseReview() {
+      const context = databaseRun;
+      assert.equal(context.realDocuments, true);
+      const current = await scenario('light', 390, 844, undefined, context.documents);
+      const { page, model } = current;
+      const employer = context.saved.answers.guided.employers[0];
+      const source = { type: 'employer', id: employer.id, record: 'w2' };
+      const resumeAction = `[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+      const row = versionId => `[data-joint-item][data-version-id="${versionId}"]`;
+      const previewButton = versionId => `[data-joint-view-checked="${versionId}"]`;
+      const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+      const observations = [];
+      const flow = { name: 'Real document processing and checked PNG through the native Intake handler',
+        phase: context.phase, syntheticFilesOnly: true, noOcr: true,
+        actualPrivateProcessor: true, browserCanMarkSafe: false,
+        legacyInterruptedPageTwoIsSeparate: true, observations };
+      receipt.flows.push(flow);
+      const previewResponses = [];
+      const securityHeaderNames = new Set(['content-type', 'cache-control', 'content-security-policy',
+        'cross-origin-resource-policy', 'x-content-type-options', 'vary']);
+      const stopPreviewResponses = browser.on(page.sessionId, 'Network.responseReceived', ({ response }) => {
+        const url = new URL(response.url);
+        if (url.origin !== publicOrigin || url.pathname !== intakeDocumentsPath
+          || url.searchParams.get('caseId') !== guidedIntakeCaseId) return;
+        // Record only the derivative's selected public security headers, never cookies.
+        const headers = Object.fromEntries(Object.entries(response.headers)
+          .map(([name, value]) => [name.toLowerCase(), String(value)])
+          .filter(([name]) => securityHeaderNames.has(name)));
+        previewResponses.push({ status: response.status, headers });
+      });
+
+      async function refresh() {
+        await context.refreshDocuments();
+        return structuredClone(context.documents.snapshot());
+      }
+      function safetyFor(snapshot, file) {
+        const safety = snapshot.safety?.find(value => value.versionId === file.versionId);
+        assert.ok(safety, 'The real document handler supplies an exact-version safety projection.');
+        assert.deepEqual([safety.documentId, safety.sha256, safety.sizeBytes],
+          [file.receipt.documentId, file.receipt.sha256, file.receipt.sizeBytes]);
+        return safety;
+      }
+      async function assertSaved(items, answers) {
+        const read = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+        assert.equal(read.status, 200);
+        assert.deepEqual(read.value.data.intake.answers, answers);
+        assertExactReceiptMembers(read.value.data.intake.documentReceipts, items);
+        context.saved = structuredClone(read.value.data.intake);
+        context.expected = structuredClone(context.saved);
+        assert.equal(model.saveBodies.length, 0, 'Neither file acknowledgement nor processing sends an answer Save.');
+        return read.value.data.intake;
+      }
+      async function assertRetained(previousItems, answers) {
+        const snapshot = await refresh();
+        for (const file of previousItems) assert.deepEqual(snapshot.items.find(value => value.versionId === file.versionId), file);
+        await assertSaved(snapshot.items, answers);
+        return snapshot;
+      }
+      async function resume(locale) {
+        await current.goto(`/${locale}/dashboard`);
+        await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+          && document.querySelector(selector).checkVisibility(), resumeAction);
+        const started = process.hrtime.bigint();
+        await click(page, resumeAction);
+        await waitFor(page, count => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+          && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false'
+          && document.querySelectorAll('[data-joint-item]').length === count, context.documents.snapshot().items.length);
+        return elapsed(started);
+      }
+      async function measureW2PageActions(locale, width, height) {
+        await page.setViewport({ width, height, mobile: width < 700 });
+        const card = `[data-w2-source="${employer.id}"][data-form-number="1"]`;
+        await openGuidedReceiptDetails(page, card + ' [data-w2-new-form]');
+        const layout = await page.eval(async selector => {
+          await document.fonts.ready;
+          const card = document.querySelector(selector);
+          const bounds = card.getBoundingClientRect();
+          const heading = card.querySelector('[data-joint-receipt-summary]').getBoundingClientRect();
+          const icon = card.querySelector('[data-joint-document-icon]').getBoundingClientRect();
+          const actionRow = card.querySelector('[data-w2-page-actions]').getBoundingClientRect();
+          const actions = ['[data-guided-add-employer]', '[data-w2-new-form]'].map(selector => {
+            const button = card.querySelector(selector);
+            const rect = button.getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(button);
+            const lines = [...range.getClientRects()];
+            return { label: button.textContent.trim(), visible: button.checkVisibility(), lines: lines.length,
+              textInside: lines.every(line => line.left >= rect.left - 1 && line.right <= rect.right + 1),
+              insideCard: rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
+                && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1,
+              rect: { x: rect.left, right: rect.right, y: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height } };
+          });
+          return { actions, headingBottom: Math.max(heading.bottom, icon.bottom),
+            rowLeft: actionRow.left, rowTop: actionRow.top,
+            overflow: card.scrollWidth > card.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1 };
+        }, card);
+        const copy = catalog[locale].intake.Documents;
+        const [append, start] = layout.actions.map(action => action.rect);
+        const detail = JSON.stringify({ locale, width, layout });
+        assert.deepEqual(layout.actions.map(action => action.label), [copy.anotherPage, copy.startNewW2], detail);
+        assert.ok(layout.actions.every(action => action.visible && action.lines === 1 && action.textInside
+          && action.insideCard && action.rect.width >= 44 && action.rect.height >= 44), detail);
+        assert.equal(layout.overflow, false, detail);
+        assert.ok(layout.rowTop >= layout.headingBottom - 1 && append.y >= layout.rowTop - 1
+          && Math.abs(append.x - layout.rowLeft) <= 1, detail);
+        assert.ok(Math.abs(append.y - start.y) <= 1 ? start.x >= append.right - 1
+          : start.y >= append.bottom - 1 && Math.abs(start.x - append.x) <= 1, detail);
+        return { width, ...layout };
+      }
+      async function checkedPreview(file, safety, expectedPng, inspectLayout = false, saveSample = false) {
+        await openGuidedReceiptDetails(page, row(file.versionId));
+        const opener = previewButton(file.versionId);
+        await waitFor(page, selector => document.querySelector(selector)?.checkVisibility()
+          && document.querySelector(selector).matches(':enabled'), opener);
+        const previousCalls = model.calls.filter(call => call.documentPreview).length;
+        const previousResponses = previewResponses.length;
+        const started = process.hrtime.bigint();
+        await click(page, opener);
+        await waitFor(page, () => {
+          const image = document.querySelector('[data-joint-checked-preview] [data-joint-checked-image]');
+          return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0 && image.checkVisibility();
+        });
+        const readyMs = elapsed(started);
+        const previewCalls = model.calls.filter(call => call.documentPreview).slice(previousCalls);
+        assert.equal(previewCalls.length, 1, 'One preview activation performs one exact authorized derivative request.');
+        assert.deepEqual(previewCalls[0].documentPreview, { versionId: file.versionId, previewId: safety.preview.id,
+          page: 1, sizeBytes: expectedPng.sizeBytes, sha256: expectedPng.sha256 });
+        const received = previewResponses.slice(previousResponses);
+        assert.equal(received.length, 1, 'The browser observes one exact preview response.');
+        assert.equal(received[0].status, 200);
+        const headers = received[0].headers;
+        assert.match(headers['content-type'] ?? '', /^image\/png(?:;|$)/i);
+        assert.equal(headers['content-security-policy'], "default-src 'none'; sandbox");
+        assert.equal(headers['cross-origin-resource-policy'], 'same-origin');
+        assert.equal(headers['x-content-type-options'], 'nosniff');
+        assert.equal(headers['cache-control'], 'private, no-store');
+        const vary = new Set((headers.vary ?? '').toLowerCase().split(',').map(value => value.trim()));
+        for (const name of ['cookie', 'origin', 'sec-fetch-site']) assert.ok(vary.has(name));
+        flow.previewSecurityHeaders = headers;
+        flow.browserPreviewHeaderChecks = (flow.browserPreviewHeaderChecks ?? 0) + 1;
+        const shown = await page.eval(async () => {
+          const image = document.querySelector('[data-joint-checked-preview] [data-joint-checked-image]');
+          const response = await fetch(image.src);
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+          return { url: image.src, contentType: response.headers.get('content-type'), sizeBytes: bytes.length,
+            sha256: [...digest].map(value => value.toString(16).padStart(2, '0')).join(''),
+            signature: [...bytes.slice(0, 8)], alt: image.alt, originalEmbedded: Boolean(document.querySelector(
+              '[data-joint-checked-preview] iframe,[data-joint-checked-preview] object,[data-joint-checked-preview] embed')) };
+        });
+        assert.ok(shown.url.startsWith('blob:'));
+        assert.equal(shown.contentType, 'image/png');
+        assert.deepEqual(shown.signature, [137, 80, 78, 71, 13, 10, 26, 10]);
+        assert.deepEqual([shown.sizeBytes, shown.sha256], [expectedPng.sizeBytes, expectedPng.sha256]);
+        assert.ok(shown.alt.trim()); assert.equal(shown.originalEmbedded, false);
+        if (inspectLayout) {
+          const sizeButton = '[data-joint-preview-size]', pageRegion = '[data-joint-preview-page]';
+          const fit = () => page.eval(() => {
+            const dialog = document.querySelector('[data-joint-checked-preview]');
+            const image = dialog.querySelector('[data-joint-checked-image]');
+            const view = window.visualViewport;
+            const onScreen = node => {
+              const box = node.getBoundingClientRect();
+              return box.width > 0 && box.height > 0 && box.left >= view.offsetLeft - 1 && box.top >= view.offsetTop - 1
+                && box.right <= view.offsetLeft + view.width + 1 && box.bottom <= view.offsetTop + view.height + 1;
+            };
+            return { inView: [dialog, image, ...dialog.querySelectorAll('button')].every(onScreen), width: image.clientWidth,
+              height: image.clientHeight, url: image.src, touch: window.navigator.maxTouchPoints > 0 };
+          });
+          const fitted = await fit();
+          assert.ok(fitted.inView, 'The fitted page, dialog and every control fit within the visual viewport.');
+          await click(page, sizeButton);
+          await waitFor(page, selector => {
+            const image = document.querySelector(selector)?.querySelector('img');
+            return image?.complete && image.clientWidth === image.naturalWidth && image.clientHeight === image.naturalHeight;
+          }, pageRegion);
+          if (saveSample) {
+            // Save the exact fictional pixels served and opened in this dialog,
+            // so small labels and cents can be inspected independently.
+            const sample = await page.eval(async selector => {
+              const image = document.querySelector(selector).querySelector('img');
+              const blob = await (await fetch(image.src)).blob();
+              const reader = new window.FileReader();
+              const dataUrl = await new Promise((resolve, reject) => {
+                reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob);
+              });
+              return { dataUrl, width: image.naturalWidth, height: image.naturalHeight };
+            }, pageRegion);
+            const bytes = Buffer.from(sample.dataUrl.split(',')[1], 'base64');
+            assert.deepEqual([bytes.length, createHash('sha256').update(bytes).digest('hex')], [shown.sizeBytes, shown.sha256]);
+            await writeFile(path.join(output, 'fictional-checked-w2.png'), bytes, { flag: 'wx', mode: 0o600 });
+            flow.readabilitySample = { file: 'fictional-checked-w2.png', versionId: file.versionId, previewId: safety.preview.id,
+              uploadedSha256: file.receipt.sha256, checkedSha256: shown.sha256, width: sample.width, height: sample.height,
+              expectedPrintedFields: w2Fields };
+          }
+          const scroll = await page.eval(selector => {
+            const region = document.querySelector(selector), rect = region.getBoundingClientRect();
+            region.focus({ preventScroll: true });
+            return { focusable: region.tabIndex >= 0 && document.activeElement === region,
+              x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2),
+              left: region.scrollLeft, top: region.scrollTop, right: region.scrollWidth - region.clientWidth,
+              bottom: region.scrollHeight - region.clientHeight, url: region.querySelector('img').src };
+          }, pageRegion);
+          assert.ok(scroll.focusable); assert.equal(scroll.url, shown.url);
+          assert.deepEqual([scroll.left, scroll.top], [0, 0], 'Full size opens at the top-left corner.');
+          assert.ok(scroll.bottom > 0, 'The test page has fine detail beyond the fitted height.');
+          if (fitted.touch) {
+            await page.send('Input.synthesizeScrollGesture', { x: scroll.x, y: scroll.y, yDistance: -80, gestureSourceType: 'touch' });
+          } else {
+            const end = { key: 'End', code: 'End', windowsVirtualKeyCode: 35 };
+            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...end });
+            await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...end });
+          }
+          await waitFor(page, selector => document.querySelector(selector).scrollTop > 0, pageRegion);
+          assert.ok(scroll.right > 0, 'This full-size page also requires horizontal panning.');
+          // Use the native scroll limits to inspect the bottom-right corner of the
+          // same image after the keyboard or touch interaction.
+          const edges = await page.eval(selector => {
+            const region = document.querySelector(selector), image = region.querySelector('img');
+            region.scrollTo({ left: region.scrollWidth, top: region.scrollHeight, behavior: 'instant' });
+            const bounds = image.getBoundingClientRect(), port = region.getBoundingClientRect();
+            return { right: bounds.right - port.left - region.clientLeft - region.clientWidth,
+              bottom: bounds.bottom - port.top - region.clientTop - region.clientHeight };
+          }, pageRegion);
+          assert.ok(Math.abs(edges.right) <= 1 && Math.abs(edges.bottom) <= 1, JSON.stringify(edges));
+          await click(page, sizeButton);
+          assert.deepEqual(await fit(), fitted, 'Fit restores the same page, size and visible controls.');
+          assert.equal(model.calls.filter(call => call.documentPreview).length, previousCalls + 1);
+          assert.equal(previewResponses.length, previousResponses + 1, 'Magnification reuses the checked PNG.');
+        }
+        const escape = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+        await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...escape });
+        await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...escape });
+        await waitFor(page, selector => !document.querySelector('[data-joint-checked-preview]')
+          && document.activeElement === document.querySelector(selector), opener);
+        assert.equal(await page.eval(async url => {
+          try { await fetch(url); return false; } catch { return true; }
+        }, shown.url), true, 'Closing the checked preview revokes its short-lived Blob URL.');
+        assert.equal(safety.current, true);
+        return readyMs;
+      }
+      async function pngFor(file, safety) {
+        assert.equal(safety.status, 'safe'); assert.equal(safety.current, true);
+        assert.ok(safety.preview);
+        const input = { operation: 'preview', versionId: file.versionId, previewId: safety.preview.id, page: 1 };
+        const response = await context.backend.documents('POST', input);
+        assert.equal(response.status, 200); assert.ok(response.png);
+        const bytes = Buffer.from(response.png.base64, 'base64');
+        assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+        assert.equal(bytes.length, response.png.sizeBytes);
+        assert.ok(bytes.length > 0 && bytes.length <= 4 * 1024 * 1024);
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), response.png.sha256);
+        return { sizeBytes: response.png.sizeBytes, sha256: response.png.sha256, input };
+      }
+      async function processAndRefresh(previousItems, answers) {
+        const saved = await assertSaved(previousItems, answers);
+        const counts = await context.backend.counts();
+        // Only the fixture operator starts processing. Ordinary Web reads
+        // remain available while the restricted worker handles the upload.
+        const [, duringScan] = await Promise.all([
+          context.backend.processDocuments(), context.backend.documents('GET'),
+        ]);
+        assert.equal(duringScan.status, 200);
+        assertExactReceiptMembers(duringScan.value.items, previousItems);
+        assert.ok(duringScan.value.safety.some(file => ['pending', 'processing'].includes(file.status)),
+          'The admitted document list remains readable before processing finishes.');
+        const snapshot = await assertRetained(previousItems, answers);
+        assertExactReceiptMembers(snapshot.items, previousItems);
+        assert.deepEqual(await context.backend.counts(), counts,
+          'Safety processing does not create another Intake answer or receipt command.');
+        assert.deepEqual(await assertSaved(snapshot.items, answers), saved);
+        for (const file of snapshot.items) {
+          const safety = safetyFor(snapshot, file);
+          assert.equal(safety.status, 'safe'); assert.equal(safety.current, true);
+          assert.ok(safety.preview);
+        }
+        // The UI obtains the new decision through the ordinary authenticated GET.
+        await openGuidedReceiptDetails(page, row(previousItems[0].versionId));
+        const refreshGate = deferred(); model.state.jointSnapshotGate = refreshGate;
+        try {
+          await click(page, `[data-joint-refresh-safety="${previousItems[0].versionId}"]`);
+          await waitFor(page, () => document.querySelector('[data-joint-safety-state]')?.dataset.jointSafetyState === 'pending');
+          assert.equal(await page.eval(() => Boolean(document.querySelector(
+            '[data-joint-view-checked],[data-joint-replace-current]'))), false,
+          'Refreshing a real sidecar withdraws old proof without reverting to legacy replacement.');
+          assert.ok(await page.eval(() => document.querySelectorAll('[data-joint-refresh-safety]').length > 0));
+        } finally { model.state.jointSnapshotGate = null; refreshGate.resolve(); }
+        await waitFor(page, versionId => document.querySelector(`[data-joint-view-checked="${versionId}"]`)?.matches(':enabled'),
+          previousItems[0].versionId);
+        return snapshot;
+      }
+      async function sendCameraSample() {
+        const add = `[data-guided-add-employer="${employer.id}"]`;
+        const camera = '[data-intake-camera-dialog]';
+        const shutter = camera + ' [data-camera-capture]';
+        const retry = camera + ' [data-camera-start]';
+        const original = '[data-joint-preview-dialog] [data-joint-photo-preview]';
+        const uploads = () => model.calls.filter(call => call.jointUpload).length;
+        const count = uploads();
+        const quality = { warmBlurRetakesMs: [], priorUploadCount: count };
+        flow.cameraQuality = quality;
+        await page.setViewport({ width: 390, height: 699, mobile: true });
+        await openW2Options(page, add);
+        async function openCamera(control) {
+          await click(page, control);
+          await waitFor(page, selector => {
+            const video = document.querySelector(selector + ' video');
+            return video?.videoWidth && video.srcObject?.active && video.readyState >= 2;
+          }, camera);
+        }
+        async function expectRetake(issues) {
+          await waitFor(page, () => document.querySelector('[data-document-camera="retake"]')?.checkVisibility(), undefined, 20000);
+          const result = await page.eval(() => {
+            const panel = document.querySelector('[data-document-camera="retake"]');
+            return { issue: panel.dataset.qualityIssue, status: panel.querySelector('[role="status"]')?.textContent,
+              confirmation: Boolean(document.querySelector('[data-joint-preview-dialog]')),
+              canSend: Boolean(document.querySelector('[data-joint-submit]:enabled')) };
+          });
+          assert.ok(issues.includes(result.issue), JSON.stringify(result));
+          assert.ok(result.status.trim()); assert.equal(result.confirmation || result.canSend, false);
+          assert.equal(uploads(), count);
+          return result.issue;
+        }
+        // Let a real camera grant arrive while the ordinary account guard has
+        // unmounted the permission request. Returning must not require Scan again.
+        await page.eval(() => {
+          const devices = window.navigator.mediaDevices;
+          const getMedia = devices.getUserMedia;
+          devices.getUserMedia = async constraints => {
+            devices.getUserMedia = getMedia;
+            const stream = await getMedia.call(devices, constraints);
+            window.fixtureInterruptedTracks = stream.getTracks();
+            await new Promise(resolve => { window.releaseFixtureCameraPermission = resolve; });
+            return stream;
+          };
+        });
+        await click(page, w2Scan);
+        await waitFor(page, () => Boolean(window.releaseFixtureCameraPermission));
+        const permissionSheet = await coverPage(page, camera);
+        try {
+          await page.eval(() => window.releaseFixtureCameraPermission());
+          await waitFor(page, () => window.fixtureInterruptedTracks.every(track => track.readyState === 'ended'));
+        } finally { await permissionSheet.close(); await page.send('Page.bringToFront'); }
+        await waitFor(page, selector => {
+          const video = document.querySelector(selector + ' video');
+          return video?.videoWidth && video.srcObject?.active && video.readyState >= 2;
+        }, camera);
+        assert.equal(uploads(), count);
+        quality.resumedGrantedCameraAfterAdmission = true;
+        quality.device = await page.eval(async () => {
+          const video = document.querySelector('[data-intake-camera-dialog] video');
+          const track = video.srcObject.getVideoTracks()[0];
+          const device = { video: [video.videoWidth, video.videoHeight], focusModes: track.getCapabilities?.().focusMode ?? [] };
+          // One untimed, read-only capabilities query on the clipped pilot.
+          if (!window.ImageCapture?.prototype.getPhotoCapabilities) return device;
+          let timer;
+          try {
+            const capabilities = await Promise.race([
+              new window.ImageCapture(track).getPhotoCapabilities(),
+              new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
+            ]);
+            const range = value => value && { min: value.min, max: value.max, step: value.step };
+            device.still = capabilities && { width: range(capabilities.imageWidth), height: range(capabilities.imageHeight) };
+          } catch (error) { device.stillError = error.name; }
+          finally { clearTimeout(timer); }
+          return device;
+        });
+        await click(page, shutter);
+        quality.clipped = await expectRetake(['edges', 'closer']);
+        await setCameraPaper(page, 'closer');
+        await openCamera(retry);
+        await click(page, shutter);
+        quality.distant = await expectRetake(['closer']);
+        // Legible grid lines alone must never pass as legible characters.
+        await setCameraPaper(page, 'soft-print');
+        await openCamera(retry);
+        await click(page, shutter);
+        quality.sharpBoxesSoftPrint = await expectRetake(['blur']);
+        await setCameraPaper(page, 'streak');
+        await openCamera(retry);
+        await click(page, shutter);
+        quality.washedOutPrint = await expectRetake(['glare']);
+        await setCameraPaper(page, 'blur');
+        await openCamera(retry);
+        quality.automaticBlur = await expectRetake(['blur']);
+        for (let i = 0; i < 20; i++) {
+          await openCamera(retry);
+          const start = process.hrtime.bigint();
+          await click(page, shutter);
+          await expectRetake(['blur']);
+          quality.warmBlurRetakesMs.push(elapsed(start));
+        }
+        quality.warmBlurRetake = measurePracticeTiming(quality.warmBlurRetakesMs);
+        assert.ok(quality.warmBlurRetake.p95Ms < 2000, JSON.stringify(quality.warmBlurRetake));
+        await setCameraPaper(page, 'blank-gutter');
+        await openCamera(retry);
+        await click(page, shutter);
+        await waitFor(page, selector => document.querySelector(selector)?.naturalWidth > 0, original);
+        assert.equal(uploads(), count);
+        quality.clearPrintWithWhiteGutter = true;
+        await setCameraPaper(page, 'sharp');
+        await openCamera('[data-joint-preview-dialog] [data-joint-retake]');
+        await waitFor(page, () => document.querySelector('[data-camera-edges]')?.points.numberOfItems === 4);
+        const sharp = await page.eval(() => {
+          const camera = document.querySelector('[data-document-camera]');
+          const video = camera.querySelector('video');
+          const sample = document.createElement('canvas');
+          sample.width = video.videoWidth; sample.height = video.videoHeight;
+          sample.getContext('2d').drawImage(video, 0, 0);
+          return { dimensions: [sample.width, sample.height], state: camera.dataset.edgeState,
+            points: camera.querySelector('[data-camera-edges]')?.getAttribute('points'),
+            sampleJpeg: sample.toDataURL('image/jpeg', 0.9) };
+        });
+        quality.sharpLive = { dimensions: sharp.dimensions, state: sharp.state, points: sharp.points };
+        await waitFor(page, selector => document.querySelector(selector)?.naturalWidth > 0
+          || document.querySelector('[data-document-camera="retake"]')?.checkVisibility(), original);
+        const issue = await page.eval(() => document.querySelector('[data-document-camera="retake"]')?.dataset.qualityIssue);
+        if (issue) {
+          quality.sharpRejected = issue;
+          await writeFile(path.join(output, 'rejected-fictional-live-frame.jpg'), Buffer.from(sharp.sampleJpeg.split(',')[1], 'base64'),
+            { flag: 'wx', mode: 0o600 });
+        }
+        assert.equal(issue, undefined, JSON.stringify(quality.sharpLive) + ' Sharp W-2 was rejected: ' + issue);
+        // Compare the crop with the full-resolution exposure that will actually be sent.
+        await waitFor(page, () => document.querySelector('[data-practice-choose-clearer]')?.getAttribute('aria-pressed') === 'true'
+          && document.querySelector('[data-practice-clearer]')?.naturalWidth > 0);
+        await click(page, '[data-practice-original]');
+        await click(page, '[data-camera-photo-size]');
+        await waitFor(page, selector => {
+          const image = document.querySelector(selector);
+          return image?.closest('[data-camera-actual-size="true"]') && image.clientWidth === image.naturalWidth
+            && image.clientHeight === image.naturalHeight;
+        }, original);
+        const selected = await page.eval(async selector => {
+          const image = document.querySelector(selector);
+          const blob = await (await fetch(image.src)).blob();
+          const reader = new window.FileReader();
+          const dataUrl = await new Promise((resolve, reject) => {
+            reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob);
+          });
+          return { dataUrl, width: image.naturalWidth, height: image.naturalHeight, contentType: blob.type, sizeBytes: blob.size };
+        }, original);
+        assert.equal(selected.contentType, 'image/jpeg'); assert.equal(uploads(), count);
+        await click(page, '[data-camera-photo-size]');
+        await waitFor(page, () => !document.querySelector('[data-camera-actual-size="true"]'));
+        quality.approvedCapture = [selected.width, selected.height];
+        const bytes = Buffer.from(selected.dataUrl.split(',')[1], 'base64');
+        assert.equal(bytes.length, selected.sizeBytes);
+        const uploadGate = deferred();
+        model.state.practiceUploadGate = uploadGate;
+        try {
+          return await submitGuidedPhoto(page, model, employer.id, 'whole',
+            { contentType: selected.contentType, sizeBytes: bytes.length }, bytes, add, false, false, async () => {
+              const locked = await page.eval(() => {
+                const form = document.querySelector('[data-joint-preview-dialog] form[aria-busy="true"]');
+                const toggle = form?.querySelector('[data-practice-original]');
+                const before = toggle?.getAttribute('aria-pressed');
+                toggle?.click();
+                return { previewLocked: Boolean(toggle?.matches(':disabled') && toggle.closest('[inert]')),
+                  unchanged: toggle?.getAttribute('aria-pressed') === before,
+                  otherEnabled: form?.querySelectorAll('button:enabled').length };
+              });
+              assert.deepEqual(locked, { previewLocked: true, unchanged: true, otherEnabled: 0 });
+              quality.lockedDuringSend = true;
+              uploadGate.resolve();
+            });
+        } finally {
+          model.state.practiceUploadGate = null;
+          uploadGate.resolve();
+        }
+      }
+      try {
+        let snapshot = await refresh();
+        const answers = context.realDocumentsState?.answers ?? structuredClone(context.saved.answers);
+        await resume('en');
+        if (context.phase === 'before') {
+          const originalItems = structuredClone(snapshot.items);
+          assert.equal(originalItems.length, 4);
+          assert.equal(originalItems.every(file => file.kind === 'support'), true);
+          for (const file of originalItems) {
+            const safety = safetyFor(snapshot, file);
+            assert.ok(['pending', 'processing'].includes(safety.status)); assert.equal(safety.preview, null);
+          }
+          const first = await sendCameraSample();
+          snapshot = await assertRetained(originalItems, answers);
+          const firstItem = snapshot.items.find(file => file.source?.id === employer.id && file.part === 'whole');
+          assert.ok(firstItem); assert.deepEqual(firstItem.source, source);
+          assert.deepEqual([firstItem.owner, firstItem.uploadedBy, firstItem.formNumber], ['primary', 'primary', 1]);
+          assert.deepEqual([firstItem.receipt.sha256, firstItem.receipt.sizeBytes], [first.request.sha256, first.bytes.length]);
+          const pending = safetyFor(snapshot, firstItem);
+          assert.ok(['pending', 'processing'].includes(pending.status)); assert.equal(pending.preview, null);
+          await openGuidedReceiptDetails(page, row(firstItem.versionId));
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), previewButton(firstItem.versionId)), false);
+          snapshot = await processAndRefresh(snapshot.items, answers);
+          const safety = safetyFor(snapshot, firstItem), png = await pngFor(firstItem, safety);
+          const initialPreviewMs = await checkedPreview(firstItem, safety, png, true, true);
+          context.realDocumentsState = { answers, originalItems, first, firstItem,
+            beforeRestartItems: structuredClone(snapshot.items), beforeRestartSafety: structuredClone(snapshot.safety),
+            firstPng: png, initialPreviewMs };
+        } else {
+          const state = context.realDocumentsState;
+          assert.ok(state); assert.equal(context.backend.generations.length, 2);
+          assert.deepEqual(snapshot.items, state.beforeRestartItems);
+          assert.deepEqual(snapshot.safety, state.beforeRestartSafety,
+            'The actual restart retains the earlier exact safety decision and derivative identity.');
+          await assertRetained(state.beforeRestartItems, answers);
+          const second = await sendGuidedPhotoPage(page, model, employer.id, 'page-2', false);
+          snapshot = await assertRetained(state.beforeRestartItems, answers);
+          const secondItem = snapshot.items.find(file => file.source?.id === employer.id && file.part === 'page-2');
+          assert.ok(secondItem); assert.deepEqual(secondItem.source, source);
+          assert.notEqual(secondItem.versionId, state.firstItem.versionId);
+          assert.deepEqual([secondItem.receipt.sha256, secondItem.receipt.sizeBytes], [second.request.sha256, second.bytes.length]);
+          const secondPending = safetyFor(snapshot, secondItem);
+          assert.ok(['pending', 'processing'].includes(secondPending.status)); assert.equal(secondPending.preview, null);
+          const beforeReplay = structuredClone(snapshot), countsBeforeReplay = await context.backend.counts();
+          const replay = await context.backend.documents('POST', { operation: 'retry-upload', requestId: second.request.requestId });
+          assert.equal(replay.status, 200); assert.deepEqual(replay.value.receipt, secondItem.receipt);
+          assert.deepEqual(await refresh(), beforeReplay);
+          assert.deepEqual(await context.backend.counts(), countsBeforeReplay);
+          snapshot = await processAndRefresh(snapshot.items, answers);
+          assert.deepEqual(safetyFor(snapshot, state.firstItem), state.beforeRestartSafety.find(value => value.versionId === state.firstItem.versionId));
+          state.second = second; state.secondItem = secondItem;
+          state.completedItems = structuredClone(snapshot.items); state.completedSafety = structuredClone(snapshot.safety);
+        }
+
+        const state = context.realDocumentsState;
+        snapshot = await refresh();
+        const selected = context.phase === 'after' ? state.secondItem : state.firstItem;
+        const selectedSafety = safetyFor(snapshot, selected), selectedPng = await pngFor(selected, selectedSafety);
+        const denied = await context.backend.documents('POST', { ...selectedPng.input, previewId: randomUUID() });
+        assert.equal(denied.status, 403); assert.equal(denied.png, undefined);
+        for (const locale of ['en', 'sw']) for (const [width, height] of [[1440, 900], [390, 699]]) {
+          await page.setViewport({ width, height, mobile: width < 700 });
+          const cell = { locale, viewport: [width, height], resumeAttempts: [], previewAttempts: [], failures: [] };
+          observations.push(cell);
+          const attempts = context.phase === 'after' ? 20 : 1;
+          for (let index = 0; index < attempts; index++) {
+            try { cell.resumeAttempts.push({ attempt: index + 1, status: 'ready', fullMs: await resume(locale) }); }
+            catch (error) { cell.failures.push({ flow: 'Resume', attempt: index + 1, message: error.message }); throw error; }
+          }
+          const surface = await guidedWorkspaceSurface(page); assertGuidedWorkspaceSurface(surface);
+          await assertRetained(context.phase === 'after' ? state.completedItems : state.beforeRestartItems, answers);
+          for (let index = 0; index < attempts; index++) {
+            try { cell.previewAttempts.push({ attempt: index + 1, status: 'ready', fullMs: await checkedPreview(selected, selectedSafety, selectedPng, index === 0) }); }
+            catch (error) { cell.failures.push({ flow: 'checked preview', attempt: index + 1, message: error.message }); throw error; }
+          }
+          if (context.phase === 'before') {
+            cell.pageActionLayouts = [];
+            for (const size of width === 390 ? [320, width] : [width]) {
+              cell.pageActionLayouts.push(await measureW2PageActions(locale, size, height));
+            }
+          }
+          cell.exactReceiptReferences = snapshot.items.length;
+          if (context.phase === 'after') {
+            cell.resume = measurePracticeTiming(cell.resumeAttempts.map(value => value.fullMs));
+            cell.checkedPreview = measurePracticeTiming(cell.previewAttempts.map(value => value.fullMs));
+            assert.equal(cell.failures.length, 0);
+            assert.equal(cell.resume.attempts, 20); assert.equal(cell.checkedPreview.attempts, 20);
+            assert.ok(cell.resume.p95Ms < 2000, 'Real native warm Resume p95 stays below two seconds.');
+            assert.ok(cell.checkedPreview.p95Ms < 2000, 'Real native checked-preview p95 stays below two seconds.');
+          }
+          await captureAccess(page, `native-real-documents-${context.phase}-${locale}-${width}`);
+        }
+        flow.receipts = snapshot.items.length; flow.duplicateReceipts = 0;
+        flow.exactPageOneAndSupportHistoryPreserved = true;
+        flow.previewVersionId = selected.versionId; flow.previewSha256 = selectedPng.sha256;
+        flow.previewSizeBytes = selectedPng.sizeBytes;
+        if (context.phase === 'after') {
+          // Replace only the exact current Page 1. The earlier receipt remains
+          // immutable history, while its former preview authority is withdrawn.
+          await openGuidedReceiptDetails(page, row(state.firstItem.versionId));
+          await click(page, `[data-joint-replace-current="${state.firstItem.versionId}"]`);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Options);
+          const replacementPath = path.join(scannerDemo, 'photos', 'clean.jpg');
+          const replacementBytes = await readFile(replacementPath);
+          const replacementSha256 = createHash('sha256').update(replacementBytes).digest('hex');
+          assert.notEqual(replacementSha256, state.firstItem.receipt.sha256);
+          await selectJointNativeFile(page, replacementPath, w2File);
+          await waitForJointStep(page, 'confirm', jointSubmit);
+          const previousVersions = state.completedItems.map(file => file.versionId);
+          await click(page, jointSubmit);
+          await waitFor(page, versions => [...document.querySelectorAll('[data-joint-item]')]
+            .some(node => !versions.includes(node.dataset.versionId)), previousVersions);
+          snapshot = await assertRetained(state.completedItems, answers);
+          const replacement = snapshot.items.find(file => !previousVersions.includes(file.versionId));
+          assert.ok(replacement); assert.deepEqual(replacement.source, source);
+          assert.deepEqual([replacement.kind, replacement.owner, replacement.uploadedBy, replacement.formNumber, replacement.part],
+            ['w2', 'primary', 'primary', 1, 'whole']);
+          assert.equal(replacement.receipt.documentId, state.firstItem.receipt.documentId);
+          assert.deepEqual([replacement.receipt.sha256, replacement.receipt.sizeBytes], [replacementSha256, replacementBytes.length]);
+          const replacementRequest = model.calls.findLast(call => call.jointUpload).jointUpload;
+          assert.equal(replacementRequest.replacesVersionId, state.firstItem.versionId);
+          const replacementPending = safetyFor(snapshot, replacement);
+          assert.equal(replacementPending.current, true);
+          assert.ok(['pending', 'processing'].includes(replacementPending.status));
+          assert.equal(replacementPending.preview, null);
+          assert.equal(safetyFor(snapshot, state.firstItem).current, false);
+          assert.equal(safetyFor(snapshot, state.firstItem).preview, null);
+          const oldPreview = await context.backend.documents('POST', state.firstPng.input);
+          assert.equal(oldPreview.status, 403); assert.equal(oldPreview.png, undefined);
+          await context.backend.processDocuments();
+          snapshot = await assertRetained([...state.completedItems, replacement], answers);
+          const replacementSafety = safetyFor(snapshot, replacement), replacementPng = await pngFor(replacement, replacementSafety);
+          await openGuidedReceiptDetails(page, row(replacement.versionId));
+          await click(page, `[data-joint-refresh-safety="${replacement.versionId}"]`);
+          await waitFor(page, versionId => document.querySelector(`[data-joint-view-checked="${versionId}"]`)?.matches(':enabled'), replacement.versionId);
+          const replacementPreviewMs = await checkedPreview(replacement, replacementSafety, replacementPng);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), previewButton(state.firstItem.versionId)), false);
+          const finalItems = structuredClone(snapshot.items), replayCounts = await context.backend.counts();
+          const replacementReplay = await context.backend.documents('POST', { operation: 'retry-upload', requestId: replacementRequest.requestId });
+          assert.equal(replacementReplay.status, 200); assert.deepEqual(replacementReplay.value.receipt, replacement.receipt);
+          snapshot = await refresh(); assert.deepEqual(snapshot.items, finalItems);
+          assert.equal(safetyFor(snapshot, replacement).current, true);
+          assert.equal(safetyFor(snapshot, state.firstItem).current, false);
+          assert.deepEqual(await context.backend.counts(), replayCounts);
+          state.replacement = { oldVersionId: state.firstItem.versionId, currentVersionId: replacement.versionId,
+            originalRequestId: replacementRequest.requestId, documentId: replacement.receipt.documentId,
+            receipt: replacement.receipt, pendingUntilActualProcessing: true,
+            oldCheckedPreviewDenied: true, exactReplayKeepsCurrentSelection: true, replacementPreviewMs };
+          // The signed-in phone link can already have Add open when a blocked receipt is expanded.
+          const incompletePhoto = replacementBytes.subarray(0, 256);
+          const incompleteHash = createHash('sha256').update(incompletePhoto).digest('hex');
+          const received = await context.backend.documents('POST', { operation: 'upload', requestId: randomUUID(),
+            replacesVersionId: replacement.versionId, kind: 'w2', owner: 'primary', formNumber: 1, part: 'whole', source,
+            caption: null, contentType: 'image/jpeg', sha256: incompleteHash, sizeBytes: incompletePhoto.length,
+            fileData: incompletePhoto.toString('base64') });
+          assert.equal(received.status, 200);
+          await context.backend.processDocuments();
+          snapshot = await assertRetained(finalItems, answers);
+          const blocked = snapshot.items.find(file => file.receipt.sha256 === incompleteHash);
+          assert.ok(blocked);
+          const rejected = safetyFor(snapshot, blocked);
+          assert.deepEqual([rejected.current, rejected.status, rejected.reason, rejected.preview], [true, 'blocked', 'unsupported', null]);
+
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          await current.goto(guidedIntakeRoute('en') + '?w2=' + employer.id);
+          await waitFor(page, id => document.querySelector(`[data-w2-source="${id}"] h4`)?.checkVisibility(), employer.id);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), w2Options), false,
+            'A source-only phone link with previous receipts requires an explicit retake, add-page, or new-form choice.');
+          await openW2Options(page, `[data-w2-source="${employer.id}"][data-form-number="1"] [data-guided-add-employer]`);
+          const blockedRow = row(blocked.versionId);
+          const replace = blockedRow + ' [data-joint-replace-current]';
+          const scan = blockedRow + ' [data-w2-scan]', chooseFile = blockedRow + ' [data-w2-choose-file]';
+          await openGuidedReceiptDetails(page, replace);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), previewButton(blocked.versionId)), false);
+          const uploadsBefore = model.calls.filter(call => call.jointUpload).length;
+          const openSamples = [];
+          for (let index = 0; index <= 20; index++) {
+            const started = process.hrtime.bigint();
+            await click(page, replace);
+            await waitFor(page, ({ replace, scan }) => document.querySelector(replace)?.getAttribute('aria-expanded') === 'true'
+              && document.activeElement === document.querySelector(scan), { replace, scan });
+            await assertW2InView(page, [scan, chooseFile]);
+            if (index > 0) openSamples.push(elapsed(started));
+            if (index === 20) break;
+            if (index === 0) {
+              const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+              await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+              await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+            } else await click(page, replace);
+            await waitFor(page, selector => document.querySelector(selector)?.getAttribute('aria-expanded') === 'false'
+              && document.activeElement === document.querySelector(selector), replace);
+          }
+          const warmReplace = measurePracticeTiming(openSamples);
+          assert.ok(warmReplace.p95Ms < 2000, JSON.stringify(warmReplace));
+          assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBefore);
+          const blockedHistory = snapshot.items;
+          await selectJointNativeFile(page, replacementPath, blockedRow + ' [data-joint-file]');
+          await waitForJointStep(page, 'confirm', jointSubmit);
+          await click(page, jointSubmit);
+          await waitFor(page, count => document.querySelectorAll('[data-joint-item]').length === count, blockedHistory.length + 1);
+          snapshot = await assertRetained(blockedHistory, answers);
+          const fresh = snapshot.items.find(file => !blockedHistory.some(old => old.versionId === file.versionId));
+          assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBefore + 1);
+          assert.equal(model.calls.findLast(call => call.jointUpload).jointUpload.replacesVersionId, blocked.versionId);
+          assert.deepEqual([fresh?.receipt.documentId, fresh?.part, fresh?.receipt.sha256], [blocked.receipt.documentId, 'whole', replacementSha256]);
+          assert.equal(safetyFor(snapshot, blocked).current, false);
+          assert.equal(safetyFor(snapshot, fresh).current, true);
+          flow.blockedPhoneReplacement = { blockedVersionId: blocked.versionId, newVersionId: fresh.versionId, warmOpen: warmReplace };
+          // A new form from the same employer must remain independent, including across the phone handoff.
+          await page.setViewport({ width: 1280, height: 800, mobile: false });
+          const formCard = number => `[data-w2-source="${employer.id}"][data-form-number="${number}"]`;
+          const startForm = formCard(1) + ' [data-w2-new-form]';
+          await openW2Options(page, startForm);
+          async function openPhoneTarget() {
+            await click(page, w2Handoff + ' > summary');
+            const link = w2Handoff + '[open] a[href^="mailto:"]';
+            await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), link);
+            return page.eval(selector => new URL(document.querySelector(selector).href).searchParams.get('body'), link);
+          }
+          const phoneUrl = await openPhoneTarget();
+          assert.equal(new URL(phoneUrl).searchParams.get('w2'), employer.id + '~2.whole');
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          await current.goto(guidedIntakeRoute('en') + new URL(phoneUrl).search);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Scan);
+          const beforeForm = snapshot.items;
+          async function sendSelectedSlot(part, previous, replacesVersionId) {
+            await selectJointNativeFile(page, replacementPath, w2File);
+            await waitForJointStep(page, 'confirm', jointSubmit);
+            await click(page, jointSubmit);
+            await waitFor(page, count => document.querySelectorAll('[data-joint-item]').length === count, previous.length + 1);
+            const updated = await assertRetained(previous, answers);
+            const uploadCall = model.calls.findLast(call => call.jointUpload);
+            assert.equal(uploadCall.status, 200);
+            const sent = uploadCall.jointUpload;
+            assert.deepEqual([sent.source, sent.formNumber, sent.part, sent.replacesVersionId], [source, 2, part, replacesVersionId]);
+            const added = updated.items.filter(file => !previous.some(old => old.versionId === file.versionId));
+            assert.equal(added.length, 1);
+            assert.deepEqual(uploadCall.documentUploadAcknowledgement, added[0], 'The exact upload ACK survives refresh and native Intake readback.');
+            assert.deepEqual([added[0].source, added[0].formNumber, added[0].part], [source, 2, part]);
+            return { updated, item: added[0] };
+          }
+          const formTwo = await sendSelectedSlot('whole', beforeForm);
+          assert.notEqual(formTwo.item.receipt.documentId, fresh.receipt.documentId);
+          await openW2Options(page, formCard(2) + ' [data-guided-add-employer]');
+          const extraPage = await sendSelectedSlot('page-2', formTwo.updated.items);
+          const retake = formCard(2) + ` [data-joint-replace-current="${extraPage.item.versionId}"]`;
+          await page.setViewport({ width: 1280, height: 800, mobile: false });
+          await openGuidedReceiptDetails(page, retake);
+          await click(page, retake);
+          const retakeUrl = await openPhoneTarget();
+          assert.equal(new URL(retakeUrl).searchParams.get('w2'), employer.id + '~2.page-2.' + extraPage.item.versionId);
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          await current.goto(guidedIntakeRoute('en') + new URL(retakeUrl).search);
+          await waitFor(page, selector => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', retake);
+          const retakenPage = await sendSelectedSlot('page-2', extraPage.updated.items, extraPage.item.versionId);
+          assert.equal(retakenPage.item.receipt.documentId, extraPage.item.receipt.documentId);
+          assert.equal(safetyFor(retakenPage.updated, extraPage.item).current, false);
+          assert.equal(safetyFor(retakenPage.updated, fresh).current, true);
+          assert.equal(safetyFor(retakenPage.updated, formTwo.item).current, true);
+          snapshot = retakenPage.updated;
+          await current.goto(guidedIntakeRoute('en') + new URL(retakeUrl).search);
+          await waitFor(page, version => Boolean(document.querySelector(`[data-joint-replace-current="${version}"]`)), retakenPage.item.versionId);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), w2Options), false,
+            'A stale exact-retake link never switches to another file or silently appends a page.');
+          flow.secondForm = { start: formTwo.item.versionId, pageTwo: extraPage.item.versionId, retake: retakenPage.item.versionId };
+          // Read the exact selected package on the normal Review port. The existing fixture also requires
+          // business and 1099 records, so keep those while explicitly leaving Form 1 and the old copies out.
+          await context.backend.processDocuments();
+          snapshot = await assertRetained(snapshot.items, answers);
+          const formTwoIds = [formTwo.item.versionId, retakenPage.item.versionId];
+          for (const id of formTwoIds) {
+            const row = snapshot.safety.find(item => item.versionId === id);
+            assert.ok(row?.current && row.status === 'safe' && row.preview);
+          }
+          const full = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+          assert.equal(full.status, 200);
+          const otherIds = full.value.data.requirements.filter(requirement => requirement.kind !== 'w2')
+            .flatMap(requirement => requirement.versionIds);
+          const expected = new Set([...formTwoIds, ...otherIds]);
+          const selectedRows = () => page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+            .map(item => item.dataset.reviewFileVersion));
+          const beforeSelection = await context.backend.counts();
+          await current.goto(guidedIntakeRoute('en') + '?packageReview=1&w2=' + employer.id);
+          await waitFor(page, () => document.querySelector('[data-guided-review]')?.matches(':enabled'));
+          await click(page, '[data-guided-review]');
+          await waitFor(page, () => document.querySelector('[data-review-choose-files]')?.matches(':enabled'));
+          const samples = [], failures = [];
+          flow.selectedFormReview = { locale: 'en', viewport: '390×699', measured: 'Apply selection to visible reviewed package',
+            selectedForm: 2, exactFormVersionIds: formTwoIds, otherRequiredVersions: otherIds, samples, failures };
+          for (let attempt = 0; attempt <= 20; attempt++) {
+            try {
+              await click(page, '[data-review-choose-files]');
+              await waitFor(page, id => document.querySelector(`[data-review-file-choice="${id}"]`)?.matches(':enabled'), formTwoIds[0]);
+              for (const id of [formTwoIds[0], ...otherIds]) {
+                const selector = `[data-review-file-choice="${id}"]`;
+                if (!await page.eval(sel => document.querySelector(sel)?.checked, selector)) await click(page, selector);
+              }
+              assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]').checked), false);
+              const started = process.hrtime.bigint();
+              await click(page, '[data-review-apply-files]');
+              await waitFor(page, ids => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true'
+                && document.querySelector('[data-review-section="files"] > summary')?.checkVisibility()
+                && [...document.querySelectorAll('[data-review-file-version]')].length === ids.length
+                && ids.every(id => document.querySelector(`[data-review-file-version="${id}"]`)), [...expected]);
+              const duration = elapsed(started);
+              if (attempt > 0) samples.push(duration);
+              else flow.selectedFormReview.pilotMs = duration;
+              const readback = await selectedRows();
+              assert.deepEqual(new Set(readback), expected);
+              assert.deepEqual(readback.filter(id => formTwoIds.includes(id)), formTwoIds);
+              assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]').checked
+                || !document.querySelector('[data-review-send]').disabled), false);
+            } catch (error) {
+              failures.push({ attempt, message: String(error.message) });
+              throw error;
+            }
+          }
+          flow.selectedFormReview.timing = measurePracticeTiming(samples);
+          assert.ok(flow.selectedFormReview.timing.p95Ms < 2000, JSON.stringify(flow.selectedFormReview.timing));
+          const readback = await selectedRows();
+          const readCount = context.requests.filter(call => call.operation === 'review').length;
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, () => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true'
+            && document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false');
+          assert.ok(context.requests.filter(call => call.operation === 'review').length > readCount);
+          assert.deepEqual(await selectedRows(), readback);
+          assert.deepEqual((await context.backend.counts()).handoffs, beforeSelection.handoffs);
+
+          flow.receipts = snapshot.items.length;
+          flow.exactCurrentReplacement = state.replacement;
+          context.realDocumentsSummary = { originalReceipts: state.originalItems.map(file => file.versionId),
+            pageOneVersionId: state.firstItem.versionId, pageTwoVersionId: state.secondItem.versionId,
+            pageTwoOriginalRequestId: state.second.request.requestId, exactRetryReplay: true,
+            processingViaParentIpcOnly: true, checkedPngAndUrlRevocation: true,
+            restartPreservedExactSafetyAndReceipts: true, finalReceipts: snapshot.items.length, replacement: state.replacement,
+            blockedPhoneReplacement: flow.blockedPhoneReplacement, observations, legacyInterruptedPageTwoProofRemainsSeparate: true };
+        }
+      } finally { stopPreviewResponses(); await current.close(); }
+    }
+
+    async function assertW2InView(page, selectors, allCorners = false) {
+      await waitFor(page, ({ selectors, allCorners }) => selectors.every(selector => {
+        const node = document.querySelector(selector);
+        if (!node?.checkVisibility()) return false;
+        const box = node.getBoundingClientRect();
+        const center = [box.x + box.width / 2, box.y + box.height / 2];
+        const points = allCorners ? [center, [box.left + 1, box.top + 1], [box.right - 1, box.top + 1],
+          [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]] : [center];
+        return points.every(([x, y]) => node.contains(document.elementFromPoint(x, y)));
+      }), { selectors, allCorners });
+    }
+
+    async function reviewW2Add(page, current, employerId) {
+      const add = `[data-guided-add-employer="${employerId}"]`;
+      const report = { name: 'Normal W-2 Add', profiles: [] };
+      receipt.flows.push(report);
+      let destination;
+      for (const [width, height, mobile] of [[1280, 800, false], [390, 699, true]]) {
+        await page.setViewport({ width, height, mobile });
+        await openW2Options(page, add);
+        await assertW2InView(page, [w2Options + ' [data-w2-choose-file]', mobile ? w2Scan : w2Handoff + ' > summary']);
+        const entry = await page.eval(({ options, file, scan, handoff }) => {
+          const panel = document.querySelector(options);
+          const visible = selector => Boolean(document.querySelector(selector)?.checkVisibility());
+          const box = panel.getBoundingClientRect();
+          return { width: box.width, height: box.height, windowHeight: innerHeight, file: panel.querySelector(file)?.type,
+            camera: visible(scan), handoff: visible(handoff), part: visible('[data-joint-part]'),
+            next: visible('[data-joint-file-next]'), cameraPreview: visible('[data-intake-camera-dialog]') };
+        }, { options: w2Options, file: jointFileInput, scan: w2Scan, handoff: w2Handoff });
+        assert.equal(entry.file, 'file'); assert.equal(entry.camera, mobile); assert.equal(entry.handoff, !mobile);
+        assert.equal(entry.part || entry.next || entry.cameraPreview, false);
+        assert.ok(entry.height < entry.windowHeight / 2, JSON.stringify(entry));
+        if (!mobile) {
+          await captureAccess(page, 'normal-w2-add-desktop-collapsed');
+          await click(page, w2Handoff + ' > summary');
+          await waitFor(page, () => document.querySelector('[data-w2-phone-qr]')?.checkVisibility());
+          await assertW2InView(page, ['[data-w2-phone-qr]', w2Handoff + ' a[href^="mailto:"]'], true);
+          assert.ok(await page.eval(selector => {
+            const summary = document.querySelector(selector + ' > summary');
+            const line = Number.parseFloat(getComputedStyle(summary).lineHeight);
+            return summary.getBoundingClientRect().height <= Math.max(48, line * 2);
+          }, w2Handoff), 'The desktop continuation label fits without wrapping each word onto a new line.');
+          const href = await page.eval(selector => document.querySelector(selector + ' a[href^="mailto:"]')?.href, w2Options);
+          const mail = new URL(href);
+          assert.equal(mail.protocol, 'mailto:');
+          const links = mail.searchParams.get('body').match(/https?:\/\/[^\s]+/g);
+          assert.equal(links?.length, 1);
+          destination = new URL(links[0]);
+          assert.equal(destination.origin, 'https://handoff.example');
+          assert.equal(destination.pathname, guidedIntakeRoute('en'));
+          assert.deepEqual([...destination.searchParams], [['w2', employerId]]);
+        }
+        await captureAccess(page, 'normal-w2-add-' + (mobile ? 'phone' : 'desktop'));
+        const openSamples = [];
+        for (let index = 0; index < 20; index++) {
+          await click(page, '[data-joint-add-close]');
+          await waitFor(page, selector => !document.querySelector('[data-w2-add-options]') && document.activeElement === document.querySelector(selector), add);
+          const start = process.hrtime.bigint();
+          await click(page, add);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), mobile ? w2Scan : w2Handoff);
+          openSamples.push(Number(process.hrtime.bigint() - start) / 1e6);
+        }
+        const warmOpen = measurePracticeTiming(openSamples);
+        assert.ok(warmOpen.p95Ms < 2000, JSON.stringify(warmOpen));
+        report.profiles.push({ width, height, mobile, entry, warmOpen });
+        await click(page, '[data-joint-add-close]');
+      }
+      // The real continuation names the protected route. The fixture serves this
+      // same route on loopback and never visits the fictional shared origin.
+      await current.goto(destination.pathname + destination.search);
+      await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Scan);
+      assert.equal(await page.eval(() => Boolean(document.querySelector('[data-intake-camera-dialog]'))), false);
+      report.exactPhoneContinuation = true;
+    }
+
+    async function reviewInPageCamera(page) {
+      const sheet = '[data-intake-camera-dialog]';
+      const title = sheet + ' #practice-joint-step-title';
+      const frame = sheet + ' [data-camera-viewport]';
+      const video = frame + ' video';
+      const start = sheet + ' [data-camera-start]';
+      const capture = sheet + ' [data-camera-capture]';
+      const original = '[data-joint-preview-dialog] [data-joint-photo-preview]';
+      const retake = '[data-joint-preview-dialog] [data-joint-retake]';
+      const dimensions = [390, 699];
+      await page.setViewport({ width: dimensions[0], height: dimensions[1], mobile: true });
+      await browser.send('Browser.setPermission', { origin: publicOrigin, permission: { name: 'camera' }, setting: 'granted' });
+      await page.eval(() => {
+        // Expose phone optics to the Chromium file camera. Every captured pixel
+        // still comes from the active video and goes through the normal JPEG check.
+        const devices = window.navigator.mediaDevices;
+        const getMedia = devices.getUserMedia.bind(devices);
+        const nativeCapture = window.ImageCapture;
+        const post = window.Worker.prototype.postMessage;
+        const optics = window.fixtureOptics = { focus: [], still: 'unsupported', calls: 0,
+          analysis: 'normal', analyzed: 0, masked: 0 };
+        devices.getUserMedia = async constraints => {
+          const stream = await getMedia(constraints);
+          const track = stream.getVideoTracks()[0];
+          const capabilities = track.getCapabilities();
+          const settings = track.getSettings();
+          track.getCapabilities = () => ({ ...capabilities, focusMode: ['manual', 'continuous'] });
+          track.getSettings = () => ({ ...settings, focusMode: 'manual' });
+          const apply = track.applyConstraints.bind(track);
+          track.applyConstraints = async constraints => {
+            optics.focus.push(constraints);
+            await apply(constraints);
+          };
+          return stream;
+        };
+        window.ImageCapture = class {
+          constructor(track) { this.track = track; }
+          async getPhotoCapabilities() {
+            const { width, height } = this.track.getSettings();
+            const maxWidth = width + (optics.still === 'no-gain' ? 0 : 60);
+            const maxHeight = Math.round(height * maxWidth / width);
+            return { imageWidth: { min: width, max: maxWidth, step: 1, current: width },
+              imageHeight: { min: height, max: maxHeight, step: 1, current: height } };
+          }
+          async takePhoto(settings) {
+            optics.calls++;
+            optics.photoSettings = settings;
+            if (optics.still === 'unsupported') throw new window.DOMException('No still camera', 'NotSupportedError');
+            if (optics.still === 'denied') throw new window.DOMException('Access refused', 'NotAllowedError');
+            const video = document.querySelector('[data-camera-viewport] video');
+            const image = document.createElement('canvas');
+            image.width = video.videoWidth + 60;
+            image.height = Math.round(video.videoHeight * image.width / video.videoWidth);
+            image.getContext('2d').drawImage(video, 0, 0, image.width, image.height);
+            const blob = await new Promise(resolve => image.toBlob(resolve, 'image/jpeg', 0.96));
+            if (optics.still === 'held') await new Promise(resolve => { optics.release = resolve; });
+            return blob;
+          }
+        };
+        window.Worker.prototype.postMessage = function (input, ...args) {
+          if (optics.analysis !== 'normal' && input instanceof window.ImageData) {
+            optics.analyzed++;
+            if (optics.analysis === 'missing' || optics.analyzed % 3 === 0) {
+              // Occlude only a live analysis sample. Final stills are never intercepted.
+              input.data.fill(0); optics.masked++;
+            }
+          }
+          return post.call(this, input, ...args);
+        };
+        window.restoreFixtureOptics = () => {
+          devices.getUserMedia = getMedia; window.ImageCapture = nativeCapture;
+          window.Worker.prototype.postMessage = post;
+        };
+      });
+      const open = async () => {
+        await click(page, w2Scan);
+        await waitFor(page, selector => {
+          const video = document.querySelector(selector);
+          return video?.videoWidth && video.srcObject?.active && video.readyState >= 2;
+        }, video);
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)?.checkVisibility()), start), false);
+      };
+      await open();
+      await assertJointControlViewport(page, 'en', dimensions, 'normal camera opens', [title, sheet + ' [data-joint-camera-instructions]']);
+      assert.equal(await page.eval(selector => document.querySelector(selector)?.closest('[role="dialog"]')?.dataset.state, title), 'open');
+      const openSamples = [];
+      for (let i = 0; i < 20; i++) {
+        await click(page, sheet + ' [data-joint-back]');
+        await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Scan);
+        const began = process.hrtime.bigint();
+        await open();
+        openSamples.push(Number(process.hrtime.bigint() - began) / 1e6);
+      }
+      const warmOpen = measurePracticeTiming(openSamples);
+      assert.ok(warmOpen.p95Ms < 2000, JSON.stringify(warmOpen));
+      const report = { name: 'Normal mobile in-browser W-2 capture', source: 'Chromium simulated camera with a steady paper target',
+        viewport: dimensions, warmOpen, cameraSheets: [] };
+      receipt.flows.push(report);
+      async function checkSheetBounds(width, height) {
+        const geometry = await page.eval(selector => {
+          const box = document.querySelector(selector).getBoundingClientRect();
+          const visible = window.visualViewport;
+          return { x: box.left, y: box.top, width: box.width, height: box.height,
+            visibleX: visible.offsetLeft, visibleY: visible.offsetTop, visibleWidth: visible.width, visibleHeight: visible.height };
+        }, sheet);
+        report.cameraSheets.push({ width, height, ...geometry });
+        for (const [actual, expected] of [[geometry.x, geometry.visibleX], [geometry.y, geometry.visibleY],
+          [geometry.width, geometry.visibleWidth], [geometry.height, geometry.visibleHeight]]) {
+          assert.ok(Math.abs(actual - expected) <= 1, 'The camera dialog must fit the visual viewport: ' + JSON.stringify(geometry));
+        }
+      }
+      await checkSheetBounds(...dimensions);
+      await page.setViewport({ width: 320, height: 568, mobile: true });
+      await assertJointControlViewport(page, 'en', [320, 568], 'small phone camera heading', [title]);
+      await checkSheetBounds(320, 568);
+      await page.setViewport({ width: dimensions[0], height: dimensions[1], mobile: true });
+      await page.eval(() => {
+        window.fixtureCameraPickerClicks = 0;
+        document.addEventListener('click', event => {
+          if (event.target.matches?.('input[type="file"]')) window.fixtureCameraPickerClicks++;
+        }, true);
+      });
+      const activeFrame = async () => {
+        await waitFor(page, selector => {
+          const video = document.querySelector(selector);
+          return video?.videoWidth && video.srcObject?.active && video.readyState >= 2;
+        }, video);
+        return page.eval(selector => {
+          const video = document.querySelector(selector);
+          window.fixtureCameraTracks = video.srcObject.getTracks();
+          return [video.videoWidth, video.videoHeight];
+        }, video);
+      };
+      const stopped = () => waitFor(page, () => window.fixtureCameraTracks.length > 0
+        && window.fixtureCameraTracks.every(track => track.readyState === 'ended'));
+      const fullFrame = await activeFrame();
+      assert.ok(fullFrame[1] > fullFrame[0], 'The sensor must deliver portrait pixels in this portrait-phone case.');
+      assert.ok(await page.eval(() => window.fixtureOptics.focus.some(constraints =>
+        constraints.advanced?.some(mode => mode.focusMode === 'continuous') && constraints.facingMode && constraints.width)),
+      'Apply advertised continuous focus without dropping the rear camera and resolution requests.');
+      await click(page, capture);
+      await waitFor(page, selector => document.querySelector(selector)?.naturalWidth > 0, original);
+      await stopped();
+      const manual = await page.eval(selector => {
+        const image = document.querySelector(selector);
+        return { source: image.src, dimensions: [image.naturalWidth, image.naturalHeight] };
+      }, original);
+      assert.ok(manual.source.startsWith('blob:'));
+      assert.deepEqual(manual.dimensions, fullFrame, 'The uncropped camera frame remains the original.');
+      report.capturedFrame = fullFrame;
+      await waitFor(page, () => document.querySelector('[data-practice-choose-clearer]')?.getAttribute('aria-pressed') === 'true'
+        && document.querySelector('[data-practice-clearer]')?.naturalWidth > 0);
+      const previewLayouts = [];
+      for (const [width, height] of [[320, 568], dimensions]) {
+        await page.setViewport({ width, height, mobile: true });
+        const layout = await page.eval(async () => {
+          await document.fonts.ready;
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const dialog = document.querySelector('[data-joint-preview-dialog]');
+          const views = [...dialog.querySelectorAll('[data-camera-preview-views] button')];
+          const actions = [...dialog.querySelectorAll('[data-joint-send-actions] button')];
+          const bounds = dialog.getBoundingClientRect();
+          return { views: views.map(button => [button.textContent.trim(), button.getAttribute('aria-pressed')]),
+            viewsAligned: views[0].offsetTop === views[1].offsetTop,
+            actions: actions.map(button => {
+              const text = document.createRange();
+              text.selectNodeContents(button);
+              const box = button.getBoundingClientRect();
+              return { lines: text.getClientRects().length, fits: box.left >= bounds.left && box.right <= bounds.right,
+                touchTarget: box.height >= 44 && box.width >= 44 };
+            }), scrollsSideways: dialog.scrollWidth > dialog.clientWidth };
+        });
+        assert.deepEqual(layout.views, [['Cropped page', 'true'], ['Full photo', 'false']]);
+        assert.ok(layout.viewsAligned && !layout.scrollsSideways && layout.actions.length === 3);
+        assert.ok(layout.actions.every(button => button.lines === 1 && button.fits && button.touchTarget), JSON.stringify(layout));
+        previewLayouts.push({ width, ...layout });
+      }
+      report.previewLayouts = previewLayouts;
+      await waitFor(page, () => document.querySelector('[data-camera-edit-corners]')?.getAttribute('aria-disabled') !== 'true');
+      await click(page, '[data-camera-edit-corners]');
+      const handle = '[data-camera-corner-editor] [data-corner="topLeft"]';
+      await waitFor(page, selector => {
+        const node = document.querySelector(selector);
+        return node?.checkVisibility() && Number.isFinite(Number.parseFloat(node.style.left));
+      }, handle);
+      const beforeCorner = await page.eval(selector => {
+        const node = document.querySelector(selector);
+        node.focus({ preventScroll: true });
+        return { x: Number.parseFloat(node.style.left), focused: document.activeElement === node };
+      }, handle);
+      assert.equal(beforeCorner.focused, true);
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', modifiers: 8, windowsVirtualKeyCode: 39 });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
+      const afterCorner = await page.eval(async selector => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const node = document.querySelector(selector);
+        return { x: Number.parseFloat(node.style.left), focused: document.activeElement === node };
+      }, handle);
+      report.keyboardCorner = { before: beforeCorner, after: afterCorner };
+      assert.ok(afterCorner.focused && afterCorner.x > beforeCorner.x, JSON.stringify(report.keyboardCorner));
+      await click(page, '[data-camera-apply-corners]');
+      await waitFor(page, () => document.querySelector('[data-practice-clearer]')?.naturalWidth > 0);
+      assert.equal(await page.eval(selector => document.querySelector(selector)?.src, original), manual.source,
+        'Adjusting the crop keeps the original camera file.');
+      report.cornerEditKeptOriginal = true;
+
+      // A steady landscape document in a portrait stream can briefly lose its
+      // outline. Sustained loss must keep the shutter manual; bounded misses
+      // must still allow a fresh detected page to be captured automatically.
+      await page.eval(() => { window.fixtureOptics.still = 'native'; window.fixtureOptics.analysis = 'missing'; });
+      await click(page, retake);
+      await activeFrame();
+      await waitFor(page, () => window.fixtureOptics.masked >= 7);
+      assert.equal(await page.eval(selector => document.querySelector(selector)?.matches(':enabled'), capture), true);
+      await page.eval(() => {
+        const state = window.fixtureOptics;
+        state.analysis = 'intermittent'; state.analyzed = state.masked = 0;
+      });
+      await waitFor(page, () => document.querySelector('[data-camera-edges]')?.points?.numberOfItems === 4);
+      await assertJointControlViewport(page, 'en', dimensions, 'normal live frame', [title, frame]);
+      const geometry = await page.eval(({ frame, video }) => {
+        const viewport = document.querySelector(frame);
+        const camera = document.querySelector(video);
+        const overlay = viewport.querySelector('svg');
+        const bounds = node => {
+          const box = node.getBoundingClientRect();
+          return [box.left, box.top, box.width, box.height];
+        };
+        return { video: bounds(camera), overlay: bounds(overlay), fit: getComputedStyle(camera).objectFit };
+      }, { frame, video });
+      assert.equal(geometry.fit, 'contain', 'Keep every edge of the incoming video visible.');
+      geometry.video.forEach((value, index) => assert.ok(Math.abs(value - geometry.overlay[index]) <= 1,
+        'The live document outline and video share the same viewport.'));
+      await captureAccess(page, 'normal-live-camera-outline-en-390');
+      await waitFor(page, ({ original, previous }) => {
+        const image = document.querySelector(original);
+        return image?.naturalWidth && image.src !== previous;
+      }, { original, previous: manual.source });
+      await stopped();
+      report.portraitAuto = await page.eval(selector => {
+        const image = document.querySelector(selector);
+        const { masked, analyzed, photoSettings } = window.fixtureOptics;
+        window.fixtureOptics.analysis = 'normal';
+        return { simulatedLostSamples: masked, analyzed, dimensions: [image.naturalWidth, image.naturalHeight],
+          requestedStillWidth: photoSettings.imageWidth };
+      }, original);
+      assert.ok(report.portraitAuto.simulatedLostSamples > 0);
+      assert.deepEqual(report.portraitAuto.dimensions, [fullFrame[0] + 60,
+        Math.round(fullFrame[1] * (fullFrame[0] + 60) / fullFrame[0])], 'Review contains the native still, not the smaller video exposure.');
+      assert.ok(report.portraitAuto.requestedStillWidth > fullFrame[0]);
+      await captureAccess(page, 'normal-camera-confirmation-en-390');
+      assert.equal(await page.eval(() => window.fixtureCameraPickerClicks), 0, 'Opening and using the scanner never opens a file input.');
+      Object.assign(report, { geometry, nativePickerClicks: 0, manualAndAutomaticCapture: true });
+
+      await click(page, retake);
+      await page.setViewport({ width: 699, height: 390, mobile: true });
+      await assertJointControlViewport(page, 'en', [699, 390], 'landscape camera heading', [title]);
+      await checkSheetBounds(699, 390);
+      await captureAccess(page, 'normal-camera-landscape-en');
+      await click(page, sheet + ' [data-joint-back]');
+      await waitForJointStep(page, 'confirm', retake);
+      report.landscapeHeadingAndExit = true;
+      await page.setViewport({ width: dimensions[0], height: dimensions[1], mobile: true });
+      await browser.send('Browser.setPermission', { origin: publicOrigin, permission: { name: 'camera' }, setting: 'denied' });
+      await click(page, retake);
+      await waitFor(page, () => document.querySelector('[data-document-camera="denied"] [data-camera-file]')?.matches(':enabled'));
+      await page.send('Page.setInterceptFileChooserDialog', { enabled: true });
+      try {
+        await click(page, sheet + ' [data-camera-file]');
+        await waitFor(page, () => window.fixtureCameraPickerClicks === 1);
+        await selectJointNativeFile(page, path.join(scannerDemo, 'photos', 'clean.jpg'), '[data-camera-fallback-file]');
+        await waitForJointStep(page, 'confirm', jointSubmit);
+      } finally { await page.send('Page.setInterceptFileChooserDialog', { enabled: false }); }
+      await browser.send('Browser.setPermission', { origin: publicOrigin, permission: { name: 'camera' }, setting: 'granted' });
+      await click(page, '[data-joint-preview-dialog] [data-joint-back]');
+      await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), w2Scan);
+      await setCameraPaper(page, 'soft-print', true);
+      const callsBeforeBlur = await page.eval(() => {
+        window.fixtureOptics.still = 'no-gain';
+        return window.fixtureOptics.calls;
+      });
+      await open();
+      const blurSamples = [];
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (attempt > 0) {
+          await click(page, start);
+          await activeFrame();
+        }
+        const began = process.hrtime.bigint();
+        await click(page, capture);
+        await waitFor(page, () => document.querySelector('[data-document-camera="retake"][data-quality-issue="blur"]')?.checkVisibility());
+        blurSamples.push(Number(process.hrtime.bigint() - began) / 1e6);
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), original), false);
+      }
+      report.portraitBlurRetakes = measurePracticeTiming(blurSamples);
+      assert.ok(report.portraitBlurRetakes.p95Ms < 2000, JSON.stringify(report.portraitBlurRetakes));
+      assert.equal(await page.eval(() => window.fixtureOptics.calls), callsBeforeBlur,
+        'A camera offering no more still detail should check the shutter frame immediately.');
+      await setCameraPaper(page, 'sharp', true);
+      await page.eval(() => { window.fixtureOptics.still = 'denied'; });
+      await click(page, start);
+      await activeFrame();
+      await click(page, capture);
+      await waitFor(page, () => document.querySelector('[data-document-camera="denied"]')?.checkVisibility());
+      assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), original), false);
+      await page.eval(() => { window.fixtureOptics.still = 'held'; });
+      await click(page, start);
+      await activeFrame();
+      await click(page, capture);
+      await waitFor(page, () => typeof window.fixtureOptics.release === 'function');
+      const cover = await coverPage(page, sheet);
+      try {
+        await stopped();
+        await page.eval(() => window.fixtureOptics.release());
+      }
+      finally { await cover.close(); await page.send('Page.bringToFront'); }
+      assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), original), false,
+        'A late photo after concealment must never open a review.');
+      await page.eval(() => window.restoreFixtureOptics());
+      Object.assign(report, { stoppedTracksOnCaptureAndConcealment: true, deniedPermissionOffersFile: true });
+    }
+
     async function nativePageTwoDatabaseReview() {
+      if (databaseRun.realDocuments) return process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1'
+        ? nativeFilePickerReturnReview() : nativeRealDocumentsDatabaseReview();
       const context = databaseRun;
       const current = await scenario('light', 390, 844, undefined, context.documents);
       const { page, model } = current;
@@ -11244,16 +17688,27 @@ export default function Page(){return <SyntheticDestination destination='public-
       const retrySelector = requestId => `[data-joint-failed][data-request-id="${requestId}"] [data-joint-retry]`;
       try {
         await resume('en');
+        assert.equal(await page.eval(() => Boolean(document.querySelector(
+          '[data-joint-safety-state],[data-joint-refresh-safety],[data-joint-view-checked],[data-joint-replace-current]'))), false,
+        'A legacy document snapshot exposes no real-safety controls or implied proof.');
         let previousItems, previousFiles;
         if (context.phase === 'before') {
           const originalItems = structuredClone(context.documents.snapshot().items);
           assert.equal(originalItems.length, 4);
           assert.equal(originalItems.some(item => item.kind === 'w2'), false);
+          if (context.automaticReceipts) {
+            await reviewW2Add(page, current, employer.id);
+            await reviewInPageCamera(page);
+            assert.deepEqual(context.documents.snapshot().items, originalItems, 'Camera capture and retake never submit a document.');
+            assert.equal(model.calls.filter(call => call.jointUpload).length, 0);
+            await resume('en');
+          }
           context.pageRetryState = { answers: structuredClone(context.saved.answers), originalItems, receiptSnapshots: [],
             originalFiles: await evidence(context.fileEvidence.map(file => file.requestId)) };
           await recordLayoutShifts(page);
           if (context.automaticReceipts) context.failNextReceiptRecord = true;
-          const first = await sendGuidedPhotoPage(page, model, employer.id, 'page-1', false, context.automaticReceipts);
+          const firstPart = context.automaticReceipts ? 'whole' : 'page-1';
+          const first = await sendGuidedPhotoPage(page, model, employer.id, firstPart, false, context.automaticReceipts);
           const firstUploadCls = maxSessionWindowCls(await layoutShifts(page));
           if (context.automaticReceipts) {
             assert.equal(model.calls.findLast(call => call.jointUpload).status, 503);
@@ -11282,7 +17737,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.deepEqual(firstStored.source, source);
           const firstItem = structuredClone(context.documents.snapshot().items.find(item => item.source?.id === employer.id));
           assert.deepEqual([firstItem.kind, firstItem.owner, firstItem.uploadedBy, firstItem.formNumber, firstItem.part],
-            ['w2', 'primary', 'primary', 1, 'page-1']);
+            ['w2', 'primary', 'primary', 1, firstPart]);
           assert.deepEqual(firstItem.source, source);
           await assertAutomaticReview([...originalItems, firstItem]);
           await syncSaved();
@@ -11324,6 +17779,10 @@ export default function Page(){return <SyntheticDestination destination='public-
           await click(page, retry);
           await waitFor(page, () => !document.querySelector('[data-joint-failed]')
             && document.querySelectorAll('[data-joint-item]').length === 6);
+          if (context.automaticReceipts) assert.equal(await page.eval(id => {
+            const add = document.querySelector(`[data-guided-add-employer="${id}"]`);
+            return add?.checkVisibility() && !add.closest('[data-joint-received-groups]');
+          }, employer.id), true, 'The just-acknowledged W-2 offers Add another page on the main checklist.');
           const retryMs = elapsed(started);
           assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBefore, 'Retry sends no second file upload.');
           assert.deepEqual(model.calls.filter(call => call.jointRetry).map(call => [call.jointRetry.requestId, call.status]),
@@ -11405,12 +17864,37 @@ export default function Page(){return <SyntheticDestination destination='public-
         if (context.phase === 'before') proof.beforeRestart = observations;
         else {
           proof.afterRestart = observations;
+          if (context.automaticReceipts) {
+            await resume('en');
+            const retainedItems = structuredClone(context.documents.snapshot().items);
+            const retainedFiles = [...proof.completedFiles];
+            await openGuidedReceiptDetails(page, `[data-guided-add-employer="${employer.id}"]`);
+            const appended = await sendGuidedPhotoPage(page, model, employer.id, 'page-3');
+            assert.equal(Object.hasOwn(appended.request, 'replacesVersionId'), false);
+            const currentItems = context.documents.snapshot().items;
+            const currentPage = currentItems.find(item => item.source?.id === employer.id && item.part === 'page-3');
+            assert.ok(currentPage);
+            assert.equal(currentPage.receipt.sha256, appended.request.sha256);
+            assert.equal(currentItems.length, retainedItems.length + 1);
+            for (const item of retainedItems) assert.deepEqual(currentItems.find(row => row.versionId === item.versionId), item);
+            for (const file of retainedFiles) assert.deepEqual(await context.documents.read(file.requestId), file.stored,
+              'The original request still retains the earlier immutable bytes and receipt.');
+            const read = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+            assert.equal(read.status, 200);
+            assertExactReceiptMembers(read.value.data.intake.documentReceipts, [...retainedItems, currentPage]);
+            assert.deepEqual(read.value.data.intake.answers, proof.answers);
+            context.saved = structuredClone(read.value.data.intake); context.expected = structuredClone(context.saved);
+            proof.appendedThirdPage = { requestId: appended.request.requestId,
+              previousReceiptVersionIds: retainedItems.map(item => item.versionId), noReplacementClaim: true,
+              currentSlotCount: currentItems.length, retainedSqlReceipts: read.value.data.intake.documentReceipts.length };
+          }
           context.pageRetrySummary = { pendingRequestId: proof.pending.request.requestId, source, owner: 'primary', uploadedBy: 'primary',
             fourOriginalReceipts: proof.originalItems.map(item => item.versionId),
-            pageOneVersionId: proof.previousItems.find(item => item.source.id === employer.id && item.part === 'page-1').versionId,
+            pageOneVersionId: proof.previousItems.find(item => item.source.id === employer.id && item.part === proof.first.part).versionId,
             pageTwoVersionId: proof.completedItems.find(item => item.source.id === employer.id && item.part === 'page-2').versionId,
             earlierFivePreserved: true, pendingPageTwoPreservedAcrossRestart: true, retryUsesOriginalRequest: true,
             replayUsesSameIntent: true, zeroDuplicateReceipts: true, finalReceipts: context.documents.snapshot().items.length,
+            appendedThirdPage: proof.appendedThirdPage,
             receiptSnapshotSavedViaNativeService: { automaticUploadHook: context.automaticReceipts,
               acknowledgedSaves: proof.receiptSnapshots, answerSavesForFiles: context.automaticReceipts ? 0 : proof.receiptSnapshots.length,
               answerRevisionUnchanged: context.automaticReceipts ? context.saved.revision === context.receiptRevision : undefined,
@@ -11832,36 +18316,13 @@ export default function Page(){return <SyntheticDestination destination='public-
       } finally { await current.close(); }
     }
 
-    async function guidedIntakeReview(loadingOnly = false) {
+    async function guidedIntakeReview({ loadingOnly = false, reviewChecksOnly = false } = {}) {
       const action = '.dashboard-hero-actions button.dashboard-action';
       const resume = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
       const next = '[data-guided-continue]';
       const status = value => `label:has(input[name="filingStatus"][value="${value}"])`;
       const residence = '#intake-residence-state';
-      function businessRecordPdf(title, rows) {
-        const content = ['BT', '/F1 12 Tf', '50 740 Td',
-          ...['SAMPLE RECORD - NOT FOR FILING', title, ...rows]
-            .flatMap(line => ['(' + line + ') Tj', '0 -22 Td']), 'ET'].join('\n');
-        const objects = [
-          '<< /Type /Catalog /Pages 2 0 R >>',
-          '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-          '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
-          '<< /Length ' + Buffer.byteLength(content) + ' >>\nstream\n' + content + '\nendstream',
-          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-        ];
-        let pdf = '%PDF-1.4\n';
-        const offsets = [0];
-        for (const [index, object] of objects.entries()) {
-          offsets.push(Buffer.byteLength(pdf));
-          pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
-        }
-        const xref = Buffer.byteLength(pdf);
-        pdf += 'xref\n0 6\n0000000000 65535 f \n'
-          + offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')
-          + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
-        return Buffer.from(pdf);
-      }
-      for (const [locale, filingStatus] of [['en', 'single'], ['sw', 'headOfHousehold']]) {
+      for (const [locale, filingStatus] of reviewChecksOnly ? [] : [['en', 'single'], ['sw', 'headOfHousehold']]) {
         const root = await mkdtemp(path.join(output, 'guided-intake-test-'));
         let current;
         try {
@@ -11933,13 +18394,13 @@ export default function Page(){return <SyntheticDestination destination='public-
           timings.startMs = elapsed(start);
           assert.equal(model.createBodies.length, 1);
           const initialLayout = await page.eval(selector => {
-            const links = [...document.querySelectorAll('.client-account-navigation a')];
+            const links = [...document.querySelectorAll('.client-account-navigation a')].filter(link => link.getClientRects().length > 0);
             const viewport = window.visualViewport;
             return { navigationLinks: links.length, navigationRows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
               continueInView: document.querySelector(selector).getBoundingClientRect().bottom <= (viewport?.height ?? innerHeight),
               pageOverflows: document.documentElement.scrollWidth > innerWidth + 1 };
           }, next);
-          assert.equal(initialLayout.navigationLinks, 5);
+          assert.equal(initialLayout.navigationLinks, 3);
           assert.equal(initialLayout.navigationRows, 1);
           assert.equal(initialLayout.continueInView, true);
           assert.equal(initialLayout.pageOverflows, false);
@@ -11959,7 +18420,7 @@ export default function Page(){return <SyntheticDestination destination='public-
                 && photo.top <= card.top && photo.left <= card.left && photo.right >= card.right && photo.bottom >= card.bottom,
               backdropFilter: style.backdropFilter, panelAlpha: context.getImageData(0, 0, 1, 1).data[3],
               continueInView: document.querySelector('[data-guided-continue]').getBoundingClientRect().bottom <= innerHeight,
-              navigationRows: new Set([...document.querySelectorAll('.client-account-navigation a')]
+              navigationRows: new Set([...document.querySelectorAll('.client-account-navigation a')].filter(link => link.getClientRects().length > 0)
                 .map(link => Math.round(link.getBoundingClientRect().top))).size };
           });
           const lightGlass = await glassLayout();
@@ -12044,6 +18505,9 @@ export default function Page(){return <SyntheticDestination destination='public-
               assert.equal(await page.eval(() => Boolean(document.querySelector('.guided-intake-card[data-fixture-loading-card="same"] [data-intake-progress]'))), true);
               await captureAccess(page, `guided-intake-saving-desktop-${locale}`);
               await viewport(viewports[1]);
+              // Finish the harness resize while Save is still held. accessGeometry waits for
+              // fonts and two animation frames before comparing the original phone layout.
+              assert.deepEqual(await accessGeometry(page, boxes), beforeSave.get(390));
               await recordLayoutShifts(page, true);
               model.state.saveGate = null; saving.resolve();
               await ready('dependents');
@@ -12351,7 +18815,7 @@ export default function Page(){return <SyntheticDestination destination='public-
 
       if (loadingOnly) return;
 
-      for (const locale of ['en', 'sw']) {
+      for (const locale of reviewChecksOnly ? [] : ['en', 'sw']) {
         const root = await mkdtemp(path.join(output, 'guided-multiple-income-'));
         let current;
         try {
@@ -12749,7 +19213,7 @@ export default function Page(){return <SyntheticDestination destination='public-
                   const reads = model.reviewReads.length, saves = model.saveBodies.length;
                   const started = process.hrtime.bigint();
                   await clickWithoutScrolling('[data-review-refresh]');
-                  await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false');
+                  await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false');
                   warmRefreshMs.push(elapsed(started));
                   assert.equal(model.reviewReads.length, reads + 1);
                   assert.equal(model.saveBodies.length, saves);
@@ -12766,7 +19230,7 @@ export default function Page(){return <SyntheticDestination destination='public-
                 }
                 model.state.nextReviewFailure = true;
                 await clickWithoutScrolling('[data-review-refresh]');
-                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false'
+                await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
                   && Boolean(document.querySelector('[data-intake-review] [role="alert"]')));
                 const failed = await workspaceBox(screen);
                 assert.equal(failed.reviewCurrent, 'false', 'A failed refresh cannot authorize Send.');
@@ -12775,12 +19239,12 @@ export default function Page(){return <SyntheticDestination destination='public-
                   'A temporary refresh failure keeps the admitted household details open.');
                 model.state.reviewDelayMs = 650;
                 await clickWithoutScrolling('[data-review-refresh]');
-                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'true');
+                await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'true');
                 const loading = await workspaceBox(screen);
                 assert.equal(loading.reviewCurrent, 'false');
                 assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
                 assert.equal(await page.eval(selector => document.querySelector(selector)?.open, section), true);
-                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false'
+                await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
                   && Boolean(document.querySelector('[data-review-section="household"]')));
                 model.state.reviewDelayMs = 0;
                 const after = await workspaceBox(screen);
@@ -12847,6 +19311,7 @@ export default function Page(){return <SyntheticDestination destination='public-
             const versions = await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].map(node => node.dataset.versionId));
             const receivedClosed = await page.eval(() => Boolean(document.querySelector('[data-joint-received-groups]:not([open])')));
             if (receivedClosed) await click(page, '[data-joint-received-groups-toggle]');
+            await click(page,'[data-photo-options]');
             await click(page,'[data-photo-toggle]');
             await waitFor(page,()=>document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying==='true');
             await click(page, '[data-guided-add-record]');
@@ -12886,7 +19351,13 @@ export default function Page(){return <SyntheticDestination destination='public-
               const review = document.querySelector('[data-intake-review]');
               const cards = [...document.querySelectorAll('[data-review-section]')];
               const visibleRows = [...document.querySelectorAll('[data-joint-item]')].filter(node => node.checkVisibility());
+              const send = document.querySelector(screen === 'documents' ? '[data-guided-review]' : '[data-review-send]');
+              const text = document.createRange();
+              text.selectNodeContents(send);
+              const button = send.getBoundingClientRect();
               return { screen, viewport: [innerWidth, innerHeight], horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+                sendLabelLines: text.getClientRects().length,
+                sendFits: button.width >= 44 && button.height >= 44 && button.left >= -1 && button.right <= innerWidth + 1,
                 receiptCollectionClosed: !document.querySelector('[data-joint-received-groups]')?.open,
                 receiptCollectionExists: Boolean(document.querySelector('[data-joint-received-groups]')),
                 receiptDetailsClosed: !document.querySelector('[data-joint-receipt-details][open]'),
@@ -12902,6 +19373,8 @@ export default function Page(){return <SyntheticDestination destination='public-
               };
             }, screen);
             assert.equal(layout.horizontalOverflow, false, `${screen} fits ${width}px without sideways scrolling.`);
+            if (width <= 390) assert.ok(layout.sendFits && layout.sendLabelLines === 1,
+              `${locale} ${screen} ${width}px Send action needs one readable line: ${JSON.stringify(layout)}`);
             if (screen === 'documents') {
               assert.equal(layout.receiptCollectionExists, true);
               assert.equal(layout.receiptCollectionClosed, true);
@@ -12912,8 +19385,12 @@ export default function Page(){return <SyntheticDestination destination='public-
               assert.equal(layout.cards.length, 4);
               assert.equal(layout.cards.every(card => !card.open && card.summaryHeight >= 44 && card.summaryWidth >= 44), true);
               assert.equal(layout.visibleAnswerRows, 0, 'The initial review does not show a long answer transcript.');
-              assert.ok(layout.overviewHeight <= 450, 'The four closed review cards form a compact overview.');
-              assert.ok(layout.reviewHeight <= height * 2, 'The initial review stays within two viewport heights.');
+              // The original 390px phone and 1440px desktop profiles have a compact-height baseline.
+              // At 320px the translated card summaries can use more lines; the Send label still fits on one.
+              if (width === 390 || width === 1440) {
+                assert.ok(layout.overviewHeight <= 450, 'The four closed review cards form a compact overview.');
+                assert.ok(layout.reviewHeight <= height * 2, 'The initial review stays within two viewport heights.');
+              }
               assert.equal(layout.columns, 1, 'Review cards stay together in the left work panel beside the photo.');
             }
             compactLayouts.push(layout);
@@ -13463,12 +19940,15 @@ export default function Page(){return <SyntheticDestination destination='public-
           await reopen('documents');
           assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
           await inspectCompact('documents', 1440, 1000);
+          await inspectCompact('documents', 320, 699);
           await inspectCompact('documents', 390, 699);
           await assert1099Files();
-          await checkStableWorkspace('documents');
-          await checkIntakeKeyboardFallback();
-          await checkWorkspaceDirectOpen();
-          await captureAccess(page, `guided-dependent-1099-bundle-${locale}`);
+          if (!reviewChecksOnly) {
+            await checkStableWorkspace('documents');
+            await checkIntakeKeyboardFallback();
+            await checkWorkspaceDirectOpen();
+            await captureAccess(page, `guided-dependent-1099-bundle-${locale}`);
+          }
           const reviewRequest = input => model.handle({ url: publicOrigin + practiceIntakeReviewPath, method: 'POST',
             headers: { origin: publicOrigin }, postData: JSON.stringify(input) });
           const reviewReadTimes = [];
@@ -13485,8 +19965,9 @@ export default function Page(){return <SyntheticDestination destination='public-
           await waitFor(page, id => document.querySelector(`[data-review-missing="${id}"]`)?.checkVisibility(), missingIncomeId);
           assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
           await inspectCompact('review', 1440, 1000);
+          await inspectCompact('review', 320, 699);
           await inspectCompact('review', 390, 699);
-          await checkStableWorkspace('review');
+          if (!reviewChecksOnly) await checkStableWorkspace('review');
           const visiblePendingGates = await page.eval(() => [...document.querySelectorAll('[data-review-gate]')]
             .filter(node => node.dataset.reviewStatus !== 'ready').every(node => node.checkVisibility()));
           assert.equal(visiblePendingGates, true, 'Pending checks stay visible while the detail cards are folded.');
@@ -13527,6 +20008,55 @@ export default function Page(){return <SyntheticDestination destination='public-
           const staleSend = await reviewRequest({ operation: 'send-review', input: { taxFilingCaseId: guidedIntakeCaseId,
             expectedRevision: missingReview.revision, reviewToken: missingReview.reviewToken, requestId: randomUUID(), confirmed: true } });
           assert.equal(staleSend.status, 409, 'Adding a file invalidates the earlier review token.');
+          const reviewCopy = (await readJson(`message-catalogs/account/intake/${locale}.json`)).Review;
+          const openReviewFiles = async () => {
+            const files = '[data-review-section="files"]';
+            if (!await page.eval(selector => document.querySelector(selector).open, files)) await click(page, files + ' > summary');
+          };
+          const statusVisible = (status, label) => waitFor(page, ({ id, status, label }) => {
+            const row = document.querySelector(`[data-review-requirement="${id}"]`);
+            return row?.dataset.reviewStatus === status && row.checkVisibility()
+              && row.querySelector('span')?.textContent === label;
+          }, { id: missingIncomeId, status, label });
+          await openReviewFiles();
+          await statusVisible('received', reviewCopy.requirementStatus.received);
+          if (locale === 'en' || reviewChecksOnly) {
+            const pendingReview = model.reviewReads.at(-1);
+            const [incomeVersion] = pendingReview.requirements.find(item => item.id === missingIncomeId).versionIds;
+            const writes = model.saveBodies.length, sends = model.reviewSendBodies.length;
+            model.state.reviewFileChecks = Object.fromEntries(pendingReview.files.map(file => [file.versionId, 'simulated-safe']));
+            model.state.reviewFileChecks[incomeVersion] = 'pending';
+            await statusVisible('checking', reviewCopy.requirementStatus.checking);
+            await waitFor(page, label => document.querySelector('[data-intake-review] .intake-review-help')?.textContent?.includes(label),
+              reviewCopy.waitingFileChecks);
+            assert.equal(await page.eval(() => [...document.querySelectorAll('[data-review-requirement][data-review-status="complete"]')]
+              .some(row => row.checkVisibility())), true, 'A checked document is visible beside the one still waiting.');
+            model.state.reviewFileChecks[incomeVersion] = 'simulated-safe';
+            await waitFor(page, () => document.querySelector('[data-review-gate="file-safety"]')?.dataset.reviewStatus === 'ready');
+            await statusVisible('complete', reviewCopy.requirementStatus.complete);
+            const updated = model.reviewReads.at(-1);
+            assert.deepEqual(updated.files.map(file => file.versionId), pendingReview.files.map(file => file.versionId));
+            assert.equal(updated.revision, pendingReview.revision);
+            assert.equal(model.saveBodies.length, writes);
+            assert.equal(model.reviewSendBodies.length, sends);
+            assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true,
+              'Automatic file-check progress does not supply consent or Send.');
+            model.state.reviewFileChecks[incomeVersion] = 'blocked';
+            await click(page, '[data-review-refresh]');
+            await statusVisible('blocked', reviewCopy.gateStatus.blocked);
+            const blockedHelp = await page.eval(({ attention, waiting }) => {
+              const review = document.querySelector('[data-intake-review]');
+              const safety = review.querySelector('[data-review-gate="file-safety"] .account-status');
+              return {
+                recoveryVisible: safety?.checkVisibility() === true && safety.textContent === attention,
+                documentsStatus: review.querySelector('[data-review-gate="documents"]')?.dataset.reviewStatus,
+                waitingHelpPresent: review.textContent.includes(waiting),
+              };
+            }, { attention: reviewCopy.filesNeedAttention, waiting: reviewCopy.waitingFileChecks });
+            assert.deepEqual(blockedHelp, { recoveryVisible: true, documentsStatus: 'blocked', waitingHelpPresent: false });
+            assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+            if (reviewChecksOnly) await captureAccess(page, `guided-review-file-checks-blocked-${locale}`);
+          }
           await click(page, '[data-intake-review] details:has([data-review-practice-checks]) summary');
           const checksStarted = process.hrtime.bigint();
           await click(page, '[data-review-practice-checks]');
@@ -13535,7 +20065,19 @@ export default function Page(){return <SyntheticDestination destination='public-
           const checkedReview = structuredClone(model.reviewReads.at(-1));
           assert.equal(checkedReview.gates.every(gate => gate.status === 'ready'), true);
           assert.equal(checkedReview.requirements.every(requirement => requirement.status === 'complete'), true);
+          await openReviewFiles();
+          await statusVisible('complete', reviewCopy.requirementStatus.complete);
           assert.equal(checkedReview.files.length, 4);
+          if (reviewChecksOnly) {
+            assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+            await captureAccess(page, `guided-review-file-checks-${locale}`);
+            receipt.flows.push({ name: 'Review shows current document checks without leaving the screen', locale,
+              fileCount: checkedReview.files.length, states: ['missing', 'received', 'checking', 'complete', 'blocked'],
+              pendingAndBlockedHelpChecked: true, sendRequiresConfirmation: true, automaticUpdatesWithoutSaveOrSend: true,
+              reviewOpens: measurePracticeTiming(reviewReadTimes) });
+            continue;
+          }
+          await click(page, '[data-review-confirm]');
           model.state.nextReviewFailure = 403;
           await click(page, '[data-review-refresh]');
           await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
@@ -13551,6 +20093,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           await waitFor(page, () => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true'
             && document.querySelector('[data-review-confirm]')?.matches(':enabled'));
           assert.deepEqual(model.reviewReads.at(-1), checkedReview);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.checked), false,
+            'A successful reread after denial requires a new acknowledgment.');
           const unauthorizedViewer = model.state.viewer;
           model.state.viewer = 'synthetic-client-b';
           try {
@@ -13563,6 +20107,16 @@ export default function Page(){return <SyntheticDestination destination='public-
             && document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
             && document.querySelector('[data-review-confirm]')?.matches(':enabled'));
           await click(page, '[data-review-confirm]');
+          const readsBeforeRefresh = model.reviewReads.length;
+          const sendsBeforeRefresh = model.reviewSendBodies.length;
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, () => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true'
+            && document.querySelector('[data-review-confirm]')?.matches(':enabled'));
+          assert.equal(model.reviewReads.length, readsBeforeRefresh + 1);
+          assert.equal(model.reviewReads.at(-1).reviewToken, checkedReview.reviewToken);
+          assert.equal(model.reviewSendBodies.length, sendsBeforeRefresh, 'Review refresh never dispatches Send.');
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.checked), true,
+            'A successful refresh of the same ready package preserves its acknowledgment.');
           for (let index = 0; index < 20; index++) {
             disclosureTimes.push(await toggleReviewCard(['household', 'income', 'files', 'questions'][index % 4], index === 0));
             assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.checked), true,
@@ -15715,8 +22269,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           catalog.en.identity.unavailable);
         assert.equal(await saved.page.eval(() => document.querySelector('.client-identity input[type="file"]')), null);
         await choose(saved.page, '#intake-filing-status', 'single'); await choose(saved.page, '#intake-residence-state', 'CA');
-        await typeNumber(saved.page, 2); saved.model.state.nextSave = 'commit-unconfirmed';
-        await clickText(saved.page, catalog.en.intake.save);
+        saved.model.state.nextSave = 'commit-unconfirmed'; await typeNumber(saved.page, 2);
         await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.intake.saveUnconfirmed);
         assert.equal(await saved.page.eval(() => document.querySelector('fieldset').disabled), true);
         await click(saved.page, '.account-intake-form .account-action-row button');
@@ -15730,7 +22283,8 @@ export default function Page(){return <SyntheticDestination destination='public-
         receipt.flows.push({ name: 'Dashboard handoff, exact save retry and draft reload while identity status is unavailable',
           saveBodiesEqual: true, acknowledgedRevision: saved.model.state.revision });
 
-        await typeNumber(saved.page, 3);
+        // An out-of-range count stays local until corrected or explicitly discarded.
+        await typeNumber(saved.page, 100);
         const dialogs = receipt.dialogs.length;
         await clickText(saved.page, catalog.en.dashboard.navigation.backToDashboard);
         assert.equal(await saved.page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
@@ -15760,23 +22314,24 @@ export default function Page(){return <SyntheticDestination destination='public-
         await saving.goto(`/en${exactIntakePath(caseId)}`);
         await waitFor(saving.page, () => !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
         await choose(saving.page, '#intake-filing-status', 'single');
-        await clickText(saving.page, catalog.en.intake.save);
         await waitFor(saving.page, text => document.querySelector('.account-status')?.textContent === text, catalog.en.intake.saving);
+        assert.equal(saving.model.activityBodies.length, 0, 'The timer itself does not renew session activity.');
+        await click(saving.page, '#intake-tax-year');
         await delay(275);
         assert.equal(saving.model.saveBodies.length, 1);
-        assert.equal(saving.model.activityBodies.length, 0, 'The trusted Save gesture must not start a competing activity request.');
+        assert.equal(saving.model.activityBodies.length, 0, 'A trusted input during autosave must not start a competing activity request.');
         saveGate.resolve();
         await waitFor(saving.page, text => document.querySelector('.account-status')?.textContent === text, catalog.en.intake.saved);
         const deadline = Date.now() + 3000;
         while (saving.model.activityBodies.length === 0 && Date.now() < deadline) await delay(50);
         assert.equal(saving.model.activityBodies.length, 1, 'The genuine input still renews the admitted session after Save.');
-        receipt.flows.push({ name: 'trusted Save defers routine activity until the saved receipt' });
+        receipt.flows.push({ name: 'a trusted input during autosave defers routine activity until the saved receipt' });
       } finally { saveGate.resolve(); await saving.close(); }
 
       const conflict = await scenario();
       try {
         await conflict.goto(`/en${exactIntakePath(caseId)}`); await waitFor(conflict.page, () => !!document.querySelector('#intake-dependents'));
-        await typeNumber(conflict.page, 8); conflict.model.state.nextSave = 'conflict'; await clickText(conflict.page, catalog.en.intake.save);
+        conflict.model.state.nextSave = 'conflict'; await typeNumber(conflict.page, 8);
         await waitFor(conflict.page, text => document.body.innerText.includes(text), catalog.en.intake.conflict);
         await clickText(conflict.page, catalog.en.intake.reload);
         assert.equal(await conflict.page.eval(() => document.querySelector('#intake-dependents').value), '8');
@@ -15907,17 +22462,30 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(practiceRelay.models.get(device).saveBodies.length, 0);
         }
       } else {
-        browser = await Browser.launch();
+        if (cameraTarget) {
+          browser = await Browser.launch({ extraArgs: ['--use-fake-device-for-media-stream', '--use-file-for-fake-video-capture=' + cameraMedia] });
+          const targetPage = await browser.newPage();
+          try { await setCameraPaper(targetPage, databaseRun.realDocuments ? 'edges' : 'sharp', !databaseRun.realDocuments); }
+          finally { await targetPage.close(); }
+          await browser.send('Browser.setPermission', { origin: publicOrigin, permission: { name: 'camera' }, setting: 'granted' });
+        } else browser = await Browser.launch();
         if (selection === 'all' || selection === 'mobile') await renderLayouts();
         const runFlows = selection === 'all' || selection === '--flows-only';
         if (runFlows || selection === 'keep-working') await keepWorking();
         if (runFlows || selection === 'session-retry') await retrySession();
-        if (databaseRun) {
-          if (databaseRun.pageRetry) await nativePageTwoDatabaseReview();
+        if (ordinaryReceiptReplay) await verifyOrdinaryReceiptReplay();
+        else if (databaseRun) {
+          if (databaseRun.reviewReadyMail) await nativeReviewReadyMail();
+          else if (databaseRun.jointWorksheet) await nativeJointWorksheet();
+          else if (databaseRun.californiaFilingReplacement || databaseRun.privateFileReturn) await nativeCaliforniaReviewedPractice();
+          else if (databaseRun.shorterPhoneWordingLocale) await nativeShorterPhoneWording();
+          else if (databaseRun.shorterPhone) await nativeShorterPhoneCase();
+          else if (databaseRun.householdConfirmation) await nativeNamedHouseholdConfirmation();
+          else if (databaseRun.pageRetry) await nativePageTwoDatabaseReview();
           else if (databaseRun.questionsOnly) await nativeQuestionsOnlyReview();
           else await nativeGuidedDatabaseReview();
         } else if (recoverySignIn) {
-          await guidedIntakeReview(selection === 'guided-loading');
+          await guidedIntakeReview({ loadingOnly: selection === 'guided-loading', reviewChecksOnly: selection === 'review-checks' });
         }
         if (selection === 'intake-recovery') {
           await practiceW2Walkthrough();
@@ -15947,8 +22515,9 @@ export default function Page(){return <SyntheticDestination destination='public-
     finally {
       receipt.completedAt = new Date().toISOString();
       await browser?.close();
+      if (cameraTarget) await rm(cameraMedia, { force: true });
       await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n');
-      child.kill('SIGTERM');
+      child?.kill('SIGTERM');
     }
   }
 
@@ -15957,38 +22526,345 @@ export default function Page(){return <SyntheticDestination destination='public-
     assert.ok(publicLocation.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(publicLocation.hostname)
       && publicLocation.origin === publicOrigin && !publicLocation.username && !publicLocation.password);
     const capability = randomBytes(32).toString('hex');
-    const model = backend({ recoverySignIn: true, jointCase: context.documents });
+    const staffBrowser = ordinaryStaffInApp ? {
+      pathname: '/api/practice-staff-' + randomBytes(16).toString('hex'),
+      cookieName: 'jambo-fixture-' + randomBytes(8).toString('hex'), cookieValue: randomBytes(32).toString('hex'), capability,
+    } : null;
+    if (staffBrowser) context.staffBrowser = staffBrowser;
+    const staffBrowserCookie = value => staffBrowser && (value ?? '').split(/;\s*/)
+      .includes(`${staffBrowser.cookieName}=${staffBrowser.cookieValue}`);
+    const model = context.freshCustomer ? null : backend({ recoverySignIn: true, jointCase: context.documents });
+    if (context.freshCustomer) context.freshCustomerModel = { state: { dialogDecision: false }, calls: [] };
+    const freshAccountPaths = new Map([
+      ['/api/account/profile', 'profile'], ['/api/account/dashboard', 'dashboard'],
+      ['/api/account/session/status', 'status'], ['/api/account/session/activity', 'activity'], ['/api/account/session/lock', 'lock'],
+    ]);
+    const replacement = context.replacementNotice;
+    const replacementSend = replacement && context.replacementImageHash;
+    if (replacement) model.state.viewer = context.backend.userId;
+    const mailModel = reviewReadyInApp || context.filingUpdateMail ? backend({ reviewedReturnRole: 'review-ready-client' }) : null;
+    if (mailModel) context.mailClientModel = mailModel;
+    const spouseModel = context.jointPracticeReturn ? backend({ reviewedReturnRole: 'practice-spouse' }) : null;
+    if (spouseModel) context.spouseClientModel = spouseModel;
+    if (context.privateFileReturn) {
+      context.privateFileClientModel = backend({ reviewedReturnRole: 'review-ready-client' });
+      context.privateFileOtherClientModel = backend({ reviewedReturnRole: 'request-other-client' });
+    }
+    const staffModel = context.compactWorksheetPreview || replacementSend ? backend({ reviewedReturnRole: 'staff' }) : null;
+    const staffPaths = new Map([
+      ['/api/staff-workspace', 'POST'], ['/api/staff/intake-submissions', 'POST'],
+      ['/api/staff-workspace/session/status', 'GET'], ['/api/staff-workspace/session/activity', 'POST'],
+      ...(context.ordinaryStaffHandoff ? [[staffPreparationPath, 'POST']] : []),
+    ]);
     const allowed = new Map([
       ['/api/account/profile', 'GET'], ['/api/account/dashboard', 'GET'], ['/api/account/intake', 'POST'],
       ['/api/account/session/status', 'GET'], ['/api/account/session/activity', 'POST'], ['/api/account/session/lock', 'POST'],
     ]);
     const active = new Set();
-    let origin;
+    const realPreview = context.normalDocumentPreview === true;
+    const scheduledVersions = new Set();
+    let origin, scan = Promise.resolve(), closing = false, staffSetup;
+    function note(event, details = {}) {
+      process.stdout.write(JSON.stringify({ practice: context.shorterPhone, event,
+        atMs: Math.round(globalThis.performance.timeOrigin + globalThis.performance.now()), ...details }) + '\n');
+    }
+    function startScan(versionId) {
+      if (closing || scheduledVersions.has(versionId)) return;
+      scheduledVersions.add(versionId);
+      scan = scan.then(async () => {
+        if (closing) return;
+        note('file-check-started');
+        const checked = await context.backend.processDocuments(versionId);
+        const result = checked.results.find(item => item.versionId === versionId);
+        note('file-check-finished', { versionId, safe: result?.outcome === 'safe' });
+      }).catch(() => note('file-check-failed'));
+    }
     const server = createServer((request, response) => {
       const operation = (async () => {
         const deny = status => response.writeHead(status, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }).end();
+        if (closing) return deny(503);
         if (request.headers.host !== new URL(origin).host || request.headers['x-jambo-local-capability'] !== capability
           || request.headers.origin !== undefined && request.headers.origin !== publicOrigin
           || request.method === 'POST' && request.headers.origin !== publicOrigin
           || request.headers['sec-fetch-site'] !== undefined && request.headers['sec-fetch-site'] !== 'same-origin') return deny(403);
         const url = new URL(request.url, publicOrigin);
-        if (url.origin !== publicOrigin || url.search || url.hash || allowed.get(url.pathname) !== request.method) return deny(404);
+        if (staffBrowser && url.pathname === staffBrowser.pathname && request.method === 'GET') {
+          const cookie = `${staffBrowser.cookieName}=${staffBrowser.cookieValue}; Path=/api; HttpOnly; SameSite=Strict`;
+          const headers = { 'Cache-Control': 'private, no-store', 'X-Robots-Tag': 'noindex' };
+          if (!url.search && staffBrowser.admission && !staffBrowser.issued) {
+            staffBrowser.issued = true;
+            return response.writeHead(204, { ...headers, 'Set-Cookie': `${cookie}; Max-Age=360` }).end();
+          }
+          if (url.search === '?done=1' && staffBrowserCookie(request.headers.cookie) && staffBrowser.worksheet
+            && staffBrowser.queueConfirmedAssignment && !staffBrowser.done) {
+            response.once('finish', () => { staffBrowser.done = true; });
+            return response.writeHead(204, { ...headers, 'Set-Cookie': `${cookie}; Max-Age=0` }).end();
+          }
+          return deny(404);
+        }
+        if (context.signingMailHtml && url.pathname === context.mailInputsPath && url.search === '?message=1' && request.method === 'GET') {
+          response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'" });
+          response.once('finish', () => { context.signingMailPreviewServed = true; });
+          response.end(context.signingMailHtml);
+          return;
+        }
+        if ((mailModel || context.practiceSigningInvitation && spouseModel) && context.capturedMail && url.pathname === context.mailInputsPath
+          && request.method === 'GET' && !url.search) {
+          const [credentials, code] = await Promise.all([
+            context.backend.reviewReadyBrowserCredentials(), context.backend.reviewReadyBrowserCode(),
+          ]);
+          response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex' });
+          response.end(JSON.stringify({ ...credentials, ...code }));
+          return;
+        }
+        const mailRequest = mailModel && context.capturedMail && url.pathname.startsWith('/api/');
+        const spouseRequest = spouseModel && context.returnRehearsal?.approval && url.pathname.startsWith('/api/');
+        // This selects the expected fictional credentials only. Native resource
+        // admission still uses the actual browser cookie for each request.
+        const privateFileModel = context.privateFileReturn && context.privateFileRequest && url.pathname.startsWith('/api/')
+          && (context.privateFileOtherActive ? context.privateFileOtherClientModel : context.privateFileClientModel);
+        const reviewedRequest = mailRequest || spouseRequest || privateFileModel;
+        const documentsRequest = (realPreview || replacementSend || context.freshCustomer) && url.pathname === intakeDocumentsPath;
+        const freshAuth = context.freshCustomer && (url.pathname.startsWith('/api/auth/') || url.pathname.startsWith('/api/onboarding/'));
+        const ordinaryStaffRequest = context.ordinaryStaffHandoff && staffPaths.get(url.pathname) === request.method;
+        const staffRequest = ordinaryStaffRequest || staffModel && context.returnRehearsal && staffPaths.get(url.pathname) === request.method;
+        if (url.origin !== publicOrigin || url.hash) return deny(404);
+        if (documentsRequest) {
+          const parameters = Object.fromEntries(url.searchParams);
+          if (url.searchParams.size !== (replacement ? 2 : 1) || parameters.caseId !== guidedIntakeCaseId
+            || guidedIntakeCaseId !== context.backend.caseId
+            || (replacement ? request.method !== 'POST' || parameters.replacementRequestId !== replacement.replacementRequestId
+              : !['GET', 'POST'].includes(request.method))) return deny(404);
+        } else if (!reviewedRequest && (url.search || !freshAuth && !staffRequest && allowed.get(url.pathname) !== request.method)) return deny(404);
         if (request.method === 'POST' && (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
           || (request.headers['content-encoding'] ?? 'identity') !== 'identity')) return deny(415);
-        let postData = null;
+        let postData = null, posted, kind;
         try {
-          if (request.method === 'POST') { postData = await readRequest(request, 262_144, true); JSON.parse(postData); }
+          if (request.method === 'POST') {
+            postData = await readRequest(request, documentsRequest ? 360_000 : 262_144, true);
+            posted = JSON.parse(postData);
+            kind = posted?.operation;
+          }
         } catch { return deny(400); }
-        const result = await model.handle({ url: url.href, method: request.method, postData, headers: request.headers });
-        const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
-        const cookies = [];
-        for (const { name, value } of result.headers ?? []) {
-          if (name.toLowerCase() === 'set-cookie') cookies.push(value);
-          else headers[name] = value;
+        if (documentsRequest && request.method === 'POST') {
+          if (replacement ? !['upload-replacement', 'preview-replacement'].includes(kind)
+            || posted.replacementRequestId !== replacement.replacementRequestId
+            || kind === 'upload-replacement' && posted.sha256 !== context.replacementImageHash
+            : !['upload', 'retry-upload', 'preview'].includes(kind)) return deny(404);
         }
-        if (cookies.length) headers['Set-Cookie'] = cookies;
-        response.writeHead(result.status, headers).end(JSON.stringify(result.value));
-      })().catch(() => {
+        const replacementOperation = replacement && url.pathname === '/api/account/intake';
+        if (replacementOperation && (kind !== 'read-replacement' && (!replacementSend || !['review-replacement', 'send-replacement'].includes(kind))
+          || posted.input?.taxFilingCaseId !== context.backend.caseId
+          || posted.input?.replacementRequestId !== replacement.replacementRequestId)) {
+          return deny(404);
+        }
+        const worksheetDashboard = context.compactWorksheetPreview && url.pathname === '/api/account/dashboard' && request.method === 'GET';
+        const browserHeaders = new globalThis.Headers(request.headers);
+        browserHeaders.delete('x-jambo-local-capability');
+        browserHeaders.set('host', publicLocation.host);
+        let result;
+        if (context.freshCustomer) {
+          const cookie = browserHeaders.get('cookie') ?? '';
+          const call = { path: url.pathname, method: request.method };
+          if (ordinaryStaffRequest) {
+            // A unique short-lived browser marker maps only to the separate native Staff session.
+            if (staffBrowser) {
+              if (!staffBrowser.issued || staffBrowser.done || !staffBrowserCookie(cookie)) return deny(403);
+              browserHeaders.set('cookie', staffBrowser.admission.browserCookie);
+              if (kind === 'pickup' && (!staffBrowser.availableBeforePickup || staffBrowser.assignment
+                || posted?.input?.caseId !== staffBrowser.expected.taxFilingCaseId)) return deny(409);
+            }
+            result = await context.backend.ordinaryStaffRequest({ pathname: url.pathname, method: request.method,
+              headers: Object.fromEntries(browserHeaders), ...(request.method === 'POST' ? { body: postData } : {}) });
+            call.operation = kind;
+            if (staffBrowser && url.pathname === staffPreparationPath && result.status === 200) {
+              const data = result.value.data, caseId = staffBrowser.expected.taxFilingCaseId;
+              assert.deepEqual(data.viewer, staffBrowser.admission.viewer);
+              if (kind === 'pickup') {
+                assert.equal(data.caseId, caseId);
+                assert.equal(data.state, 'assigned');
+                staffBrowser.assignment = { id: data.id, requestId: posted.input.requestId };
+                note('in-app-ordinary-staff-picked-up', { caseId, assignmentId: data.id });
+              } else if (kind === 'read') {
+                if (data.available.some(row => row.caseId === caseId && row.level === 'senior')
+                  && !data.mine.some(row => row.caseId === caseId)) staffBrowser.availableBeforePickup = true;
+                if (data.mine.some(row => row.caseId === caseId && row.id === staffBrowser.assignment?.id && row.state === 'assigned')
+                  && !data.available.some(row => row.caseId === caseId)) staffBrowser.queueConfirmedAssignment = true;
+              }
+            }
+            if (url.pathname === '/api/staff/intake-submissions' && kind === 'read' && result.status === 200) {
+              call.viewer = result.value.data.viewer;
+              call.documentVersionIds = result.value.data.submission.review.files.map(file => file.versionId);
+              if (staffBrowser) {
+                const { confirmation } = result.value.data.submission;
+                assert.ok(staffBrowser.assignment);
+                assert.deepEqual(call.viewer, staffBrowser.admission.viewer);
+                assert.deepEqual([confirmation.taxFilingCaseId, confirmation.id, call.documentVersionIds],
+                  [staffBrowser.expected.taxFilingCaseId, staffBrowser.expected.submissionId, staffBrowser.expected.selectedVersionIds]);
+                staffBrowser.worksheet = true;
+                note('in-app-ordinary-staff-worksheet-read', { submissionId: confirmation.id, documentVersionIds: call.documentVersionIds });
+              }
+            }
+          } else if (freshAuth) {
+            result = await context.backend.freshCustomerAuthRequest({ pathname: url.pathname, method: request.method,
+              headers: Object.fromEntries(browserHeaders), ...(request.method === 'POST' ? { body: postData } : {}) });
+          } else if (documentsRequest) {
+            result = await context.backend.documents(request.method, posted, cookie, url.searchParams.get('caseId'));
+            if (kind === 'upload') {
+              const { requestId, sha256, sizeBytes, source } = posted;
+              call.jointUpload = { requestId, sha256, sizeBytes, source };
+              if (result.status === 200) {
+                call.documentUploadAcknowledgement = result.value?.receiptAcknowledgement?.documentReceipt;
+                if (context.ordinaryStaffHandoff) call.uploadSavedAt = performance.now();
+              }
+            }
+          } else if (url.pathname === '/api/account/intake') {
+            result = await context.backend.request(kind, posted.input, cookie);
+            const data = result.value.data;
+            const saved = data?.intake ?? data?.draft?.intake;
+            if (result.status === 200 && saved) context.saved = saved;
+            if (result.status === 200 && kind === 'create-or-resume') {
+              guidedIntakeCaseId = saved.taxFilingCaseId;
+              context.documents.caseId = guidedIntakeCaseId;
+            }
+            context.requests.push({ operation: kind, status: result.status, input: posted.input,
+              ...(saved ? { acknowledgedRevision: saved.revision, caseId: saved.taxFilingCaseId } : {}),
+              ...(data?.viewerUserId ? { viewerUserId: data.viewerUserId } : {}),
+              ...(context.ordinaryStaffHandoff && kind === 'review' && result.status === 200 && data?.gates?.every(gate => gate.status === 'ready')
+                ? { readyAt: process.hrtime.bigint(), readyReview: data } : {}),
+              ...(kind === 'send-review' && result.status === 200 ? { confirmation: data.confirmation } : {}) });
+          } else {
+            const account = freshAccountPaths.get(url.pathname);
+            if (!account) return deny(404);
+            result = await context.backend.freshCustomerAccount(account, cookie, posted);
+          }
+          context.freshCustomerModel.calls.push({ ...call, status: result.status });
+        } else {
+          result = replacement && documentsRequest ? await context.backend.documents('POST', posted)
+            : worksheetDashboard ? await context.backend.reviewedReturnAdmission('client', 'dashboard')
+            : await (privateFileModel || (spouseRequest ? spouseModel : mailRequest ? mailModel : staffRequest ? staffModel : model)).handle({
+              url: url.href, method: request.method, postData, headers: Object.fromEntries(browserHeaders),
+            });
+        }
+        if (replacement && result.status === 200) {
+          if (documentsRequest && kind === 'upload-replacement') {
+            const file = result.value.receiptAcknowledgement.documentReceipt;
+            assert.equal(file.part, replacement.part);
+            assert.notEqual(file.versionId, replacement.pageDocumentVersionId);
+            assert.equal(file.receipt.sha256, context.replacementImageHash);
+            context.replacementVersionId = file.versionId;
+            note('in-app-replacement-uploaded', { versionId: file.versionId, part: file.part, sha256: file.receipt.sha256 });
+            startScan(file.versionId);
+          } else if (documentsRequest && kind === 'preview-replacement') {
+            assert.equal(posted.versionId, context.replacementVersionId);
+            assert.ok(result.png);
+            note('in-app-replacement-client-preview', { versionId: posted.versionId, sha256: result.png.sha256 });
+          } else if (replacementOperation) {
+            const data = result.value.data;
+            if (kind === 'read-replacement') {
+              const { replacementRequestId, submissionId, pageDocumentVersionId, instruction, part, status, replacementFile, safety, confirmation } = data;
+              assert.deepEqual({ replacementRequestId, submissionId, pageDocumentVersionId, instruction, part }, replacement);
+              assert.equal(replacementFile?.versionId, status === 'requested' ? undefined : context.replacementVersionId);
+              if (status === 'sent') assert.deepEqual(confirmation, context.replacementConfirmation);
+              context.replacementNoticeRead = true;
+              if (status !== 'received' || safety?.status === 'safe') note('in-app-replacement-notice-read', {
+                replacementRequestId, submissionId, pageDocumentVersionId, part, status, safety: safety?.status,
+                confirmationId: confirmation?.id,
+              });
+            } else if (kind === 'review-replacement') {
+              assert.deepEqual(data.files.map(file => file.versionId), [context.worksheetFile.versionId, context.replacementVersionId]);
+              note('in-app-replacement-review-ready', { documentVersionIds: data.files.map(file => file.versionId) });
+            } else if (kind === 'send-replacement') {
+              const { confirmation } = data;
+              assert.notEqual(confirmation.id, replacement.submissionId);
+              assert.equal(confirmation.caseStatus, 'PREP_IN_PROGRESS');
+              assert.equal(confirmation.revision, context.originalWorksheet.review.revision);
+              const original = await context.backend.staffIntakeSubmission({ taxFilingCaseId: guidedIntakeCaseId, submissionId: replacement.submissionId });
+              assert.equal(original.status, 200);
+              assert.deepEqual(original.value.data.submission, context.originalWorksheet);
+              context.replacementConfirmation = confirmation;
+              context.returnRehearsal.selection = { submissionId: confirmation.id,
+                documentVersionIds: [context.worksheetFile.versionId, context.replacementVersionId] };
+              note('in-app-replacement-send-saved', { submissionId: confirmation.id, originalSubmissionId: replacement.submissionId,
+                url: `${publicOrigin}/en/staff/work/intake/${guidedIntakeCaseId}?submissionId=${confirmation.id}` });
+            }
+          }
+        }
+        const headers = { 'content-type': 'application/json', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' };
+        const cookies = [];
+        const forwarded = Array.isArray(result.headers) ? result.headers : Object.entries(result.headers ?? {})
+          .filter(([name]) => !['set-cookie', 'content-length'].includes(name.toLowerCase()))
+          .map(([name, value]) => ({ name, value }));
+        for (const { name, value } of forwarded) {
+          const key = name.toLowerCase();
+          if (key === 'set-cookie') cookies.push(value);
+          else headers[key] = value;
+        }
+        if (cookies.length) headers['set-cookie'] = cookies;
+        const binary = (documentsRequest || privateFileModel) && result.png || reviewedRequest && result.pdf;
+        const body = binary ? browserReplyBytes(result) : JSON.stringify(result.value);
+        if (result.pdf && (mailRequest || context.practiceSigningInvitation && spouseRequest
+          && result.pdf.sha256 === context.returnRehearsal.form8879.sha256)) {
+          headers['content-length'] = body.length;
+          response.once('finish', () => { context.browserPdfServed = true; });
+        }
+        response.writeHead(result.status, headers).end(body);
+        if (staffRequest && !ordinaryStaffRequest) {
+          if (result.status === 200 && url.pathname === '/api/staff/intake-submissions' && kind === 'read') {
+            const submission = result.value.data.submission;
+            const documentVersionIds = submission.review.files.map(file => file.versionId);
+            assert.deepEqual([submission.confirmation.id, documentVersionIds],
+              [context.returnRehearsal.selection.submissionId, context.returnRehearsal.selection.documentVersionIds]);
+            if (replacement) {
+              assert.equal(submission.confirmation.caseStatus, 'PREP_IN_PROGRESS');
+              assert.equal(submission.review.files[1].receipt.sha256, context.replacementImageHash);
+              assert.deepEqual(submission.review.answers, context.originalWorksheet.review.answers);
+              context.replacementStaffRead = true;
+            }
+            note('worksheet-staff-package-read', { submissionId: submission.confirmation.id, documentVersionIds });
+          }
+          return;
+        }
+        if (!realPreview || result.status !== 200) return;
+        if (documentsRequest && ['upload', 'retry-upload'].includes(kind)) {
+          const versionId = result.value?.receiptAcknowledgement?.documentReceipt?.versionId;
+          if (versionId) {
+            note('file-receipt-saved');
+            startScan(versionId);
+          }
+        } else if (documentsRequest && kind === 'preview' && result.png) {
+          note('checked-copy-served');
+        } else if (url.pathname === '/api/account/intake') {
+          if (['create-or-resume', 'read', 'save'].includes(kind) && result.value?.data?.intake) note(kind);
+          if (kind === 'review' && result.value?.data?.gates?.find(gate => gate.id === 'file-safety')?.status === 'ready') note('review-files-safe');
+          if (kind === 'review' && result.value?.data?.gates?.every(gate => gate.status === 'ready')) note('review-ready');
+          if (kind === 'send-review' && result.value?.data?.confirmation) {
+            note('send-receipt-saved');
+            if (staffModel && !staffSetup) {
+              const { id: submissionId, requestId, taxFilingCaseId, revision, sentAt } = result.value.data.confirmation;
+              assert.equal(taxFilingCaseId, guidedIntakeCaseId);
+              const selection = { submissionId, sourceId: context.worksheetFile.source.id, formNumber: 1,
+                documentVersionIds: [context.worksheetFile.versionId] };
+              note('worksheet-client-receipt', { submissionId, requestId, revision, sentAt, documentVersionIds: selection.documentVersionIds });
+              staffSetup = context.backend.prepareStaffFacts(selection).then(setup => {
+                context.returnRehearsal = { ...setup, selection };
+                note('worksheet-staff-ready', { url: `${publicOrigin}/en/staff/work/intake/${taxFilingCaseId}?submissionId=${submissionId}` });
+              }).catch(error => note('worksheet-staff-setup-failed', { reason: String(error).slice(0, 140) }));
+            }
+          } else if (staffModel && kind === 'read-submission-receipt' && result.value?.data?.confirmation) {
+            const { confirmation, receivedFileCount } = result.value.data;
+            note('worksheet-client-reopened-receipt', { ...confirmation, receivedFileCount });
+          }
+        }
+      })().catch(error => {
+        if (mailModel || spouseModel || context.privateFileReturn || replacement) {
+          const stack = typeof error?.stack === 'string' ? error.stack.split('\n').slice(1, 4) : [];
+          note('in-app-mail-bridge-failure', { name: error?.name, code: error?.code,
+            frames: stack.flatMap(line => line.match(/(?:account|tax-filing-case-intake-fixture|runtime)\.test\.mjs:\d+:\d+|(?:account|tax-filing-case-intake-fixture|runtime)\.mjs:\d+:\d+/g) ?? []) });
+        }
         if (!response.headersSent) response.writeHead(503, { 'Cache-Control': 'private, no-store' });
         response.end();
       });
@@ -15996,16 +22872,376 @@ export default function Page(){return <SyntheticDestination destination='public-
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     origin = 'http://127.0.0.1:' + server.address().port;
+    if (staffBrowser) staffBrowser.bridgeOrigin = origin;
     return { origin, capability, async close() {
+      closing = true;
       await Promise.allSettled(active);
       await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+      await scan;
+      await staffSetup;
     } };
   }
 
-  async function runNativeGuidedDatabase(preview = false, questionsOnly = false, pageRetry = false) {
+  async function seedWorksheetDraft(backend, { requestReplacement = false, joint = false, practiceW2,
+    californiaFilingReplacement = false, californiaPractice = false } = {}) {
+    const taxFilingCaseId = backend.caseId;
+    const basic = californiaFilingReplacement ? { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1 }
+      : { filingStatus: joint ? 'marriedFilingJointly' : 'single', residenceState: californiaPractice ? 'CA' : 'TX', dependentCount: 0 };
+    const send = async (operation, input) => {
+      const result = await backend.request(operation, input);
+      assert.equal(result.status, 200, operation);
+      return result.value.data;
+    };
+    const { intake: opened } = await send('create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+    const { intake: classified } = await send('save', { taxFilingCaseId, expectedRevision: opened.revision,
+      answers: basic, requestId: randomUUID() });
+    const { intake: configured } = await send('upgrade-configured-versions', { taxFilingCaseId, expectedRevision: classified.revision,
+      expectedSelectionId: null, requestId: randomUUID() });
+    const source = { type: 'employer', id: randomUUID(), record: 'w2' };
+    await send('save', { taxFilingCaseId, expectedRevision: configured.revision, requestId: randomUUID(),
+      answers: { ...basic, guided: { questionnaireVersion: 3, hasDependents: californiaFilingReplacement ? 'yes' : 'no', wages: 'yes',
+        employers: [{ id: source.id, name: joint ? 'Fictional joint employer' : null }], business: 'no', has1099Forms: 'no',
+        ...(californiaFilingReplacement ? { qualifyingPerson: 'child', homeCosts: 'yes', dependents: [{
+          id: randomUUID(), name: 'Fictional California child', relationship: 'child', birthDate: '2015-06-20',
+          monthsAtHome: 12, fullTimeStudent: 'no', disabled: 'no', selfSupport: 'no', filerSupport: 'yes',
+          jointReturn: 'no', otherClaimant: 'no', custodyOrRelease: 'no',
+        }] } : {}),
+        ...(joint ? { joint: { spouseId: randomUUID(), spouseName: 'Fictional spouse', agreement: 'yes', maritalChange: 'no',
+          differentStates: 'no', uploadChoice: 'primary', spouseIncome: { wages: 'no', business: 'no', has1099Forms: 'no' } } } : {}) } } });
+    if (requestReplacement || californiaFilingReplacement) {
+      const images = [
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==',
+        'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=',
+      ];
+      const selectedVersionIds = [];
+      for (const [index, fileData] of images.entries()) {
+        const file = Buffer.from(fileData, 'base64');
+        const upload = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), kind: 'w2', owner: 'primary',
+          caption: null, formNumber: 1, part: index === 0 ? 'whole' : 'page-2', source, contentType: 'image/png',
+          sizeBytes: file.length, sha256: createHash('sha256').update(file).digest('hex'), fileData });
+        assert.equal(upload.status, 200, `Upload fictional W-2 image ${index + 1}`);
+        selectedVersionIds.push(upload.value.receiptAcknowledgement.documentReceipt.versionId);
+      }
+      const checked = await backend.processDocuments();
+      for (const id of selectedVersionIds) assert.equal(checked.results.find(row => row.versionId === id)?.outcome, 'safe');
+      const review = await send('review', { taxFilingCaseId, selectedVersionIds });
+      if (californiaFilingReplacement) {
+        assert.ok(review.gates.every(gate => gate.status === 'ready'));
+        return { sourceId: source.id, review, selectedVersionIds };
+      }
+      const original = await send('send-review', { taxFilingCaseId, selectedVersionIds, expectedRevision: review.revision,
+        reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+      const submissionId = original.confirmation.id;
+      const setup = await backend.prepareStaffFacts({ submissionId, sourceId: source.id, formNumber: 1, documentVersionIds: selectedVersionIds });
+      const common = { ...setup.selection, expectedViewerUserId: setup.viewer.userId, expectedViewerSessionId: setup.viewer.sessionId };
+      const staff = async (operation, input) => {
+        const result = await backend.staffPreparation(operation, input);
+        assert.equal(result.status, 200, operation);
+        return result.value.data;
+      };
+      const facts = await staff('readFacts', common);
+      assert.deepEqual(facts.source.binding.pages.map(page => page.document.versionId), selectedVersionIds);
+      const pageDocumentVersionId = selectedVersionIds[1];
+      const instruction = 'Please replace Page 2 with a clearer photo of this W-2.';
+      const intent = { ...common, expectedSourceToken: facts.source.token, pageDocumentVersionId, requestId: randomUUID(), instruction };
+      const request = await staff('requestReplacement', intent);
+      assert.deepEqual(await staff('requestReplacement', intent), request);
+      assert.deepEqual([request.submissionId, request.pageDocumentVersionId], [submissionId, pageDocumentVersionId]);
+      const originalStaffRead = await backend.staffIntakeSubmission({ taxFilingCaseId, submissionId });
+      assert.equal(originalStaffRead.status, 200);
+      const packageRead = originalStaffRead.value.data.submission;
+      assert.equal(packageRead.confirmation.id, submissionId);
+      assert.deepEqual(packageRead.review.files.map(file => file.versionId), selectedVersionIds);
+      return { notice: { replacementRequestId: request.replacementRequestId, submissionId, pageDocumentVersionId, instruction, part: 'page-2' },
+        original: packageRead, setup: { ...setup, selection: { ...setup.selection, submissionId, documentVersionIds: selectedVersionIds } } };
+    }
+    const rows = practiceW2 ? [
+      ...[1, 2, 3, 4, 5, 6].map(box => `Box ${box}: $${(practiceW2[`box${box}Cents`] / 100).toFixed(2)}`),
+      'Box 10 blank. No state or local rows.',
+    ] : ['Synthetic worksheet test only', 'No taxpayer data'];
+    const file = businessRecordPdf('Fictional 2026 Form W-2', rows);
+    const uploaded = await backend.documents('POST', { operation: 'upload', requestId: randomUUID(), kind: 'w2', owner: 'primary',
+      caption: null, formNumber: 1, part: 'whole', source, contentType: 'application/pdf', sizeBytes: file.length,
+      sha256: createHash('sha256').update(file).digest('hex'), fileData: file.toString('base64') });
+    assert.equal(uploaded.status, 200);
+    const saved = uploaded.value.receiptAcknowledgement.documentReceipt;
+    const checked = await backend.processDocuments(saved.versionId);
+    assert.equal(checked.results.find(row => row.versionId === saved.versionId)?.outcome, 'safe');
+    const ready = await send('review', { taxFilingCaseId, selectedVersionIds: [saved.versionId] });
+    assert.ok(ready.gates.every(gate => gate.status === 'ready'));
+    if (californiaPractice) return { sourceId: source.id, review: ready, selectedVersionIds: [saved.versionId] };
+    return saved;
+  }
+
+  async function runNativeCaliforniaTiming(inputPath) {
+    assert.ok(path.isAbsolute(inputPath), 'Use the existing private launcher handoff.');
+    const file = await lstat(inputPath);
+    assert.ok(file.isFile() && file.uid === process.getuid() && (file.mode & 0o077) === 0 && file.size <= 4096,
+      'The signed-in rehearsal input must be a private file owned by the current user.');
+    const { origin, caseId, email, password } = JSON.parse(await readFile(inputPath, 'utf8'));
+    const target = new URL(origin);
+    assert.ok(target.origin === origin && target.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(target.hostname)
+      && target.port && target.port !== '3000' && !target.username && !target.password,
+    'Use a separate loopback app, away from the owner’s running server.');
+    assert.ok(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(caseId)
+      && typeof email === 'string' && typeof password === 'string',
+    'The launcher must supply one fictional Client and exact case.');
+    async function readCode() {
+      const age = Date.now() % 30_000;
+      if (age > 24_000) await delay(31_250 - age);
+      const current = JSON.parse(await readFile(inputPath, 'utf8'));
+      assert.ok(current.origin === origin && current.caseId === caseId && current.email === email
+        && typeof current.totp === 'string' && /^\d{6}$/.test(current.totp), 'A fresh code is required for the exact fictional Client.');
+      return current.totp;
+    }
+    const folder = path.join(repository,
+      'docs/output/.tmp/intensive-sprint-2026-12-05/joined-shorter-intake-16n929zl/start-to-send-vosk6ng_/practice-files');
+    const files = [
+      ['w2', '01-W2-Employer-1.pdf', '8c9df059680a17fc3ccb57c23914efe84ee3d23cd6d28f418eebc0ec95326247'],
+      ['income', '02-Uber-income-records.pdf', '8d20bbfc87a8b8a5b071132a6ac13fd85621aeaac34668b32b9bc244e4fe6f8b'],
+      ['income', '04-Frasd-income-records.pdf', 'a1d686e0adac48822c365f285d87a97357275b10a2fc427108fd9934db99d697'],
+      ['1099', '06-1099-NEC-Form-1-Uber.pdf', 'f2f3476793e75fa93d0f3f829866232a23b94e281a13ac4df617a0805d81b388'],
+      ['1099', '07-1099-NEC-Form-2-Frasd.pdf', 'ad281e9ca24c0028690faee304af614aa32a62e5377bfea6e8541e3693be5172'],
+      ['expenses', '03-Uber-expense-records.pdf', 'fffda1b6cd6d5dbfa7ac6ab0283e848381c126e7fe2c93145ecc666d8f2b14e9'],
+      ['expenses', '05-Frasd-expense-records.pdf', 'a11102314fe23a88cf2349b7b9537265a4a81a0c11ec0dc85d009bd0b717eff5'],
+    ].map(([record, name, sha256]) => ({ record, path: path.join(folder, name), sha256 }));
+    for (const fixture of files) {
+      assert.equal(createHash('sha256').update(await readFile(fixture.path)).digest('hex'), fixture.sha256);
+    }
+    guidedIntakeCaseId = caseId;
+    databaseRun = { publicOrigin: origin, shorterPhone: 'california-household', realDocuments: true, automaticReceipts: true,
+      californiaTiming: { files, credentials: { email, password }, readCode },
+      backend: { caseId }, saved: null, requests: [],
+      acceptDocumentSnapshot(snapshot) {
+        assert.ok(Array.isArray(snapshot.items) && Array.isArray(snapshot.safety));
+        return snapshot;
+      } };
+    try { await run({ publicOrigin: origin }, 'guided-intake'); }
+    finally { databaseRun = null; }
+  }
+
+  async function runNativeShorterPhoneCases(selectedCase, wordingOnly = false, rehearseReviewedReturn = false, normalDocumentPreview = false,
+    compactWorksheetPreview = false, reviewReadyMail = false) {
+    const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const processorProfilePath = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+    assert.ok(processorProfilePath && path.isAbsolute(processorProfilePath), 'The shorter phone receipt cases require the trusted real processor profile.');
+    await mkdir(outputRoot, { recursive: true });
+    const supported = ['single-tx', 'california-household'];
+    const jointWorksheet = selectedCase === 'joint-tx';
+    const jointPracticeReturn = jointWorksheet && rehearseReviewedReturn && jointPracticeReturnSelected;
+    const practiceSigningInvitation = jointPracticeReturn && practiceSigningInvitationInApp;
+    const practiceFiling = selectedCase === 'california-filing';
+    const privateFileReturn = practiceFiling && privateFileReturnSelected;
+    const documentRequestMail = privateFileReturn && documentRequestMailSelected;
+    const californiaFilingReplacement = practiceFiling && californiaFilingReplacementSelected;
+    const filingUpdateMail = practiceFiling && filingUpdateMailSelected;
+    assert.ok(!californiaFilingReplacement || !filingUpdateMail, 'The combined California check uses no Mail capture.');
+    assert.ok(!privateFileReturn || !californiaFilingReplacement && !filingUpdateMail && !reviewReadyMail && !replacementNoticeInApp);
+    const returnCorrection = returnCorrectionSelected && rehearseReviewedReturn && selectedCase === 'single-tx' && !reviewReadyMail;
+    assert.ok(!reviewReadyMail || rehearseReviewedReturn && selectedCase === 'single-tx' && !wordingOnly && !normalDocumentPreview);
+    assert.ok(!replacementNoticeInApp || selectedCase === 'single-tx' && !wordingOnly && !normalDocumentPreview && !rehearseReviewedReturn);
+    assert.ok(selectedCase === undefined || supported.includes(selectedCase) || jointWorksheet && !wordingOnly && !normalDocumentPreview
+      || practiceFiling && rehearseReviewedReturn,
+      'Choose a known shorter phone case.');
+    assert.ok(!rehearseReviewedReturn || (selectedCase === 'single-tx' || jointPracticeReturn || practiceFiling) && !wordingOnly);
+    assert.ok(!normalDocumentPreview || selectedCase === (compactWorksheetPreview ? 'single-tx' : 'california-household')
+      && !wordingOnly && !rehearseReviewedReturn, 'Choose the matching case for the local document preview.');
+    const cases = wordingOnly ? ['en', 'sw'].map(locale => ({ shorterPhone: 'single-tx', shorterPhoneWordingLocale: locale }))
+      : (selectedCase === undefined ? supported : [selectedCase]).map(shorterPhone => ({ shorterPhone }));
+    for (const { shorterPhone, shorterPhoneWordingLocale } of cases) {
+      const marker = createServer();
+      await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+      const port = marker.address().port;
+      await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+      const publicOrigin = 'http://localhost:' + port;
+      const backend = await startNativeGuidedIntakeBackend({
+        publicOrigin, questionsOnly: true, realDocuments: true, startEmpty: true, staffFacts: !wordingOnly && !freshCustomerSelected,
+        processorProfilePath, realDocumentCase: jointWorksheet ? 'single-tx' : shorterPhone,
+        ...(freshCustomerSelected ? { freshCustomer: true } : {}),
+        ...(ordinaryStaffHandoffSelected ? { ordinaryStaffHandoff: true } : {}),
+        ...(rehearseReviewedReturn || compactWorksheetPreview ? { reviewedReturn: true } : {}),
+        ...(jointPracticeReturn ? { jointPracticeReturn: true } : {}),
+        ...(practiceSigningInvitation ? { practiceSigningInvitation: true } : {}),
+        ...(returnTimingSelected ? { protectedFileTiming: true } : {}),
+        ...(practiceFiling ? { practiceFiling: true } : {}),
+        ...(privateFileReturn ? { privateFileRequests: true, privateFileRequestBrowser: true } : {}),
+        ...(documentRequestMail ? { documentRequestMail: true } : {}),
+        ...(californiaFilingReplacement ? { californiaFilingReplacement: true, replacementRequests: true } : {}),
+        ...(reviewReadyMail ? { reviewReadyMail: true } : {}),
+        ...(filingUpdateMail ? { filingUpdateMail: true, filingUpdateMailLocale } : {}),
+        ...(replacementNoticeInApp ? { replacementRequests: true, replacementNeededMail: true } : {}),
+      });
+      try {
+        guidedIntakeCaseId = backend.caseId;
+        if (freshCustomerSelected) assert.equal(guidedIntakeCaseId, null, 'The fixture must leave case creation to Dashboard Start.');
+        else assert.ok(guidedIntakeCaseId, 'The isolated backend owns the authorized empty case shell.');
+        assert.equal(backend.initialIntake, undefined, 'The browser creates the first empty Intake acknowledgment.');
+        const context = { shorterPhone, shorterPhoneWordingLocale, rehearseReviewedReturn, returnCorrection, jointPracticeReturn, practiceSigningInvitation,
+          practiceFiling, californiaFilingReplacement, privateFileReturn, documentRequestMail, reviewReadyMail, filingUpdateMail,
+          ...(filingUpdateMail ? { filingUpdateMailLocale } : {}),
+          normalDocumentPreview, compactWorksheetPreview, jointWorksheet, publicOrigin, freshCustomer: freshCustomerSelected,
+          ordinaryStaffHandoff: ordinaryStaffHandoffSelected,
+          phase: 'before', questionsOnly: true, realDocuments: true, automaticReceipts: true,
+          backend, saved: null, files: [], requests: [], receiptRequests: [], documentSnapshot: { items: [], safety: [] } };
+        context.documents = { caseId: guidedIntakeCaseId, snapshot: () => context.documentSnapshot };
+        context.acceptDocumentSnapshot = snapshot => {
+          assert.ok(Array.isArray(snapshot.items) && Array.isArray(snapshot.safety));
+          context.documentSnapshot = structuredClone(snapshot);
+          context.files = context.documentSnapshot.items;
+          return context.documentSnapshot;
+        };
+        context.refreshDocuments = async () => {
+          const result = await backend.documents('GET');
+          assert.equal(result.status, 200);
+          return context.acceptDocumentSnapshot(result.value);
+        };
+        databaseRun = context;
+        if (context.freshCustomer) {
+          const bridge = await startNormalQuestionsBridge(publicOrigin, context);
+          try {
+            await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, bridge, nativeAuth: true,
+              prepare: options => prepare(options, true, null, true),
+              onReady: options => run(options, 'guided-intake', null) });
+          } finally { await bridge.close(); }
+          continue;
+        }
+        if (replacementNoticeInApp) {
+          const imageHash = process.env.JAMBO_ACCOUNT_REPLACEMENT_IMAGE_SHA256;
+          if (imageHash !== undefined) assert.match(imageHash, /^[0-9a-f]{64}$/, 'Pin the fictional replacement image before starting.');
+          const { notice, original, setup } = await seedWorksheetDraft(backend, { requestReplacement: true });
+          context.replacementNotice = notice;
+          context.originalWorksheet = original;
+          context.worksheetFile = original.review.files[0];
+          context.returnRehearsal = setup;
+          context.replacementImageHash = imageHash;
+          const { replacementRequestId } = context.replacementNotice;
+          const captured = await backend.captureReplacementNeededLink({ replacementRequestId });
+          assert.deepEqual(captured, { count: 1, href: `${publicOrigin}${guidedIntakeRoute('en')}?replacementRequestId=${replacementRequestId}` });
+          const bridge = await startNormalQuestionsBridge(publicOrigin, context);
+          try {
+            await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, bridge, nativeAuth: true,
+              prepare: options => prepare(options, true, null, true),
+              onReady: async () => {
+                await waitForFixture(publicOrigin);
+                const en = await readJson('message-catalogs/account/intake/en.json');
+                const sw = await readJson('message-catalogs/account/intake/sw.json');
+                const ordinaryUrl = `${publicOrigin}${guidedIntakeRoute('en')}`;
+                const checks = [
+                  [captured.href, `${en.Documents.replacementRequested} | Jambo Finance`],
+                  [captured.href.replace('/en/', '/sw/'), `${sw.Documents.replacementRequested} | Jambo Finance`],
+                  [ordinaryUrl, en.Metadata.title],
+                  [`${ordinaryUrl}?replacementRequestId=invalid`, en.Metadata.title],
+                  [`${captured.href}&replacementRequestId=current`, en.Metadata.title],
+                  [`${captured.href}&receiptId=${notice.submissionId}`, en.Metadata.title],
+                  [`${publicOrigin}/en/dashboard/intake?replacementRequestId=${replacementRequestId}`, en.Metadata.title],
+                ];
+                for (const [url, title] of checks) {
+                  const response = await fetch(url, { redirect: 'error' });
+                  assert.equal(response.status, 200);
+                  const html = await response.text();
+                  assert.equal(html.match(/<title>(.*?)<\/title>/)?.[1], title);
+                  assert.match(html, /<meta name="robots" content="noindex, nofollow"/);
+                }
+                process.stdout.write(JSON.stringify({ event: 'in-app-replacement-metadata-verified', checks: checks.length }) + '\n');
+                process.stdout.write(JSON.stringify({ event: 'in-app-replacement-notice-captured', ...captured, ...context.replacementNotice }) + '\n');
+              } });
+            assert.equal(context.replacementNoticeRead, true, 'Open the captured notice in the in-app browser.');
+            if (imageHash) {
+              assert.ok(context.replacementConfirmation, 'Send the checked replacement from the Client screen.');
+              assert.equal(context.replacementStaffRead, true, 'Open the new saved package as assigned Staff.');
+            }
+          } finally { await bridge.close(); }
+          continue;
+        }
+        if (reviewReadyInApp || filingUpdateMail || jointPracticeReturn || privateFileReturn) {
+          assert.ok(reviewReadyMail || filingUpdateMail || jointPracticeReturn || privateFileReturn);
+          // Temporary loopback controls expose only this fixture's fictional
+          // inputs to the in-app browser. They are never written to a log.
+          if (reviewReadyInApp || filingUpdateInApp || practiceSigningInvitation) {
+            const purpose = practiceSigningInvitation ? 'practice-signing' : filingUpdateInApp ? 'filing-update' : 'review-ready';
+            context.mailInputsPath = `/fixture-${purpose}-${randomUUID()}`;
+          }
+          const bridge = await startNormalQuestionsBridge(publicOrigin, context);
+          try {
+            await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, bridge, nativeAuth: true,
+              prepare: async options => {
+                await prepare(options, true, null, true);
+                if (!context.mailInputsPath) return;
+                const controls = path.join(options.appDirectory, context.mailInputsPath.slice(1));
+                await mkdir(controls);
+                await writeFile(path.join(controls, 'route.ts'), `export const dynamic = 'force-dynamic';
+export async function GET(request: Request) {
+  const search = new URL(request.url).search;
+  const headers = new Headers({ 'Cache-Control': 'private, no-store', 'Content-Type': 'application/json',
+    'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex' });
+  const preview = ${practiceSigningInvitation} && search === '?message=1';
+  if (request.headers.get('host') !== ${JSON.stringify(new URL(publicOrigin).host)}
+    || search && !preview || ![null, 'none', 'same-origin'].includes(request.headers.get('sec-fetch-site'))) {
+    return new Response(null, { status: 404, headers });
+  }
+  const result = await fetch(${JSON.stringify(bridge.origin + context.mailInputsPath)} + search,
+    { headers: { 'x-jambo-local-capability': ${JSON.stringify(bridge.capability)} }, cache: 'no-store', redirect: 'error' });
+  if (preview && result.ok) for (const name of ['Content-Type', 'Content-Security-Policy']) {
+    const value = result.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  return new Response(result.body, { status: result.status, headers });
+}
+`);
+              },
+              onReady: options => run(options, 'guided-intake', null) });
+          } finally { await bridge.close(); }
+          continue;
+        }
+        if (normalDocumentPreview) {
+          if (compactWorksheetPreview) {
+            context.worksheetFile = await seedWorksheetDraft(backend);
+            await context.refreshDocuments();
+          }
+          const bridge = await startNormalQuestionsBridge(publicOrigin, context);
+          try {
+            await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, bridge, nativeAuth: true,
+              prepare: options => prepare(options, true, null, true),
+              onReady: async options => {
+                assert.equal(options.publicOrigin, publicOrigin);
+                await waitForFixture(publicOrigin);
+                assert.equal((await fetch(bridge.origin + '/api/account/session/status')).status, 403);
+                const status = await fetch(publicOrigin + '/api/account/session/status');
+                assert.equal(status.status, 200);
+                assert.equal((await status.json()).state, 'active');
+                assert.equal((await fetch(publicOrigin + intakeDocumentsPath + '?caseId=' + randomUUID())).status, 404);
+                if (compactWorksheetPreview) {
+                  process.stdout.write(`Worksheet Client: ${publicOrigin}${guidedIntakeRoute('en')}\n`);
+                  process.stdout.write(`Checked W-2 version: ${context.worksheetFile.versionId}\n`);
+                } else {
+                  assert.equal(backend.initialIntake, undefined, 'The user must create the empty Intake draft with Start.');
+                  process.stdout.write(`Fresh ${shorterPhone} practice case: ${publicOrigin}/en/dashboard\n`);
+                }
+              } });
+          } finally { await bridge.close(); }
+          continue;
+        }
+        await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port,
+          prepare: options => prepare(options, true, null),
+          onReady: async options => {
+            assert.equal(options.publicOrigin, publicOrigin);
+            await run(options, 'guided-intake', null);
+          } });
+      } finally {
+        databaseRun = null;
+        await backend.close();
+      }
+    }
+  }
+
+  async function runNativeGuidedDatabase(preview = false, questionsOnly = false, pageRetry = false, realDocuments = false,
+    { householdConfirmation = false, householdWording = false } = {}) {
     assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
     assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
     const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const processorProfilePath = realDocuments ? process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE : undefined;
+    assert.ok(!realDocuments || !preview && questionsOnly && pageRetry && processorProfilePath && path.isAbsolute(processorProfilePath),
+      'Real documents require the existing named native run and an absolute trusted server processor profile.');
     await mkdir(outputRoot, { recursive: true });
     const automaticReceipts = questionsOnly && pageRetry;
     const root = await mkdtemp(path.join(outputRoot, automaticReceipts ? 'native-automatic-receipts-'
@@ -16015,7 +23251,8 @@ export default function Page(){return <SyntheticDestination destination='public-
     const port = marker.address().port;
     await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
     const publicOrigin = 'http://localhost:' + port;
-    const context = { phase: 'before', questionsOnly, pageRetry, automaticReceipts, backend: null, documents: null, files: [], saved: null,
+    const context = { phase: 'before', questionsOnly, pageRetry, automaticReceipts, realDocuments, householdConfirmation, householdWording,
+      backend: null, documents: null, files: [], saved: null,
       requests: [], receiptRequests: [], dropNextSave: false, failNextReceiptRecord: false, hostGenerations: [], fileEvidence: [],
       checks: { consentAccepted: false, fileChecks: {} } };
     databaseRun = context;
@@ -16033,7 +23270,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       } else {
       context.backend = await startNativeGuidedIntakeBackend({
         publicOrigin,
-        ...(automaticReceipts ? { questionsOnly: true, mockDocuments: true,
+        ...(realDocuments ? { questionsOnly: true, realDocuments: true, processorProfilePath }
+          : automaticReceipts ? { questionsOnly: true, mockDocuments: true, householdConfirmation,
           resolveCompletedUpload: async ({ taxFilingCaseId, userId, uploadRequestId }) => {
             assert.equal(taxFilingCaseId, guidedIntakeCaseId);
             assert.equal(userId, context.backend.userId);
@@ -16046,7 +23284,7 @@ export default function Page(){return <SyntheticDestination destination='public-
             assert.equal(completed.documentReceipt.versionId, replay.value.receipt.versionId);
             return completed.documentReceipt;
           } } : {}),
-        resolveDocuments: async ({ taxFilingCaseId, userId }) => {
+        ...(!realDocuments ? { resolveDocuments: async ({ taxFilingCaseId, userId }) => {
           assert.equal(taxFilingCaseId, guidedIntakeCaseId);
           assert.equal(userId, context.backend.userId);
           return projectFiles();
@@ -16056,18 +23294,34 @@ export default function Page(){return <SyntheticDestination destination='public-
           return resolveGuidedIntakeReview({ intake, files, checks: { identityApproved: true,
             consentAccepted: context.checks.consentAccepted, fileChecks: context.checks.fileChecks,
             failedUpload: hasActiveGuidedUploadFailure(intake.answers, context.documents.snapshot().failedUpload) } });
-        },
+        } } : {}),
       });
       let created;
       if (automaticReceipts) {
-        const result = await context.backend.request('read', { taxFilingCaseId: context.backend.caseId });
+        const result = realDocuments
+          ? await context.backend.request('create-or-resume', { taxYear: 2026, requestId: randomUUID() })
+          : await context.backend.request('read', { taxFilingCaseId: context.backend.caseId });
         assert.equal(result.status, 200);
         created = result.value.data.intake;
         assert.equal(created.questionnaireMode, 'questions-only');
-        assert.equal(created.revision, 1);
+        assert.equal(created.revision, realDocuments ? 0 : 1);
       }
       guidedIntakeCaseId = context.backend.caseId;
-      context.documents = await createPracticeJointCase(root, guidedIntakeCaseId, { durable: true });
+      if (realDocuments) {
+        context.acceptDocumentSnapshot = next => {
+          assert.ok(Array.isArray(next.items) && Array.isArray(next.safety));
+          context.documentSnapshot = structuredClone(next);
+          context.files = projectFiles();
+          return context.documentSnapshot;
+        };
+        context.refreshDocuments = async () => {
+          const next = await context.backend.documents('GET');
+          assert.equal(next.status, 200);
+          return context.acceptDocumentSnapshot(next.value);
+        };
+        // A cache of actual authorized responses, never a second storage/safety model.
+        context.documents = { caseId: guidedIntakeCaseId, snapshot: () => context.documentSnapshot };
+      } else context.documents = await createPracticeJointCase(root, guidedIntakeCaseId, { durable: true });
       const employer = { id: randomUUID(), name: 'Synthetic Market' };
       const business = { id: randomUUID(), name: 'Synthetic Bakery', activity: 'Baking bread', payment: 'cash',
         has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes' };
@@ -16079,21 +23333,47 @@ export default function Page(){return <SyntheticDestination destination='public-
         birthDate: relationship === 'child' ? '2015-06-20' : '1960-03-15', monthsAtHome: 12,
         fullTimeStudent: 'no', disabled: 'no', selfSupport: 'no', filerSupport: 'yes',
         jointReturn: 'no', otherClaimant: 'no' });
-      const answers = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 2,
-        guided: { ...(automaticReceipts ? { questionnaireVersion: 2 } : {}),
+      const householdPerson = name => ({ id: randomUUID(), name, relationship: 'child', birthDate: '2015-06-20',
+        monthsAtHome: 12, disabled: 'no', selfSupport: 'no' });
+      const answers = householdConfirmation ? { filingStatus: 'single', residenceState: 'TX', dependentCount: 2,
+        guided: { questionnaireVersion: created.answers.guided.questionnaireVersion, hasDependents: 'yes',
+          dependents: [householdPerson('Fictional Alex'), householdPerson('Fictional Taylor')], business: 'no', has1099Forms: 'no' } }
+        : { filingStatus: 'headOfHousehold', residenceState: realDocuments ? 'TX' : 'CA', dependentCount: 2,
+        guided: { ...(automaticReceipts ? { questionnaireVersion: realDocuments ? 3 : created.answers.guided.questionnaireVersion } : {}),
           hasDependents: 'yes', dependents: [dependent('Synthetic Child', 'child'), dependent('Synthetic Parent', 'parent')],
           qualifyingPerson: 'child', homeCosts: 'yes', wages: 'yes', employers: [employer],
           business: 'yes', businesses: [{ ...business, ...(automaticReceipts ? { vehicleUse: 'no' } : {}) }],
           has1099Forms: 'yes', forms1099 } };
       if (automaticReceipts) {
+        let expectedRevision = created.revision;
+        if (realDocuments) {
+          // The configured real Case is an existing empty draft. Use the same
+          // native classification/adoption sequence as the domain integration.
+          const basic = { filingStatus: answers.filingStatus, residenceState: answers.residenceState,
+            dependentCount: answers.dependentCount };
+          const classified = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision, requestId: randomUUID(), answers: basic });
+          assert.equal(classified.status, 200);
+          for (const key of Object.keys(basic)) assert.equal(classified.value.data.intake.answers[key], basic[key]);
+          const adopted = await context.backend.request('upgrade-configured-versions', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: classified.value.data.intake.revision, expectedSelectionId: null, requestId: randomUUID() });
+          assert.equal(adopted.status, 200);
+          assert.equal(adopted.value.data.intake.taxFilingCaseId, guidedIntakeCaseId);
+          assert.equal(adopted.value.data.intake.answers.guided.questionnaireVersion, 3);
+          expectedRevision = adopted.value.data.intake.revision;
+          context.realInitialization = { openedRevision: created.revision,
+            classifiedRevision: classified.value.data.intake.revision, adoptedRevision: expectedRevision,
+            operations: ['create-or-resume', 'save-basic-classification', 'upgrade-configured-versions', 'save-guided-v3'] };
+        }
         const saved = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
-          expectedRevision: created.revision, requestId: randomUUID(), answers });
+          expectedRevision, requestId: randomUUID(), answers });
         assert.equal(saved.status, 200);
         assert.deepEqual(saved.value.data.intake.answers, answers);
         assert.deepEqual(saved.value.data.intake.documentReceipts, []);
         context.saved = structuredClone(saved.value.data.intake);
         context.receiptRevision = context.saved.revision;
       }
+      if (realDocuments) await context.refreshDocuments();
       const sources = [
         { type: 'employer', id: employer.id, record: 'w2' },
         { type: 'business', id: business.id, record: 'income' },
@@ -16101,20 +23381,30 @@ export default function Page(){return <SyntheticDestination destination='public-
         ...forms1099.map(form => ({ type: 'form1099', id: form.id, record: '1099' })),
       ];
       const binding = { actor: 'primary', userId: context.backend.userId, sessionId: context.backend.sessionId };
-      for (const source of sources.filter(source => !pageRetry || source.type !== 'employer')) {
-        const bytes = Buffer.from('%PDF-1.4\nSYNTHETIC LOCAL FIXTURE ' + source.type + ' ' + source.record + '\n%%EOF');
+      for (const source of sources.filter(source => !householdConfirmation && (!pageRetry || source.type !== 'employer'))) {
+        const bytes = realDocuments ? await readFile(path.join(app, jointPhotoSource, 'find-w2.jpg'))
+          : Buffer.from('%PDF-1.4\nSYNTHETIC LOCAL FIXTURE ' + source.type + ' ' + source.record + '\n%%EOF');
         const requestId = randomUUID();
-        const result = await context.documents.handle({ operation: 'upload', requestId,
+        const upload = { operation: 'upload', requestId,
           kind: source.type === 'employer' ? 'w2' : 'support', owner: 'primary',
           caption: source.type === 'employer' ? null : 'Synthetic ' + source.record,
-          formNumber: 1, part: 'whole', contentType: 'application/pdf', sizeBytes: bytes.length,
-          sha256: createHash('sha256').update(bytes).digest('hex'), fileData: bytes.toString('base64'), source }, binding);
+          formNumber: 1, part: 'whole', contentType: realDocuments ? 'image/jpeg' : 'application/pdf', sizeBytes: bytes.length,
+          sha256: createHash('sha256').update(bytes).digest('hex'), fileData: bytes.toString('base64'), source };
+        const result = realDocuments ? await context.backend.documents('POST', upload) : await context.documents.handle(upload, binding);
         assert.equal(result.status, 200);
-        const stored = await context.documents.read(requestId);
-        assert.deepEqual(stored.bytes, bytes);
-        assert.deepEqual(stored.source, source);
+        if (realDocuments) {
+          const next = await context.refreshDocuments();
+          const stored = next.items.find(file => file.receipt.sha256 === upload.sha256
+            && isDeepStrictEqual(file.source, source));
+          assert.ok(stored);
+          assert.equal(stored.receipt.sizeBytes, bytes.length);
+        } else {
+          const stored = await context.documents.read(requestId);
+          assert.deepEqual(stored.bytes, bytes);
+          assert.deepEqual(stored.source, source);
+        }
         context.fileEvidence.push({ requestId, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
-        if (automaticReceipts) {
+        if (automaticReceipts && !realDocuments) {
           const recorded = await context.backend.request('record-upload', { taxFilingCaseId: guidedIntakeCaseId,
             uploadRequestId: requestId, requestId });
           assert.equal(recorded.status, 200);
@@ -16128,7 +23418,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           expectedRevision: 0, requestId: randomUUID(), answers });
       assert.equal(saved.status, 200);
       assert.deepEqual(saved.value.data.intake.answers, answers);
-      assert.deepEqual(saved.value.data.intake.documentReceipts, context.files);
+      if (realDocuments) assertExactReceiptMembers(saved.value.data.intake.documentReceipts, context.files);
+      else assert.deepEqual(saved.value.data.intake.documentReceipts, context.files);
       context.saved = globalThis.structuredClone(saved.value.data.intake);
       }
       if (preview) {
@@ -16168,15 +23459,17 @@ export default function Page(){return <SyntheticDestination destination='public-
         } finally { await relay.close(); }
         return;
       }
-      for (const phase of ['before', 'after']) {
+      const phases = householdWording ? ['before'] : ['before', 'after'];
+      for (const phase of phases) {
         context.phase = phase;
         if (phase === 'after') {
-          if (!questionsOnly || automaticReceipts) {
+          if (!realDocuments && (!questionsOnly || automaticReceipts)) {
           const original = context.documents.snapshot();
           context.documents = await createPracticeJointCase(root, guidedIntakeCaseId, { durable: true });
           assert.deepEqual(context.documents.snapshot(), original);
           }
           await context.backend.restart();
+          if (realDocuments) await context.refreshDocuments();
           assert.equal(context.backend.generations.length, 2);
           assert.notEqual(context.backend.generations[0].pid, context.backend.generations[1].pid);
         }
@@ -16189,15 +23482,18 @@ export default function Page(){return <SyntheticDestination destination='public-
           } });
         await assert.rejects(access(context.hostGenerations.at(-1).temporaryDirectory), { code: 'ENOENT' });
       }
-      assert.notEqual(context.hostGenerations[0].pid, context.hostGenerations[1].pid);
+      if (!householdWording) assert.notEqual(context.hostGenerations[0].pid, context.hostGenerations[1].pid);
       const finalCounts = await context.backend.counts();
       await context.backend.close();
       assert.ok(context.backend.generations.every(generation => generation.exitedAt && generation.exitCode === 0));
       proof = {
-        caseId: guidedIntakeCaseId, actualNextRestart: true, actualNativeBackendRestart: true,
-        ...(questionsOnly ? { questionnaireMode: 'questions-only' } : {}), automaticReceipts,
-        sameBrowserOrigin: publicOrigin, sameNativeSession: true, sameDurableMockRoot: true,
-        ...(pageRetry ? { seededDocuments: 4, pageTwoRetry: context.pageRetrySummary }
+        caseId: guidedIntakeCaseId, actualNextRestart: !householdWording, actualNativeBackendRestart: !householdWording,
+        ...(questionsOnly ? { questionnaireMode: 'questions-only' } : {}), automaticReceipts, realDocuments,
+        sameBrowserOrigin: publicOrigin, sameNativeSession: true,
+        ...(realDocuments ? { samePrivateQuarantineAcrossRestart: true } : { sameDurableMockRoot: true }),
+        ...(householdConfirmation ? { seededDocuments: 0, householdConfirmation: context.householdProof }
+          : realDocuments ? { seededDocuments: 4, realDocuments: context.realDocumentsSummary, initialization: context.realInitialization }
+          : pageRetry ? { seededDocuments: 4, pageTwoRetry: context.pageRetrySummary }
           : { beforeAndAfterDocuments: context.files.length }), counts: finalCounts,
         lostResponse: context.lostResponse, staleSaveRejected: context.staleSaveRejected,
         backendGenerations: context.backend.generations, hostGenerations: context.hostGenerations.map(({ phase, pid }) => ({ phase, pid })),
@@ -16485,26 +23781,113 @@ export default function Page(){return <SyntheticDestination destination='public-
 
 
   const [mode, selection = 'all', ...extra] = args;
-  const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-joint-validation | browser-guided-intake | browser-intake-loading | browser-password-reset | browser-access-layout | browser-mobile]';
+  const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-joint-validation | browser-guided-intake | browser-review-checks | browser-intake-loading | browser-password-reset | browser-access-layout | browser-mobile]';
   if (!mode || mode === '--help') {
     process.stdout.write(`${usage}\n`);
-  } else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'intake-recovery', 'joint-validation', 'guided-intake', 'guided-loading', 'password-reset', 'access-layout', 'mobile', '--flows-only'].includes(selection)) {
+  } else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'intake-recovery', 'joint-validation', 'guided-intake', 'review-checks', 'guided-loading', 'password-reset', 'access-layout', 'mobile', '--flows-only'].includes(selection)) {
     process.stderr.write(`${usage}\n`);
     process.exitCode = 2;
   } else {
     const intakeRecoverySelected = selection === 'intake-recovery';
     const jointValidationSelected = selection === 'joint-validation';
-    const guidedIntakeSelected = selection === 'guided-intake';
-    const guidedLoadingSelected = selection === 'guided-loading';
     if (process.env.JAMBO_ACCOUNT_SPOUSE_INVITATION === '1') {
       assert.ok(jointValidationSelected, 'Use the existing joint-validation browser menu for spouse invites.');
       await runNativeSpouseInvitation();
       return;
     }
+    const guidedIntakeSelected = selection === 'guided-intake';
+    const guidedLoadingSelected = selection === 'guided-loading';
+    const receiptReport = process.env.JAMBO_ACCOUNT_ORDINARY_RECEIPT_REPLAY;
+    if (receiptReport) {
+      assert.ok(guidedIntakeSelected && /^run-[a-zA-Z0-9_-]+$/.test(receiptReport));
+      const report = JSON.parse(await readFile(path.join(outputRoot, receiptReport, 'review.json'), 'utf8'));
+      const flow = report.flows.find(item => item.name === 'Ordinary Texas joint Intake, checked upload, Send and Staff pickup');
+      assert.ok(flow?.submission.exactRetryKeptOriginalReceipt && flow.assignedStaffRead?.sameReceipt);
+      const { id: submissionId, revision, selectedVersionIds } = flow.submission;
+      assert.match(submissionId, /^[0-9a-f-]{36}$/);
+      assert.match(flow.registration.caseId, /^[0-9a-f-]{36}$/);
+      assert.equal(selectedVersionIds.length, 1);
+      ordinaryReceiptReplay = { taxFilingCaseId: flow.registration.caseId, submissionId, revision,
+        receivedFileCount: selectedVersionIds.length, sentAt: report.completedAt };
+      await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare: options => prepare(options, false, null),
+        onReady: options => run(options, 'guided-intake', null) });
+      return;
+    }
+    if (freshCustomerSelected) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for fresh customer signup.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases('single-tx');
+      return;
+    }
+    const californiaTimingInput = process.env.JAMBO_ACCOUNT_CALIFORNIA_TIMING_FILE;
+    if (californiaTimingInput) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for California timing.');
+      await runNativeCaliforniaTiming(californiaTimingInput);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_COMPACT_WORKSHEET_PREVIEW === '1') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the compact worksheet preview.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases('single-tx', false, false, true, true);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_REVIEWED_RETURN === '1' || returnCorrectionSelected || returnTimingSelected || jointPracticeReturnSelected) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for reviewed return.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases(jointPracticeReturnSelected ? 'joint-tx' : 'single-tx', false, true);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_REVIEW_READY_MAIL === '1' || reviewReadyInApp) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the captured review-ready email.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases('single-tx', false, true, false, false, true);
+      return;
+    }
+    if (replacementNoticeInApp) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the captured replacement email.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases('single-tx');
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_PRACTICE_FILING === '1' || californiaFilingReplacementSelected || filingUpdateMailSelected || privateFileReturnSelected) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for practice filing.');
+      assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+      await runNativeShorterPhoneCases('california-filing', false, true);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for native picker-return checks.');
+      await runNativeGuidedDatabase(false, true, true, true);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_SHORTER_PHONE_WORDING === '1') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the shorter phone wording check.');
+      await runNativeShorterPhoneCases(undefined, true);
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_SHORTER_PHONE === '1') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the two shorter phone cases.');
+      await runNativeShorterPhoneCases(process.env.JAMBO_ACCOUNT_SHORTER_PHONE_CASE, false, false,
+        process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1');
+      return;
+    }
+    const namedHousehold = process.env.JAMBO_ACCOUNT_NAMED_HOUSEHOLD;
+    if (namedHousehold === '1' || namedHousehold === 'wording') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for named Household confirmation.');
+      await runNativeGuidedDatabase(false, true, true, false, { householdConfirmation: true, householdWording: namedHousehold === 'wording' });
+      return;
+    }
     if (process.env.JAMBO_ACCOUNT_QUESTIONS_ONLY === '1') {
       assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for questions-only checks.');
       await runNativeGuidedDatabase(process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1', true,
-        process.env.JAMBO_ACCOUNT_AUTOMATIC_RECEIPTS === '1');
+        process.env.JAMBO_ACCOUNT_AUTOMATIC_RECEIPTS === '1',
+        process.env.JAMBO_ACCOUNT_AUTOMATIC_RECEIPTS === '1' && Boolean(process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE));
       return;
     }
     if (process.env.JAMBO_ACCOUNT_GUIDED_DATABASE === '1') {
@@ -16512,6 +23895,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       assert.ok(guidedIntakeSelected || preview, 'Use the existing guided check or Intake preview.');
       await runNativeGuidedDatabase(preview);
       if (!preview) await runNativeGuidedDatabase(false, false, true);
+      if (!preview && process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE) await runNativeGuidedDatabase(false, true, true, true);
       return;
     }
     const interactivePreview = !intakeRecoverySelected ? null
@@ -16523,7 +23907,8 @@ export default function Page(){return <SyntheticDestination destination='public-
     const practiceRelay = interactivePreview || nativeScannerCheck ? await startPracticeRelay(interactivePreview) : null;
     try {
       await startWorkspaceHost({ fixtureFile, hostname: 'localhost',
-        prepare: options => prepare(options, intakeRecoverySelected || jointValidationSelected || guidedIntakeSelected || guidedLoadingSelected, practiceRelay),
+        prepare: options => prepare(options, intakeRecoverySelected || jointValidationSelected || guidedIntakeSelected
+          || guidedLoadingSelected || selection === 'review-checks', practiceRelay),
         onReady: async options => {
           if (!interactivePreview) return run(options, selection, practiceRelay);
           await practiceRelay.prepareInteractivePreview();

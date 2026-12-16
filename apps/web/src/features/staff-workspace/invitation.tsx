@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useTransition } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
 import { Button } from '@/components/controls/button';
 import { Skeleton } from '@/components/feedback/skeleton';
@@ -21,6 +21,8 @@ type Viewer = InvitationStatus['viewer'];
 type InvitationView = InvitationStatus['state'] | 'check-failed';
 type InvitationProps = {
   locale: Locale; origin: string; labels: WorkspaceLabels; messages: AuthenticationMessages;
+  initialScreen?: 'sign-in' | 'registration';
+  emailDefault?: string;
   verificationError?: 'expiredLink' | 'invalidLink';
 };
 const invitationStates = ['different-account', 'setup-required', 'sign-in-required', 'eligible', 'accepted', 'unavailable'];
@@ -34,7 +36,16 @@ function InvitationNotice({ labels }: { labels: WorkspaceLabels }) {
     <p>{labels.acceptance.expiredHint}</p></>;
 }
 
-function InvitationScreen({ locale, labels, messages, verificationError, visible, view, pending, uncertain, setupFinished, accept, check, reauthenticate }:
+function InvitationEntryRetry({ labels }: { labels: WorkspaceLabels }) {
+  const router = useRouter();
+  const [pending, startTransition] = useTransition();
+  return <>
+    <p role='alert' className='authentication-status' data-tone='error'>{labels.acceptance.checkFailed}</p>
+    <Button type='button' disabled={pending} onClick={() => startTransition(() => router.refresh())}>{labels.common.retry}</Button>
+  </>;
+}
+
+function InvitationScreen({ locale, labels, messages, initialScreen, emailDefault, verificationError, visible, view, pending, uncertain, setupFinished, accept, check, reauthenticate }:
   Omit<InvitationProps, 'origin'> & {
     visible: boolean; view?: InvitationView; pending: boolean; uncertain: boolean; setupFinished: boolean;
     accept(): void; check(): void; reauthenticate(): void;
@@ -60,14 +71,15 @@ function InvitationScreen({ locale, labels, messages, verificationError, visible
     if (!useNative && view && visible) heading.current?.focus();
   }, [useNative, view, visible]);
   if (useNative) {
+    const signedOut = visible && !native.loading && !native.unavailable && !native.logoutUnconfirmed && native.status.state === 'signed-out';
     const notice = verificationError && native.screen === 'email-verification' ? messages.pages['email-verification'][verificationError] : null;
     return <>
-      {visible && !native.loading && !native.unavailable && !native.logoutUnconfirmed && native.status.state === 'signed-out'
-        && native.screen === 'sign-in' && <p>{text.signIn}</p>}
+      {signedOut && native.screen === 'sign-in' && <p>{text.signIn}</p>}
+      {signedOut && native.screen === 'registration' && <p>{text.recipientEmail}</p>}
       {view === 'setup-required' && visible && !restrictedRecovery && <p>{text.completeSetup}</p>}
       {typeof notice === 'string' && <p role='alert' className='authentication-status' data-tone='error'>{notice}</p>}
       <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{ Common: messages.common }}>
-        <AuthenticationContent locale={locale} messages={messages} />
+        <AuthenticationContent locale={locale} messages={messages} emailDefault={emailDefault} />
       </NextIntlClientProvider>
     </>;
   }
@@ -87,7 +99,9 @@ function InvitationScreen({ locale, labels, messages, verificationError, visible
         <Button asChild><Link href='/staff' replace>{text.openWorkspace}</Link></Button>
       </> : view === 'different-account' ? <>
         <p>{text.differentAccount}</p>
-        <Button type='button' disabled={native.busy} onClick={() => void native.logout()}>{text.switchAccount}</Button>
+        <Button type='button' disabled={native.busy} onClick={async () => {
+          if ((await native.logout()).ok && initialScreen === 'registration') native.navigate('registration');
+        }}>{text.switchAccount}</Button>
       </> : view === 'sign-in-required' ? <>
         <p role='status' className='authentication-status'>{text.signInRequired}</p>
         <Button type='button' onClick={reauthenticate}>{labels.admission.signIn}</Button>
@@ -202,7 +216,7 @@ function InvitationFlow({ token, ...props }: InvitationProps & { token: string }
     } finally { if (request.current === abort) request.current = null; }
   }
 
-  return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen='sign-in' reauthenticationKey={reauthenticationKey}
+  return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen={props.initialScreen ?? 'sign-in'} reauthenticationKey={reauthenticationKey}
     verificationReturnPath={`/${locale}/staff-invitation?token=${token}&onboarding=sign-in`} onSessionChange={sessionChanged} refreshOncePerReturn
     onComplete={status => {
       // Finish leaves the optional passkey screen. It never accepts an invitation.
@@ -218,7 +232,11 @@ function InvitationFlow({ token, ...props }: InvitationProps & { token: string }
 }
 
 /** Native Auth owns sign-in and setup. Only this page's explicit button submits acceptance. */
-export function StaffInvitation({ token, ...props }: InvitationProps & { token: string | null }) {
-  if (!token) return <><h1 className='authentication-heading'>{props.labels.acceptance.title}</h1><InvitationNotice labels={props.labels} /></>;
+export function StaffInvitation({ token, entryCheckFailed = false, ...props }:
+  InvitationProps & { token: string | null; entryCheckFailed?: boolean }) {
+  if (!token) return <section className='authentication-form'>
+    <h1 className='authentication-heading'>{props.labels.acceptance.title}</h1>
+    {entryCheckFailed ? <InvitationEntryRetry labels={props.labels} /> : <InvitationNotice labels={props.labels} />}
+  </section>;
   return <InvitationFlow token={token} {...props} />;
 }

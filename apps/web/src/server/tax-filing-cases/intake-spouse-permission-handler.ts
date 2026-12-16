@@ -4,11 +4,12 @@ import { isAPIError } from 'better-auth/api';
 import { validateResourceRequest } from '../../configuration/authentication-access';
 import { privateJson } from '../authentication/session-policy-handler';
 import { getIntakeMockConfiguration } from './intake-mock-runtime';
-import { listMockSpousePermissionRequests, readMockSpousePermissionRequest, recordMockSpousePermission } from './intake-spouse-permissions';
+import { listMockSpousePermissionRequests, listMockSpousePermissionRequestsPage, readMockSpousePermissionRequest, recordMockSpousePermission } from './intake-spouse-permissions';
 import { readRequestBody } from './request';
 
 const fail = (code: string, status: number) => privateJson({ code }, status);
-const operations = { list: listMockSpousePermissionRequests, read: readMockSpousePermissionRequest, record: recordMockSpousePermission };
+const operations = { list: listMockSpousePermissionRequests, listPage: listMockSpousePermissionRequestsPage,
+  read: readMockSpousePermissionRequest, record: recordMockSpousePermission };
 
 /** Native Admin admission and an explicit case review grant are checked inside
  * each service transaction. This route cannot create accounts or real consent. */

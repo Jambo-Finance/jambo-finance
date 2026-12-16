@@ -1,0 +1,57 @@
+.page { flex: 1; padding-block: 2.5rem 4rem; }
+.intro { max-inline-size: 49rem; margin-block-end: 2rem; }
+.intro h1 {
+  margin: 0 0 1rem;
+  font-size: clamp(2.375rem, 5.5vw, 4.25rem);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+}
+.page p { font-size: 1.0625rem; line-height: 1.5; }
+.page h2 { margin: 0; font-size: 1.375rem; font-weight: 600; line-height: 1.25; text-wrap: balance; }
+.notice, .secondary, .amountHint { color: var(--muted-foreground); }
+.notice { border-inline-start: 3px solid var(--primary); padding-inline-start: 1rem; }
+.layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(16rem, 1fr); gap: 2rem; align-items: start; }
+.inputPanel, .nextPanel {
+  display: grid;
+  gap: 1.125rem;
+  min-inline-size: 0;
+  border-radius: .875rem;
+  padding: 1.5rem;
+  --public-surface: var(--landing-subtle);
+  --public-surface-opacity: 90%;
+}
+.inputPanel > p, .nextPanel > p, .status > p, .amountHint { margin: 0; }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; margin: 0; padding: 0; min-inline-size: 0; border: 0; }
+.select {
+  min-block-size: 3.25rem;
+  border: 1px solid var(--input);
+  border-radius: .625rem;
+  padding-block: .8125rem;
+  padding-inline-start: .875rem;
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.select option { background: var(--background); color: var(--foreground); }
+.select[aria-invalid="true"] { border-color: var(--destructive); }
+.select:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+.amountLegend { padding: 0; margin-block-end: .75rem; font-size: 1.125rem; font-weight: 600; }
+.amountHint { grid-column: 1 / -1; }
+.nextSteps { display: grid; gap: 1.25rem; min-inline-size: 0; }
+.nextPanel { --public-surface: var(--landing-field); }
+.nextPanel a { inline-size: 100%; white-space: normal; text-align: center; }
+.status { display: grid; gap: .75rem; padding-block-start: 1.25rem; border-block-start: 1px solid var(--border); }
+.status ul { margin: 0; padding-inline-start: 1.25rem; }
+.status a, .resourceLink { color: var(--primary); text-decoration: underline; text-underline-offset: .2em; }
+.status a { display: inline-block; padding-block: .35rem; }
+.page :is(h1, h2, a):focus-visible { outline: 2px solid var(--ring); outline-offset: 4px; }
+@media (max-width: 850px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 540px) {
+  .page { padding-block: 1.75rem 2.5rem; }
+  .inputPanel, .nextPanel { padding: 1.25rem; }
+  .fields { grid-template-columns: minmax(0, 1fr); }
+}

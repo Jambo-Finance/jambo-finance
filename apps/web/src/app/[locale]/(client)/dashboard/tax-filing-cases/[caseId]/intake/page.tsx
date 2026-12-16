@@ -1,11 +1,11 @@
 import { notFound } from 'next/navigation';
 import { CaseIntakeContent, NormalIntakeMockProvider } from '@/features/client-account/case-intake-content';
-import { clientIntakePageMetadata } from '@/features/client-account/page-settings';
+import { clientCaseIntakePageMetadata } from '@/features/client-account/page-settings';
 import { isUuidV4 } from '@/lib/route-identifiers';
 import { getIntakeMockConfiguration } from '@/server/tax-filing-cases/intake-mock-runtime';
 import { configuredSpouseIntakeCaseIds } from '@/server/tax-filing-cases/intake-spouse-configuration';
 
-export const generateMetadata = clientIntakePageMetadata;
+export const generateMetadata = clientCaseIntakePageMetadata;
 
 export default async function CaseIntakePage({ params }: { params: Promise<{ caseId: string }> }) {
   const { caseId } = await params;

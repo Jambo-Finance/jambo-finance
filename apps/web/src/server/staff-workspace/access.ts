@@ -1,18 +1,21 @@
 import 'server-only';
 
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, asc, eq, getTableColumns, gt, sql } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, gt, sql, type SQL } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { generalSupportStaffAccess } from '../../database/general-support';
+import { sessionReference } from '../../database/session-references';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { staffAccess } from '../../database/staff-access';
-import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
+import { taxFilingCase } from '../../database/tax-filing-cases';
+import { currentSessionLockQuery, recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
 import { lockResourceSessionAccess, recheckSessionAccess, type SessionResourceReadLockExecutor } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities, type GeneralSupportApproval } from '../general-support/capabilities';
 import { countStaffCasePage } from '../tax-filing-cases/case-lists';
+import { accessDenied } from '../tax-filing-cases/document-model';
 import type { ActorContext, StaffAccess } from '../tax-filing-cases/transactions';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
@@ -48,39 +51,99 @@ async function lockActiveMembership(transaction: WorkspaceTransaction, userId: s
   return membership;
 }
 
-export async function lockActiveMembershipForRead(transaction: WorkspaceTransaction, userId: string,
-  executeReadLock?: SessionResourceReadLockExecutor): Promise<Membership> {
-  const query = transaction.select({ membership: getTableColumns(workspaceMembership),
+function activeMembershipReadLock(transaction: WorkspaceTransaction, userId: string) {
+  return transaction.select({ membership: getTableColumns(workspaceMembership),
     allowed: activeMembershipAuthority(userId).as('allowed'),
   }).from(workspaceMembership)
-    .where(and(eq(workspaceMembership.userId, userId), eq(workspaceMembership.state, 'active'))).for('share');
-  if (executeReadLock) return executeReadLock(query, rows => {
-    const row = rows[0];
-    // Admit the domain row first, preserving WORKSPACE_REQUIRED before the
-    // post-membership native/policy denial. Credentials stay in Auth's guard.
-    if (rows.length !== 1 || row?.allowed !== true) fail('WORKSPACE_REQUIRED');
-    if (typeof row.user_id !== 'string' || (row.role !== 'admin' && row.role !== 'staff')
-      || row.state !== 'active' || typeof row.revision !== 'number'
-      || typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
-      fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
-    }
-    const decodedUserId = workspaceMembership.userId.mapFromDriverValue(row.user_id);
-    const role = workspaceMembership.role.mapFromDriverValue(row.role);
-    const state = workspaceMembership.state.mapFromDriverValue(row.state);
-    const revision = workspaceMembership.revision.mapFromDriverValue(row.revision);
-    const createdAt = workspaceMembership.createdAt.mapFromDriverValue(row.created_at);
-    const updatedAt = workspaceMembership.updatedAt.mapFromDriverValue(row.updated_at);
-    if (typeof decodedUserId !== 'string' || (role !== 'admin' && role !== 'staff')
-      || state !== 'active' || typeof revision !== 'number' || !Number.isSafeInteger(revision)
-      || !(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())
-      || !(updatedAt instanceof Date) || !Number.isFinite(updatedAt.getTime())) {
-      return fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
-    }
-    return { userId: decodedUserId, role, state, revision, createdAt, updatedAt };
-  });
+    .where(and(eq(workspaceMembership.userId, userId), eq(workspaceMembership.state, 'active')))
+    .for('share', { of: workspaceMembership });
+}
+
+function decodeLockedActiveMembership(rows: readonly Record<string, unknown>[]): Membership {
+  const row = rows[0];
+  // Admit the domain row first, preserving WORKSPACE_REQUIRED before the
+  // post-membership native/policy denial. Credentials stay in Auth's guard.
+  if (rows.length !== 1 || row?.allowed !== true) fail('WORKSPACE_REQUIRED');
+  if (typeof row.user_id !== 'string' || (row.role !== 'admin' && row.role !== 'staff')
+    || row.state !== 'active' || typeof row.revision !== 'number'
+    || typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+    fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  }
+  const decodedUserId = workspaceMembership.userId.mapFromDriverValue(row.user_id);
+  const role = workspaceMembership.role.mapFromDriverValue(row.role);
+  const state = workspaceMembership.state.mapFromDriverValue(row.state);
+  const revision = workspaceMembership.revision.mapFromDriverValue(row.revision);
+  const createdAt = workspaceMembership.createdAt.mapFromDriverValue(row.created_at);
+  const updatedAt = workspaceMembership.updatedAt.mapFromDriverValue(row.updated_at);
+  if (typeof decodedUserId !== 'string' || (role !== 'admin' && role !== 'staff')
+    || state !== 'active' || typeof revision !== 'number' || !Number.isSafeInteger(revision)
+    || !(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())
+    || !(updatedAt instanceof Date) || !Number.isFinite(updatedAt.getTime())) {
+    return fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  }
+  return { userId: decodedUserId, role, state, revision, createdAt, updatedAt };
+}
+
+export async function lockActiveMembershipForRead(transaction: WorkspaceTransaction, userId: string,
+  executeReadLock?: SessionResourceReadLockExecutor): Promise<Membership> {
+  const query = activeMembershipReadLock(transaction, userId);
+  if (executeReadLock) return executeReadLock(query, decodeLockedActiveMembership);
   const [result] = await query;
   if (result?.allowed !== true) fail('WORKSPACE_REQUIRED');
   return result.membership;
+}
+
+/** Preview Admins prove founder evidence at the membership lock. Their Case
+ * lock waits for a fresh native and policy deadline check on the same statement.
+ * Staff still need a separate qualification read before locking the Case. */
+export async function lockPreviewMembershipAndAdminCaseForRead(transaction: WorkspaceTransaction,
+  binding: CurrentSessionBinding, caseId: string, status: SessionPolicyStatus,
+  executeReadLock: SessionResourceReadLockExecutor): Promise<Membership> {
+  const { signInId, idleExpiresAt, absoluteExpiresAt, serverNow } = status;
+  if (status.reason !== null || (status.state !== 'active' && status.state !== 'warning')
+    || !signInId || !idleExpiresAt || !absoluteExpiresAt || !serverNow) fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  const query = sql`
+    WITH preview_membership AS MATERIALIZED (${activeMembershipReadLock(transaction, binding.userId)}),
+    preview_admin_native AS MATERIALIZED (
+      SELECT native.expires_at FROM preview_membership AS membership
+      CROSS JOIN LATERAL (
+        SELECT current_native.expires_at FROM (${currentSessionLockQuery(transaction, binding)}) AS current_native
+        WHERE current_native.user_id = membership.user_id AND EXISTS (
+          SELECT 1 FROM ${sessionReference}
+          WHERE ${sessionReference.nativeSessionId} = current_native.session_id
+            AND ${sessionReference.userId} = current_native.user_id AND ${sessionReference.signInId} = ${signInId}
+        )
+      ) AS native
+      WHERE membership.role = 'admin' AND membership.allowed IS TRUE
+    ), preview_admin_clock AS MATERIALIZED (
+      SELECT count(*) AS native_count, min(expires_at) AS native_expires_at, clock_timestamp() AS checked_at
+      FROM preview_admin_native
+    ), preview_admin_admission AS MATERIALIZED (
+      SELECT native_count = 1 AND native_expires_at > checked_at
+        AND checked_at >= ${serverNow}::timestamptz AND checked_at < ${idleExpiresAt}::timestamptz
+        AND checked_at < ${absoluteExpiresAt}::timestamptz AS allowed
+      FROM preview_admin_clock
+    ), preview_admin_case AS MATERIALIZED (
+      SELECT ${taxFilingCase.id} FROM ${taxFilingCase}
+      WHERE ${taxFilingCase.id} = ${caseId}
+        AND EXISTS (SELECT 1 FROM preview_admin_admission WHERE allowed IS TRUE)
+      FOR SHARE OF ${taxFilingCase}
+    )
+    SELECT preview_membership.*,
+      EXISTS (SELECT 1 FROM preview_admin_admission WHERE allowed IS TRUE) AS admin_case_admitted,
+      (SELECT count(*) FROM preview_admin_case) = 1 AS admin_case_locked
+    FROM preview_membership
+  `;
+  const { membership, adminCaseLocked } = await executeReadLock(query, rows => {
+    const membership = decodeLockedActiveMembership(rows);
+    if (membership.role === 'staff') return { membership, adminCaseLocked: false };
+    const row = rows[0];
+    // A deadline reached before the Case lock goes through Auth's denial.
+    if (row.admin_case_admitted === true && row.admin_case_locked !== true) accessDenied();
+    return { membership, adminCaseLocked: row.admin_case_locked === true };
+  });
+  if (membership.role === 'admin' && !adminCaseLocked) accessDenied();
+  return membership;
 }
 
 function activeMembershipAuthority(userId: string) {
@@ -117,7 +180,16 @@ export async function withWorkspaceActor<Result>(headers: Headers, options: {
   allowSelfRemovalCompletion?: boolean;
   expectedViewer?: Pick<CurrentSessionBinding, 'userId' | 'sessionId'>;
   discoverUsers?: (transaction: WorkspaceTransaction) => Promise<string[]>;
+  /** Read-only domain preparation after native completion. Return the final
+   * resource predicate for the same-connection joint session/domain check.
+   * Opted-in work and its triggers must preserve Auth/session/role facts;
+   * this guard is for enrolled operations without self-removal. */
+  completionCheck?: (context: WorkspaceContext) => Promise<SQL<boolean>>;
 }, work: (context: WorkspaceContext) => Promise<Result>): Promise<Result> {
+  const completionCheck = options.completionCheck;
+  if (completionCheck && (options.allowUnenrolled || options.allowSelfRemovalCompletion)) {
+    fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  }
   const binding = await resolveCurrentSession(new Headers(headers));
   const expected = options.expectedViewer;
   if (expected && (binding.userId !== expected.userId || binding.sessionId !== expected.sessionId)) {
@@ -134,7 +206,10 @@ export async function withWorkspaceActor<Result>(headers: Headers, options: {
       const users = [...new Set([binding.userId, ...(await options.discoverUsers?.(transaction) ?? [])])].sort();
       for (const id of users) await transaction.select({ id: user.id }).from(user)
         .where(eq(user.id, id)).for(options.write ? 'no key update' : 'share');
-      const sessionPolicy = await recheckSessionAccess(transaction, binding, { policy: selectApplicationSessionPolicy, action: 'resource' });
+      const completionGuard = completionCheck
+        ? await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy) : null;
+      const sessionPolicy = completionGuard ? await completionGuard.assertCurrent()
+        : await recheckSessionAccess(transaction, binding, { policy: selectApplicationSessionPolicy, action: 'resource' });
       const [membership] = await transaction.select().from(workspaceMembership)
         .where(eq(workspaceMembership.userId, binding.userId)).for('share');
       if (!options.allowUnenrolled && (!membership || membership.state !== 'active')) fail('WORKSPACE_REQUIRED');
@@ -165,6 +240,11 @@ export async function withWorkspaceActor<Result>(headers: Headers, options: {
         await recheckSessionAccess(transaction, binding, { policy: sessionPolicy.policy, action: 'resource' });
       } else {
         await recheckSessionAccess(transaction, binding, { policy: selectApplicationSessionPolicy, action: 'resource' });
+      }
+      if (completionGuard && completionCheck) {
+        const predicate = await completionCheck(context);
+        if (!predicate) fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+        await completionGuard.assertCurrent(predicate);
       }
       return result;
     }, { isolationLevel: 'read committed' });
@@ -265,6 +345,19 @@ export async function withWorkspaceSessionRead<Result>(
   read: (context: WorkspaceSessionReadContext) => Promise<Result>,
 ): Promise<Result> {
   const binding = await resolveCurrentSession(new Headers(headers));
+  return withBoundWorkspaceSessionRead(binding, read);
+}
+
+/** The native binding may be reused within one request. Each call locks and
+ * rechecks the current session, policy and factor on its own transaction. */
+export async function withBoundWorkspaceSessionRead<Result>(
+  binding: CurrentSessionBinding,
+  read: (context: WorkspaceSessionReadContext) => Promise<Result>,
+  expectedViewer?: Pick<CurrentSessionBinding, 'userId' | 'sessionId'>,
+): Promise<Result> {
+  if (expectedViewer && (binding.userId !== expectedViewer.userId || binding.sessionId !== expectedViewer.sessionId)) {
+    fail('WORKSPACE_CHANGED', 'CONFLICT');
+  }
   try {
     return await getDatabase().transaction(async transaction => {
       await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true),

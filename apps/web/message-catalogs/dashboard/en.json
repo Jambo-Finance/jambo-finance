@@ -52,9 +52,6 @@
     "updated": "Last updated",
     "count": "{count, plural, =0 {No drafts} one {# draft} other {# drafts}}"
   },
-  "caseView": {
-    "submissionReceipt": "Send confirmation"
-  },
   "access": {
     "opening": "Opening your tax questions…",
     "openFailed": "We could not open your tax questions.",
@@ -62,6 +59,157 @@
     "saveUnconfirmed": "We could not confirm that your answers were saved. Open your draft and try saving again.",
     "unavailable": "We could not load your drafts.",
     "retry": "Try again"
+  },
+  "caseView": {
+    "title": "Your {year} tax case",
+    "nextTitle": "Your next step",
+    "resultsTitle": "Approved return figures",
+    "federal": "Federal",
+    "refund": "Refund",
+    "due": "Amount due",
+    "even": "No refund or amount due",
+    "unknown": "Not available yet",
+    "preparationFee": "Agreed preparation fee",
+    "feesBody": "Your agreed preparation fee is shown separately from each tax agency’s refund or amount due.",
+    "approvedOn": "Approved for your review {date}",
+    "openCopy": "Open approved return copy",
+    "customer": {
+      "noAgreedFee": "No agreed fee on record",
+      "feeStatusUnavailable": "Payment status is unavailable here.",
+      "feeTerms": {
+        "fee": "Preparation fee",
+        "review": "Review fee terms",
+        "accept": "Accept fee terms",
+        "accepted": "Fee terms accepted",
+        "loading": "Loading fee details…",
+        "saving": "Saving your acceptance…",
+        "opening": "Opening the payment page…",
+        "changed": "The fee details have changed. Review the current details before continuing.",
+        "unavailable": "We couldn’t load the fee details.",
+        "uncertain": "We couldn’t confirm that we saved your acceptance.",
+        "checkout": "Open payment page",
+        "checkoutUnavailable": "We couldn’t open the payment page.",
+        "checkStatus": "Check payment status",
+        "receipt": "View payment receipt"
+      },
+      "feeStatus": {
+        "issued": "Invoice issued",
+        "pending": "Payment pending",
+        "settled": "Paid",
+        "failed": "Payment failed",
+        "cancelled": "Invoice canceled",
+        "refunded": "Fee refunded",
+        "returned": "Bank returned the payment"
+      },
+      "noFilingUpdates": "No verified filing updates yet.",
+      "official": {
+        "irsRefund": "IRS refund status",
+        "irsPayments": "IRS payment options",
+        "californiaRefund": "California refund status",
+        "californiaPayments": "California payment options"
+      }
+    },
+    "practiceAuthorization": "Open practice confirmation",
+    "practiceNextSteps": {
+      "refund": "Ask your team about direct deposit for this refund.",
+      "federalDue": "Follow the IRS payment instructions.",
+      "stateDue": "Follow the payment instructions from that state’s tax agency.",
+      "feePreview": "Fee checkout preview",
+      "feePreviewBody": "Practice only. No payment is taken."
+    },
+    "openReplacement": "Open replacement request",
+    "fileRequest": {
+      "awaiting": "Files needed",
+      "received": "Requested files received",
+      "upload": "Upload requested files",
+      "view": "View requested files"
+    },
+    "copyUnavailable": "This approved return copy is unavailable. Ask your case team for help.",
+    "filingTitle": "Filing updates",
+    "practiceFilingTitle": "Practice filing updates",
+    "correctionNeeded": "Your team needs to make a correction",
+    "noFilingUpdates": "Filing updates will appear here after your team records them.",
+    "statuses": {
+      "notFiled": "Not filed",
+      "pending": "Awaiting acceptance",
+      "accepted": "Accepted",
+      "rejected": "Rejected",
+      "unknown": "Status unavailable"
+    },
+    "action": {
+      "wait": "Waiting for your team",
+      "review": "Review your prepared return",
+      "correct": "Respond to your team’s request",
+      "sign": "Complete the signing step",
+      "followUp": "Check your filing updates",
+      "documents": "Prepare your documents"
+    },
+    "actionBody": {
+      "wait": "Your case is with your team for review. Your next step will appear here when it is ready.",
+      "review": "Open the complete approved return and check its details.",
+      "correct": "Your team has requested a correction. Open the request to see what needs attention.",
+      "sign": "Review the current approved return and follow the signing instructions for that version.",
+      "followUp": "Your team records filing updates for each tax agency separately. Open the conversation if you have a question.",
+      "documents": "Add any remaining files, then review your answers and selected pages before sending them for staff review."
+    },
+    "actions": {
+      "review": "Review return",
+      "correct": "Respond to the request",
+      "change": "Ask for a change",
+      "decline": "Decline filing with us",
+      "sign": "Review and sign",
+      "conversation": "Open case conversation",
+      "retry": "Try again",
+      "followUp": "View filing updates",
+      "documents": "Continue with documents"
+    },
+    "correction": {
+      "reason": "What should we change?",
+      "submit": "Send request",
+      "cancel": "Cancel",
+      "sending": "Sending request…",
+      "saved": "We saved your request on {date}. Your team will review it.",
+      "uncertain": "We couldn’t confirm that your request was saved.",
+      "invalid": "Shorten your reason before sending.",
+      "followUp": "Ask your team about changes to this return."
+    },
+    "state": {
+      "replacement": {
+        "title": "Your team requested a replacement page",
+        "body": "Open the request to see what’s needed."
+      },
+      "sent": {
+        "title": "Your information has been sent",
+        "body": "Your team will review the information you sent. You can return here for the next step."
+      },
+      "ready": {
+        "title": "Your prepared return is ready to review",
+        "body": "Review the approved figures and open the complete return copy."
+      },
+      "changed": {
+        "title": "Your return needs a fresh review",
+        "body": "The return or its approval has changed. A current version needs approval before figures and a copy can appear here."
+      },
+      "unavailable": {
+        "title": "We could not load your case",
+        "body": "Try again. If the problem continues, ask your case team for help."
+      },
+      "withdrawn": {
+        "title": "This return is no longer approved",
+        "body": "The approval for this return has been withdrawn. Ask your team about the next step."
+      },
+      "documents": {
+        "title": "Prepare your documents for staff review",
+        "body": "Review your answers and files before sending them for staff review. Then check for the Send confirmation."
+      }
+    },
+    "sample": "Fictional example",
+    "submissionReceipt": "Send confirmation",
+    "sentOn": "Sent for staff review",
+    "openReceipt": "View Send confirmation",
+    "filesReceived": "Files received",
+    "documentsBody": "Received files may still need checks. Check each file’s status before you send your answers and files for staff review.",
+    "previousReceipt": "Earlier Send confirmation"
   },
   "lock": {
     "title": "Session locked",
@@ -85,9 +233,18 @@
       "previous": "Previous slide",
       "next": "Next slide",
       "slides": {
-        "prepare": { "title": "Get ready for tax season", "alt": "Two people look over a notebook and calculator." },
-        "options": { "title": "See which tax breaks may apply", "alt": "One person points at a laptop as another looks on." },
-        "help": { "title": "Talk through your tax questions", "alt": "Two women talk across a table by a window." }
+        "prepare": {
+          "title": "Get ready for tax season",
+          "alt": "Two people look over a notebook and calculator."
+        },
+        "options": {
+          "title": "See which tax breaks may apply",
+          "alt": "One person points at a laptop as another looks on."
+        },
+        "help": {
+          "title": "Talk through your tax questions",
+          "alt": "Two women talk across a table by a window."
+        }
       }
     }
   }

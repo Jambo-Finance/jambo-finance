@@ -9,7 +9,7 @@ const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const appRequire = createRequire(path.join(appDirectory, 'package.json'));
 const typescript = appRequire('typescript');
 const sourceNames = [
-  'database/authentication', 'database/staff-access', 'database/general-support', 'database/staff-workspace', 'database/audit-events', 'database/tax-filing-cases',
+  'database/authentication', 'database/session-references', 'database/staff-access', 'database/general-support', 'database/staff-workspace', 'database/audit-events', 'database/tax-filing-cases',
   'database/general-support-claims', 'database/general-support-staff-notices',
   'database/staff-push-subscriptions', 'server/staff-session/policy-selection',
   'server/general-support/contracts', 'server/general-support/validation',
@@ -17,6 +17,7 @@ const sourceNames = [
   'server/general-support/capabilities', 'server/general-support/http-handler', 'server/tax-filing-cases/request',
   'server/general-support/staff-notices', 'server/general-support/staff-push-config', 'server/general-support/staff-push-handler',
   'server/general-support/mail-origin',
+  'server/tax-filing-cases/document-model', 'features/client-account/intake-contracts',
   'server/staff-workspace/access', 'server/staff-workspace/contracts', 'server/staff-workspace/validation',
   'server/staff-workspace/services',
 ];
@@ -55,6 +56,7 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
       [sourcePath('server/authentication/session-access'), runtime],
       [sourcePath('server/tax-filing-cases/case-lists'), runtime],
       [sourcePath('server/tax-filing-cases/conversations'), runtime],
+      [sourcePath('server/tax-filing-cases/staff-notices'), runtime],
     ]);
     // Legacy G1b service tests deliberately isolate mail intent. Full G1c tests
     // opt into the actual writer, actual delivery tables and actual queue.
@@ -71,7 +73,7 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
       function requireSource(specifier) {
         if (specifier === 'server-only') return {};
         if (!specifier.startsWith('.')) return appRequire(specifier);
-        return load(path.resolve(path.dirname(filename), `${specifier}.ts`));
+        return load(path.resolve(path.dirname(filename), specifier.endsWith('.ts') ? specifier : `${specifier}.ts`));
       }
       // This explicit repository allowlist is the sole additional source loaded.
       const execute = new Function('require', 'module', 'exports', compiled.get(filename));

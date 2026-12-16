@@ -6,6 +6,7 @@ import { reauthenticationProof, type ReauthenticationBinding, type Reauthenticat
 import { clearClientRecovery, completeClientRecovery, readAdmittedClientRecovery, rememberClientRecovery,
   type ClientSessionRecovery } from '../authentication/client-session-recovery';
 import { defaultAuthenticationContinuation, type AuthenticationContinuation } from '../authentication/continuation';
+import type { ClientCaseViewAdmission } from '../client-dashboard/case-view-contract';
 import type { DashboardClient } from '../client-dashboard/dashboard-client';
 import type { DashboardAdmission } from '../client-dashboard/dashboard-contract';
 import { createAccountSessionController, type AccountSessionPort } from '../staff-session/controller';
@@ -23,6 +24,7 @@ type Snapshot = Readonly<{
   phase: 'checking' | 'active' | 'concealed' | 'unavailable' | 'signing-out' | 'logout-unconfirmed' | 'signed-out';
   profile: AccountProfile | null;
   staffAccess: boolean | null;
+  caseView: ClientCaseViewAdmission | null;
   error: string | null;
   refreshing: boolean;
   reauthenticationKey: number | null;
@@ -56,7 +58,7 @@ type DashboardResumeActivity = {
   opening: Promise<string | null> | null;
   released: boolean;
 };
-const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, staffAccess: null, error: null, refreshing: false,
+const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, staffAccess: null, caseView: null, error: null, refreshing: false,
   reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false, recoveryFallback: false });
 const allowed = (phase: string) => phase === 'ready' || phase === 'warning';
 const intakeActivityDelayMs = 180;
@@ -116,7 +118,7 @@ export function createClientAccountController(options: {
     intake.conceal();
     // Session-panel cleanup also conceals. It cannot erase the native logout
     // outcome or remount an admission path after an uncertain/confirmed logout.
-    update({ phase: logoutState() ? snapshot.phase : 'concealed', profile: null, staffAccess: null, error: null, refreshing: false });
+    update({ phase: logoutState() ? snapshot.phase : 'concealed', profile: null, staffAccess: null, caseView: null, error: null, refreshing: false });
   }
   function invalidate() { conceal(); documentReturn = null; viewer = null; lastAdmission = null; intake.invalidate(); }
   function deny() { invalidate(); update({ phase: 'unavailable', error: 'SESSION_REQUIRED' }); }
@@ -373,6 +375,7 @@ export function createClientAccountController(options: {
     const previousCaseId = intakeCaseId;
     intakeView = view;
     intakeCaseId = caseId;
+    if (view !== 'dashboard' && snapshot.caseView !== null) update({ caseView: null });
     if (view !== 'intake' || caseId !== null && documentReturn?.caseId !== caseId) documentReturn = null;
     // The chooser may adopt the URL of the draft it just read or created.
     // That is the same admitted form, with no further request or focus change.
@@ -556,12 +559,15 @@ export function createClientAccountController(options: {
     dashboardIntakeNavigation = null;
     return drafts.drafts.some(draft => draft.taxFilingCaseId === navigation.sourceCaseId) ? navigation.sourceCaseId : null;
   }
-  function acceptProfile(profile: AccountProfile, staffAccess: boolean | null) {
+  function acceptProfile(profile: AccountProfile, dashboardAdmission?: DashboardAdmission) {
     if (viewer !== null && viewer !== profile.viewer.userId) intake.invalidate();
     viewer = profile.viewer.userId;
     hasAdmittedProfile = true;
     lastAdmission = { userId: profile.viewer.userId, sessionId: profile.viewer.sessionId, signInId: profile.session.signInId! };
-    update({ phase: 'active', profile, staffAccess, error: null });
+    const record = dashboardAdmission?.caseView;
+    update({ phase: 'active', profile, staffAccess: dashboardAdmission?.staffAccess ?? null,
+      caseView: record ? { viewer: profile.viewer, session: { signInId: profile.session.signInId,
+        serverNow: profile.session.serverNow }, record } : null, error: null });
   }
   function finishDraftRecovery(recovery: ClientSessionRecovery) {
     clearClientRecovery(recovery);
@@ -589,7 +595,7 @@ export function createClientAccountController(options: {
     if (disposed || logoutPromise || logoutState() || snapshot.reauthenticationKey !== null || !allowed(session.getSnapshot().phase)) return;
     clearDashboardResumeActivity();
     request?.abort(); const active = request = new AbortController(), started = ++epoch;
-    update({ phase: 'checking', profile: null, error: null, refreshing: false });
+    update({ phase: 'checking', profile: null, caseView: null, error: null, refreshing: false });
     try {
       const profile = admission ? admission.data.profile : await account.profile(active.signal);
       if (disposed || active.signal.aborted || started !== epoch || !allowed(session.getSnapshot().phase)) return;
@@ -615,7 +621,7 @@ export function createClientAccountController(options: {
         update({ recoveryFallback: true });
         return;
       }
-      acceptProfile(profile, admission?.view === 'dashboard' && intakeView === 'dashboard' ? admission.data.staffAccess : null);
+      acceptProfile(profile, admission?.view === 'dashboard' && intakeView === 'dashboard' ? admission.data : undefined);
       if (disposed || started !== epoch || snapshot.phase !== 'active') return;
       if (admission?.view === 'dashboard' && intakeView === 'dashboard') {
         await intake.loadDashboard(profile.viewer.userId, admission.data.drafts);
@@ -629,7 +635,7 @@ export function createClientAccountController(options: {
       if (denied && !sessionRecheck) {
         void recheckSession(); return;
       }
-      update({ phase: 'unavailable', profile: null,
+      update({ phase: 'unavailable', profile: null, caseView: null,
         error: !denied && error instanceof AccountRequestError ? error.code : 'ACCOUNT_UNAVAILABLE' });
     }
   }

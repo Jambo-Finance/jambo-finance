@@ -8,7 +8,7 @@ import type { Locale } from '@/localization/routing';
 import { WorkspaceAccountSkeleton } from './account-skeleton';
 import type { WorkspaceLabels } from './labels';
 import { WorkRowsSkeleton } from './work';
-import { WorkspaceOverviewSurface } from './overview-surface';
+import { WorkspaceOverviewSkeleton } from './overview-surface';
 import { IntakeSubmissionPending } from './intake-submissions';
 
 export function workspacePageTitle(pathname: string, labels: WorkspaceLabels) {
@@ -55,22 +55,18 @@ export function WorkspacePageSkeleton({ pathname, labels, locale }: {
     </section>;
   }
   if (pathname === '/staff/work') return <section className='workspace-work' aria-busy='true' data-staff-workspace-pending=''>
-    <header className='workspace-work-heading'><h1>{labels.work.activeQueue}</h1></header>
-    <div className='workspace-work-domain'><WorkRowsSkeleton /><WorkRowsSkeleton /></div>
+    <header className='workspace-work-heading workspace-queue-heading'><h1>{labels.work.activeQueue}</h1></header>
+    <div className='workspace-work-queues'>
+      <section className='workspace-work-panel' aria-hidden='true'>
+        <h2>{labels.work.items}</h2><WorkRowsSkeleton />
+      </section>
+      <section className='workspace-work-panel workspace-work-detail' aria-hidden='true'>
+        <h2>{labels.work.details}</h2>
+        <Skeleton className='h-8 w-2/3' /><Skeleton className='h-11 w-32 max-w-full' />
+      </section>
+    </div>
   </section>;
-  if (pathname === '/staff') return <WorkspaceOverviewSurface title={labels.nav.overview} busy
-    role={<Skeleton className="inline-block h-3 w-16" />}
-    summary={[0, 1, 2].map(item => <div key={item} className="workspace-summary-item">
-        <Skeleton className="h-4 w-32" /><Skeleton className="h-9 w-10" />
-      </div>)}
-    actions={<section className="workspace-ledger"><h2>{labels.overview.nextActions}</h2>
-        {[0, 1, 2].map(item => <div key={item} className="workspace-task">
-          <Skeleton className="h-4 w-32" /><Skeleton className="h-11 w-24" />
-        </div>)}
-      </section>}
-    account={<section className="workspace-overview-account"><h2>{labels.account.title}</h2>
-        <div className="grid gap-4"><Skeleton className="h-5 w-36" /><Skeleton className="h-5 w-24" /></div>
-      </section>} />;
+  if (pathname === '/staff') return <WorkspaceOverviewSkeleton labels={labels} />;
 
   return <section className="workspace-panel" aria-busy="true" data-staff-workspace-pending="">
     <h1>{workspacePageTitle(pathname, labels)}</h1>

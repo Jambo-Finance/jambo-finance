@@ -9,6 +9,11 @@ const projection = `id,kind,source_id AS "sourceId",ticket_id AS "ticketId",requ
   case_message_id AS "caseMessageId",membership_revision AS "membershipRevision",case_payload_hash AS "casePayloadHash",recipient_email AS "recipientEmail",locale,origin,
   challenge_generation AS "challengeGeneration",encrypted_payload AS "encryptedPayload",expires_at AS "expiresAt",
   state,attempts,revision,attempt_token AS "attemptToken",lease_expires_at AS "leaseExpiresAt",replay_count AS "replayCount"`;
+const reviewReadyProjection = `${projection},
+  case_return_review_event_id AS "caseReturnReviewEventId",case_return_version_id AS "caseReturnVersionId",
+  case_return_review_revision AS "caseReturnReviewRevision",case_return_client_grant_id AS "caseReturnClientGrantId"`;
+const replacementNeededProjection = `${projection},case_replacement_request_id AS "caseReplacementRequestId"`;
+const filingUpdateProjection = `${projection},case_return_client_grant_id AS "caseReturnClientGrantId"`;
 
 async function transaction<T>(pool: Pool, action: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -75,14 +80,24 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
           attempt_token=NULL,lease_expires_at=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [deliveryId]);
         return null;
       }
+      // Only the owning kind reads its additive columns, so older schemas still
+      // support established delivery kinds after a worker update.
+      let claimProjection = projection;
+      if (row.kind === 'review-ready') claimProjection = reviewReadyProjection;
+      if (row.kind === 'replacement-needed') claimProjection = replacementNeededProjection;
+      if (row.kind === 'filing-update') claimProjection = filingUpdateProjection;
       const claimed = await client.query<DeliveryRecord>(`UPDATE mail_delivery SET state='sending',attempt_token=$2,
         lease_expires_at=clock_timestamp()+interval '60 seconds',attempts=attempts+1,last_attempt_at=clock_timestamp(),
-        revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 RETURNING ${projection}`, [deliveryId, randomUUID()]);
+        revision=revision+1,updated_at=clock_timestamp() WHERE id=$1
+        RETURNING ${claimProjection}`, [deliveryId, randomUUID()]);
       return claimed.rows[0];
     });
   }
 
   async eligibility(record: DeliveryRecord): Promise<DeliverySkipReason | null> {
+    // The owning Case lookups recheck these notices and their exact live attempt.
+    if (record.kind === 'review-ready' || record.kind === 'replacement-needed'
+      || record.kind === 'filing-update' || record.kind === 'document-request') return 'source-unavailable';
     if (record.kind === 'support-queue') {
       if (record.recipientEmail !== supportQueueAddress || record.requesterUserId !== null || record.requesterGuestId !== null) return 'recipient-unavailable';
       const result = await this.pool.query(`SELECT 1 FROM general_support_event

@@ -1,6 +1,7 @@
 'use client';
 
 import { hasLocale } from 'next-intl';
+import { NativeSelect } from '@/components/controls/native-select';
 import { usePathname, useRouter } from '@/localization/navigation';
 import { routing, type Locale } from '@/localization/routing';
 
@@ -52,32 +53,20 @@ export function LanguageSelector({
   const changeLocale = useLocaleChange({ currentLocale, preserveSearchParams, destination, beforeChange });
 
   return (
-    <span className='relative inline-flex shrink-0 text-foreground'>
-      <select
-        aria-label={label}
-        value={currentLocale}
-        data-jambo-finance-glass-surface=''
-        onChange={(event) => changeLocale(event.target.value)}
-        className={className}
-      >
-        <option value='en' lang={publicLanguageNames.en.lang}>
-          {publicLanguageNames.en.name}
-        </option>
-        <option value='sw' lang={publicLanguageNames.sw.lang} aria-label='Kiswahili, Tanzania'>
-          {publicLanguageNames.sw.name}
-        </option>
-      </select>
-      <svg
-        className='pointer-events-none absolute inset-e-3 top-1/2 size-3.5 -translate-y-1/2 fill-none stroke-current forced-colors:hidden'
-        viewBox='0 0 16 16'
-        strokeWidth='1.5'
-        strokeLinecap='round'
-        strokeLinejoin='round'
-        aria-hidden='true'
-        focusable='false'
-      >
-        <path d='m4 6 4 4 4-4' />
-      </svg>
-    </span>
+    <NativeSelect
+      containerClassName='shrink-0 text-foreground'
+      aria-label={label}
+      value={currentLocale}
+      data-jambo-finance-glass-surface=''
+      onChange={(event) => changeLocale(event.target.value)}
+      className={className}
+    >
+      <option value='en' lang={publicLanguageNames.en.lang}>
+        {publicLanguageNames.en.name}
+      </option>
+      <option value='sw' lang={publicLanguageNames.sw.lang} aria-label='Kiswahili, Tanzania'>
+        {publicLanguageNames.sw.name}
+      </option>
+    </NativeSelect>
   );
 }

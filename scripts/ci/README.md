@@ -2,10 +2,19 @@
 
 The [CI workflow](../../.github/workflows/ci.yml) validates the locked workspace
 and Compose definitions, publishes tested Web, Nginx and worker images and
-deploys their immutable digests. A main push runs all three jobs. Pull requests
-and manual validation build and smoke-test the images without publication.
-The deploy job uses the restricted VPS helper, host-key pinning and serialized
-releases. [Owner-controlled VPS access](../../AGENTS.md#owner-controlled-vps-access).
+automatically delivers their exact contents on a successful main release. Manual
+validation builds and checks images on branches other than main. On main,
+image checks run as part of publication.
+The release runner checks all three package destinations are private, uses
+GitHub's temporary login to copy the published images by digest, signs out
+and sends the files directly over the restricted connection. Only the
+transfer step receives the server login. No image archive is uploaded to
+Actions and no registry token goes to Leaseweb. Protect write access to
+main. The same runner runs the release checks and the transfer.
+The [receiver](../../infrastructure/ssh/transfer.py) verifies the size, checksum,
+source, platform and three identities before loading only Jambo Finance images
+into Docker's containerd image store. Acceptance checks all three digests.
+[Owner-controlled VPS access](../../AGENTS.md#owner-controlled-vps-access).
 
 BuildKit imports and updates the private `buildcache` tags for Web, Nginx and
 worker. Use the build log to identify cached steps. Runtime tags publish after
@@ -19,6 +28,40 @@ Use the pinned Node and pnpm versions from the repository root.
 pnpm test ci-runtime
 pnpm test ci-runtime saved-release
 ```
+
+For a verified pull request merge or main push from its immediate parent,
+changes limited to Web views (`.tsx`), CSS, message catalogs or Web tests
+skip the saved release rehearsals. Changes confined to excluded Web tests
+also skip image builds, publication and deployment. Manual releases, forced
+pushes, mixed changes and uncertain comparisons keep full validation.
+
+The Web, mail worker and document worker builds share the [Linux pnpm installer](../../apps/web/scripts/install-linux-pnpm.sh).
+It verifies the matching local Linux archive in `apps/web/scripts` against the
+lockfile checksum and downloads the pinned package only if the archive is absent.
+For the packaged Web check alone, run `bash scripts/ci/smoke-containers.sh WEB_IMAGE --web-only`.
+This uses fictional settings with networking disabled. A different database
+endpoint must close signup even when the database name and login still match.
+The matching configuration must start the private notice reader.
+
+For the registration gate alone, use
+`bash scripts/ci/smoke-containers.sh WEB_IMAGE --registration-only`.
+This opt-in check needs a local Linux x64 Web image. Networking stays off.
+On December 15 image `84ad992bd1da` held signup by default and on false,
+refused a target mismatch and reached the deliberately unconfigured Auth
+service only on a matching true setting. Restoring false held signup again.
+The same image loaded terms tied to the chosen Intake approval and started
+the private file-request reader with review-ready mail off.
+
+After the owner put checkout on hold, image `2ead4863feb9` refused checkout
+read, acceptance and Open with both an exact saved URL and an office
+profile without a provider. All six Next.js calls returned private 403
+responses without redirects or cookies. Image `c60eace72772` separated
+office status from checkout. With two scopes, Staff's read rejected an
+extra invoice key (400) and Open stayed closed (403). The five fee inputs
+matched after build. Case was changing three Intake files, so this image
+does not establish replacement readiness. The builds used the verified
+local pnpm archive. All three temporary image tags were removed. No
+external service was contacted by these checks.
 
 CI tests both Nginx log channels and the [Web/Nginx pair](smoke-containers.sh)
 before publication. [Worker smoke check](smoke-mail-worker.sh) exercises wake,
@@ -34,14 +77,57 @@ bash scripts/ci/smoke-mail-worker.sh WORKER_IMAGE WEB_IMAGE
 | --- | --- |
 | No selections | Validate only |
 | Publish | Build, test and publish the three images |
-| Deploy | Publish and deploy the three verified digests |
+| Deploy | Build, test, publish and deploy the current main commit |
 | SSH check | Run only the restricted SSH check |
+
+Complete the one-time Mac setup before pushing. Deployment runs only for
+the original repository on main. It rejects stale commits and retried jobs.
+An upgrade from either November release checks nine routes across both sites.
+Routine releases confirm the installed images and check Jambo Finance
+`/healthz` once. Firewall and IPv6 checks stay in the initial setup.
+While the source is public, keep package access separate from public readers
+and review outside contributors' workflows before allowing them to run.
+[GitHub package access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+
+Run `pnpm test ci-runtime saved-release` with Python 3 for offline policy,
+binary delivery and recovery checks. On a Mac with a reserved local Docker
+Desktop window, prefix it with `JAMBO_TRANSFER_LOCAL_DOCKER=1` for a tiny
+fictional import, save, removal, restore and exact digest check.
 
 The protected helper serializes deployment, checks health and retains matching
 image digests, Compose and settings for the current and previous releases.
 Settings-only changes also create releases. Keep protected off-host recovery
 copies. Use the [owner rollout and recovery procedure](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#staff-notice-two-queue-rollout)
 for exact host steps and the compatible two-queue rollback checkpoint.
+
+<a id="start-here-in-terminal"></a>
+<a id="one-owner-transfer-window"></a>
+
+### Proposed shared Leaseweb edge
+
+After the December 16 host checks, resume with `complete-delivery` in the
+private [Terminal handoff](leaseweb-terminal-handoff.txt) on the owner's Mac.
+It verifies the development database, requests approval for the two password
+reset fields, saves the old login programs and pins the replacement files.
+The first automatic release
+can install only those files. Check the saved release and both public sites
+afterward. Keep the original November package for recovery.
+The [Leaseweb Edge Field Guide](<../../../jambo-codex-dev-edge/output/pdf/Leaseweb Edge Field Guide.pdf#page=13>)
+covers migration on pages 12–13, including Jambo Finance’s checkpoint, and
+operations and recovery on pages 14–16.
+The [verified host-tools package](../../docs/output/.tmp/jambo-finance-leaseweb-e97cd928-host-tools.tar.gz)
+uses Leaseweb’s dedicated certificate group for shared Nginx while preserving
+the saved Vefixy settings. Verify SHA-256
+`42cf8f61deb51e11aa1f194661761e22e1e09cfe5b6ff86d0dc898f7be4a16b4`
+before staging it.
+
+Repeat the signed-out browser comparison using the same Chrome installation.
+Set the tool root to an installed package such as Lighthouse that resolves
+Puppeteer Core.
+
+```sh
+JAMBO_BROWSER_TOOL_ROOT=/path/to/installed/lighthouse pnpm test ci-runtime transfer-browser
+```
 
 ## Owner-controlled application settings
 

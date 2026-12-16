@@ -1,6 +1,7 @@
 import { Button } from "@/components/controls/button";
 import { getPublicLabels } from "@/components/public/labels";
 import { PublicPageShell } from "@/components/public/page-shell";
+import { EstimatePreviewCallout } from "@/features/public-tax-estimate/estimate-preview-callout";
 import { Link } from "@/localization/navigation";
 import type { PublicMeetingLocation } from "@/localization/public-meeting-location";
 import type { Locale } from "@/localization/routing";
@@ -101,6 +102,7 @@ export function AboutPage({ locale, messages, location }: {
             <ul>{messages.Services.formContext.forms.map(form => <li key={form}>{form}</li>)}</ul>
           </div>
           <p className={styles.scopeNote}>{messages.Services.scopeNote}</p>
+          <EstimatePreviewCallout locale={locale} placement="about" />
         </div>
       </section>
 

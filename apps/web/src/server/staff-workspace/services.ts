@@ -1,12 +1,13 @@
 import 'server-only';
 
 import { randomBytes } from 'node:crypto';
-import { and, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership, workspaceInvitation, workspaceAdminRemoval, workspaceEvent } from '../../database/staff-workspace';
+import { getDatabase } from '../database';
 import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readOverviewCounts, readWorkspaceAdmission, readWorkspaceEntry, readWorkspaceMembersPage, readWorkspaceSummary, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
 import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceCaseStaffNoticePage, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { email, fail, hash, object, payloadHash, revision, text, uuid } from './validation';
@@ -47,6 +48,35 @@ function invitationToken(value: unknown) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) fail('INVITATION_INVALID');
   return token;
 }
+type StaffInvitationStart =
+  | { state: 'pending'; screen: 'sign-in' | 'registration'; email: string }
+  | { state: 'accepted' }
+  | { state: 'unavailable' };
+
+/** Only a current pending invitation supplies a recipient address. */
+export async function readStaffInvitationStart(token: string): Promise<StaffInvitationStart> {
+  if (token.length !== 43 || !/^[A-Za-z0-9_-]{43}$/.test(token)) return { state: 'unavailable' };
+  const inviter = alias(workspaceMembership, 'invitation_admin');
+  const acceptedMembership = alias(workspaceMembership, 'invitation_recipient');
+  const [invitation] = await getDatabase().select({
+    state: workspaceInvitation.state, email: workspaceInvitation.email, hasAccount: sql<boolean>`${user.id} IS NOT NULL`,
+  })
+    .from(workspaceInvitation)
+    .leftJoin(inviter, and(eq(inviter.userId, workspaceInvitation.invitedByUserId),
+      eq(inviter.role, 'admin'), eq(inviter.state, 'active')))
+    .leftJoin(acceptedMembership, and(eq(acceptedMembership.userId, workspaceInvitation.acceptedByUserId),
+      eq(acceptedMembership.role, 'staff'), eq(acceptedMembership.state, 'active')))
+    .leftJoin(user, eq(user.email, workspaceInvitation.email))
+    .where(and(eq(workspaceInvitation.tokenHash, hash(token)), or(
+      and(eq(workspaceInvitation.state, 'pending'), isNotNull(inviter.userId), gt(workspaceInvitation.expiresAt, sql`clock_timestamp()`)),
+      and(eq(workspaceInvitation.state, 'accepted'), isNotNull(acceptedMembership.userId)),
+    )));
+  if (invitation?.state === 'pending') {
+    return { state: 'pending', screen: invitation.hasAccount ? 'sign-in' : 'registration', email: invitation.email };
+  }
+  return { state: invitation?.state === 'accepted' ? 'accepted' : 'unavailable' };
+}
+
 async function invitationById(transaction: WorkspaceTransaction, id: string, lock = false): Promise<InviteRow> {
   const query = transaction.select().from(workspaceInvitation).where(eq(workspaceInvitation.id, id));
   const [row] = lock ? await query.for('update') : await query;

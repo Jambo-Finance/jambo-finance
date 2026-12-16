@@ -1,0 +1,117 @@
+{
+  "Metadata": {
+    "title": "Onyesho la makadirio ya tax ya 2026 | Jambo Finance",
+    "description": "Pitia taarifa zinazopendekezwa kuanzia kwa makadirio ya tax ya Marekani ya 2026, au omba bei ya kuandaa ritani."
+  },
+  "heading": "Onyesho la makadirio ya tax ya 2026",
+  "entry": {
+    "action": "Fungua onyesho la makadirio",
+    "requirementsAction": "Angalia utakachohitaji",
+    "headings": {
+      "home": "Unajiandaa kuwasilisha ritani yako ya 2026?",
+      "about": "Kujiandaa kwa makadirio ya tax ya 2026",
+      "help": "Una maswali kuhusu makadirio ya tax au gharama za kuandaa ritani?",
+      "blog": "Njia nyingine za kujiandaa",
+      "article": "Je, una fomu yako ya W-2?"
+    }
+  },
+  "intro": "Onyesho hili linakagua taarifa unazoingiza. Halikokotoi tax wala marejesho.",
+  "proposal": "Pendekezo la kuanzia: Single, fomu moja ya W-2, makazi ya California kwa mwaka wote, bila wategemezi, na makato ya kawaida (standard deduction). Kanuni na mifano bado zinahitaji idhini.",
+  "privacy": "Kiasi unachoingiza kinabaki kwenye ukurasa huu. Hakijumuishwi unapoingia kwenye akaunti, kwenye ombi la Msaada au kwenye taarifa zako za awali.",
+  "noDocuments": "Huhitaji namba ya Social Security wala kupakia nyaraka hapa.",
+  "chooseAnswer": "Chagua jibu",
+  "inputsHeading": "Anza na hali yako",
+  "profileLegend": "Taarifa za kuanzia kuhusu ritani yako ya 2026",
+  "profileHint": "Ukibadilisha majibu haya, kiasi ulichoingiza hapa chini kitafutwa.",
+  "amountsHeading": "Kiasi kilicho kwenye W-2 yako",
+  "currencyHint": "Onyesho hili linapokea kiasi cha mwaka wote wa 2026 kwa dola kamili za Marekani. Usitumie jumla za hadi sasa kwenye hati ya mshahara. Unaweza kutumia koma kutenganisha maelfu. Ingiza 0 tu ikiwa kiasi ni sifuri. Ikiwa kiasi kina senti, omba msaada. Usikiongeze au kukipunguza ili kiwe cha dola kamili kwa ajili ya onyesho hili.",
+  "profile": {
+    "filingStatus": {
+      "label": "Hali ya kuwasilisha ritani unayotarajia kutumia",
+      "options": {
+        "single": "Single",
+        "joint": "Waliooana wanaowasilisha pamoja",
+        "other": "Hali nyingine ya kuwasilisha ritani",
+        "unsure": "Sina uhakika"
+      }
+    },
+    "residence": {
+      "label": "Makazi yako katika mwaka wa 2026",
+      "options": {
+        "california": "California kwa mwaka wote wa 2026",
+        "other": "Jimbo jingine au sehemu ya mwaka",
+        "unsure": "Sina uhakika"
+      }
+    },
+    "income": {
+      "label": "Mapato yako yote ya 2026",
+      "options": {
+        "oneW2": "W-2 moja ya kawaida tu",
+        "other": "Hali nyingine ya mapato",
+        "unsure": "Sina uhakika"
+      }
+    },
+    "standardDeduction": {
+      "label": "Unatumia makato ya kawaida (standard deduction)?",
+      "options": {
+        "yes": "Ndiyo",
+        "no": "Hapana",
+        "unsure": "Sina uhakika"
+      }
+    },
+    "dependents": {
+      "label": "Je, utamtaja mtu yeyote kama mtegemezi kwenye ritani yako ya 2026?",
+      "options": {
+        "yes": "Ndiyo",
+        "no": "Hapana",
+        "unsure": "Sina uhakika"
+      }
+    }
+  },
+  "amounts": {
+    "wages": "Mshahara (W-2 Box 1)",
+    "federalWithholding": "Tax ya mapato ya shirikisho iliyokatwa (Box 2)",
+    "californiaWithholding": "Tax ya mapato ya California iliyokatwa (Box 17)"
+  },
+  "states": {
+    "incomplete": {
+      "heading": "Baadhi ya majibu hayajakamilika",
+      "description": "Jaza sehemu zilizoonyeshwa ili upitie taarifa hizi."
+    },
+    "invalid": {
+      "heading": "Kagua kiasi kilichoonyeshwa",
+      "description": "Tumia dola kamili za Marekani na ukague kiasi kilichoonyeshwa."
+    },
+    "unsupported": {
+      "heading": "Mtaalamu wa kuandaa ritani anahitaji kuangalia hali hii",
+      "description": "Onyesho hili la kwanza halihusu majibu haya. Unaweza kuomba bei ya kuandaa ritani au kuomba msaada."
+    },
+    "unavailable": {
+      "heading": "Makadirio bado hayapatikani",
+      "description": "Kanuni na mifano ya 2026 bado zinahitaji idhini. Hakuna marejesho wala kiasi cha kulipa kilichokokotolewa."
+    }
+  },
+  "actions": {
+    "review": "Pitia taarifa",
+    "clear": "Futa taarifa hizi",
+    "quote": "Omba bei ya kuandaa ritani",
+    "signIn": "Ingia kwenye akaunti",
+    "irs": "Kikadirio cha IRS cha tax inayokatwa kwenye mshahara (kwa Kiingereza)"
+  },
+  "quoteHeading": "Uliza kuhusu gharama za kuandaa ritani",
+  "quoteHelp": "Unaweza kutumia Msaada kuomba bei ya kuandaa ritani. Huenda ukahitaji kuthibitisha barua pepe yako kabla ya kuandika ujumbe. Kiasi kilicho kwenye ukurasa huu hakijumuishwi.",
+  "accountHeading": "Endelea kwenye akaunti yako",
+  "signInHelp": "Ingia ili kutumia akaunti yako. Taarifa hizi haziongezwi kwenye taarifa zako za awali wala ritani yako iliyoandaliwa.",
+  "noScript": "Washa JavaScript ili upitie taarifa hapa. Bado unaweza kutumia Msaada kuomba bei.",
+  "errors": {
+    "required": "Jaza sehemu hii.",
+    "amount": "Ingiza kiasi cha dola kamili za Marekani cha sifuri au zaidi."
+  },
+  "wageRangeHint": "Mshahara unaopendekezwa kwa onyesho hili: USD 60,000–100,000 kwa mwaka.",
+  "incomeHint": "Ikiwa una mapato mengine yoyote, chagua “Hali nyingine ya mapato” hata kama hukupokea fomu ya tax.",
+  "amountHints": {
+    "wages": "Ikiwa mshahara wa California kwenye Box 16 unatofautiana na Box 1, uliza mwandaaji wa ritani.",
+    "federalWithholding": "Tumia tax ya mapato pekee, si makato ya Social Security au Medicare.",
+    "californiaWithholding": "Tumia tax ya mapato ya California pekee, si California SDI."
+  }
+}

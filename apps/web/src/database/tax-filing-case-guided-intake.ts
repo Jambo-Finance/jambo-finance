@@ -53,6 +53,7 @@ export const taxFilingCaseGuidedIntakeHandoff = pgTable('tax_filing_case_guided_
   foreignKey({ name: 'guided_intake_handoff_core_fk', columns: [t.taxFilingCaseId],
     foreignColumns: [taxFilingCaseIntake.taxFilingCaseId] }).onDelete('restrict'),
   uniqueIndex('guided_intake_handoff_actor_request_uq').on(t.actorUserId, t.requestId),
+  uniqueIndex('guided_intake_handoff_case_id_uq').on(t.taxFilingCaseId, t.id),
   uniqueIndex('guided_intake_handoff_case_review_uq').on(t.taxFilingCaseId, t.reviewToken),
   check('guided_intake_handoff_revision_ck', sql`${t.revision} > 0`),
   check('guided_intake_handoff_session_ck', sql`${t.actorSessionId} ~ '[^[:space:]]'`),

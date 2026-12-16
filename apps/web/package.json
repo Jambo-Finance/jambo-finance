@@ -8,13 +8,20 @@
     "start": "next start",
     "lint": "eslint . --max-warnings=0",
     "test:auth": "node tests/authentication/run.mjs",
-    "typecheck": "next typegen && tsc --noEmit"
+    "typecheck": "next typegen && tsc --noEmit",
+    "document-worker:build": "tsc -p tsconfig.document-worker.json",
+    "document-worker": "node dist/document-worker/scripts/document-worker.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1173.0",
+    "@aws-sdk/client-sts": "3.1173.0",
+    "@aws-sdk/credential-provider-ini": "3.973.30",
+    "@aws-sdk/credential-provider-node": "3.972.97",
     "@better-auth/passkey": "1.7.19",
     "@better-auth/utils": "0.5.1",
     "@jambo-finance/case-mailbox": "workspace:*",
     "@jambo-finance/mail": "workspace:*",
+    "@jambo-finance/worker": "workspace:*",
     "better-auth": "1.7.19",
     "class-variance-authority": "0.7.1",
     "cn": "0.4.0",
@@ -29,6 +36,7 @@
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-email": "6.11.8",
+    "react-markdown": "10.1.0",
     "sonner": "2.0.8",
     "zustand": "5.1.0"
   },

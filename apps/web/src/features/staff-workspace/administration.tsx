@@ -14,7 +14,7 @@ import { useWorkspaceList } from './data';
 import { MutationDialog } from './mutation-dialog';
 import { MemberPreparationAccess } from './member-preparation-access';
 import { PasswordResetDialog } from './password-reset-dialog';
-import { StaffInvitationRowsSkeleton, StaffInvitationTable } from './invitations-skeleton';
+import { StaffInvitationRowsSkeleton } from './invitations-skeleton';
 
 type Records<T> = ReturnType<typeof useWorkspaceList<T>>;
 function ListControls<T>({ records, showLoadingLabel = true }: { records: Records<T>; showLoadingLabel?: boolean }) {
@@ -42,11 +42,34 @@ function Reason({ label, value, onChange }: { label: string; value: string; onCh
   return <label className="workspace-field" htmlFor={id}>{label}<textarea id={id} required rows={3} maxLength={1024}
     value={value} onChange={event => onChange(event.target.value)} /></label>;
 }
-function Page({ title, headingRef, receipt, busy, children }: {
-  title: string; headingRef: Ref<HTMLHeadingElement>; receipt?: string | null; busy?: boolean; children: ReactNode;
+const administrationRoutes = {
+  invitations: '/staff/administration/invitations',
+  members: '/staff/administration/members',
+  removals: '/staff/administration/removal-requests',
+} as const;
+
+type AdministrationSection = keyof typeof administrationRoutes;
+
+function AdministrationPage({ section, headingRef, receipt, receiptRole = 'status', busy, action, children }: {
+  section: AdministrationSection; headingRef: Ref<HTMLHeadingElement>; receipt?: string | null;
+  receiptRole?: 'status' | 'alert'; busy?: boolean; action?: ReactNode; children: ReactNode;
 }) {
-  return <section className="workspace-panel" aria-busy={busy || undefined} data-staff-resource-pending={busy || undefined}>
-    <h1 ref={headingRef} tabIndex={-1}>{title}</h1>{receipt && <p role="status">{receipt}</p>}{children}
+  const { labels } = useWorkspace();
+  const title = { invitations: labels.invitations.title, members: labels.members.title, removals: labels.removal.title }[section];
+  return <section className="workspace-administration" aria-busy={busy || undefined} data-staff-resource-pending={busy || undefined}>
+    <header className="workspace-panel workspace-administration-header">
+      <div className="workspace-administration-heading">
+        <h1 ref={headingRef} tabIndex={-1}>{title}</h1>{action}
+      </div>
+      <nav aria-label={labels.nav.administration} className="workspace-administration-nav">
+        {(Object.keys(administrationRoutes) as AdministrationSection[]).map(destination =>
+          <Link key={destination} href={administrationRoutes[destination]} prefetch={false} aria-current={destination === section ? 'page' : undefined}>
+            {labels.administrationDirectory[destination]}
+          </Link>)}
+      </nav>
+    </header>
+    {receipt && <p className="workspace-panel" role={receiptRole}>{receipt}</p>}
+    {children}
   </section>;
 }
 
@@ -59,7 +82,12 @@ function subscribeDirectoryLayout(notify: () => void) {
 const readDirectoryLayout = () => window.matchMedia(wideDirectory).matches;
 const readInitialDirectoryLayout = () => false;
 
-function MembersDirectory({ records, actions }: { records: Records<WorkspaceMember>; actions: (member: WorkspaceMember) => ReactNode }) {
+type DirectoryIdentity = { name: string; subtitle?: string; listSubtitle?: string; status: string; initials: string };
+
+function AdministrationDirectory<T>({ records, title, rowKey, describe, renderDetail, pending }: {
+  records: Records<T>; title: string; rowKey: (row: T) => string; describe: (row: T) => DirectoryIdentity;
+  renderDetail: (row: T) => ReactNode; pending?: ReactNode;
+}) {
   const { labels } = useWorkspace();
   const wide = useSyncExternalStore(subscribeDirectoryLayout, readDirectoryLayout, readInitialDirectoryLayout);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -68,9 +96,10 @@ function MembersDirectory({ records, actions }: { records: Records<WorkspaceMemb
   const rosterHeading = useRef<HTMLHeadingElement>(null);
   const rosterTitleId = useId();
   const detailTitleId = useId();
-  const selected = records.rows.find(member => member.userId === selectedId);
-  const member = selected ?? (wide ? records.rows[0] : undefined);
-  const { members, permissions, roles, states, common } = labels;
+  const selected = records.rows.find(row => rowKey(row) === selectedId);
+  const current = selected ?? (wide ? records.rows[0] : undefined);
+  const identity = current && describe(current);
+  const loading = records.loading && !records.rows.length;
 
   useEffect(() => {
     if (focus.current === 'detail') detailHeading.current?.focus({ preventScroll: wide });
@@ -81,52 +110,51 @@ function MembersDirectory({ records, actions }: { records: Records<WorkspaceMemb
   return <div className="workspace-directory" data-staff-directory="" data-selected={Boolean(selected)}>
     <section className="workspace-panel workspace-directory-roster" aria-labelledby={rosterTitleId}
       aria-busy={records.loading || undefined}>
-      <h2 id={rosterTitleId} ref={rosterHeading} tabIndex={-1}>{members.roster}</h2>
-      {records.loading && !records.rows.length && <div className="grid gap-2" aria-hidden="true">
+      <h2 id={rosterTitleId} ref={rosterHeading} tabIndex={-1}>{title}</h2>
+      {loading && (pending ?? <div className="grid gap-2" aria-hidden="true">
         <Skeleton className="h-11 w-full" /><Skeleton className="h-11 w-full" /><Skeleton className="h-11 w-full" />
-      </div>}
+      </div>)}
       <ul className="workspace-directory-list">
         {records.rows.map(row => {
-          const name = row.fullName?.trim() || common.nameUnavailable;
-          const initials = name === common.nameUnavailable ? '—' : name.split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]?.toLocaleUpperCase()).join('');
-          return <li key={row.userId}>
-            <button type="button" data-staff-directory-member={row.userId}
-              className="workspace-directory-member" aria-pressed={member?.userId === row.userId}
+          const id = rowKey(row);
+          const item = describe(row);
+          return <li key={id}>
+            <button type="button" data-staff-directory-record={id}
+              className="workspace-directory-member" aria-pressed={current ? rowKey(current) === id : false}
               onClick={() => {
-                if (selectedId === row.userId) { detailHeading.current?.focus({ preventScroll: wide }); return; }
-                focus.current = 'detail'; setSelectedId(row.userId);
+                if (selectedId === id) { detailHeading.current?.focus({ preventScroll: wide }); return; }
+                focus.current = 'detail'; setSelectedId(id);
               }}>
-              <span className="workspace-directory-initials" aria-hidden="true">{initials}</span>
-              <span className="min-w-0 flex-1 wrap-anywhere"><strong className="block">{name}</strong>
-                <span className="workspace-muted">{row.email}</span></span>
+              <span className="workspace-directory-initials" aria-hidden="true">{item.initials}</span>
+              <span className="min-w-0 flex-1 wrap-anywhere"><strong className="block">{item.name}</strong>
+                {item.listSubtitle && <span className="workspace-muted block">{item.listSubtitle}</span>}
+                <span className="workspace-muted">{item.status}</span></span>
               <ChevronRight size={16} aria-hidden="true" className="shrink-0" />
             </button>
           </li>;
         })}
       </ul>
-      <ListControls records={records} />
+      <ListControls records={records} showLoadingLabel={!loading} />
     </section>
-    {member && <section className="workspace-panel workspace-directory-detail" aria-labelledby={detailTitleId}
-      data-staff-directory-detail={member.userId}>
+    {current && identity && <section className="workspace-panel workspace-directory-detail" aria-labelledby={detailTitleId}
+      data-staff-directory-detail={rowKey(current)}>
       <button type="button" className="workspace-link workspace-directory-back" onClick={() => {
         focus.current = 'roster'; setSelectedId(null);
-      }}><ArrowLeft size={16} aria-hidden="true" />{members.backToRoster}</button>
+      }}><ArrowLeft size={16} aria-hidden="true" />{labels.administrationDirectory.back}</button>
       <header className="workspace-directory-identity">
         <div className="min-w-0 wrap-anywhere">
-          <h2 id={detailTitleId} ref={detailHeading} tabIndex={-1}>{member.fullName?.trim() || common.nameUnavailable}</h2>
-          <p className="workspace-muted">{member.email}</p>
+          <h2 id={detailTitleId} ref={detailHeading} tabIndex={-1}>{identity.name}</h2>
+          {identity.subtitle && <p className="workspace-muted">{identity.subtitle}</p>}
         </div>
-        <span className="workspace-directory-state">{roles[member.role]} · {states.membership[member.state]}</span>
+        <span className="workspace-directory-state">{identity.status}</span>
       </header>
-      <h3>{members.workAccess}</h3>
-      <dl className="workspace-directory-facts">
-        <div><dt>{permissions.caseConversations}</dt>
-          <dd>{member.canHandleCaseConversations ? permissions.enabled : permissions.notEnabled}</dd></div>
-      </dl>
-      {member.state === 'active' && <MemberPreparationAccess key={`${member.userId}:${member.revision}`} member={member} />}
-      {actions(member)}
+      {renderDetail(current)}
     </section>}
   </div>;
+}
+
+function initialsFor(name: string) {
+  return name.trim().split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]?.toLocaleUpperCase()).join('') || '—';
 }
 
 export function AdminMembersPage({ preparationEnabled = false }: { preparationEnabled?: boolean }) {
@@ -165,29 +193,21 @@ export function AdminMembersPage({ preparationEnabled = false }: { preparationEn
         }}>{member.role === 'staff' ? labels.members.revokeStaff : labels.removal.request}</Button>}
     </div>;
   }
-  return <div>
-    {preparationEnabled
-      ? <><div className="workspace-heading workspace-directory-heading">
-        <div><p>{labels.nav.administration}</p><h1 ref={heading} tabIndex={-1}>{labels.members.title}</h1></div>
-        <Button asChild variant="secondary"><Link href="/staff/administration/invitations">{labels.nav.staffInvitations}</Link></Button>
-      </div>
-      {visibleResetReceipt && <p className="workspace-panel" role="alert">{visibleResetReceipt.message}</p>}
-      <MembersDirectory records={records} actions={memberActions} /></>
-      : <Page title={labels.members.title} headingRef={heading} busy={records.loading && !records.rows.length}>
-        {visibleResetReceipt && <p role="alert">{visibleResetReceipt.message}</p>}
-        {records.rows.length > 0 && <div className="workspace-table-wrap"><table className="workspace-table">
-      <thead><tr><th scope="col">{labels.members.member}</th><th scope="col">{labels.common.role}</th>
-        <th scope="col">{labels.members.workAccess}</th><th scope="col">{labels.permissions.caseConversations}</th>
-        <th scope="col">{labels.common.actions}</th></tr></thead>
-      <tbody>{records.rows.map(member => <tr key={member.userId}>
-        <th scope="row"><Identity member={member} /></th><td data-label={labels.common.role}>{labels.roles[member.role]}</td>
-        <td data-label={labels.members.workAccess}>{labels.states.membership[member.state]}</td>
-        <td data-label={labels.permissions.caseConversations}>{member.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</td>
-        <td data-label={labels.common.actions}>{memberActions(member)}</td>
-      </tr>)}</tbody>
-    </table></div>}
-        <ListControls records={records} />
-      </Page>}
+  return <AdministrationPage section="members" headingRef={heading} receipt={visibleResetReceipt?.message} receiptRole="alert"
+    busy={records.loading && !records.rows.length}>
+    <AdministrationDirectory key={state.epoch} records={records} title={labels.members.roster} rowKey={member => member.userId}
+      describe={member => ({ name: member.fullName?.trim() || labels.common.nameUnavailable, subtitle: member.email, listSubtitle: member.email,
+        status: `${labels.roles[member.role]} · ${labels.states.membership[member.state]}`,
+        initials: member.fullName ? initialsFor(member.fullName) : '—' })}
+      renderDetail={member => <>
+        <h3>{labels.members.workAccess}</h3>
+        <dl className="workspace-directory-facts">
+          <div><dt>{labels.permissions.caseConversations}</dt>
+            <dd>{member.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</dd></div>
+        </dl>
+        {preparationEnabled && member.state === 'active' && <MemberPreparationAccess key={`${member.userId}:${member.revision}`} member={member} />}
+        {memberActions(member)}
+      </>} />
     {reset && <PasswordResetDialog member={reset.member} returnFocus={{ opener: reset.opener, fallbackRef: heading }} onClose={close} onRefresh={refresh}
       onReceipt={result => {
         const title = labels.passwordReset[result.deliveryState];
@@ -223,7 +243,7 @@ export function AdminMembersPage({ preparationEnabled = false }: { preparationEn
       <Identity member={selected.member} />
       <Reason label={removingAdmin ? labels.removal.reason : labels.members.revokeReason} value={reason} onChange={setReason} />
     </MutationDialog>}
-  </div>;
+  </AdministrationPage>;
 }
 
 type InvitationAction = { kind: 'invite' } | { kind: 'resend' | 'cancel'; invitation: Invitation };
@@ -252,21 +272,21 @@ export function StaffInvitationsPage() {
   const busyLabel = action === 'invite' ? labels.invitations.creating
     : action === 'resend' ? labels.invitations.resending : labels.invitations.cancelling;
   const loadingRows = records.loading && !records.rows.length;
-  return <Page title={labels.invitations.title} headingRef={heading} receipt={receipt} busy={loadingRows}>
-    <div className="workspace-actions"><Button type="button" onClick={event => open({ kind: 'invite' }, event.currentTarget)}>{labels.invitations.inviteStaff}</Button></div>
-    {loadingRows && <StaffInvitationRowsSkeleton labels={labels} />}
-    {records.rows.length > 0 && <StaffInvitationTable labels={labels}>
-      {records.rows.map(invitation => <tr key={invitation.id}>
-        <th scope="row">{invitation.email}</th><td data-label={labels.common.status}>{labels.states.invitation[invitation.state]}</td>
-        <td data-label={labels.permissions.caseConversations}>{invitation.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</td>
-        <td data-label={labels.invitations.expiresAt}><Timestamp value={invitation.expiresAt} /></td>
-        <td data-label={labels.common.actions}>{['pending', 'expired'].includes(invitation.state) && <div className="workspace-actions">
+  return <AdministrationPage section="invitations" headingRef={heading} receipt={receipt} busy={loadingRows}
+    action={<Button type="button" onClick={event => open({ kind: 'invite' }, event.currentTarget)}>{labels.invitations.inviteStaff}</Button>}>
+    <AdministrationDirectory key={state.epoch} records={records} title={labels.administrationDirectory.invitations} rowKey={invitation => invitation.id}
+      pending={<StaffInvitationRowsSkeleton />}
+      describe={invitation => ({ name: invitation.email, status: labels.states.invitation[invitation.state], initials: initialsFor(invitation.email) })}
+      renderDetail={invitation => <>
+        <dl className="workspace-administration-facts">
+          <div><dt>{labels.permissions.caseConversations}</dt><dd>{invitation.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</dd></div>
+          <div><dt>{labels.invitations.expiresAt}</dt><dd><Timestamp value={invitation.expiresAt} /></dd></div>
+        </dl>
+        {['pending', 'expired'].includes(invitation.state) && <div className="workspace-actions">
           <Button type="button" variant="secondary" onClick={event => open({ kind: 'resend', invitation }, event.currentTarget)}>{labels.invitations.resend}</Button>
           <Button type="button" variant="secondary" onClick={event => open({ kind: 'cancel', invitation }, event.currentTarget)}>{labels.invitations.cancel}</Button>
-        </div>}</td>
-      </tr>)}
-    </StaffInvitationTable>}
-    <ListControls records={records} showLoadingLabel={!loadingRows} />
+        </div>}
+      </>} />
     {selected && <MutationDialog title={title}
       returnFocus={{ opener: selected.opener, fallbackRef: heading }}
       operation={action === 'invite' ? 'invite' : action === 'resend' ? 'resendInvitation' : 'cancelInvitation'}
@@ -323,7 +343,7 @@ export function StaffInvitationsPage() {
         <p>{labels.permissions.caseConversationsHint}</p>
       </> : <><p>{selected.invitation.email}</p>{selected.kind === 'resend' && <p>{labels.invitations.resendHint}</p>}</>}
     </MutationDialog>}
-  </Page>;
+  </AdministrationPage>;
 }
 
 export function AdminRemovalRequestsPage() {
@@ -336,22 +356,23 @@ export function AdminRemovalRequestsPage() {
   const viewer = state.admission.viewer.userId;
   function close() { setSelected(null); }
   function refresh() { close(); records.refresh(); }
-  return <Page title={labels.removal.title} headingRef={heading} busy={records.loading && !records.rows.length}>
-    {records.rows.map(request => <article className="workspace-panel" key={request.id}>
-      <dl>
-        <dt>{labels.removal.target}</dt><dd><Identity member={request.target} /></dd>
-        <dt>{labels.removal.requestedBy}</dt><dd><Identity member={request.requestedBy} /></dd>
-        <dt>{labels.removal.reason}</dt><dd>{request.reason}</dd>
-        <dt>{labels.removal.requestedOn}</dt><dd><Timestamp value={request.createdAt} /></dd>
-        <dt>{labels.common.status}</dt><dd>{request.state === 'pending' && request.targetUserId === viewer
-          ? labels.removal.awaitingYourConfirmation : labels.states.removal[request.state]}</dd>
-      </dl>
-      {request.state === 'pending' && request.targetUserId === viewer && <div className="workspace-actions">
-        <Button type="button" variant="secondary" className="workspace-danger" onClick={event => setSelected({ request, consent: true, opener: event.currentTarget })}>{labels.removal.confirmMyRemoval}</Button>
-        <Button type="button" variant="secondary" onClick={event => setSelected({ request, consent: false, opener: event.currentTarget })}>{labels.removal.decline}</Button>
-      </div>}
-    </article>)}
-    <ListControls records={records} />
+  const awaitsViewer = (request: AdminRemoval) => request.state === 'pending' && request.targetUserId === viewer;
+  return <AdministrationPage section="removals" headingRef={heading} busy={records.loading && !records.rows.length}>
+    <AdministrationDirectory key={state.epoch} records={records} title={labels.administrationDirectory.removals} rowKey={request => request.id}
+      describe={request => ({ name: request.target?.fullName?.trim() || request.target?.email || labels.common.nameUnavailable,
+        subtitle: request.target?.email, status: awaitsViewer(request) ? labels.removal.awaitingYourConfirmation : labels.states.removal[request.state],
+        initials: request.target?.fullName ? initialsFor(request.target.fullName) : '—' })}
+      renderDetail={request => <>
+        <dl className="workspace-administration-facts">
+          <div><dt>{labels.removal.requestedBy}</dt><dd><Identity member={request.requestedBy} /></dd></div>
+          <div><dt>{labels.removal.requestedOn}</dt><dd><Timestamp value={request.createdAt} /></dd></div>
+          <div className="workspace-administration-reason"><dt>{labels.removal.reason}</dt><dd>{request.reason}</dd></div>
+        </dl>
+        {awaitsViewer(request) && <div className="workspace-actions">
+          <Button type="button" variant="secondary" onClick={event => setSelected({ request, consent: false, opener: event.currentTarget })}>{labels.removal.decline}</Button>
+          <Button type="button" variant="secondary" className="workspace-danger" onClick={event => setSelected({ request, consent: true, opener: event.currentTarget })}>{labels.removal.confirmMyRemoval}</Button>
+        </div>}
+      </>} />
     {selected && <MutationDialog title={selected.consent ? labels.removal.confirmMyRemoval : labels.removal.decline}
       returnFocus={{ opener: selected.opener, fallbackRef: heading }}
       operation="respondToAdminRemoval" input={() => ({ removalRequestId: selected.request.id,
@@ -374,5 +395,5 @@ export function AdminRemovalRequestsPage() {
         <dt>{labels.removal.requestedBy}</dt><dd><Identity member={selected.request.requestedBy} /></dd>
         <dt>{labels.removal.reason}</dt><dd>{selected.request.reason}</dd></dl>
     </MutationDialog>}
-  </Page>;
+  </AdministrationPage>;
 }

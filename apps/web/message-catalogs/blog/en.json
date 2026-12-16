@@ -1,11 +1,16 @@
 {
   "Heading": "Make room for your questions",
-  "Empty": "No articles published yet",
-  "HomeAction": "Back to home",
-  "ImageAlt": "A person writes in a notebook while using a laptop.",
+  "ReadAction": "Read the article",
+  "BackAction": "Back to the blog",
+  "TaxRecords": {
+    "title": "Keep your tax records in order",
+    "summary": "Give your records one place to go, then see what’s missing before you file.",
+    "imageAlt": "At a kitchen table, one person looks through papers while the other uses a laptop.",
+    "markdown": "A receipt in your inbox. A bank statement in your downloads. When records arrive in different places, it helps to decide where they’ll go next.\n\n## Give each tax year a folder\n\nPick a paper folder or a digital one. Use the tax year in its name so you can find it again.\n\n## File things as they arrive\n\nWhen a document comes in, save a copy in that folder. For example, when you save a receipt, put its date and the sender in the file name.\n\n## Check what’s missing\n\nBefore you file, look through the folder and jot down what you’re still waiting for.\n\n[IRS guidance on keeping records](https://www.irs.gov/taxtopics/tc305)"
+  },
   "Metadata": {
     "title": "Blog | Jambo Finance",
-    "description": "No articles have been published yet.",
-    "socialImageAlt": "Jambo Finance Blog shows “Make room for your questions” beside an arched photograph of a writing desk, on an ivory background."
+    "description": "Read practical guides from Jambo Finance, starting with how to keep your tax records in order.",
+    "socialImageAlt": "Jambo Finance Blog. “Make room for your questions” beside an arched photo of someone writing in a notebook next to a laptop."
   }
 }

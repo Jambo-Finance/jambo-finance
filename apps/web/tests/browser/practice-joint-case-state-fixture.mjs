@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isGuidedDocumentPart } from '../../src/features/client-account/intake-contracts.ts';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createPracticeW2Storage, validatePracticeDocumentSource, validatePracticeW2Submission } from './practice-w-2-storage-fixture.mjs';
@@ -374,7 +375,7 @@ export async function createPracticeJointCase(root, caseId, { walkthrough = fals
       && (viewer === undefined || readViewerBinding(viewer)?.actor === actor)
       && attempt?.generation === generation && allowedStates.includes(state)
       && item && actors.has(item.owner) && ['w2', 'support'].includes(item.kind)
-      && [1, 2].includes(item.formNumber) && ['whole', 'page-1', 'page-2'].includes(item.part)
+      && [1, 2].includes(item.formNumber) && isGuidedDocumentPart(item.part)
       && slot === fileSlot(item, requestId)
       && (actor === item.owner ? revision === null : actor === 'primary' && item.kind === 'w2'
         && isCounter(revision) && revision <= permissionRevision)

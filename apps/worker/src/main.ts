@@ -4,32 +4,80 @@ import { createZeptoMailSender } from '@jambo-finance/mail/transport';
 import type { MailWorkerSnapshot } from '@jambo-finance/mail/wake';
 import { readWorkerSettings } from './settings.js';
 import { createSendPacer } from './rate-limit.js';
-import { drainMail } from './drain.js';
+import { drainMail, requireCasePostSendFixtureSettings } from './drain.js';
 import { listenForMailWake } from './wake-server.js';
 import type { MailSender, SafeLog } from './contracts.js';
+import type { DeliveryProcessorOptions } from './process-delivery.js';
 import { createStaffPushSender, type StaffPushSender } from './staff-push.js';
 import { createCaseProviderReferenceRuntime } from './case-outbound-reference.js';
 import type { CaseReferencePorts } from './case-reference-jobs.js';
+import type { DocumentProcessingPorts, DocumentProcessingPolicy } from './document-processing-jobs.js';
+export { requireEmptyDocumentQueue } from './document-processing-jobs.js';
 
 const safeLog: SafeLog = event => { process.stdout.write(`${JSON.stringify(event)}\n`); };
 
-type WorkerDependencies = Readonly<{ send?: MailSender; push?: StaffPushSender; referenceCapture?: CaseReferencePorts }>;
+type WorkerDependencies = Readonly<{
+  send?: MailSender; push?: StaffPushSender; referenceCapture?: CaseReferencePorts;
+  documentProcessing?: Readonly<{ ports: DocumentProcessingPorts; policy: DocumentProcessingPolicy;
+    requireCurrentSignatures?: () => void }>;
+  documentProcessingOnly?: boolean;
+  readReviewReadyLink?: DeliveryProcessorOptions['readReviewReadyLink'];
+  readReplacementNeededLink?: DeliveryProcessorOptions['readReplacementNeededLink'];
+  readFilingUpdateLink?: DeliveryProcessorOptions['readFilingUpdateLink'];
+  readDocumentRequestLink?: DeliveryProcessorOptions['readDocumentRequestLink'];
+}>;
 
 export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog = safeLog, dependencies: WorkerDependencies = {}) {
-  const settings = readWorkerSettings(environment);
+  if (dependencies.documentProcessingOnly !== undefined && typeof dependencies.documentProcessingOnly !== 'boolean') {
+    throw new Error('Invalid document worker mode.');
+  }
+  const documentProcessingOnly = dependencies.documentProcessingOnly === true;
+  const { readReviewReadyLink, readReplacementNeededLink, readFilingUpdateLink, readDocumentRequestLink } = dependencies;
+  const caseNoticeReaders = [readReviewReadyLink, readReplacementNeededLink, readFilingUpdateLink, readDocumentRequestLink]
+    .filter(reader => reader !== undefined);
+  const casePostSendRehearsal = caseNoticeReaders.length > 0;
+  if (casePostSendRehearsal && (typeof dependencies.send !== 'function' || environment.NODE_ENV !== 'test'
+    || documentProcessingOnly || dependencies.documentProcessing
+    || caseNoticeReaders.some(reader => typeof reader !== 'function'))) {
+    throw new Error('Case post-Send rehearsal requires a test caller and an explicit synthetic sender.');
+  }
+  if (documentProcessingOnly && !dependencies.documentProcessing) {
+    throw new Error('Document-only processing requires its composed service.');
+  }
+  const settings = documentProcessingOnly
+    ? readWorkerSettings(environment, { documentProcessingOnly: true }) : readWorkerSettings(environment);
+  const mailSettings = 'documentProcessingOnly' in settings ? null : settings;
+  if (casePostSendRehearsal) {
+    if (mailSettings?.caseNoticeReaderSocketPath) throw new Error('Case post-Send rehearsal cannot use the private reader socket.');
+    requireCasePostSendFixtureSettings(settings);
+  }
   const lifetime = new AbortController();
-  const pace = createSendPacer(settings.sendStartsPerSecond);
-  const send = dependencies.send ?? createZeptoMailSender(settings.zeptoMail);
-  const pushPace = createSendPacer(2);
-  const push = settings.push ? dependencies.push ?? createStaffPushSender(settings.push) : null;
+  const pace = mailSettings ? createSendPacer(mailSettings.sendStartsPerSecond) : null;
+  const send = mailSettings ? dependencies.send ?? createZeptoMailSender(mailSettings.zeptoMail) : null;
+  const pushPace = mailSettings ? createSendPacer(2) : null;
+  const push = mailSettings?.push ? dependencies.push ?? createStaffPushSender(mailSettings.push) : null;
   // Construction is pure. Restricted reference connections are opened only
   // inside a drain operation and closed before this worker reports idle.
-  const references = settings.referenceCapture
-    ? dependencies.referenceCapture ?? createCaseProviderReferenceRuntime(settings.referenceCapture) : null;
-  let current: MailWorkerSnapshot = { phase: 'starting', concurrency: settings.concurrency,
-    sendStartsPerSecond: settings.sendStartsPerSecond, observedAt: null, queuedCount: null,
+  const references = mailSettings?.referenceCapture
+    ? dependencies.referenceCapture ?? createCaseProviderReferenceRuntime(mailSettings.referenceCapture) : null;
+  let current: MailWorkerSnapshot = { phase: 'starting', concurrency: 'documentProcessingOnly' in settings
+    ? settings.parallelDocumentChecks === true ? 2 : 1 : settings.concurrency,
+    // The inherited private status protocol requires a positive pacing value.
+    // This compatibility field constructs no sender or Mail lane in document-only mode.
+    sendStartsPerSecond: mailSettings?.sendStartsPerSecond ?? 1, observedAt: null, queuedCount: null,
     oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
-  const snapshot = () => ({ ...current, lastOutcome: current.lastOutcome && { ...current.lastOutcome } });
+  const unavailableDocumentStatus = (): MailWorkerSnapshot => ({
+    ...current, phase: 'degraded', observedAt: null, queuedCount: null, oldestQueuedAt: null, nextDueAt: null,
+  });
+  const requireCurrentSignatures = documentProcessingOnly ? dependencies.documentProcessing?.requireCurrentSignatures : undefined;
+  const snapshot = () => {
+    // Definitions can expire while the queue is idle. Check the loaded profile
+    // without changing the drain, waking the worker or opening storage.
+    if (requireCurrentSignatures && (current.phase === 'idle' || current.phase === 'draining')) {
+      try { requireCurrentSignatures(); } catch { return unavailableDocumentStatus(); }
+    }
+    return { ...current, lastOutcome: current.lastOutcome && { ...current.lastOutcome } };
+  };
   const report: SafeLog = event => {
     if (event.event === 'mail.outcome' && (event.state === 'accepted' || event.state === 'skipped' || event.state === 'failed')) {
       current = { ...current, lastOutcome: { state: event.state, at: new Date().toISOString() } };
@@ -44,21 +92,25 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   let accepting = false;
   let startupCleanupDone = false;
   const retryMinimum = Math.min(settings.pollSeconds * 1000, 5000);
+  const documentPolicy = dependencies.documentProcessing?.policy;
   let retryMs = retryMinimum;
 
   const run = async () => {
     current = { ...current, phase: 'draining' };
     try {
       const drained = await drainMail({ settings, log: report, send, pace, push, pushPace, references, signal: lifetime.signal,
-        generation: () => generation,
+        generation: () => generation, documentProcessing: dependencies.documentProcessing, documentProcessingOnly,
+        readReviewReadyLink, readReplacementNeededLink, readFilingUpdateLink, readDocumentRequestLink,
         startupCleanup: async repository => {
-          if (startupCleanupDone) return;
+          if (documentProcessingOnly || startupCleanupDone) return;
           while (!lifetime.signal.aborted && await repository.purgeExpiredCasePayloads() === 100) { /* Next bounded batch. */ }
           while (!lifetime.signal.aborted && await repository.purgeExpiredProofPayloads() === 100) { /* Next bounded batch. */ }
           startupCleanupDone = true;
         },
         observe: observed => {
-          current = { ...current, observedAt: observed.observedAt.toISOString(), queuedCount: observed.queuedCount,
+          if (lifetime.signal.aborted) return;
+          if (!observed) { current = unavailableDocumentStatus(); return; }
+          current = { ...current, phase: 'draining', observedAt: observed.observedAt.toISOString(), queuedCount: observed.queuedCount,
             oldestQueuedAt: observed.oldestQueuedAt?.toISOString() ?? null, nextDueAt: observed.nextDueAt?.toISOString() ?? null };
         },
       });
@@ -67,7 +119,14 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
       // The database pools have closed. Check for an arm received during close
       // before declaring a parked worker or relying on the previously seen due time.
       if (drained.generation !== generation) { schedule(0); return; }
-      current = { ...current, phase: 'idle' };
+      current = { ...current, phase: documentProcessingOnly && !current.observedAt ? 'degraded' : 'idle' };
+      if (documentPolicy && 'recoverMissedDocumentWake' in settings) {
+        // Recovery does not hold a database connection open while parked.
+        // The regular socket can bring this deadline forward immediately.
+        // Leave the full processor budget before the queue age limit.
+        const { maxAgeMilliseconds, processorBudgetMilliseconds } = documentPolicy;
+        schedule(Math.min(120_000, Math.max(1000, maxAgeMilliseconds - processorBudgetMilliseconds - 1000)));
+      }
       const { observedAt, observedMonotonic } = drained.observation;
       const nextDueAt = drained.nextDueAt;
       if (nextDueAt) {
@@ -79,8 +138,9 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
       }
     } catch {
       if (lifetime.signal.aborted) return;
-      current = { ...current, phase: 'degraded' };
-      report({ event: 'mail.drain-unavailable' });
+      if (documentProcessingOnly) current = unavailableDocumentStatus();
+      else current = { ...current, phase: 'degraded' };
+      report({ event: documentProcessingOnly ? 'document-processing.drain-unavailable' : 'mail.drain-unavailable' });
       schedule(retryMs);
       retryMs = Math.min(retryMs * 2, 30_000);
     } finally {
@@ -112,13 +172,13 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
       return true;
     }, snapshot);
   } catch {
-    settings.deliveryKey.fill(0);
+    mailSettings?.deliveryKey.fill(0);
     throw new Error('Mail worker startup failed.');
   }
   accepting = true;
   schedule(0); // Startup reconciliation recovers acknowledged arms from the previous worker.
-  log({ event: 'mail.worker-started' });
-  if (settings.invalidPushConfiguration) log({ event: 'staff-notice.push-configuration-unavailable' });
+  log({ event: documentProcessingOnly ? 'document-processing.worker-started' : 'mail.worker-started' });
+  if (mailSettings?.invalidPushConfiguration) log({ event: 'staff-notice.push-configuration-unavailable' });
 
   const stop = () => {
     stopped ??= (async () => {
@@ -131,8 +191,8 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
         if (closed.some(result => result.status === 'rejected')) throw new Error('Mail worker shutdown failed.');
       }
       finally {
-        settings.deliveryKey.fill(0);
-        log({ event: 'mail.worker-stopped' });
+        mailSettings?.deliveryKey.fill(0);
+        log({ event: documentProcessingOnly ? 'document-processing.worker-stopped' : 'mail.worker-stopped' });
       }
     })();
     return stopped;

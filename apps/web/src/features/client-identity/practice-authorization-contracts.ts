@@ -1,4 +1,5 @@
 import type { ReturnArtifact, ReturnSourceBinding } from '../tax-filing-cases/reviewed-return-contract';
+import type { PracticeFilingDetails } from './practice-filing-details';
 
 /** Exact displayed documents and current, separately issued practice permission. */
 export type PracticeAuthorizationExpected = Readonly<{
@@ -29,6 +30,13 @@ export type PracticeAuthorizationReceipt = Readonly<{
   expected: PracticeAuthorizationExpected;
 }>;
 
+export type PracticeCity = 'Austin' | 'Dallas';
+export type PracticeVerification =
+  | Readonly<{ step: 'details'; sample: 'primary' | 'spouse'; idPdf: string }>
+  | Readonly<{ step: 'review'; reviewId: string; returnOpened: boolean; formOpened: boolean }>
+  | Readonly<{ step: 'question'; attemptId: string; city: PracticeCity; failures: number }>
+  | Readonly<{ step: 'passed' | 'locked' | 'blocked' }>;
+
 export type PracticeAuthorizationStatus = Readonly<{
   viewerUserId: string;
   taxFilingCaseId: string;
@@ -37,6 +45,7 @@ export type PracticeAuthorizationStatus = Readonly<{
   expected: PracticeAuthorizationExpected | null;
   currentReceipt: PracticeAuthorizationReceipt | null;
   latestReceipt: PracticeAuthorizationReceipt | null;
+  verification?: PracticeVerification;
 }>;
 
 export type ConfirmPracticeAuthorization = Readonly<{
@@ -65,8 +74,15 @@ export type ReadPracticeAuthorization = PracticeAuthorizationBinding & Readonly<
   expectedViewer: Readonly<{ userId: string; sessionId: string }>;
 }>;
 
+export type PracticeAnswer = Readonly<{ entry: ReadPracticeAuthorization; attemptId: string; answer: PracticeCity }>;
+export type PracticeReview = Readonly<{ entry: ReadPracticeAuthorization; reviewId: string; reviewed: true }>;
+
 export type PracticeAuthorizationClient = Readonly<{
   read(input: ReadPracticeAuthorization, signal: AbortSignal): Promise<PracticeAuthorizationStatus>;
+  saveDetails?(input: Readonly<{ entry: ReadPracticeAuthorization; expected: PracticeAuthorizationExpected;
+    details: PracticeFilingDetails }>, signal: AbortSignal): Promise<PracticeAuthorizationStatus>;
+  review?(input: PracticeReview, signal: AbortSignal): Promise<PracticeAuthorizationStatus>;
+  verify?(input: PracticeAnswer, signal: AbortSignal): Promise<PracticeAuthorizationStatus>;
   confirm(input: ConfirmPracticeAuthorization, signal: AbortSignal): Promise<PracticeAuthorizationResult>;
 }>;
 
@@ -137,8 +153,31 @@ function validReceipt(value: unknown): value is PracticeAuthorizationReceipt {
     && validPracticeAuthorizationExpected(value.expected);
 }
 
+export function validPracticeAnswer(value: unknown): value is PracticeAnswer {
+  return exact(value, ['entry', 'attemptId', 'answer']) && validReadPracticeAuthorization(value.entry)
+    && uuid(value.attemptId) && (value.answer === 'Austin' || value.answer === 'Dallas');
+}
+export function validPracticeReview(value: unknown): value is PracticeReview {
+  return exact(value, ['entry', 'reviewId', 'reviewed']) && validReadPracticeAuthorization(value.entry)
+    && uuid(value.reviewId) && value.reviewed === true;
+}
+function validPracticeVerification(value: unknown): value is PracticeVerification {
+  if (exact(value, ['step', 'sample', 'idPdf'])) return value.step === 'details'
+    && (value.sample === 'primary' || value.sample === 'spouse') && typeof value.idPdf === 'string'
+    && value.idPdf.length <= 4096 && value.idPdf.length % 4 === 0 && /^JVBERi0[A-Za-z0-9+/]+={0,2}$/.test(value.idPdf);
+  if (exact(value, ['step', 'reviewId', 'returnOpened', 'formOpened'])) return value.step === 'review'
+    && uuid(value.reviewId) && typeof value.returnOpened === 'boolean' && typeof value.formOpened === 'boolean';
+  if (exact(value, ['step'])) return value.step === 'passed' || value.step === 'locked' || value.step === 'blocked';
+  return exact(value, ['step', 'attemptId', 'city', 'failures']) && value.step === 'question' && uuid(value.attemptId)
+    && (value.city === 'Austin' || value.city === 'Dallas') && (value.failures === 0 || value.failures === 1 || value.failures === 2);
+}
 export function validPracticeAuthorizationStatus(value: unknown): value is PracticeAuthorizationStatus {
-  if (!exact(value, ['viewerUserId', 'taxFilingCaseId', 'taxpayerSubjectId', 'state', 'expected', 'currentReceipt', 'latestReceipt'])
+  const keys = ['viewerUserId', 'taxFilingCaseId', 'taxpayerSubjectId', 'state', 'expected', 'currentReceipt', 'latestReceipt'];
+  if (object(value) && Object.hasOwn(value, 'verification')) {
+    if (!validPracticeVerification(value.verification) || !value.expected || value.currentReceipt !== null) return false;
+    keys.push('verification');
+  }
+  if (!exact(value, keys)
     || !text(value.viewerUserId, 256) || !uuid(value.taxFilingCaseId) || !uuid(value.taxpayerSubjectId)
     || !(value.expected === null || validPracticeAuthorizationExpected(value.expected))
     || !(value.currentReceipt === null || validReceipt(value.currentReceipt))

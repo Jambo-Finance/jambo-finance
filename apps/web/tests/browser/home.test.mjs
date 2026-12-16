@@ -236,6 +236,7 @@ describe('Homepage entry', () => {
         '../get-started-button': { GetStartedButton: () => null },
         '../journey/journey': { Journey: () => null },
         '@/components/imagery/client-at-home': { ClientAtHomeImage: () => null },
+        '@/features/public-tax-estimate/estimate-preview-callout': { EstimatePreviewCallout: () => null },
         '@/localization/navigation': { Link },
       },
     );
@@ -324,6 +325,23 @@ describe('Homepage entry', () => {
 });
 
 describe('Shared public page shell', () => {
+  test('lists only approved localized public pages in the sitemap', async () => {
+    const alternates = await loadPublicComponent('components/public/page-alternates.ts', {});
+    const { default: sitemap } = await loadPublicComponent('app/sitemap.ts', {
+      '@/components/public/page-alternates': alternates,
+      '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+    });
+
+    assert.deepEqual(sitemap().map(({ url }) => url), [
+      'https://jambofinance.com/en',
+      'https://jambofinance.com/en/about',
+      'https://jambofinance.com/en/help',
+      'https://jambofinance.com/sw',
+      'https://jambofinance.com/sw/about',
+      'https://jambofinance.com/sw/help',
+    ]);
+  });
+
   test('uses the reviewed flags and locale names in both public language placements', async () => {
     const react = {
       useEffect: () => {},
@@ -380,6 +398,27 @@ describe('Shared public page shell', () => {
       }
     }
     assert.deepEqual(localeChanges, ['sw', 'sw', 'en', 'en']);
+  });
+
+  test('keeps the featured Blog article at the same path in both locales', async () => {
+    const { featuredArticle, featuredArticleHref } = await loadPublicComponent(
+      'app/[locale]/(public)/blog/articles.ts', {},
+    );
+    const { getPublicPageAlternates } = await loadPublicComponent(
+      'components/public/page-alternates.ts', {},
+    );
+    for (const locale of ['en', 'sw']) {
+      const catalog = JSON.parse(await readFile(new URL(
+        '../../message-catalogs/blog/' + locale + '.json', import.meta.url,
+      ), 'utf8'));
+      const article = catalog[featuredArticle.messageKey];
+      assert.ok(article.title && article.summary && article.imageAlt);
+      assert.match(article.markdown, /^## /m);
+      assert.deepEqual(getPublicPageAlternates(locale, featuredArticleHref.slice(1)), {
+        canonical: '/' + locale + featuredArticleHref,
+        languages: { en: '/en' + featuredArticleHref, 'sw-TZ': '/sw' + featuredArticleHref },
+      });
+    }
   });
 
   test('keeps the localized chrome, main landmark and skip link wired to each page', async () => {

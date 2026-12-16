@@ -47,6 +47,20 @@ Web producers. Review delivery eligibility and feedback handling first.
 [Worker settings and release order](../../../../worker/README.md#staff-workspace-notice-delivery) ·
 [Support migrations](../../../migrations/README.md#general-support-claim-and-staff-notices).
 
+Staff/Admin replies enqueue a brief requester notice with the saved message and
+event. A contribution to the author's own requester ticket intentionally sends
+no self-notice. Requester and guest replies create an assignee notice only for
+open, assigned tickets with Staff notices enabled. Delivery additionally needs
+its existing enablement setting. Exact retry returns before another enqueue;
+the worker rechecks the recipient and current authority before sending.
+
+If a client reports a missing Case notice, guide them to Dashboard. Refer a
+missing saved Case action or a disputed notice to authorized Case Staff; Mail
+owns delivery review. General Support reply notices and saved Staff Case notice
+outcomes have separate records and permissions. Keep tax details and delivery
+internals in the protected Case or operator tools. Provider acceptance does not
+establish inbox arrival.
+
 ## Checks and release
 
 From the repository root, use the existing menu or select a named run.
@@ -56,6 +70,7 @@ pnpm test --menu
 pnpm test support signed-in-controller
 pnpm test support guest-controller
 pnpm test support-http signed-in
+pnpm test support-http reply-notification-policy
 pnpm test support-db signed-in
 pnpm test support browser-guest-flows
 ```
@@ -63,6 +78,33 @@ pnpm test support browser-guest-flows
 Database sections use disposable PostgreSQL and synthetic data. See the
 [database guide](../../../tests/database/README.md) for tools and build order.
 The [browser guide](../../../tests/browser/README.md) covers launch and cleanup.
+
+The December 14 server-only reply policy check reproduced an unnecessary mail
+configuration failure on a suppressed self-reply. Origin validation now follows
+that suppression; real notices still require canonical outbound configuration.
+All three new policy checks passed without a database or sender. Scoped lint,
+syntax and whitespace checks passed. No new Mail API or event is needed; live
+delivery and browser response-time acceptance remain outside this result.
+The [reply notification record](../../../../../docs/output/.tmp/general-support-reply-notice-2026-12-14-638qo8n4/verification.json)
+owns the source audit and focused results.
+
+### Phone reopening
+
+`pnpm test support browser-phone-reopen` previews the focused check without
+starting resources. In an assigned isolated window, add `--run` and
+`--deadline-utc=<UTC stop within ten minutes>`. The existing disposable database
+fixture supplies one fictional resolved ticket. The browser checks customer
+reopening, Staff denial and fresh Active work/My work reads. Mail, push and the
+normal app stay outside this check. It reserves 90 seconds for cleanup.
+
+The December 10 run passed all four assertions: Staff reopening was denied,
+the customer reopened once at 390×844, and the retained assignee found the same
+ticket in Active work and My work after fresh reads. Visible open status took
+182.4 ms in one sample; this does not establish p95 or physical-phone acceptance.
+An already-open Staff queue still needs a fresh read. All owned resources closed,
+and the local container was verified absent. Current tested sources stayed exact.
+The [phone reopening record](../../../../../docs/output/.tmp/general-support-phone-reopen-9tNAFp/receipt.json)
+owns the requests, screenshots, setup corrections and cleanup.
 
 ### Signed-in timing checks
 

@@ -7,7 +7,8 @@ import { WorkspaceFrame } from '@/features/staff-workspace/frame';
 import { workspacePageSettings } from '@/features/staff-workspace/page-settings';
 import { getAuthenticationMessages } from '@/features/authentication/messages';
 import { isLocalPreparationPilotEnabled } from '@/server/tax-filing-cases/preparation-pilot';
-import { getIntakeMockConfiguration } from '@/server/tax-filing-cases/intake-mock-runtime';
+import { isOrdinaryPreparationPickupConfigured } from '@/server/tax-filing-cases/ordinary-intake-review-runtime';
+import { getStaffIntakeSubmissionPolicy } from '@/server/tax-filing-cases/staff-intake-submission-policy';
 import { StaffIntakeSubmissionsProvider } from '@/features/staff-workspace/intake-submissions';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
@@ -23,12 +24,15 @@ export default async function StaffLayout({ children, params }: {
     getAuthenticationMessages(settings.locale),
     getNotificationMessages(settings.locale),
   ]);
+  const intakePolicy = getStaffIntakeSubmissionPolicy(origin);
+  const preparationEnabled = isLocalPreparationPilotEnabled() || isOrdinaryPreparationPickupConfigured(origin);
   return (
     <ToastProvider dismissLabel={notifications.dismissLabel} viewportLabel={notifications.viewportLabel}>
       <WorkspaceProvider locale={settings.locale} labels={settings.labels} origin={origin}>
-        <StaffIntakeSubmissionsProvider enabled={Boolean(getIntakeMockConfiguration())}>
+        <StaffIntakeSubmissionsProvider rehearsalEnabled={Boolean(intakePolicy?.mockCaseIds.length)}
+          ordinaryEnabled={Boolean(intakePolicy?.ordinaryAuthority)}>
           <WorkspaceFrame navigationLabels={settings.navigationLabels} authenticationMessages={authenticationMessages}
-            preparationEnabled={isLocalPreparationPilotEnabled()}>{children}</WorkspaceFrame>
+            preparationEnabled={preparationEnabled}>{children}</WorkspaceFrame>
         </StaffIntakeSubmissionsProvider>
       </WorkspaceProvider>
     </ToastProvider>

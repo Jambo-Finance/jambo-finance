@@ -129,6 +129,7 @@
       }
     },
     "Navigation": {
+      "estimatePreview": "Estimate preview",
       "help": "Help",
       "blog": "Blog",
       "openMenu": "Open navigation",

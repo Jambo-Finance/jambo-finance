@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
+import { ArrowRight } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Timestamp } from '@/components/formatting/timestamp';
 import type { StaffNotice, StaffNoticePage } from '@/features/general-support/contracts';
 import { createGeneralSupportClient, GeneralSupportRequestError } from '@/features/general-support/http-client';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
+import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import { Link } from '@/localization/navigation';
 import type { WorkspaceCaseStaffNotice } from '@/server/staff-workspace/contracts';
 import { useWorkspace } from './context';
@@ -34,6 +36,7 @@ function StaffNotices({ domain }: { domain: NoticeDomain }) {
 
 function NoticeListSection({ domain, epoch, userId, sessionId }: { domain: NoticeDomain; epoch: number; userId: string; sessionId: string }) {
   const { controller, labels, locale } = useWorkspace();
+  const noticeListId = useId();
   const [query, setQuery] = useState<{ version: number; afterId?: string }>({ version: 0 });
   const [result, setResult] = useState<(NoticeList & { version: number }) | null>(null);
   useEffect(() => {
@@ -76,7 +79,7 @@ function NoticeListSection({ domain, epoch, userId, sessionId }: { domain: Notic
   const loading = result?.version !== query.version;
   const visible = loading && !query.afterId ? null : result;
   const copy = domain === 'general' ? labels.supportNotices : labels.caseNotices;
-  return <section className='workspace-work-section' aria-busy={loading}>
+  return <section className='workspace-work-section workspace-notices' aria-busy={loading}>
     <div className='workspace-work-section-heading'>
       <h3>{copy.title}</h3>
       <Button variant='secondary' disabled={loading} onClick={() => setQuery(value => ({ version: value.version + 1 }))}>{labels.common.refresh}</Button>
@@ -84,14 +87,28 @@ function NoticeListSection({ domain, epoch, userId, sessionId }: { domain: Notic
     {!visible ? <p className='sr-only' role='status'>{labels.common.loading}</p> : <>
       {visible.error && <p role='alert' className='workspace-error'>{copy.unavailable}</p>}
       {visible.notices.length > 0 ? <ul className='workspace-work-rows'>
-        {visible.notices.map(notice => <li key={notice.id} className='workspace-task'>
-          <Link className='workspace-link' href={{
-            pathname: 'ticketId' in notice ? `/staff/work/general-support/${notice.ticketId}` : `/staff/work/conversations/${notice.taxFilingCaseId}`,
-            ...('ticketId' in notice && notice.kind === 'claim-requested' ? { query: { queue: 'needsApproval' } } : {}),
-          }}>{'ticketId' in notice ? labels.supportNotices[notice.kind] : <span>{labels.caseNotices[notice.kind]} · <span className='whitespace-nowrap'>
-            <CaseReference value={notice.taxFilingCaseId} /></span></span>}</Link>
-          <span className='workspace-muted'><Timestamp value={notice.createdAt} locale={locale} /></span>
-        </li>)}
+        {visible.notices.map(notice => {
+          const titleId = `${noticeListId}-${notice.id}-title`, actionId = `${noticeListId}-${notice.id}-open`;
+          return <li key={notice.id} className='workspace-task workspace-notice'>
+            <div className='workspace-notice-content'>
+              <strong id={titleId} className='workspace-notice-title'>{'ticketId' in notice ? labels.supportNotices[notice.kind]
+                : <>{labels.caseNotices[notice.kind]} · <span className='whitespace-nowrap'>
+                  <CaseReference value={notice.taxFilingCaseId} /></span></>}
+              </strong>
+              <span className='workspace-muted workspace-notice-time'><Timestamp value={notice.createdAt} locale={locale} /></span>
+            </div>
+            <Button asChild variant='secondary'>
+              <Link className='workspace-notice-open' aria-labelledby={`${actionId} ${titleId}`} href={{
+                pathname: 'ticketId' in notice ? `/staff/work/general-support/${notice.ticketId}` : `/staff/work/conversations/${notice.taxFilingCaseId}`,
+                ...('ticketId' in notice && notice.kind === 'claim-requested' ? { query: { queue: 'needsApproval' } } : {}),
+              }}><span id={actionId}>{'ticketId' in notice
+                ? notice.kind === 'claim-requested' ? labels.work.reviewClaim : labels.work.openRequest
+                : conversationListLabels[locale].open}</span>
+                <ArrowRight aria-hidden='true' />
+              </Link>
+            </Button>
+          </li>;
+        })}
       </ul> : !visible.error && <p className='workspace-muted'>{copy.empty}</p>}
       {visible.nextAfterId && <Button variant='secondary' disabled={loading} onClick={() => setQuery(value => ({
         version: value.version + 1, afterId: visible.nextAfterId!,

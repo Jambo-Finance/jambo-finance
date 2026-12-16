@@ -12,6 +12,7 @@ export function getPublicLabels(locale: Locale) {
       navigation: LocaleNavigation.navigation,
       language: LocaleNavigation.label,
       howItWorks: Landing.Hero.howItWorks,
+      estimatePreview: Landing.Navigation.estimatePreview,
       ...ThemeSwitch,
       about: Landing.Continuation.Footer.about,
       help: Landing.Navigation.help,

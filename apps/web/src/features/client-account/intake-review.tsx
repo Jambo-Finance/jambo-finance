@@ -38,14 +38,16 @@ type SavedAnswerPresentation = {
   answerSubject: (step: string) => string | null | undefined;
   answerValue: (step: string) => string;
   answerEvidence: (step: string) => { label: string; replacesMissing: boolean } | null;
-  answerSteps: Step[]; householdSteps: Step[]; incomeSteps: Step[];
+  answerSteps: Step[]; householdSteps: SavedAnswerStep[]; incomeSteps: Step[];
   householdSummary: string; incomeSummary: string;
-  renderAnswerGroup: (steps: readonly Step[], presentation?: 'summary' | 'document', fieldLabels?: SavedAnswerFieldLabels) => ReactNode;
+  renderAnswerGroup: (steps: readonly SavedAnswerStep[], presentation?: 'summary' | 'document', fieldLabels?: SavedAnswerFieldLabels) => ReactNode;
 };
 type SavedAnswerFieldLabels = Readonly<{
   fields: Partial<Record<keyof typeof intakeLabels.en.guided.questions, string>>;
   parentHome?: string;
 }>;
+type SavedAnswerStep = Step | `dependent-custody-release:${number}`;
+
 function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear'>, locale: 'en' | 'sw',
   selectedReview?: IntakeReview, personId?: string): SavedAnswerPresentation {
   const labels = intakeLabels[locale];
@@ -184,6 +186,7 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       case 'dependent-filer-support': return choice(dependent?.filerSupport);
       case 'dependent-joint-return': return choice(dependent?.jointReturn);
       case 'dependent-other-claimant': return choice(dependent?.otherClaimant);
+      case 'dependent-custody-release': return choice(dependent?.custodyOrRelease);
       case 'qualifying-person': return guided?.qualifyingPerson ? guidedCopy.people[guided.qualifyingPerson] : copy.notAnswered;
       case 'home-costs': return choice(guided?.homeCosts);
       case 'residence': return residenceStates.find(([code]) => code === answers.residenceState)?.[1] ?? copy.notAnswered;
@@ -228,7 +231,11 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
 
   const answerSteps = intakeSteps(answers, intake.taxYear).filter(step => step !== 'documents' && step !== 'review');
   const householdSteps = answerSteps.filter(step => ['filing', 'dependents', 'dependent-count', 'qualifying-person', 'home-costs', 'residence']
-    .includes(step) || step.startsWith('dependent-') || step.startsWith('joint-'));
+    .includes(step) || step.startsWith('dependent-') || step.startsWith('joint-')).flatMap<SavedAnswerStep>(step => {
+    if (!step.startsWith('dependent-other-claimant:')) return [step];
+    const index = Number(step.split(':')[1]);
+    return guided?.dependents?.[index]?.custodyOrRelease === undefined ? [step] : [step, `dependent-custody-release:${index}`];
+  });
   const incomeSteps = answerSteps.filter(step => !householdSteps.includes(step));
   const householdSummary = [answers.filingStatus && labels.filingStatuses[answers.filingStatus],
     residenceStates.find(([code]) => code === answers.residenceState)?.[1],
@@ -242,8 +249,8 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
     [guided?.wages, guided?.business, guided?.has1099Forms].includes('unsure') && guidedCopy.choices.unsure,
   ].filter(Boolean).join(' · ') || copy.noneListed;
 
-  function renderAnswerGroup(steps: readonly Step[], presentation: 'summary' | 'document' = 'summary', fieldLabels?: SavedAnswerFieldLabels) {
-    const groups = new Map<string, { title: string | null; steps: Step[] }>();
+  function renderAnswerGroup(steps: readonly SavedAnswerStep[], presentation: 'summary' | 'document' = 'summary', fieldLabels?: SavedAnswerFieldLabels) {
+    const groups = new Map<string, { title: string | null; steps: SavedAnswerStep[] }>();
     for (const step of steps) {
       const spouseStep = step.startsWith('spouse-');
       const [base, rowText] = (spouseStep && fieldLabels ? step.slice(7) : step).split(':');
@@ -258,15 +265,16 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       const groupId = spouseStep && fieldLabels ? `spouse:${subject}` : subject;
       const person = guided?.joint?.spouseName || guidedCopy.joint.spouseIncome;
       const groupTitle = spouseStep && fieldLabels ? [person, title].filter(Boolean).join(' · ') : title;
-      const group = groups.get(groupId) ?? { title: groupTitle, steps: [] as Step[] };
+      const group = groups.get(groupId) ?? { title: groupTitle, steps: [] as SavedAnswerStep[] };
       group.steps.push(step);
       groups.set(groupId, group);
     }
-    const list = (steps: readonly Step[]) => <dl className='intake-review-answers'>
+    const list = (steps: readonly SavedAnswerStep[]) => <dl className='intake-review-answers'>
       {steps.map(step => {
         const spouseStep = step.startsWith('spouse-');
         const base = (spouseStep ? step.slice(7) : step).split(':')[0] as keyof typeof guidedCopy.questions;
-        const question = base === 'home-costs' && guided?.qualifyingPerson === 'parent'
+        const question = step.startsWith('dependent-custody-release:') ? guidedCopy.householdConfirmation.custodyRelease
+          : base === 'home-costs' && guided?.qualifyingPerson === 'parent'
           ? fieldLabels?.parentHome ?? guidedCopy.parentHome
           : fieldLabels?.fields[base] ?? (spouseStep && base in guidedCopy.spouseQuestions
             ? guidedCopy.spouseQuestions[base as keyof typeof guidedCopy.spouseQuestions] : guidedCopy.questions[base]);
@@ -403,16 +411,23 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
 
 /** The same saved answers and receipt titles are read-only in Staff Workspace. */
 export function IntakeSavedPackageSummary({ review, locale, showClientHint = true,
-  presentation = 'summary', sectionIdPrefix = 'intake-document', fieldLabels, separateJointIncome = false }: {
+  presentation = 'summary', sectionIdPrefix = 'intake-document', fieldLabels, separateJointIncome = false, renderFileAction, fileChecks,
+  fileSectionTitle, additionalFileRows, fileStatus }: {
   review: IntakeReview; locale: 'en' | 'sw'; showClientHint?: boolean;
   presentation?: 'summary' | 'document'; sectionIdPrefix?: string; fieldLabels?: SavedAnswerFieldLabels;
   separateJointIncome?: boolean;
+  renderFileAction?: (file: GuidedDocumentReceipt, title: string) => ReactNode;
+  fileChecks?: ReactNode;
+  fileSectionTitle?: string;
+  additionalFileRows?: readonly ReactNode[];
+  fileStatus?: (file: GuidedDocumentReceipt) => string | undefined;
 }) {
   const { Review: copy, Documents: documents } = intakeLabels[locale];
   const separatePeople = presentation === 'document' && separateJointIncome;
   const { fileTitle, personName, householdSteps, incomeSteps, householdSummary, incomeSummary,
     renderAnswerGroup } = savedAnswerPresentation(review, locale, review);
-  const filesSummary = (review.files.length === 1 ? copy.oneFile : copy.fileCount).replace('{count}', String(review.files.length));
+  const fileCount = review.files.length + (additionalFileRows?.length ?? 0);
+  const filesSummary = (fileCount === 1 ? copy.oneFile : copy.fileCount).replace('{count}', String(fileCount));
   const teamSummary = (review.questions.length === 1 ? copy.oneQuestion : copy.questionCount).replace('{count}', String(review.questions.length));
   function section(id: string, title: string, summary: string, icon: ReactNode, children: ReactNode) {
     if (presentation === 'document') return <section className='intake-document-section' data-review-section={id}
@@ -435,8 +450,9 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
         )}</Fragment>;
       }) : section('income', copy.income, incomeSummary, <Wallet aria-hidden='true' size={20} />,
         renderAnswerGroup(incomeSteps, presentation, fieldLabels))}
-      {section('files', copy.files, filesSummary, <FileText aria-hidden='true' size={20} />,
-        review.files.length === 0 ? <p className='account-status'>{copy.noFiles}</p> : <ul className='grid min-w-0 gap-2'>
+      {section('files', fileSectionTitle ?? copy.files, filesSummary, <FileText aria-hidden='true' size={20} />, <>
+        {fileChecks}
+        {fileCount === 0 ? <p className='account-status'>{copy.noFiles}</p> : <ul className='grid min-w-0 gap-2'>
           {review.files.map(file => <li key={file.versionId} data-review-file-version={file.versionId}
             data-version-id={file.versionId} className='grid min-w-0 gap-1 wrap-anywhere'>
             <strong>{fileTitle(file)}</strong>
@@ -444,10 +460,13 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
               {documents.people[file.owner]} · {documents.uploadedBy} {documents.people[file.uploadedBy]}
             </span>}
             <span className='text-sm text-muted-foreground'>{review.draftFilesHash && file.kind === 'w2' && <>{intakeLabels[locale].Documents.formNumber.replace('{number}', String(file.formNumber))} · </>}
-              {review.draftFilesHash ? reviewFilePartLabel(file, review.files, locale) : documentPartLabel(file.part, locale)} · {copy.received}
+              {review.draftFilesHash ? reviewFilePartLabel(file, review.files, locale) : documentPartLabel(file.part, locale)} · {fileStatus?.(file) ?? copy.received}
               {file.contentType === 'application/pdf' ? ' · PDF' : ` · ${copy.photo}`}</span>
+            {renderFileAction?.(file, fileTitle(file))}
           </li>)}
-        </ul>)}
+          {additionalFileRows}
+        </ul>}
+      </>)}
       {review.questions.length > 0 && section('questions', copy.questions, teamSummary, <MessageSquare aria-hidden='true' size={20} />, <>
         {showClientHint && <p className='account-status'>{copy.questionsHint}</p>}
         <ul className='grid min-w-0 gap-2'>
@@ -485,10 +504,11 @@ function answerFingerprint(value: unknown): string {
   }) ?? '';
 }
 
-function matchesConfirmation(confirmation: IntakeReviewConfirmation, intent: IntakeReviewSendInput) {
+function matchesConfirmation(confirmation: IntakeReviewConfirmation, intent: IntakeReviewSendInput, mode: IntakeReviewConfirmation['mode']) {
   return confirmation.taxFilingCaseId === intent.taxFilingCaseId && confirmation.revision === intent.expectedRevision
     && confirmation.reviewToken === intent.reviewToken && confirmation.requestId === intent.requestId
-    && confirmation.mode === 'local-rehearsal' && confirmation.caseStatus === 'DRAFT';
+    && confirmation.mode === mode && (confirmation.caseStatus === 'DRAFT'
+      || mode === 'ordinary' && confirmation.caseStatus === 'READY_FOR_STAFF');
 }
 
 function reviewReadyForSend(review: IntakeReview) {
@@ -499,7 +519,7 @@ function reviewReadyForSend(review: IntakeReview) {
 /** Every case, viewer and saved answer snapshot gets its own cancellable review. */
 export function IntakeReviewStep(props: IntakeReviewStepProps) {
   const identity = JSON.stringify([props.viewerUserId, props.intake.taxFilingCaseId, props.intake.revision,
-    answerFingerprint(props.intake.answers)]);
+    props.intake.ordinaryReviewEnabled === true, answerFingerprint(props.intake.answers)]);
   return <IntakeReviewContent key={identity} {...props} />;
 }
 
@@ -509,9 +529,13 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   const sendCopy = submissionMode ? labels.Submission : copy;
   const caseId = intake.taxFilingCaseId;
   const revision = intake.revision;
+  const ordinary = intake.ordinaryReviewEnabled === true;
+  const mode = ordinary ? 'ordinary' : 'local-rehearsal';
+  const ordinaryDraft = ordinary ? intake : null;
   const answersKey = answerFingerprint(intake.answers);
   const [review, setReview] = useState<IntakeReview | null>(null);
   const [reviewCurrent, setReviewCurrent] = useState(false);
+  const [waitingForSelection, setWaitingForSelection] = useState(false);
   const [busy, setBusy] = useState<'read' | 'send' | 'practice' | null>('read');
   const [error, setError] = useState<ReviewError | null>(null);
   const [acknowledgedToken, setAcknowledgedToken] = useState<string | null>(null);
@@ -550,12 +574,26 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     try {
       if (completeChecks) await completeChecks(controller.signal);
       controller.signal.throwIfAborted();
-      const selectedVersionIds = forChooser ? undefined : selectedVersions.current;
+      let selectedVersionIds = forChooser ? undefined : selectedVersions.current;
+      if (ordinaryDraft) {
+        const selection = await client.readFileSelection?.(ordinaryDraft, controller.signal);
+        controller.signal.throwIfAborted();
+        if (generation.current !== epoch || request.current !== controller) return;
+        setWaitingForSelection(selection === 'checking');
+        if (!selection || selection === 'checking') {
+          setReview(null);
+          setAcknowledgedToken(null);
+          if (selection !== 'checking') setError('selection');
+          return;
+        }
+        selectedVersionIds = selection;
+      }
       const next = await client.read({ taxFilingCaseId: caseId, ...(selectedVersionIds && { selectedVersionIds }) }, controller.signal);
       controller.signal.throwIfAborted();
       if (generation.current !== epoch || request.current !== controller) return;
       if (progress && (progressStopped.current || document.visibilityState !== 'visible')) return;
       if (next.viewerUserId !== viewerUserId || next.taxFilingCaseId !== caseId || next.revision !== revision
+        || (next.checklistVersion === 'guided-office-v3') !== ordinary
         || answerFingerprint(next.answers) !== answersKey || Boolean(next.draftFilesHash) !== Boolean(selectedVersionIds)
         || selectedVersionIds && (next.files.length !== selectedVersionIds.length
           || next.files.some((file, index) => file.versionId !== selectedVersionIds[index]))) {
@@ -566,7 +604,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         return;
       }
       const pending = retainedIntent.current;
-      if (pending && (next.confirmation && matchesConfirmation(next.confirmation, pending)
+      if (pending && (next.confirmation && matchesConfirmation(next.confirmation, pending, mode)
         || pending.reviewToken !== next.reviewToken)) rememberIntent(null);
       setReview(next);
       setReviewCurrent(true);
@@ -579,6 +617,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         // Keep only the last admitted display through a transport failure.
         // Explicit denial or invalid data still removes the previous snapshot.
         if (cause instanceof IntakeRequestError && cause.statusCode < 500) setReview(null);
+        setWaitingForSelection(false);
         setAcknowledgedToken(null);
         setError(completeChecks ? 'practice' : !forChooser && selectedVersions.current && cause instanceof IntakeRequestError
           && cause.statusCode === 409 ? 'selection' : 'load');
@@ -590,7 +629,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         setBusy(null);
       }
     }
-  }, [answersKey, caseId, client, rememberIntent, revision, viewerUserId]);
+  }, [answersKey, caseId, client, mode, ordinary, ordinaryDraft, rememberIntent, revision, viewerUserId]);
 
   const cancelPending = useCallback(() => {
     // These refs own the current request, including sends started after the effect.
@@ -626,16 +665,17 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   const confirmed = acknowledgedToken !== null && acknowledgedToken === review?.reviewToken;
   const currentConfirmation = review?.confirmation?.reviewToken === review?.reviewToken
     && review?.confirmation?.revision === review?.revision ? review?.confirmation : null;
+  const waitingForChecks = waitingForSelection || Boolean(reviewCurrent && review?.files.length
+    && review.gates.some(gate => gate.id === 'file-safety' && gate.status === 'pending'));
   useEffect(() => {
-    if (!reviewCurrent || !review || busy !== null || error !== null || intent !== null || choosing !== null
-      || currentConfirmation || review.files.length === 0 || progressStopped.current
-      || !review.gates.some(gate => gate.id === 'file-safety' && gate.status === 'pending')
+    if (!waitingForChecks || busy !== null || error !== null || intent !== null || choosing !== null
+      || currentConfirmation || progressStopped.current
       || document.visibilityState !== 'visible') return;
     const remaining = progressDeadline.current - Date.now();
     if (remaining <= 0) return;
     const timer = setTimeout(() => { void refresh(undefined, false, true); }, Math.min(1500, remaining));
     return () => clearTimeout(timer);
-  }, [busy, choosing, currentConfirmation, error, intent, refresh, review, reviewCurrent]);
+  }, [busy, choosing, currentConfirmation, error, intent, refresh, waitingForChecks]);
   const retryMatches = Boolean(review && intent && intent.taxFilingCaseId === caseId
     && intent.expectedRevision === revision && intent.reviewToken === review.reviewToken);
 
@@ -658,7 +698,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
       const result = await client.send(nextIntent, controller.signal);
       controller.signal.throwIfAborted();
       if (generation.current !== epoch || request.current !== controller) return;
-      if (result.viewerUserId !== viewerUserId || !matchesConfirmation(result.confirmation, nextIntent)) {
+      if (result.viewerUserId !== viewerUserId || !matchesConfirmation(result.confirmation, nextIntent, mode)) {
         throw new Error('The review confirmation does not match this request.');
       }
       setReview({ ...review, confirmation: result.confirmation });
@@ -706,18 +746,28 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     void refresh();
   }
   const missing = review?.requirements.filter(requirement => requirement.status === 'missing') ?? [];
+  const receivedRequirements = review?.requirements.filter(requirement => requirement.status !== 'missing') ?? [];
+  const requirementStatus = { ...copy.requirementStatus, blocked: copy.gateStatus.blocked };
   const pendingGates = review?.gates.filter(gate => gate.status !== 'ready') ?? [];
+  const fileSafetyBlocked = pendingGates.some(gate => gate.id === 'file-safety' && gate.status === 'blocked');
+  const requiredFileBlocked = receivedRequirements.some(requirement => requirement.status === 'blocked');
+  const pendingHelpGates = pendingGates.filter(gate => gate.status === 'pending'
+    && !(gate.id === 'documents' && fileSafetyBlocked));
   const completedGates = review?.gates.filter(gate => gate.status === 'ready') ?? [];
   const confirmationDate = review?.confirmation && new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
     dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date(review.confirmation.sentAt));
   function gateHelp(gate: IntakeReview['gates'][number]) {
-    if (gate.id !== 'documents' || missing.length > 0) return copy.gateHelp[gate.id];
-    if (gate.status === 'blocked' && review?.questions.some(question => question.code === 'joint-agreement')) {
+    if (gate.id === 'file-safety' && gate.status === 'blocked') return copy.filesNeedAttention;
+    if (gate.id !== 'documents') return copy.gateHelp[gate.id];
+    if (gate.status === 'blocked' && missing.length === 0
+      && review?.questions.some(question => question.code === 'joint-agreement')) {
       return copy.questionCodes['joint-agreement'];
     }
-    return review?.questions.some(question => question.code === 'missing-answers')
-      ? copy.gateHelp.documents : copy.waitingFileChecks;
+    if (missing.length > 0 || review?.questions.some(question => question.code === 'missing-answers')) {
+      return copy.gateHelp.documents;
+    }
+    return gate.status === 'pending' ? copy.waitingFileChecks : copy.gateHelp.documents;
   }
 
 
@@ -733,9 +783,10 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     </div>
     </div>
     <div className='guided-intake-content' data-intake-scroll role='region' aria-labelledby='guided-intake-question'>
-    <p className='account-status'>{sendCopy.practiceNotice}</p>
-    {submissionMode && documentSnapshot?.safety && choosing === null
-      && (review?.checklistVersion === 'guided-local-v3' && review.files.length > 0 || error === 'selection') && <div className='grid gap-2'>
+    {!ordinary && <p className='account-status'>{sendCopy.practiceNotice}</p>}
+    {ordinary && waitingForSelection && <p className='account-status' role='status'>{copy.waitingFileChecks}</p>}
+    {ordinary && reviewCurrent && review?.draftFilesHash && <p className='account-status' role='status'>{labels.Submission.selectedFilesNotice}</p>}
+    {!ordinary && submissionMode && choosing === null && (review?.checklistVersion === 'guided-local-v3' && review.files.length > 0 || error === 'selection') && <div className='grid gap-2'>
       {reviewCurrent && review?.draftFilesHash && <p role='status'>{labels.Submission.selectedFilesNotice}</p>}
       <Button type='button' variant='secondary' data-review-choose-files disabled={busy !== null || intent !== null}
         onClick={openChooser}>{labels.Submission.chooseFiles}</Button>
@@ -776,27 +827,31 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     </div>}
     {review && choosing === null && <>
       {missing.length > 0 && <section aria-labelledby='intake-review-missing-files'>
-      <h3 id='intake-review-missing-files'>{copy.filesStillNeeded}</h3>
-      <ul className='intake-review-missing' aria-labelledby='intake-review-missing-files'>
-        {missing.map(requirement => <li key={requirement.id} data-review-missing={requirement.id}
-          data-review-requirement={requirement.id} data-review-status={requirement.status}>
-          <strong>{requirementTitle(requirement)}</strong><span>{copy.requirementStatus.missing}</span>
-        </li>)}
-      </ul>
+        <h3 id='intake-review-missing-files'>{copy.filesStillNeeded}</h3>
+        <ul className='intake-review-missing' aria-labelledby='intake-review-missing-files'>
+          {missing.map(requirement => <li key={requirement.id} data-review-missing={requirement.id}
+            data-review-requirement={requirement.id} data-review-status={requirement.status}>
+            <strong>{requirementTitle(requirement)}</strong><span>{copy.requirementStatus.missing}</span>
+          </li>)}
+        </ul>
       </section>}
       <div className='intake-review-layout'>
       <div className='intake-review-send-panel'>
       {(missing.length > 0 || pendingGates.length > 0) && <section className='intake-review-attention' aria-labelledby='intake-review-before-send'>
         <h3 id='intake-review-before-send'>{copy.beforeSend}</h3>
         <ul className='intake-review-checks'>
-          {pendingGates.map(gate => <li key={gate.id} data-review-gate={gate.id} data-review-status={gate.status}>
-            <strong>{copy.gates[gate.id]}</strong> · {copy.gateStatus[gate.status]}
-            {gate.status === 'blocked' && <p className='account-status'>{gateHelp(gate)}</p>}
-          </li>)}
+          {pendingGates.map(gate => {
+            const status = gate.id === 'documents' && gate.status === 'pending' && requiredFileBlocked
+              ? 'blocked' : gate.status;
+            return <li key={gate.id} data-review-gate={gate.id} data-review-status={status}>
+              <strong>{copy.gates[gate.id]}</strong> · {copy.gateStatus[status]}
+              {gate.status === 'blocked' && <p className='account-status'>{gateHelp(gate)}</p>}
+            </li>;
+          })}
         </ul>
-        {pendingGates.some(gate => gate.status === 'pending') && <IntakeDisclosure className='intake-review-help'>
+        {pendingHelpGates.length > 0 && <IntakeDisclosure className='intake-review-help'>
           <summary><span>{copy.checksHelp}</span><IntakeDisclosureAction locale={locale} /></summary>
-          <ul className='intake-review-checks'>{pendingGates.filter(gate => gate.status === 'pending').map(gate => <li key={gate.id}>
+          <ul className='intake-review-checks'>{pendingHelpGates.map(gate => <li key={gate.id}>
             <strong>{copy.gates[gate.id]}</strong><p className='account-status'>{gateHelp(gate)}</p>
           </li>)}</ul>
         </IntakeDisclosure>}
@@ -808,16 +863,26 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
           data-review-gate={gate.id} data-review-status={gate.status}>{copy.gates[gate.id]} · {copy.gateStatus.ready}</li>)}</ul>
       </IntakeDisclosure>}
       </div>
-      <IntakeSavedPackageSummary review={review} locale={locale} />
+      <IntakeSavedPackageSummary review={review} locale={locale} fileChecks={receivedRequirements.length > 0
+        && (reviewCurrent || error === null) && <section className='intake-review-attention' aria-labelledby='intake-review-file-checks'>
+          <h3 id='intake-review-file-checks'>{copy.gates['file-safety']}</h3>
+          <ul className='intake-review-checks divide-y divide-border' aria-labelledby='intake-review-file-checks' aria-live='polite' aria-relevant='text'>
+            {receivedRequirements.map(requirement => <li key={requirement.id} data-review-requirement={requirement.id}
+              data-review-status={requirement.status} className='flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-1.5'>
+              <strong className='min-w-0 wrap-anywhere'>{requirementTitle(requirement)}</strong>
+              <span className='text-muted-foreground'>{requirementStatus[requirement.status]}</span>
+            </li>)}
+          </ul>
+        </section>} />
       </div>
       {review.confirmation && <section data-review-confirmation={review.confirmation.id} className='grid gap-2' role='status'>
         <h3 className='font-semibold'>{currentConfirmation ? sendCopy.confirmationTitle : sendCopy.previousConfirmation}</h3>
         <p>{copy.confirmationDate.replace('{date}', confirmationDate || '')}</p>
-        <p className='account-status'>{sendCopy.confirmationNotice}</p>
+        {review.confirmation.mode === 'local-rehearsal' && <p className='account-status'>{sendCopy.confirmationNotice}</p>}
         {!currentConfirmation && <p className='account-status'>{copy.changedSinceConfirmation}</p>}
       </section>}
     </>}
-    {practiceChecks && <IntakeDisclosure className='grid gap-2'>
+    {!ordinary && practiceChecks && <IntakeDisclosure className='grid gap-2'>
       <summary className='cursor-pointer font-semibold'><span>{copy.practiceOptions}</span><IntakeDisclosureAction locale={locale} /></summary>
       <p className='account-status'>{copy.practiceHint}</p>
       <Button data-review-practice-checks variant='secondary' disabled={busy !== null || intent !== null}
@@ -836,8 +901,8 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         </label>
         </div>
         <div className='account-action-row'>
-        <Button data-review-documents variant='secondary' aria-label={copy.seeFileChecks} disabled={busy !== null || intent !== null} onClick={onDocuments}>
-          <FileText aria-hidden='true' size={16} />{copy.seeFileChecks}
+        <Button data-review-documents variant='secondary' disabled={busy !== null || intent !== null} onClick={onDocuments}>
+          <FileText aria-hidden='true' size={16} />{copy.documents}
         </Button>
         {intent ? <Button data-review-retry disabled={busy !== null || !ready || !retryMatches} onClick={() => void send(true)}>
           {busy === 'send' ? sendCopy.sending : copy.retry}
@@ -846,7 +911,8 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         </Button>}
         </div>
         <div className='intake-review-feedback' aria-live='polite'>
-          {error ? <p role='alert' className='account-status' data-tone='error'>{copy.errors[error]}</p>
+          {error ? <p role='alert' className='account-status' data-tone='error'>
+            {ordinary && error === 'selection' ? copy.filesNeedAttention : copy.errors[error]}</p>
             : <p id='intake-review-confirm-hint' className='account-status'>{busy === 'read' ? copy.loading : sendCopy.confirmHint}</p>}
           {error && <span id='intake-review-confirm-hint' className='sr-only'>{sendCopy.confirmHint}</span>}
         </div>

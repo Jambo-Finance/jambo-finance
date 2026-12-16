@@ -87,7 +87,7 @@ function PasskeyAvailabilityNotice({ availability }: { availability:PasskeyAvail
   return message ? <p className='authentication-status' data-tone='info' role='status'>{common(message)}</p> : null;
 }
 
-function RegistrationForm() {
+function RegistrationForm({ emailDefault }: { emailDefault?: string }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
   const controller = useAuthenticationFlow();
@@ -114,7 +114,7 @@ function RegistrationForm() {
     <p className='authentication-footer authentication-registration-sign-in-before-fields'>{signInPrompt}</p>
     <div className='authentication-fields'>
     <TextField name='name' label={t('nameLabel')} autoComplete='name' required maxLength={200} disabled={action.pending} error={errors.name && t(errors.name)} />
-    <TextField name='email' label={t('emailLabel')} hint={t('emailHint')} type='email' autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254} disabled={action.pending} error={errors.email && t(errors.email)} />
+    <TextField name='email' label={t('emailLabel')} hint={t('emailHint')} type='email' defaultValue={emailDefault} autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254} disabled={action.pending} error={errors.email && t(errors.email)} />
     <PasswordField name='password' label={t('passwordLabel')} hint={t('passwordHint')}
       showPasswordLabel={t('showPassword')} hidePasswordLabel={t('hidePassword')}
       showPasswordText={t('showPasswordText')} hidePasswordText={t('hidePasswordText')}
@@ -431,7 +431,7 @@ function SetupCompletionPanel() {
   </div>;
 }
 
-function SignInPanel({ preferPasskey = false, routedSignIn = false }: { preferPasskey?: boolean; routedSignIn?: boolean } = {}) {
+function SignInPanel({ preferPasskey = false, routedSignIn = false, emailDefault }: { preferPasskey?: boolean; routedSignIn?: boolean; emailDefault?: string } = {}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
@@ -473,7 +473,7 @@ function SignInPanel({ preferPasskey = false, routedSignIn = false }: { preferPa
       if (!email || !password) { action.setError('native.invalidCredentials'); return; }
       void action.run(()=>native.signIn(email,password),()=>form.reset());
     }}>
-      <TextField name='email' label={t('emailLabel')} type='email' defaultValue={controller.progress.email}
+      <TextField name='email' label={t('emailLabel')} type='email' defaultValue={controller.progress.email || emailDefault}
         autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254}
         disabled={action.pending || native.busy} />
       <CurrentPasswordField signIn disabled={action.pending || native.busy} />
@@ -580,12 +580,13 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp, routedSignIn }: {
+export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp, routedSignIn, emailDefault }: {
   screen: AuthenticationScreen;
   presentation?: 'page' | 'dialog';
   allowRecoveryCode?: boolean;
   recoveryHelp?: ReactNode;
   routedSignIn?: boolean;
+  emailDefault?: string;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -612,8 +613,9 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
     {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t(verificationPending ? 'verifiedHeading' : 'heading')}</h1>
     {!compactSignIn && !verificationPending && <p className='authentication-description'>{t('description')}</p>}
-    {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn} /> : screen === 'challenge'
-      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} /> : <Panel /> : <div className='authentication-form'>
+    {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn} emailDefault={emailDefault} /> : screen === 'challenge'
+      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} />
+      : screen === 'registration' ? <RegistrationForm emailDefault={emailDefault} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>
         : <Button asChild><Link href='/register'>{common('start')}</Link></Button>}</Actions>

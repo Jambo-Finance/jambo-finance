@@ -1,19 +1,23 @@
 'use client';
 
+import dynamic from 'next/dynamic';
+import { useSearchParams } from 'next/navigation';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, useTransition } from 'react';
 import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
 import { shortCaseReference } from '../tax-filing-cases/case-reference';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
-import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
+import { clientCaseIntakePath, clientIntakePath, readClientPracticeReturnSelection } from '../tax-filing-cases/client-routes';
 import { FilingArtwork } from './filing-artwork';
 import { useDashboardGreeting } from './greeting';
 import { dashboardLabels } from './labels';
+import { ClientCaseView, ClientCaseViewSkeleton } from './case-view';
 import './dashboard.css';
 
 const intakeTaxYear = 2026;
 const draftDates: Partial<Record<keyof typeof dashboardLabels, Intl.DateTimeFormat>> = {};
+const PracticeAuthorizationPanel = dynamic(() => import('../client-identity/panel').then(module => module.ClientPracticeAuthorizationPanel));
 type DraftAction = 'primary' | 'summary' | 'retry';
 
 function formatDraftDate(locale: keyof typeof dashboardLabels, value: string) {
@@ -87,7 +91,26 @@ export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: {
   </div>;
 }
 
+function PracticeReturnLanding({ selection }: { selection: NonNullable<ReturnType<typeof readClientPracticeReturnSelection>> }) {
+  const { controller, locale, state } = useClientAccount();
+  const labels = dashboardLabels[locale];
+  const viewer = state.phase === 'active' ? state.profile?.viewer : undefined;
+  return <div className='client-dashboard' data-practice-return-landing>
+    <h1 className='sr-only'>{labels.title}</h1>
+    {!selection.valid ? <p role='alert'>{labels.caseView.copyUnavailable}</p>
+      : viewer ? <PracticeAuthorizationPanel viewerUserId={viewer.userId} viewerSessionId={viewer.sessionId}
+        binding={selection.selection} locale={locale} approvedReturnCopyLabel={labels.caseView.openCopy}
+        onAccessDenied={controller.refreshAccess} />
+        : <ClientCaseViewSkeleton title={labels.title} />}
+  </div>;
+}
+
 export function ClientDashboard() {
+  const selection = readClientPracticeReturnSelection(useSearchParams());
+  return selection ? <PracticeReturnLanding selection={selection} /> : <ClientDashboardOverview />;
+}
+
+function ClientDashboardOverview() {
   const { controller, locale, state } = useClientAccount();
   const intake = useSyncExternalStore(controller.intake.subscribe,
     controller.intake.getSnapshot, controller.intake.getServerSnapshot);
@@ -100,12 +123,31 @@ export function ClientDashboard() {
   const heading = useRef<HTMLHeadingElement>(null);
   const surface = useRef<HTMLDivElement>(null);
   const retry = useRef<HTMLButtonElement>(null);
+  const correctionFocus = useRef<{ userId: string; sessionId: string; signInId: string | null;
+    serverNow: string | null; recordedAt: string } | null>(null);
   const currentViewer = state.phase === 'active' && state.profile !== null
     && intake.viewerUserId === state.profile.viewer.userId;
   const ready = currentViewer && intake.phase === 'summary';
   const busy = intake.busy || navigating;
   const retryCreate = intake.saveState === 'unconfirmed' && intake.pendingOperation === 'create';
   const pendingSave = intake.saveState === 'unconfirmed' && (intake.pendingOperation === 'save' || intake.pendingOperation === 'upgrade');
+  const { caseView, profile } = state;
+  const currentCase = state.phase === 'active' && profile && caseView
+    && caseView.viewer.userId === profile.viewer.userId && caseView.viewer.sessionId === profile.viewer.sessionId
+    && caseView.session.signInId === profile.session.signInId && caseView.session.serverNow === profile.session.serverNow;
+  const hasDrafts = ready && intake.drafts.length > 0;
+
+  useLayoutEffect(() => {
+    const prior = correctionFocus.current;
+    if (!prior || !currentCase || !caseView || caseView.session.serverNow === prior.serverNow) return;
+    correctionFocus.current = null;
+    const { viewer, session, record } = caseView;
+    if (document.visibilityState === 'visible' && viewer.userId === prior.userId
+      && viewer.sessionId === prior.sessionId && session.signInId === prior.signInId
+      && record.returnReview.state === 'changed' && record.returnReview.requestedChangeAt === prior.recordedAt) {
+      document.getElementById('dashboard-correction-confirmation')?.focus();
+    }
+  }, [caseView, currentCase]);
 
   useLayoutEffect(() => {
     if (!ready || busy) return;
@@ -139,6 +181,21 @@ export function ClientDashboard() {
       setOpeningAction(current => current === action ? null : current);
     }
   }
+
+  if (caseView && !currentCase) return <ClientCaseViewSkeleton title={labels.title} />;
+  const casePanel = caseView && currentCase ? <ClientCaseView record={caseView.record} viewer={caseView.viewer} locale={locale}
+    onAccessDenied={controller.refreshAccess}
+    correction={{
+      admissionKey: caseView.session.serverNow ?? undefined,
+      isCurrent: () => document.visibilityState === 'visible' && controller.getSnapshot().caseView === caseView,
+      refresh: recordedAt => {
+        if (document.visibilityState !== 'visible' || controller.getSnapshot().caseView !== caseView) return;
+        correctionFocus.current = recordedAt ? { ...caseView.viewer, ...caseView.session, recordedAt } : null;
+        void controller.refresh();
+      },
+    }}
+    labels={labels.caseView} onRetry={() => void controller.refresh()} embedded={hasDrafts} /> : null;
+  if (casePanel && !hasDrafts) return casePanel;
 
   if (!ready) {
     const unavailable = currentViewer && intake.phase === 'unavailable';
@@ -184,6 +241,7 @@ export function ClientDashboard() {
   </>;
 
   return <div className='client-dashboard' ref={surface}>
+    {casePanel}
     {pendingSave && <div className='dashboard-save-notice'>
       <p role='status'>{access.saveUnconfirmed}</p>
       {!pendingSaveCase && <Button asChild variant='secondary'>

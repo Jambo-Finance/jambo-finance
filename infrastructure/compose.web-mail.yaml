@@ -5,8 +5,12 @@ services:
       MAIL_WAKE_SOCKET_PATH: /run/jambo-finance-mail/worker.sock
     volumes:
       - mail-socket:/run/jambo-finance-mail:ro
+      - case-notice-socket:/run/jambo-finance-case-notice
 
 volumes:
   mail-socket:
     name: jambo-finance-mail-socket
+    external: true
+  case-notice-socket:
+    name: jambo-finance-case-notice-socket
     external: true

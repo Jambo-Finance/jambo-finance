@@ -5,6 +5,7 @@ import type {
 } from "./continuation-labels";
 import { Journey } from "../journey/journey";
 import { ClientAtHomeImage } from "@/components/imagery/client-at-home";
+import { EstimatePreviewCallout } from "@/features/public-tax-estimate/estimate-preview-callout";
 import { Link } from "@/localization/navigation";
 import type { Locale } from "@/localization/routing";
 
@@ -75,6 +76,9 @@ export function LandingContinuation({
         </div>
         <Journey heading={begin.journeyHeading} steps={begin.Steps} />
       </section>
+      <div className="landing-section-content">
+        <EstimatePreviewCallout locale={locale} placement="home" />
+      </div>
       <section
         id="welcome-protection"
         className="landing-chapter protection-chapter"

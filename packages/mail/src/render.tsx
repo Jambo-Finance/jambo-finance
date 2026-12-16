@@ -1,12 +1,125 @@
 import { render, toPlainText } from 'react-email';
 import { GuidingThreadEmail } from './components/guiding-thread-email.js';
-import type { EmailContent, EmailVerificationCodeContent, RenderedEmail } from './types.js';
+import { isCasePostSendTemplateId, type CasePostSendNoticeInput, type CasePostSendTemplateId,
+  type EmailContent, type EmailVerificationCodeContent, type PracticeSigningRequestRenderInput, type RenderedEmail } from './types.js';
 import type { CaseStaffNoticeKind, DeliveryRecord, MailLocale, StaffNoticeKind } from './contracts.js';
 import { canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import en from './message-catalogs/general-support/en.json' with { type: 'json' };
 import sw from './message-catalogs/general-support/sw.json' with { type: 'json' };
 import caseSupportEn from './message-catalogs/case-support/en.json' with { type: 'json' };
 import caseSupportSw from './message-catalogs/case-support/sw.json' with { type: 'json' };
+import reviewReadyEn from './message-catalogs/post-send/review-ready/en.json' with { type: 'json' };
+import reviewReadySw from './message-catalogs/post-send/review-ready/sw.json' with { type: 'json' };
+import documentRequestEn from './message-catalogs/post-send/document-request/en.json' with { type: 'json' };
+import documentRequestSw from './message-catalogs/post-send/document-request/sw.json' with { type: 'json' };
+import replacementNeededEn from './message-catalogs/post-send/replacement-needed/en.json' with { type: 'json' };
+import replacementNeededSw from './message-catalogs/post-send/replacement-needed/sw.json' with { type: 'json' };
+import signatureRequestEn from './message-catalogs/post-send/signature-request/en.json' with { type: 'json' };
+import signatureRequestSw from './message-catalogs/post-send/signature-request/sw.json' with { type: 'json' };
+import filingUpdateEn from './message-catalogs/post-send/filing-update/en.json' with { type: 'json' };
+import filingUpdateSw from './message-catalogs/post-send/filing-update/sw.json' with { type: 'json' };
+import practiceSigningRequestEn from './message-catalogs/practice-signing-request/en.json' with { type: 'json' };
+import practiceSigningRequestSw from './message-catalogs/practice-signing-request/sw.json' with { type: 'json' };
+
+const casePostSendMessages = {
+  'review-ready': { en: reviewReadyEn, sw: reviewReadySw },
+  'document-request': { en: documentRequestEn, sw: documentRequestSw },
+  'replacement-needed': { en: replacementNeededEn, sw: replacementNeededSw },
+  'signature-request': { en: signatureRequestEn, sw: signatureRequestSw },
+  'filing-update': { en: filingUpdateEn, sw: filingUpdateSw },
+};
+
+/** Generic copy contains no explanation, figures, signer details or document names. */
+export function getCasePostSendNoticeContent(
+  kind: CasePostSendTemplateId, locale: MailLocale, caseReference: string,
+): EmailContent {
+  if (!isCasePostSendTemplateId(kind)) throw new Error('Unsupported post-Send notice.');
+  requireLocale(locale);
+  const reference = requireUuid(caseReference).toLowerCase();
+  const [, , version, variant] = reference.split('-');
+  if (reference.length !== 36 || !version.startsWith('4') || !/^[89ab]/.test(variant)) throw new Error('Invalid tax filing case identifier.');
+  const { referenceLabel, ...copy } = casePostSendMessages[kind][locale];
+  const common = (locale === 'sw' ? sw : en).common;
+  return { ...copy, fallback: common.fallback, copyright: common.copyright,
+    details: [{ label: referenceLabel, value: reference }] };
+}
+
+/** The owning service must first resolve the event, current version, request and recipient.
+ * A validated URL grants no access; native sign-in and Case authorization still apply.
+ * Opening the link never approves, signs or files a return. */
+export async function renderCasePostSendNotice(input: CasePostSendNoticeInput): Promise<RenderedEmail> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['kind', 'locale', 'taxFilingCaseId', 'origin', 'actionUrl', 'sentAt', 'replacementRequestId', 'fileRequestId'].includes(key))) {
+    throw new Error('Only approved post-Send notice inputs are allowed.');
+  }
+  const hasReplacementRequest = Object.hasOwn(input, 'replacementRequestId');
+  const hasFileRequest = Object.hasOwn(input, 'fileRequestId');
+  if (hasReplacementRequest && hasFileRequest) throw new Error('Only one saved request may be bound to a notice.');
+  const locale = input.locale === 'sw' ? 'sw' : 'en';
+  const content = getCasePostSendNoticeContent(input.kind, locale, input.taxFilingCaseId);
+  const origin = canonicalOrigin(input.origin);
+  if (!(input.sentAt instanceof Date) || !Number.isFinite(input.sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
+  const reference = content.details[0].value;
+  let path = `/${locale}/dashboard/tax-filing-cases/${reference}/conversation`;
+  if (hasFileRequest) {
+    if (input.kind !== 'document-request') throw new Error('Only a document notice may bind a file request.');
+    const requestId = requireUuid(input.fileRequestId ?? '').toLowerCase();
+    const [, , version, variant] = requestId.split('-');
+    if (requestId.length !== 36 || !version.startsWith('4') || !/^[89ab]/.test(variant)) {
+      throw new Error('An exact saved file request is required.');
+    }
+    path = `/${locale}/dashboard/tax-filing-cases/${reference}/requested-files/${requestId}`;
+  } else if (hasReplacementRequest) {
+    if (input.kind !== 'replacement-needed') throw new Error('Only a replacement notice may bind a replacement request.');
+    const requestId = requireUuid(input.replacementRequestId ?? '').toLowerCase();
+    const [, , version, variant] = requestId.split('-');
+    if (requestId.length !== 36 || !version.startsWith('4') || !/^[89ab]/.test(variant)) {
+      throw new Error('An exact saved replacement request is required.');
+    }
+    path = `/${locale}/dashboard/tax-filing-cases/${reference}/intake?replacementRequestId=${requestId}`;
+  }
+  const expected = new URL(path, origin).href;
+  if (typeof input.actionUrl !== 'string' || input.actionUrl !== expected) {
+    throw new Error(hasFileRequest
+      ? 'An exact configured, locale-scoped bound file request link is required.'
+      : 'An exact configured, locale-scoped case conversation link or bound replacement link is required.');
+  }
+  const { details: _details, copyright: _copyright, fallback: _fallback, ...copy } = content;
+  return renderQueueNotice(locale, { ...copy, referenceLabel: content.details[0].label },
+    hasFileRequest ? null : reference, input.actionUrl, input.sentAt, input.kind === 'replacement-needed');
+}
+
+/** Capture-only presentation, never a delivery job or signer authorization. */
+export async function renderPracticeSigningRequestNotice(input: PracticeSigningRequestRenderInput): Promise<RenderedEmail> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['deliveryMode', 'locale', 'taxFilingCaseId', 'returnVersionId',
+      'reviewRevision', 'protectedPath', 'origin', 'sentAt'].includes(key))) {
+    throw new Error('Only approved practice confirmation render inputs are allowed.');
+  }
+  if (input.deliveryMode !== 'capture-only') throw new Error('Practice confirmation rendering requires capture-only delivery.');
+  const locale = requireLocale(input.locale);
+  const caseId = requireUuid(input.taxFilingCaseId), returnVersionId = requireUuid(input.returnVersionId);
+  for (const id of [caseId, returnVersionId]) {
+    const [, , version, variant] = id.split('-');
+    if (id.length !== 36 || id !== id.toLowerCase() || !version.startsWith('4') || !/^[89ab]/.test(variant)) {
+      throw new Error('Exact lowercase UUIDv4 practice identifiers are required.');
+    }
+  }
+  if (!Number.isSafeInteger(input.reviewRevision) || input.reviewRevision < 1 || input.reviewRevision > 2_147_483_647) {
+    throw new Error('An exact positive practice review revision is required.');
+  }
+  if (!(input.sentAt instanceof Date) || !Number.isFinite(input.sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
+  const origin = canonicalOrigin(input.origin);
+  const protectedPath = `/dashboard?practiceReturn=${caseId}&returnVersionId=${returnVersionId}&reviewRevision=${input.reviewRevision}`;
+  if (typeof input.protectedPath !== 'string' || input.protectedPath !== protectedPath) {
+    throw new Error('The exact version-bound practice Dashboard path is required.');
+  }
+  const copy = locale === 'sw' ? practiceSigningRequestSw : practiceSigningRequestEn;
+  const common = (locale === 'sw' ? sw : en).common;
+  return renderQueueNotice(locale, { ...copy, category: copy.heading, preheader: copy.intro,
+    footer: common.footer, referenceLabel: '' }, null,
+    new URL(`/${locale}${protectedPath}`, origin).href, input.sentAt);
+}
 
 export async function renderDeliveryEmail(record: DeliveryRecord, sentAt: Date, code?: string): Promise<RenderedEmail> {
   if (record.kind === 'case-reply') throw new Error('Case reply rendering requires its authenticated snapshot.');
@@ -29,7 +142,8 @@ export async function renderDeliveryEmail(record: DeliveryRecord, sentAt: Date, 
     html = await render(<GuidingThreadEmail locale={locale} content={content}
       verificationCode={code} copyrightText={copyrightText} />);
   } else {
-    if (!['received', 'staff-reply', 'resolved'].includes(record.kind)) throw new Error('Unsupported mail purpose.');
+    if (record.kind !== 'received' && record.kind !== 'staff-reply'
+      && record.kind !== 'resolved') throw new Error('Unsupported mail purpose.');
     const origin = canonicalOrigin(record.origin);
     const ticketId = requireUuid(record.ticketId ?? '');
     const path = record.requesterUserId ? `/${locale}/account/support/${ticketId}` : `/${locale}/support/${ticketId}`;
@@ -72,18 +186,18 @@ export async function renderCaseSupportQueueNotice(input: Readonly<{
 }
 
 async function renderQueueNotice(locale: MailLocale, notice: Omit<typeof caseSupportEn, 'staffNotices'>,
-  reference: string, actionUrl: string, sentAt: Date): Promise<RenderedEmail> {
+  reference: string | null, actionUrl: string, sentAt: Date, attention = false): Promise<RenderedEmail> {
   const catalog = locale === 'sw' ? sw : en;
   const { referenceLabel, ...copy } = notice;
   const content: EmailContent = {
     ...copy,
     fallback: catalog.common.fallback,
     copyright: catalog.common.copyright,
-    details: [{ label: referenceLabel, value: reference }],
+    details: reference === null ? [] : [{ label: referenceLabel, value: reference }],
   };
   const copyrightText = content.copyright.replace('{year}', String(sentAt.getUTCFullYear()));
   const html = await render(<GuidingThreadEmail locale={locale} content={content}
-    actionUrl={actionUrl} copyrightText={copyrightText} />);
+    actionUrl={actionUrl} copyrightText={copyrightText} attention={attention} />);
   const text = toPlainText(html, {
     wordwrap: false,
     selectors: [

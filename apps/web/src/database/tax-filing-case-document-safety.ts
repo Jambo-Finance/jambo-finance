@@ -59,9 +59,12 @@ export const taxFilingCaseDocumentVersion = pgTable('tax_filing_case_document_ve
       AND jsonb_typeof(${t.sourceMetadata}->'custody'->'key') = 'string'
       AND jsonb_typeof(${t.sourceMetadata}->'custody'->'sha256') = 'string'
       AND jsonb_typeof(${t.sourceMetadata}->'custody'->'contentType') = 'string'
-      AND ${t.sourceMetadata}->'custody'->>'provider' = 's3-development'
-      AND ${t.sourceMetadata}->'custody'->>'storeId' ~ '^s3-development-[0-9a-f]{64}$'
-      AND ${t.sourceMetadata}->'custody'->>'key' = ('synthetic/quarantine/original/' || ${t.id}::text)
+      AND ((${t.sourceMetadata}->'custody'->>'provider' = 's3-development'
+        AND ${t.sourceMetadata}->'custody'->>'storeId' ~ '^s3-development-[0-9a-f]{64}$'
+        AND ${t.sourceMetadata}->'custody'->>'key' = ('synthetic/quarantine/original/' || ${t.id}::text))
+      OR (${t.sourceMetadata}->'custody'->>'provider' = 's3-intake'
+        AND ${t.sourceMetadata}->'custody'->>'storeId' ~ '^s3-intake-[0-9a-f]{64}$'
+        AND ${t.sourceMetadata}->'custody'->>'key' = ('intake/quarantine/original/' || ${t.id}::text)))
       AND jsonb_typeof(${t.sourceMetadata}->'custody'->'versionId') = 'string'
       AND octet_length(${t.sourceMetadata}->'custody'->>'versionId') BETWEEN 1 AND 1024
       AND ${t.sourceMetadata}->'custody'->>'versionId' <> 'null'

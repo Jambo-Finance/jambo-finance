@@ -1,3 +1,5 @@
+import { getCasePostSendNoticeContent } from '@jambo-finance/mail/render';
+import { isCasePostSendTemplateId, type CasePostSendTemplateId } from '@jambo-finance/mail/types';
 import { createTranslator, type AbstractIntlMessages } from 'next-intl';
 import verificationEnglish from '../../message-catalogs/authentication/verification-email/en.json';
 import verificationSwahili from '../../message-catalogs/authentication/verification-email/sw.json';
@@ -13,18 +15,8 @@ import accessInvitationEnglish from '../../message-catalogs/emails/access-invita
 import accessInvitationSwahili from '../../message-catalogs/emails/access-invitation/sw.json';
 import caseReplyEnglish from '../../message-catalogs/emails/case-reply/en.json';
 import caseReplySwahili from '../../message-catalogs/emails/case-reply/sw.json';
-import documentRequestEnglish from '../../message-catalogs/emails/document-request/en.json';
-import documentRequestSwahili from '../../message-catalogs/emails/document-request/sw.json';
 import documentReceivedEnglish from '../../message-catalogs/emails/document-received/en.json';
 import documentReceivedSwahili from '../../message-catalogs/emails/document-received/sw.json';
-import replacementNeededEnglish from '../../message-catalogs/emails/replacement-needed/en.json';
-import replacementNeededSwahili from '../../message-catalogs/emails/replacement-needed/sw.json';
-import reviewReadyEnglish from '../../message-catalogs/emails/review-ready/en.json';
-import reviewReadySwahili from '../../message-catalogs/emails/review-ready/sw.json';
-import signatureRequestEnglish from '../../message-catalogs/emails/signature-request/en.json';
-import signatureRequestSwahili from '../../message-catalogs/emails/signature-request/sw.json';
-import filingUpdateEnglish from '../../message-catalogs/emails/filing-update/en.json';
-import filingUpdateSwahili from '../../message-catalogs/emails/filing-update/sw.json';
 import operationsAlertEnglish from '../../message-catalogs/emails/operations-alert/en.json';
 import operationsAlertSwahili from '../../message-catalogs/emails/operations-alert/sw.json';
 import sharedEnglish from '../../message-catalogs/emails/shared/en.json';
@@ -43,14 +35,9 @@ const messages = {
   'security-update': { en: securityUpdateEnglish, sw: securityUpdateSwahili },
   'access-invitation': { en: accessInvitationEnglish, sw: accessInvitationSwahili },
   'case-reply': { en: caseReplyEnglish, sw: caseReplySwahili },
-  'document-request': { en: documentRequestEnglish, sw: documentRequestSwahili },
   'document-received': { en: documentReceivedEnglish, sw: documentReceivedSwahili },
-  'replacement-needed': { en: replacementNeededEnglish, sw: replacementNeededSwahili },
-  'review-ready': { en: reviewReadyEnglish, sw: reviewReadySwahili },
-  'signature-request': { en: signatureRequestEnglish, sw: signatureRequestSwahili },
-  'filing-update': { en: filingUpdateEnglish, sw: filingUpdateSwahili },
   'operations-alert': { en: operationsAlertEnglish, sw: operationsAlertSwahili },
-} satisfies Record<EmailTemplateId, Record<EmailLocale, AbstractIntlMessages>>;
+} satisfies Record<Exclude<EmailTemplateId, CasePostSendTemplateId>, Record<EmailLocale, AbstractIntlMessages>>;
 
 const sharedMessages = { en: sharedEnglish, sw: sharedSwahili };
 const verificationMessages = { en: verificationEnglish, sw: verificationSwahili };
@@ -76,14 +63,9 @@ const detailKeys = {
   'security-update': ['change'],
   'access-invitation': ['invitation', 'access'],
   'case-reply': ['case', 'sender', 'role'],
-  'document-request': ['case', 'requester', 'item'],
   'document-received': ['case', 'item', 'status'],
-  'replacement-needed': ['case', 'item', 'reason'],
-  'review-ready': ['case', 'return', 'nextStep'],
-  'signature-request': ['case', 'return', 'nextStep'],
-  'filing-update': ['case', 'jurisdiction', 'status'],
   'operations-alert': ['event', 'owner', 'status'],
-} as const satisfies Record<EmailTemplateId, readonly string[]>;
+} as const satisfies Record<keyof typeof messages, readonly string[]>;
 
 const requiredData = {
   'verify-email': [],
@@ -91,9 +73,9 @@ const requiredData = {
   'security-update': [],
   'access-invitation': [],
   'case-reply': ['caseReference', 'senderName', 'senderRole', 'message'],
-  'document-request': ['caseReference', 'requesterName', 'message'],
+  'document-request': ['caseReference'],
   'document-received': ['caseReference', 'itemName'],
-  'replacement-needed': ['caseReference', 'itemName', 'message'],
+  'replacement-needed': ['caseReference'],
   'review-ready': ['caseReference'],
   'signature-request': ['caseReference'],
   'filing-update': ['caseReference'],
@@ -189,11 +171,12 @@ export function getEmailContent<T extends EmailTemplateId>(
     ? [data?: undefined]
     : [data: EmailTemplateData[T]]
 ): EmailContent {
-  if (!Object.hasOwn(messages, template)) throw new RangeError('Unknown email template.');
+  if (!Object.hasOwn(messages, template) && !isCasePostSendTemplateId(template)) throw new RangeError('Unknown email template.');
   if (locale !== 'en' && locale !== 'sw') throw new RangeError('Unknown email locale.');
 
   const values = dataValues(template, args[0]);
-  const catalog: EmailCatalog = messages[template][locale];
+  if (isCasePostSendTemplateId(template)) return getCasePostSendNoticeContent(template, locale, values.caseReference);
+  const catalog: EmailCatalog = messages[template as keyof typeof messages][locale];
   const translate = (key: EmailCatalogTextKey, data?: Record<string, string>) =>
     translateCopyField(locale, catalog, key, data);
   const shared = translator(locale, sharedMessages[locale]);
@@ -202,7 +185,7 @@ export function getEmailContent<T extends EmailTemplateId>(
   const footer = template === 'case-reply' || template === 'operations-alert'
     ? translate('footer')
     : shared(accountTemplate ? 'accountFooter' : 'caseFooter');
-  const hasMessage = ['case-reply', 'document-request', 'replacement-needed'].includes(template);
+  const hasMessage = template === 'case-reply';
   const copyright: unknown = shared.raw('copyright');
   if (typeof copyright !== 'string') throw new Error('Email copyright must be text.');
 
@@ -218,7 +201,7 @@ export function getEmailContent<T extends EmailTemplateId>(
     fallback: shared('fallback'),
     // The renderer resolves this single placeholder using its explicit sentAt.
     copyright,
-    details: detailKeys[template].map(key => {
+    details: detailKeys[template as keyof typeof detailKeys].map(key => {
       const detail = catalog.details?.[key];
       if (!detail) throw new Error(`Email catalog requires detail ${key}.`);
       const row = translator(locale, detail);

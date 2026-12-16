@@ -1,6 +1,7 @@
 'use client';
 
 import { Button } from '@/components/controls/button';
+import { NativeSelect } from '@/components/controls/native-select';
 import { Timestamp } from '@/components/formatting/timestamp';
 import { Link } from '@/localization/navigation';
 import type { CaseEmailAction } from './case-email-contract';
@@ -40,10 +41,10 @@ export function AdminCaseEmailPage() {
       <section className='workspace-panel grid gap-3' aria-label={copy.mailbox}>
         <div className='flex flex-wrap items-end justify-between gap-3'>
           <label className='grid min-w-0 max-w-full gap-1'>{copy.mailbox}
-            <select className='workspace-select max-w-full appearance-auto!' value={mailbox?.id ?? ''} disabled={state.pending}
+            <NativeSelect className='workspace-select max-w-full' containerClassName='w-full' value={mailbox?.id ?? ''} disabled={state.pending}
               onChange={event => selectMailbox(event.target.value)}>
               {data.mailboxes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </select>
+            </NativeSelect>
           </label>
           {mailbox?.canCheckReplies && <Button type='button' disabled={busy('checkReplies')}
             data-case-email-action='checkReplies' onClick={() => { void act('checkReplies'); }}>{copy.checkReplies}</Button>}

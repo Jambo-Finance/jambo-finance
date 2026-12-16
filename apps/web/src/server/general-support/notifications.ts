@@ -21,11 +21,11 @@ export function supportRequestLocale(headers: Headers): 'en' | 'sw' {
 /** Called after the exact event insert, on its protected caller transaction.
  * Failed enqueue rolls back domain/history too. The worker sends the notice. */
 export const enqueueGeneralSupportNotice: GeneralSupportNotificationWriter = async (context, notice) => {
-  const origin = generalSupportMailOrigin();
   const ticket = notice.ticket;
   // A staff contribution to their own requester ticket needs no self-notice.
   if (notice.kind === 'staff-reply' && context.actor.kind === 'user'
     && ticket.requesterUserId === context.actor.userId) return;
+  const origin = generalSupportMailOrigin();
   if (notice.kind === 'received') {
     await context.transaction.insert(generalSupportNotificationPreference).values({ ticketId: ticket.id, locale: notice.locale ?? 'en' });
   }

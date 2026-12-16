@@ -7,15 +7,15 @@ import { z } from 'zod';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
 import { TextField } from '@/components/controls/text-field';
-import type { GuidedDocumentPart, GuidedDocumentSource, GuidedIntakeAnswers, IntakeAnswers, IntakeDocumentSafety, IntakeDocumentSnapshot, IntakeUploadReceiptResult } from '@/features/client-account/intake-contracts';
-import { guidedIntakeMaximumReceipts, hasCompleteGuidedW2Parts, nextGuidedW2Part, isGuidedDocumentReceipts, isIntakeDocumentSafety } from '@/features/client-account/intake-contracts';
+import type { GuidedDocumentPart, GuidedDocumentSource, GuidedIntakeAnswers, IntakeAnswers, IntakeDocumentSafety, IntakeDocumentSnapshot, IntakeRecord, IntakeUploadReceiptResult } from '@/features/client-account/intake-contracts';
+import { guidedIntakeMaximumReceipts, hasCompleteGuidedW2Parts, nextGuidedW2Part, isGuidedDocumentReceipts, isIntakeDocumentSafety, orderSubmittedFiles } from '@/features/client-account/intake-contracts';
 import type { ClientW2Selection } from '../tax-filing-cases/client-routes';
 import { getGuidedDocumentRequirements } from '@/features/client-account/intake-review-model';
 import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from '@/features/client-account/intake-disclosures';
 import type { Locale } from '@/localization/routing';
 import { intakeLabels } from './labels';
 import { useIntakeFilePicker, type IntakeFilePickerSelection } from './context';
-import { fetchIntakeDocumentPreview, IntakeRequestError, isIntakeUploadReceiptResult } from './intake-client';
+import { fetchIntakeDocumentPreview, IntakeRequestError, isIntakeUploadReceiptResult, type IntakeFileRequestPreviewScope } from './intake-client';
 import { PracticeW2PhotoPreview } from './practice-w-2-preview';
 import { DocumentCamera, type DocumentPageCorners } from './document-camera';
 import { W2PhoneHandoff } from './w2-phone-handoff';
@@ -342,8 +342,9 @@ function currentReplacement(snapshot: Snapshot, target: FileTarget, explicit: st
   return explicit;
 }
 
-export function CheckedDocumentPreview({ caseId, safety, labels, title, host, returnFocus, onClose, onDenied }: {
-  caseId: string; safety: IntakeDocumentSafety; labels: Labels; title: string; host: HTMLElement;
+export function CheckedDocumentPreview({ caseId, replacementRequestId, fileRequest, safety, labels, title, host, returnFocus, onClose, onDenied }: {
+  caseId: string; replacementRequestId?: string; fileRequest?: IntakeFileRequestPreviewScope;
+  safety: IntakeDocumentSafety; labels: Labels; title: string; host: HTMLElement;
   returnFocus: DialogFocusReturn;
   onClose: () => void; onDenied: () => void;
 }) {
@@ -353,6 +354,8 @@ export function CheckedDocumentPreview({ caseId, safety, labels, title, host, re
   const [asset, setAsset] = useState<{ page: number; url: string } | null>(null);
   const [failedPage, setFailedPage] = useState<number | null>(null);
   const preview = safety.preview!;
+  const hasFileRequest = fileRequest !== undefined;
+  const requestId = fileRequest?.requestId, slotId = fileRequest?.slotId;
   const close = useRef(onClose);
   const denied = useRef(onDenied);
   useEffect(() => { close.current = onClose; denied.current = onDenied; }, [onClose, onDenied]);
@@ -369,7 +372,8 @@ export function CheckedDocumentPreview({ caseId, safety, labels, title, host, re
     // Let an abandoned development mount cancel before dispatching private I/O.
     void Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
-      return fetchIntakeDocumentPreview({ caseId, versionId: safety.versionId, previewId: preview.id, page }, controller.signal);
+      return fetchIntakeDocumentPreview({ caseId, replacementRequestId, versionId: safety.versionId, previewId: preview.id, page,
+        ...(hasFileRequest ? { fileRequest: { requestId: requestId ?? '', slotId: slotId ?? '' } } : {}) }, controller.signal);
     })
       .then(blob => {
         controller.signal.throwIfAborted();
@@ -386,7 +390,7 @@ export function CheckedDocumentPreview({ caseId, safety, labels, title, host, re
       document.removeEventListener('visibilitychange', conceal);
       if (url) URL.revokeObjectURL(url);
     };
-  }, [caseId, safety.versionId, preview.id, page]);
+  }, [caseId, replacementRequestId, hasFileRequest, requestId, slotId, safety.versionId, preview.id, page]);
   const url = asset?.page === page && failedPage !== page ? asset.url : undefined;
   const pageLabel = labels.Safety.page.replace('{page}', String(page)).replace('{count}', String(preview.pageCount));
   function turnPage(next: number) {
@@ -431,6 +435,24 @@ async function readJointSnapshot(apiPath: string, signal: AbortSignal, strict = 
   const snapshot = documentSnapshot(await response.json(), strict);
   signal.throwIfAborted();
   return snapshot;
+}
+
+export async function readOrdinaryReviewFileSelection(intake: IntakeRecord, signal: AbortSignal): Promise<readonly string[] | 'checking' | null> {
+  if (intake.ordinaryReviewEnabled !== true) return null;
+  const requirements = getGuidedDocumentRequirements(intake.answers).filter(requirement => requirement.kind === 'w2' && !requirement.source.personId);
+  if (requirements.length !== 1) return null;
+  const source = sourceKey(requirements[0].source);
+  const snapshot = await readJointSnapshot(`/api/account/intake/documents?caseId=${encodeURIComponent(intake.taxFilingCaseId)}`, signal, true);
+  if (snapshot.actor !== 'primary' || snapshot.failedUpload || !snapshot.safety) return null;
+  const files = snapshot.items.filter(file => file.kind === 'w2' && file.owner === 'primary' && file.uploadedBy === 'primary'
+    && file.formNumber === 1 && file.source && sourceKey(file.source) === source && fileSafety(snapshot, file)?.current === true);
+  const saved = intake.documentReceipts;
+  if (!isGuidedDocumentReceipts(files) || !saved || !files.every(file => saved.some(receipt => sameReceivedFile(receipt, file)))) return null;
+  const ordered = orderSubmittedFiles(files);
+  if (!ordered) return null;
+  const states = ordered.map(file => fileSafety(snapshot, file)?.status);
+  if (states.every(status => status === 'safe')) return ordered.map(file => file.versionId);
+  return states.every(status => status === 'safe' || status === 'pending' || status === 'processing') ? 'checking' : null;
 }
 
 function putFileInPicker(picker: HTMLInputElement, file: File) {
@@ -1457,6 +1479,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
 
   const questionGroups = configuredEntry && questionUpload ? groups.filter(group => group.requested && group.source
     && sourceKey(group.source) === sourceKey(questionUpload.source)) : [];
+  const questionUploadPending = questionGroups.some(group => group.files.some(file => 'requestId' in file));
   function closeQuestionUpload() {
     const scoped = questionScope.current;
     if (!scoped || busy !== null || pending.current) return;
@@ -1499,7 +1522,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
       return;
     }
     if (!snapshot || busy !== null || pending.current || step !== 'review' || error || checkedVersion
-      || directUpload?.state === 'unconfirmed' || questionGroups.some(group => group.files.some(file => 'requestId' in file))) return;
+      || directUpload?.state === 'unconfirmed' || questionUploadPending) return;
     const file = snapshot.items.find(item => item.versionId === confirmed.versionId);
     if (!file?.source || sourceKey(file.source) !== confirmed.source) return;
     if (fileSafety(snapshot, file)?.current === false) {
@@ -1511,7 +1534,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
       && sourceKey(item.source) === confirmed.source && fileSafety(snapshot, item)?.current !== false).map(item => item.part))) return;
     questionReceipt.current = null;
     questionUpload.close();
-  }, [busy, checkedVersion, directUpload, error, questionGroups, questionUpload, snapshot, step]);
+  }, [busy, checkedVersion, directUpload, error, questionUploadPending, questionUpload, snapshot, step]);
 
   if (standalone && !snapshot && !error) {
     return <div data-joint-checklist-loading><p className='sr-only' role='status'>{labels.loading}</p></div>;

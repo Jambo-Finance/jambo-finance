@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { isUuid } from '@/lib/route-identifiers';
+import { isUuid, isUuidV4 } from '@/lib/route-identifiers';
 import { isSessionPolicyReason } from '../staff-session/http-client';
 import { useWorkspace } from './context';
 import type { WorkspaceController } from './controller';
@@ -17,6 +17,7 @@ type RequestRow = CaseRow & {
   id: string; requesterName: string | null; state: PickupState;
   requestedAt: string | null; expiresAt: string | null;
   flaggedForOperations: boolean; canActivateBackup: boolean; sourceAssignmentId: string | null;
+  intakeSubmissionId?: string;
 };
 type PreparationPerson = { userId: string; fullName: string };
 export type PreparationCandidate = PreparationPerson & { level: 'senior' | 'junior' };
@@ -50,7 +51,9 @@ const availableRow = (value: unknown): value is AvailableRow => caseRow(value) &
 const requestRow = (value: unknown): value is RequestRow => caseRow(value) && uuid(value.id) && pickupState(value.state)
   && (value.requesterName === null || typeof value.requesterName === 'string') && instant(value.requestedAt) && instant(value.expiresAt)
   && (value.sourceAssignmentId === null || uuid(value.sourceAssignmentId))
-  && typeof value.flaggedForOperations === 'boolean' && typeof value.canActivateBackup === 'boolean';
+  && typeof value.flaggedForOperations === 'boolean' && typeof value.canActivateBackup === 'boolean'
+  && (value.intakeSubmissionId === undefined || value.state === 'assigned' && isUuidV4(value.caseId)
+    && typeof value.intakeSubmissionId === 'string' && isUuidV4(value.intakeSubmissionId));
 const preparer = (value: unknown): value is PreparationPerson & Record<string, unknown> => record(value)
   && typeof value.userId === 'string' && Boolean(value.userId)
   && typeof value.fullName === 'string';

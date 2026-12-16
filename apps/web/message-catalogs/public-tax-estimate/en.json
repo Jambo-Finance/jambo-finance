@@ -1,0 +1,117 @@
+{
+  "Metadata": {
+    "title": "2026 tax estimate preview | Jambo Finance",
+    "description": "Review the proposed starting details for a 2026 U.S. tax estimate, or request a preparation quote."
+  },
+  "heading": "2026 tax estimate preview",
+  "entry": {
+    "action": "Open estimate preview",
+    "requirementsAction": "Check what you’ll need",
+    "headings": {
+      "home": "Planning for your 2026 return?",
+      "about": "Preparing for a 2026 tax estimate",
+      "help": "Questions about tax estimates or preparation costs?",
+      "blog": "More ways to get ready",
+      "article": "Have your W-2 ready?"
+    }
+  },
+  "intro": "This preview checks your inputs. It does not calculate tax or a refund.",
+  "proposal": "Proposed starting profile: Single, one W-2, full-year California residence, no dependents and the standard deduction. The rules and examples still need approval.",
+  "privacy": "Amounts stay on this page. They are not included in sign-in, a Support request or your intake.",
+  "noDocuments": "No Social Security number or document upload is needed here.",
+  "chooseAnswer": "Choose an answer",
+  "inputsHeading": "Start with your situation",
+  "profileLegend": "Your proposed 2026 filing details",
+  "profileHint": "Changing these answers clears any amounts below.",
+  "amountsHeading": "Amounts from your W-2",
+  "currencyHint": "This preview accepts full-year 2026 amounts in whole US dollars. Do not use year-to-date pay-stub totals. You can use commas between thousands. Enter 0 only when the amount is zero. If an amount has cents, ask for help; do not round it to fit this preview.",
+  "profile": {
+    "filingStatus": {
+      "label": "Expected filing status",
+      "options": {
+        "single": "Single",
+        "joint": "Married filing jointly",
+        "other": "Another filing status",
+        "unsure": "Not sure"
+      }
+    },
+    "residence": {
+      "label": "State residence in 2026",
+      "options": {
+        "california": "California for all of 2026",
+        "other": "Another state or part-year",
+        "unsure": "Not sure"
+      }
+    },
+    "income": {
+      "label": "All your income for 2026",
+      "options": {
+        "oneW2": "One ordinary W-2 only",
+        "other": "Another income situation",
+        "unsure": "Not sure"
+      }
+    },
+    "standardDeduction": {
+      "label": "Are you using the standard deduction?",
+      "options": {
+        "yes": "Yes",
+        "no": "No",
+        "unsure": "Not sure"
+      }
+    },
+    "dependents": {
+      "label": "Will you claim any dependents on your 2026 return?",
+      "options": {
+        "yes": "Yes",
+        "no": "No",
+        "unsure": "Not sure"
+      }
+    }
+  },
+  "amounts": {
+    "wages": "Wages (W-2 Box 1)",
+    "federalWithholding": "Federal income tax withheld (Box 2)",
+    "californiaWithholding": "California income tax withheld (Box 17)"
+  },
+  "states": {
+    "incomplete": {
+      "heading": "A few answers are missing",
+      "description": "Complete the marked fields to review these inputs."
+    },
+    "invalid": {
+      "heading": "Check the marked amounts",
+      "description": "Use whole US dollars and check the marked amounts."
+    },
+    "unsupported": {
+      "heading": "A preparer needs to check this situation",
+      "description": "This first preview does not cover these answers. You can request a preparation quote or ask for help."
+    },
+    "unavailable": {
+      "heading": "An estimate is not available yet",
+      "description": "The 2026 rules and examples still need approval. No refund or amount due has been calculated."
+    }
+  },
+  "actions": {
+    "review": "Review inputs",
+    "clear": "Clear inputs",
+    "quote": "Request a preparation quote",
+    "signIn": "Sign in",
+    "irs": "IRS withholding estimator"
+  },
+  "quoteHeading": "Ask about preparation costs",
+  "quoteHelp": "You can request a preparation quote through Support. It may ask you to verify your email before you write a message. The amounts on this page are not included.",
+  "accountHeading": "Continue in your account",
+  "signInHelp": "Sign in to use your account. These inputs are not added to your intake or prepared return.",
+  "noScript": "Turn on JavaScript to review inputs here. You can still use Support to request a quote.",
+  "errors": {
+    "required": "Complete this field.",
+    "amount": "Enter a whole US dollar amount of zero or more."
+  },
+  "wageRangeHint": "Proposed wage range for this preview: USD 60,000–100,000 per year.",
+  "incomeHint": "If you have any other income, choose “Another income situation,” even without a tax form.",
+  "amountHints": {
+    "wages": "If California wages in Box 16 differ from Box 1, ask a preparer.",
+    "federalWithholding": "Use income tax only, not Social Security or Medicare withholding.",
+    "californiaWithholding": "Use California income tax only, not California SDI."
+  }
+}

@@ -2,20 +2,23 @@
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
+import { NativeSelect } from '@/components/controls/native-select';
 import { IntakeChapterArtwork } from './intake-chapter-artwork';
 import { IntakeProgress } from './page-skeletons';
 import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from './intake-disclosures';
 import { useClientAccount } from './context';
-import type { GuidedBusiness, GuidedDependent, GuidedForm1099, GuidedIntakeAnswers, GuidedJointAnswers, GuidedDocumentSource, IntakeAnswers } from './intake-contracts';
+import type { GuidedBusiness, GuidedDependent, GuidedForm1099, GuidedIntakeAnswers, GuidedJointAnswers, GuidedDocumentSource, HouseholdConfirmationInput, HouseholdConfirmationTopic, IntakeAnswers } from './intake-contracts';
 import type { IntakeController, IntakeSnapshot } from './intake-controller';
 import { residenceStates } from './residence-states';
-import { orderedGuidedW2FormFiles, guidedQuestionnaireVersion, intakeFilingStatuses, isPristineQuestionsIntake } from './intake-contracts';
+import { orderedGuidedW2FormFiles, guidedQuestionnaireVersion, householdConfirmationTopics, intakeFilingStatuses, isPristineQuestionsIntake } from './intake-contracts';
 import { answered, businessPayment, choice, count, dependentChoice, filing, form1099Purpose, form1099Type, getGuidedIncome,
-  intakeSteps, intakePresentationGroups, jointFiling, jointUploadChoice, nextIntakeStep, person, relationship, sourceCount, type BaseStep, type JointStep, type Step } from './intake-flow-model';
+  intakeSteps, intakePresentationGroups, jointFiling, jointUploadChoice, namedHouseholdPeople,
+  nextIntakeStep, person, relationship, sourceCount, type BaseStep, type JointStep, type Step } from './intake-flow-model';
 import { IntakeQuestionsDocuments, IntakeQuestionsReview, IntakeReviewStep } from './intake-review';
 import type { IntakeReviewClient } from './intake-client';
 import type { IntakeQuestionUpload } from './controller';
 import { businessRecordSourceForStep, getGuidedDocumentRequirements, receivedBusinessRecordForStep } from './intake-review-model';
+import type { IntakeLabels } from './labels';
 
 function ChoiceField<T extends string>({ name, value, options, labels, onChange }: {
   name: string;
@@ -30,6 +33,75 @@ function ChoiceField<T extends string>({ name, value, options, labels, onChange 
       <input type='radio' name={name} value={option} checked={value === option} onChange={() => onChange(option)} />
       {labels[option]}
     </label>)}
+  </div>;
+}
+
+type HouseholdException = { personId: string; topic: HouseholdConfirmationTopic; answer: 'yes' | 'no' | 'unsure' };
+type HouseholdDecision = { mode: 'no' | 'yes' | 'unsure'; issues: readonly HouseholdException[] };
+
+function HouseholdConfirmationFields({ people, taxYear, value, savedIssues, needsRenewal, copy, onChange }: {
+  people: readonly GuidedDependent[];
+  taxYear: number;
+  value: HouseholdDecision | null;
+  savedIssues: readonly HouseholdException[];
+  needsRenewal: boolean;
+  copy: IntakeLabels['guided'];
+  onChange: (decision: HouseholdDecision) => void;
+}) {
+  const text = copy.householdConfirmation;
+  const showsIssues = value && value.mode !== 'no';
+  const shortNames: Record<HouseholdConfirmationTopic, string> = {
+    otherClaimant: text.otherClaimant, custodyOrRelease: text.custodyRelease, jointReturn: text.jointFiling,
+  };
+  const questions: Record<HouseholdConfirmationTopic, string> = {
+    otherClaimant: copy.questions['dependent-other-claimant'], custodyOrRelease: text.custodyQuestion,
+    jointReturn: copy.questions['dependent-joint-return'].replace('{year}', String(taxYear)),
+  };
+  const displayName = (person: GuidedDependent) => people.some(other => other.id !== person.id && other.name === person.name)
+    ? `${person.name} (${copy.dependentNumber.replace('{number}', String(people.indexOf(person) + 1))})` : person.name;
+  const optionId = (personId: string, topic: HouseholdConfirmationTopic) => `${personId}:${topic}`;
+  const issues = value?.issues ?? savedIssues;
+  return <div className='grid min-w-0 gap-3' data-household-confirmation>
+    <ul className='flex list-disc flex-wrap gap-x-5 gap-y-1 ps-5' aria-label={copy.sections.household}>
+      {people.map(person => <li className='wrap-anywhere' key={person.id}>{displayName(person)}</li>)}
+    </ul>
+    <ul className='grid list-disc gap-1 ps-5 text-sm'>
+      {[text.claim, text.custody, text.jointReturn].map(item => <li key={item}>{item}</li>)}
+    </ul>
+    {new Date().getFullYear() <= taxYear && <p className='account-status'>{text.provisional}</p>}
+    {needsRenewal && <p className='account-status'>{text.reviewAgain}</p>}
+    <ChoiceField name='householdConfirmation' value={value?.mode} options={['no', 'yes', 'unsure']}
+      labels={{ yes: text.applies, no: text.none, unsure: copy.choices.unsure }}
+      onChange={mode => onChange({ mode, issues })} />
+    {showsIssues && <div className='grid min-w-0 gap-3'>
+      <p className='account-status'>{text.remaining}</p>
+      <NativeSelect aria-label={text.chooseIssue} data-household-choose-issue value='' className='min-h-11 w-full'
+        onChange={event => {
+          const selected = event.currentTarget.value;
+          for (const person of people) for (const topic of householdConfirmationTopics) {
+            if (optionId(person.id, topic) === selected) {
+              onChange({ ...value, issues: [...issues, { personId: person.id, topic, answer: value.mode }] });
+              return;
+            }
+          }
+        }}>
+        <option value='' disabled>{text.chooseIssue}</option>
+        {people.map(person => <optgroup key={person.id} label={displayName(person)}>
+          {householdConfirmationTopics.filter(topic => !issues.some(item => item.personId === person.id && item.topic === topic))
+            .map(topic => <option key={topic} value={optionId(person.id, topic)}>{shortNames[topic]}</option>)}
+        </optgroup>)}
+      </NativeSelect>
+      {issues.map(issue => {
+        const person = people.find(person => person.id === issue.personId);
+        if (!person) return null;
+        const id = optionId(issue.personId, issue.topic);
+        return <fieldset key={id} className='guided-intake-group-field' data-household-topic={issue.topic}>
+          <legend><span className='block wrap-anywhere'>{displayName(person)}</span>{questions[issue.topic]}</legend>
+          <ChoiceField name={id} value={issue.answer} options={choice.options} labels={copy.choices}
+            onChange={answer => onChange({ ...value, issues: issues.map(item => item === issue ? { ...item, answer } : item) })} />
+        </fieldset>;
+      })}
+    </div>}
   </div>;
 }
 
@@ -53,6 +125,9 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const initialFilingChoice = questionsOnly && (pristine || !intake.answers.guided);
   const [questionUpload, setQuestionUpload] = useState(() => earlyDocuments ? controller.intakeQuestionUpload(intake.taxFilingCaseId) : null);
   const [selectedStep, setSelectedStep] = useState<Step | null>(() => questionUpload?.step ?? (initialDocuments ? 'documents' : null));
+  const [householdEdit, setHouseholdEdit] = useState<{
+    taxFilingCaseId: string; revision: number; value: HouseholdDecision;
+  } | null>(null);
   const [invalid, setInvalid] = useState(false);
   const [invalidField, setInvalidField] = useState<Step | null>(null);
   const [countEditStep, setCountEditStep] = useState<Step | null>(null);
@@ -65,8 +140,9 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const [openingSource, setOpeningSource] = useState(false);
   const [sourcePending, setSourcePending] = useState(false);
   useEffect(() => { sourceAlive.current = true; return () => { sourceAlive.current = false; pendingSource.current = null; }; }, []);
+  const hasHouseholdConfirmation = questionsOnly && !spouseEditor && intake.householdConfirmationEnabled === true;
   const questionSteps = (currentAnswers: IntakeAnswers, year: number) => {
-    const steps = intakeSteps(currentAnswers, year);
+    const steps = intakeSteps(currentAnswers, year, hasHouseholdConfirmation);
     return spouseEditor ? steps.filter(step => step.startsWith('spouse-')) : steps;
   };
   const rawSteps = questionSteps(answers, intake.taxYear);
@@ -76,6 +152,18 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       : item.steps.some(fieldStep => !questionAnswered(fieldStep, intake.answers)))?.step ?? (spouseEditor ? rawSteps[0] : 'documents');
   const group = groups.find(item => item.steps.includes(rawStep))!;
   const step = group.step;
+  const householdPeople = step === 'household-confirmation' ? namedHouseholdPeople(intake.answers) : [];
+  const householdStamps = new Map(intake.answers.guided?.householdConfirmation?.people.map(person => [person.personId, person]));
+  const savedHouseholdIssues = householdPeople.flatMap(person => householdConfirmationTopics.flatMap(topic => {
+    const previous = householdStamps.get(person.id)?.[topic]?.answer ?? person[topic];
+    return previous === 'yes' || previous === 'unsure' ? [{ personId: person.id, topic, answer: previous }] : [];
+  }));
+  const completeHousehold = householdPeople.length > 0 && answered('household-confirmation', intake.answers);
+  const householdDecision: HouseholdDecision | null = householdEdit?.taxFilingCaseId === intake.taxFilingCaseId
+    && householdEdit.revision === intake.revision ? householdEdit.value : completeHousehold ? {
+      mode: savedHouseholdIssues.some(issue => issue.answer === 'yes') ? 'yes' : savedHouseholdIssues.length ? 'unsure' : 'no',
+      issues: savedHouseholdIssues,
+    } : null;
   const activeQuestionUpload = questionUpload?.step === step
     && getGuidedDocumentRequirements(intake.answers).some(item => sameSource(item.source, questionUpload.source)) ? questionUpload : null;
   const steps = groups.map(item => item.step);
@@ -86,7 +174,9 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const conflict = state.saveState === 'conflict';
   const navigating = state.busy && !state.backgroundSaving;
   const blocked = navigating || uncertain || conflict || openingSource;
-  const error = invalid ? earlyDocuments && errorStep === 'dependents' ? copy.dependentCountWithZeroRange
+  const error = invalid ? errorStep === 'household-confirmation' && householdDecision?.mode !== 'no' && householdDecision
+    ? copy.householdConfirmation.chooseIssue
+    : earlyDocuments && errorStep === 'dependents' ? copy.dependentCountWithZeroRange
     : errorStep === 'dependent-count' ? copy.dependentCountRange
     : errorStep.startsWith('dependent-birth-date:') ? copy.dependentDateRequired
     : errorStep.startsWith('dependent-months:') ? copy.dependentMonthsRequired
@@ -206,17 +296,37 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
         if (!prepareCount(event.currentTarget, true, fieldStep)) return;
       }
     }
+    let confirmation: HouseholdConfirmationInput | undefined;
+    if (!uncertain && step === 'household-confirmation') {
+      if (!householdDecision || householdDecision.mode !== 'no' && !householdDecision.issues.some(issue => issue.answer !== 'no')) {
+        setInvalidField(step); setInvalid(true);
+        focusQuestion(event.currentTarget, step);
+        return;
+      }
+      const submitted = householdPeople.flatMap(person => {
+        const saved = householdStamps.get(person.id);
+        const changes: Partial<Record<HouseholdConfirmationTopic, HouseholdException['answer']>> = {};
+        for (const topic of householdConfirmationTopics) {
+          const issue = householdDecision.issues.find(item => item.personId === person.id && item.topic === topic);
+          const answer = householdDecision.mode === 'no' ? 'no' : issue?.answer ?? 'no';
+          if (answer !== saved?.[topic]?.answer) changes[topic] = answer;
+        }
+        return Object.keys(changes).length ? [{ personId: person.id, ...changes }] : [];
+      });
+      if (submitted.length) confirmation = { scopePersonIds: householdPeople.map(person => person.id), answers: submitted };
+    }
     const latestAnswers = current.getSnapshot().answers ?? answers;
     const basicFilingChoice = step === 'filing' && initialFilingChoice
       && latestAnswers.filingStatus !== null && intakeFilingStatuses.includes(latestAnswers.filingStatus);
     const basicFallback = basicFilingChoice && !jointFiling.safeParse(latestAnswers.filingStatus).success;
-    const missing = group.steps.find(item => !questionAnswered(item, latestAnswers));
+    const missing = group.steps.find(item => !(item === 'household-confirmation' && confirmation) && !questionAnswered(item, latestAnswers));
     if (!uncertain && !(questionsOnly ? basicFallback : basicFilingChoice) && missing) {
       setInvalidField(missing); setInvalid(true);
       focusQuestion(event.currentTarget, missing);
       return;
     }
     if (uncertain) await current.retrySave();
+    else if (confirmation) await current.confirmHousehold(intake.taxFilingCaseId, intake.revision, confirmation);
     else await current.save();
 
     const saved = current.getSnapshot();
@@ -288,6 +398,13 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const joint = rootGuided.joint;
 
   function renderQuestionField(fieldStep: Step): ReactNode {
+    if (fieldStep === 'household-confirmation') return <HouseholdConfirmationFields people={householdPeople} taxYear={intake.taxYear}
+      value={householdDecision} savedIssues={savedHouseholdIssues}
+      needsRenewal={!completeHousehold && intake.answers.guided?.householdConfirmation !== undefined}
+      copy={copy} onChange={value => {
+        setSelectedStep(step); setInvalid(false);
+        setHouseholdEdit({ taxFilingCaseId: intake.taxFilingCaseId, revision: intake.revision, value });
+      }} />;
     const edit = (patch: Partial<IntakeAnswers>) => editAnswers(patch, fieldStep);
     const spouseStep = fieldStep.startsWith('spouse-');
     const guided: GuidedIntakeAnswers = spouseStep ? { ...getGuidedIncome(answers, 'spouse'), questionnaireVersion: 3 } : rootGuided;
@@ -824,6 +941,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   function questionLabel(fieldStep: Step) {
     const spouse = fieldStep.startsWith('spouse-');
     const base = (spouse ? fieldStep.slice(7) : fieldStep).split(':')[0] as BaseStep | JointStep;
+    if (base === 'household-confirmation') return copy.householdConfirmation.prompt;
     const income: GuidedIntakeAnswers = spouse ? { ...getGuidedIncome(answers, 'spouse'), questionnaireVersion: 3 } : answers.guided ?? {};
     if (earlyDocuments && base === 'dependents') return copy.questions['dependent-count'];
     if (questionsOnly && base === 'dependent-count' && group.steps.includes('dependents')) return copy.dependentCountInline;
@@ -842,7 +960,8 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     }
     const visibleStep = earlyDocuments && fieldStep === 'dependent-count' ? 'dependents' : fieldStep;
     const container = form.querySelector<HTMLElement>(`[data-guided-question="${visibleStep}"]`) ?? form;
-    const control = container.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled)');
+    const issue = container.querySelector<HTMLElement>('[data-household-choose-issue]');
+    const control = issue ?? container.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled)');
     control?.focus();
     control?.scrollIntoView({ block: 'nearest' });
   }
@@ -870,7 +989,8 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const namedHousehold = earlyDocuments && group.steps.includes('qualifying-person') && dependentChoice(intake.answers) === 'yes'
     ? intake.answers.guided?.dependents?.slice(0, intake.answers.dependentCount ?? 0).filter(row =>
       row.name.trim() && activeDependents?.some(person => person.id === row.id)) ?? [] : [];
-  const title = (earlyDocuments && group.key === 'dependents' ? copy.sections.household
+  const title = (baseStep === 'household-confirmation' ? copy.householdConfirmation.heading
+    : earlyDocuments && group.key === 'dependents' ? copy.sections.household
     : earlyDocuments && group.key === 'filing' ? copy.sections.filing
     : earlyDocuments && group.key === 'income-overview' ? copy.sections.income
     : questionsOnly && group.key.startsWith('dependent:') ? copy.dependentNumber.replace('{number}', String(sourceIndex + 1))

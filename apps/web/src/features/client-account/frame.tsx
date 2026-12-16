@@ -19,7 +19,7 @@ import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-
 import { CustomerSupportSkeleton } from '../general-support/customer-support-skeleton';
 import { ClientSessionLockButton, StaffSessionPanel } from '../staff-session/session-panel';
 import { ClientConversationSkeleton } from '../tax-filing-cases/client-conversation-skeleton';
-import { clientIntakePath, readClientCasePath, readClientIntakePath, readIntakeReceiptSelection } from '../tax-filing-cases/client-routes';
+import { clientIntakePath, readClientCasePath, readClientIntakePath, readIntakeReceiptSelection, readReplacementSelection } from '../tax-filing-cases/client-routes';
 import { useClientAccount } from './context';
 import { AccountOverviewSkeleton, IntakePageLoading } from './page-skeletons';
 import './account.css';
@@ -33,9 +33,11 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const selection = authenticationContinuationForLocation(pathname, parameters);
   const caseRoute = readClientCasePath(pathname);
   const participantPage = caseRoute?.page === 'intake' && parameters.has('participant');
+  const replacementSelection = caseRoute?.page === 'intake' && !participantPage ? readReplacementSelection(parameters) : null;
   const receiptSelection = caseRoute?.page === 'intake' && !participantPage ? readIntakeReceiptSelection(parameters) : null;
   const receiptPage = receiptSelection !== null;
-  const dedicatedIntakePage = participantPage || receiptPage;
+  const requestedFilesPage = selection?.startsWith('/dashboard/tax-filing-cases/') === true && selection.includes('/requested-files/');
+  const dedicatedIntakePage = participantPage || replacementSelection !== null || receiptPage || requestedFilesPage;
   const shell = useRef<HTMLDivElement>(null);
   const reopen = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
@@ -381,11 +383,11 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
         {intakePage && <Link href='/dashboard' className='account-back-link max-[42rem]:hidden!' onNavigate={event => {
           if (!confirmDashboardNavigation()) event.preventDefault();
         }}>{dashboard.navigation.backToDashboard}</Link>}
-        <header className='account-heading'>
+        {!replacementSelection && <header className='account-heading'>
           <h1>{receiptPage ? dashboard.caseView.submissionReceipt : participantPage ? intakeLabels.guided.joint.invitation.yourIncome
             : intakePage ? intakeLabels.title : labels.title}</h1>
           {!dedicatedIntakePage && <p>{intakePage ? intakeLabels.description : labels.description}</p>}
-        </header>
+        </header>}
       </>}
       {recoveringDashboard ? <ClientDashboardSessionLock session={session} labels={dashboard} sessionLabels={labels.session}
         signInHref={fullSignInHref} signOut={() => void signOut()} retryLock={() => void controller.session.lockNow()}

@@ -1,0 +1,126 @@
+{
+  "title": "Jambo Finance Blog featured article photograph",
+  "photograph": {
+    "creator": "Ron Lach",
+    "title": "A Couple Working on Laptop and Documents at Home",
+    "provider": "Pexels",
+    "photoId": "9869379",
+    "sourcePage": "https://www.pexels.com/photo/a-couple-working-on-laptop-and-documents-at-home-9869379/",
+    "license": "Pexels License",
+    "licenseUrl": "https://www.pexels.com/license/",
+    "attributionRequired": false,
+    "rendition": {
+      "url": "https://images.pexels.com/photos/9869379/pexels-photo-9869379.jpeg?auto=compress&cs=tinysrgb&w=720",
+      "width": 720,
+      "height": 1080,
+      "sha256": "15d46a87da8fe49ca8a83778c6a3a1a224f3ac36f84764cc6f0491c209218228"
+    },
+    "derivatives": [
+      {
+        "path": "images/blog/records-at-kitchen-table-phone.webp",
+        "sourceCrop": {
+          "x": 0,
+          "y": 420,
+          "width": 720,
+          "height": 480
+        },
+        "quality": 88,
+        "encoding": "lossy WebP",
+        "sha256": "7142e5e7cb4b6aef484ab0fd503982a0ae1cae18b473039d154b13b38667acfd"
+      },
+      {
+        "path": "images/blog/records-at-kitchen-table-wide.webp",
+        "sourceCrop": {
+          "x": 0,
+          "y": 180,
+          "width": 720,
+          "height": 900
+        },
+        "quality": 88,
+        "encoding": "lossy WebP",
+        "sha256": "b4a1ef86fc9ae4449d747d93f85f45182596e7d401968ff04a73c0ccd358d431"
+      }
+    ]
+  },
+  "articleBanner": {
+    "adaptation": "Theme-specific ImageGen extensions of the licensed Ron Lach kitchen-table photograph above, selected in the Reading Desk article preview. These are generated photo derivatives, not original photographs or depictions of Jambo Finance customers.",
+    "wideSource": "Full matching ImageGen PNG master resized to 1920 × 800 and encoded once as lossy WebP (cwebp 1.6.0, -m 6 -sharp_yuv -q 92).",
+    "phoneSource": "Exact right half of the matching ImageGen PNG master, cropped before resize to 960 × 800 and encoded once as lossy WebP (cwebp 1.6.0, -m 6 -sharp_yuv -q 92).",
+    "files": [
+      {
+        "path": "images/blog/tax-records-banner-light-wide.webp",
+        "width": 1920,
+        "height": 800,
+        "bytes": 128886,
+        "sha256": "fa76179882c3d42eab9c7195fbb543f7fbfcaa666686c49cc7329aae74ce60dd",
+        "master": "light",
+        "sourceCrop": {
+          "x": 0,
+          "y": 0,
+          "width": 1942,
+          "height": 809
+        },
+        "quality": 92
+      },
+      {
+        "path": "images/blog/tax-records-banner-light-phone.webp",
+        "width": 960,
+        "height": 800,
+        "bytes": 93454,
+        "sha256": "a1d4179034be566bfc7340fc04cd4e5856578133c97af21dbcdccdeacae2c39f",
+        "master": "light",
+        "sourceCrop": {
+          "x": 971,
+          "y": 0,
+          "width": 971,
+          "height": 809
+        },
+        "quality": 92
+      },
+      {
+        "path": "images/blog/tax-records-banner-dark-wide.webp",
+        "width": 1920,
+        "height": 800,
+        "bytes": 114554,
+        "sha256": "6d80ff990591559f1b5b3faef2546c499d1b1cdcddef1af55dfdee19bdc92f33",
+        "master": "dark",
+        "sourceCrop": {
+          "x": 0,
+          "y": 0,
+          "width": 1944,
+          "height": 809
+        },
+        "quality": 92
+      },
+      {
+        "path": "images/blog/tax-records-banner-dark-phone.webp",
+        "width": 960,
+        "height": 800,
+        "bytes": 94504,
+        "sha256": "b0f7fc136cecde300750a159f6b37d93438819705b6727961c38483cbe0c3f5f",
+        "master": "dark",
+        "sourceCrop": {
+          "x": 972,
+          "y": 0,
+          "width": 972,
+          "height": 809
+        },
+        "quality": 92
+      }
+    ],
+    "masters": {
+      "light": {
+        "file": "exec-31015951-37f0-42c5-851c-c0649e25ae64.png",
+        "width": 1942,
+        "height": 809,
+        "sha256": "82c7c91cc7dbe148c1b2b994886c68343a2e343540a7bc1d8875805f2f5740b1"
+      },
+      "dark": {
+        "file": "exec-b11442d7-86c4-4741-adc9-825047de5e8f.png",
+        "width": 1944,
+        "height": 809,
+        "sha256": "c0a4f0edb14e49c701a9a589a52ff4910537f92944d444cc3c19e8e4d42c563f"
+      }
+    }
+  }
+}

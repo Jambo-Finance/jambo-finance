@@ -11,12 +11,16 @@
 
 # Local tools and OS metadata
 /.local/
+/scripts/ci/leaseweb-terminal-handoff.txt
+/apps/web/scripts/exe.linux-x64-12.18.0.tgz
+/apps/web/scripts/exe.linux-arm64-12.18.0.tgz
 __pycache__/
 *.py[cod]
 .DS_Store
 
 # Application build/dependency output when implementation begins
 node_modules/
+.pnpm-store/
 .next/
 .next-comparisons/
 coverage/
@@ -27,6 +31,8 @@ test-results/
 # Environment values stay local; sanitized templates remain versioned
 **/web.env
 **/worker.env
+**/document-worker.env
+**/document-worker-image.env
 .env
 .env.*
 !.env.example
@@ -41,4 +47,5 @@ test-results/
 
 # Compiled consumed mail and worker workspaces
 /packages/*/dist/
+/apps/web/dist/
 /apps/worker/dist/

@@ -1,10 +1,10 @@
 {
   "Metadata": {
-    "title": "Account and technical support | Jambo Finance",
-    "description": "Ask for help with your Jambo Finance account or a technical issue. Verify your email to open one support request."
+    "title": "General support | Jambo Finance",
+    "description": "Ask about your account, using Jambo Finance or the cost of tax preparation. Verify your contact email to open one support request."
   },
-  "title": "Account and technical support",
-  "intro": "Get help without signing in. Verify your contact email to open one support request.",
+  "title": "General support",
+  "intro": "Ask about your account, using Jambo Finance or the cost of tax preparation. Verify your contact email to open one support request.",
   "scope": "Email verification opens this request only. It does not sign you in or change your account.",
   "accountLink": "Signed in? View your requests in Account",
   "home": "Back to home",
