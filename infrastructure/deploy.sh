@@ -6,7 +6,7 @@ export LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
-  printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE WORKER_IMAGE SOURCE_COMMIT\n' "$0" >&2
+  printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE WORKER_IMAGE SOURCE_COMMIT [DOCUMENT_WORKER_IMAGE]\n' "$0" >&2
   printf '       sudo -H bash %s --rehearse-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf '       sudo -H bash %s --rehearse-edge-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf '       sudo -H bash %s --rollback-staff-notices CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
@@ -17,6 +17,7 @@ usage() {
 (( EUID == 0 )) || stop 'Run with sudo -H.'
 clear_cache=false
 mode=deploy
+delivered_document_image=''
 case ${1:-} in
   --rehearse-rollback) mode=rehearse ;;
   --rehearse-edge-rollback) mode=edge-rehearsal ;;
@@ -28,7 +29,11 @@ if [[ $mode != deploy ]]; then
   reviewed_previous=$3
 else
   if [[ ${1:-} == --clear-build-cache ]]; then clear_cache=true; shift; fi
-  (( $# == 4 )) || usage
+  (( $# == 4 || $# == 5 )) || usage
+  if (( $# == 5 )); then
+    [[ $5 =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ ]] || usage
+    delivered_document_image=$5
+  fi
   revision=$4
   [[ $revision =~ ^[0-9a-f]{40}$ ]] || usage
   [[ -n $3 ]] || usage
@@ -293,6 +298,10 @@ has_documents() { grep -q '^DOCUMENT_WORKER_IMAGE=' "$1/release.env"; }
 # Do not pass database URLs, mail settings or long-lived keys between services.
 check_document_settings() {
   local directory=$1 file=$1/document-worker.env web=$1/web.env endpoint url role pattern
+  if grep -q '^STAGED_DOCUMENT_WORKER_IMAGE=' "$directory/release.env"; then
+    ! has_documents "$directory" &&
+      [[ $(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE) =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ ]] || return 1
+  fi
   local target profile socket worker_profile queue processor
   if ! has_documents "$directory"; then
     [[ ! -e $file && ! -L $file ]] &&
@@ -328,8 +337,19 @@ check_document_image() {
   local directory=$1 revision image
   revision=$(value "$directory" REVISION) || return 1
   image=$(value "$directory" DOCUMENT_WORKER_IMAGE) || return 1
-  [[ $revision =~ ^[a-f0-9]{40}$ ]] && ensure_image "$image" &&
+  [[ $revision =~ ^[a-f0-9]{40}$ ]] && docker image inspect "$image" >/dev/null &&
     check_image "$image" node && docker volume inspect "$(value "$directory" DOCUMENT_PROFILE_VOLUME)" >/dev/null 2>&1
+}
+
+# A transferred scanner has its own local repository name. Never pull a
+# substitute for that name or give an engine check access to real documents.
+verify_document_package() {
+  local image=$1
+  check_image "$image" node || return 1
+  docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=32m \
+    "$image" node /app/check-mail-worker.mjs document-host || return 1
+  echo "JAMBO_SCANNER_TESTED=$image"
 }
 
 # Keep the name available to the failure trap until removal is confirmed.
@@ -634,9 +654,19 @@ write_release() {
     volume=$(sed -n 's/^DOCUMENT_PROFILE_VOLUME=//p' "$document_image_source") || return 1
     [[ $image =~ ^ghcr\.io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ &&
        $volume =~ ^jambo-finance-scanner-[0-9a-f]{64}$ ]] || return 1
+    if [[ -n ${delivered_document_image:-} ]]; then
+      # First activation must match the owner's reviewed image. Subsequent
+      # releases use their own exact worker, retaining the saved older one.
+      if [[ -z ${baseline_directory:-} ]] || ! has_documents "$baseline_directory"; then
+        [[ $image == "$delivered_document_image" ]] || { echo 'First scanner image differs from the owner selection.' >&2; return 1; }
+      fi
+      image=$delivered_document_image
+    fi
     install -o root -g root -m 0600 -- "$document_runtime_source" "$directory/document-worker.env" || return 1
     printf 'DOCUMENT_WORKER_IMAGE=%s\nDOCUMENT_PROFILE_VOLUME=%s\nDOCUMENT_PROFILE_EXTERNAL=true\n' \
       "$image" "$volume" >> "$directory/release.env"
+  elif [[ -n ${delivered_document_image:-} ]]; then
+    printf 'STAGED_DOCUMENT_WORKER_IMAGE=%s\n' "$delivered_document_image" >> "$directory/release.env"
   fi
   local profile
   profile=$(staff_profile "$directory") || return 1
@@ -1149,6 +1179,7 @@ worker_image=$(resolve_image "$3" ghcr.io/jambo-finance/worker)
 # Web and worker images must be published from the same source revision.
 check_image "$web_image" node
 check_image "$worker_image" node
+if [[ -n $delivered_document_image ]]; then verify_document_package "$delivered_document_image"; fi
 
 stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
 prior=none
@@ -1159,6 +1190,7 @@ for service in web nginx worker document-worker; do
   reference=$(value "$baseline_directory" "$field")
   expected=''
   if [[ -n $reference ]] && ! expected=$(docker image inspect --format '{{.Id}}' "$reference" 2>/dev/null); then
+    [[ $service != document-worker ]] || stop 'Restore the accepted scanner image from its delivery before continuing.'
     docker pull "$reference"
     expected=$(docker image inspect --format '{{.Id}}' "$reference")
   fi
@@ -1270,7 +1302,7 @@ cleanup_project_resources() {
     unrelated=0
     while IFS= read -r reference; do
       [[ -n $reference ]] || continue
-      if [[ $reference =~ ^(ghcr\.io/jambo-finance/(web|nginx|worker)|jambo-finance-(web|nginx|worker))(:[A-Za-z0-9_][A-Za-z0-9_.-]*|@sha256:[0-9a-f]{64})$ ]]; then
+      if [[ $reference =~ ^(ghcr\.io/jambo-finance/(web|nginx|worker|document-worker)|jambo-finance-(web|nginx|worker))(:[A-Za-z0-9_][A-Za-z0-9_.-]*|@sha256:[0-9a-f]{64})$ ]]; then
         owned_refs+=("$reference")
       else
         unrelated=1
@@ -1305,6 +1337,9 @@ for retained in "$current" "$previous"; do
   keep_images+=("$(value "$directory" WEB_IMAGE)" "$(value "$directory" PROXY_IMAGE)")
   if has_worker "$directory"; then keep_images+=("$(value "$directory" WORKER_IMAGE)"); fi
   if has_documents "$directory"; then keep_images+=("$(value "$directory" DOCUMENT_WORKER_IMAGE)"); fi
+  if grep -q '^STAGED_DOCUMENT_WORKER_IMAGE=' "$directory/release.env"; then
+    keep_images+=("$(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE)")
+  fi
 done
 cleanup_status=0
 cleanup_project_resources || cleanup_status=1

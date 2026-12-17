@@ -2,8 +2,37 @@ try {
   const [mode, ...extra] = process.argv.slice(2);
   if (extra.length || (mode !== undefined && !['staff-config', 'staff-ready', 'case-alert-config', 'case-mailbox-config',
     'case-reference-config', 'case-reference-readiness', 'case-notice-reader-config', 'document-ready',
-    'document-queue-empty'].includes(mode))) throw new Error();
-  if (mode === 'document-queue-empty') {
+    'document-queue-empty', 'document-package', 'document-host'].includes(mode))) throw new Error();
+  if (mode === 'document-package' || mode === 'document-host') {
+    // Only run in an isolated disposable container. No worker login, stored
+    // document or production signature directory is used for this engine check.
+    const { spawnSync } = await import('node:child_process');
+    const { createHash, randomBytes } = await import('node:crypto');
+    const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+    const worker = await import('./dist/document-worker/scripts/document-worker.mjs');
+    if (process.getuid() !== 1000 || process.platform !== 'linux' || process.arch !== 'x64'
+      || process.env.DATABASE_URL || typeof worker.startDocumentWorker !== 'function'
+      || typeof worker.documentQueueForRecovery !== 'function') throw new Error();
+    if (mode === 'document-host') {
+      const isolation = spawnSync('/usr/local/libexec/jambo-document-sandbox', ['--check'], { encoding: 'utf8', timeout: 15000 });
+      if (isolation.status !== 0 || isolation.stdout !== 'document-sandbox-linux ready\n') {
+        console.error('JAMBO_SCANNER_ISOLATION_FAILED');
+        throw new Error();
+      }
+    }
+    const dir = await mkdtemp('/tmp/jambo-engine-');
+    try {
+      const marked = randomBytes(2048);
+      await writeFile(dir + '/probe.hsb', createHash('sha256').update(marked).digest('hex') + ':' + marked.length + ':JamboProbe\n');
+      for (const [name, bytes, status] of [['clean', randomBytes(2048), 0], ['marked', marked, 1]]) {
+        await writeFile(dir + '/' + name, bytes);
+        const result = spawnSync('/usr/local/bin/clamscan', ['--no-summary', '--cvdcertsdir=/usr/local/etc/certs', '-d', 'probe.hsb', name],
+          { cwd: dir, encoding: 'utf8', timeout: 10000 });
+        if (result.status !== status || (status ? !/JamboProbe.* FOUND/.test(result.stdout) : !/ OK/.test(result.stdout))) throw new Error();
+      }
+      console.log('Scanner engine passed clean and marked samples offline.');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  } else if (mode === 'document-queue-empty') {
     const { documentQueueForRecovery } = await import('./dist/document-worker/scripts/document-worker.mjs');
     const { requireEmptyDocumentQueue } = await import('@jambo-finance/worker');
     await requireEmptyDocumentQueue(documentQueueForRecovery(process.env));

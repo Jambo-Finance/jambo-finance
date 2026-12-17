@@ -1,7 +1,7 @@
 # CI builds, cache and deployment
 
 The [CI workflow](../../.github/workflows/ci.yml) validates the locked workspace
-and Compose definitions, publishes tested Web, Nginx and worker images and
+and Compose definitions, publishes Web, Nginx, mail and scanner images and
 automatically delivers their exact contents on a successful main release. Manual
 validation builds and checks images on branches other than main. On main,
 image checks run as part of publication.
@@ -12,8 +12,10 @@ transfer step receives the server login. No image archive is uploaded to
 Actions and no registry token goes to Leaseweb. Protect write access to
 main. The same runner runs the release checks and the transfer.
 The [receiver](../../infrastructure/ssh/transfer.py) verifies the size, checksum,
-source, platform and three identities before loading only Jambo Finance images
-into Docker's containerd image store. Acceptance checks all three digests.
+source, platform, worker commands and four identities before loading the
+images. Scanner tags use `worker:document-…` in the existing private package.
+Leaseweb saves the same digest locally as `document-worker`. Keep its exact
+image with each release. No registry login is available for recovery.
 [Owner-controlled VPS access](../../AGENTS.md#owner-controlled-vps-access).
 
 BuildKit imports and updates the private `buildcache` tags for Web, Nginx and
@@ -76,7 +78,7 @@ bash scripts/ci/smoke-mail-worker.sh WORKER_IMAGE WEB_IMAGE
 | Manual selection | Effect |
 | --- | --- |
 | No selections | Validate only |
-| Publish | Build, test and publish the three images |
+| Publish | Build, test and publish the four images |
 | Deploy | Build, test, publish and deploy the current main commit |
 | SSH check | Test the restricted login without building or deploying |
 
@@ -84,7 +86,7 @@ Once the server is prepared, push a fresh commit. Deployment runs only for
 the original repository on main. It rejects stale commits and retried jobs.
 The separate login test is skipped on pushes. Delivery uses the same
 restricted `github-deploy` login to check the installed version before
-transfer and confirm the new version and all three images afterward.
+transfer and confirm the new version and all four images afterward.
 Docker checks the Web process on its own `/healthz`. Before acceptance,
 Leaseweb checks Web, Nginx, the active mail worker and the health, English
 and Swahili routes both privately and through Cloudflare. GitHub verifies
@@ -112,10 +114,14 @@ for exact host steps and the compatible two-queue rollback checkpoint.
 
 ### Proposed shared Leaseweb edge
 
-The owner completed the one-time Mac setup on December 16. Skip
-`complete-delivery` on this host. The private [Terminal handoff](leaseweb-terminal-handoff.txt)
-on the owner's Mac contains the current recovery steps. After the first
-automatic deployment use `RESTORE_JAMBO` for recovery with unchanged settings.
+The owner runs `SCANNER_SETUP` in the private [Terminal handoff](leaseweb-terminal-handoff.txt)
+once before pushing the four-image release. Keep the December 16 login.
+The check runs the engine offline with clean and marked samples. A staged
+image does not consume jobs. Only an owner-selected profile can start it.
+Use `pnpm test ci-runtime document-worker-release` for recovery and the
+[native scanner check](../../apps/web/scripts/apply-neon-development.md#native-scanner-check)
+with current signed definitions before activation. Restore with unchanged
+settings only. Never drop a scanner with work still queued.
 Keep the original November package for recovery of the host tools.
 The [Leaseweb Edge Field Guide](<../../../jambo-codex-dev-edge/output/pdf/Leaseweb Edge Field Guide.pdf#page=13>)
 covers migration on pages 12–13, including Jambo Finance’s checkpoint, and

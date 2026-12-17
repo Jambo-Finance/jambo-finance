@@ -15,12 +15,18 @@ status=0
 IFS= read -r -d '' -n 512 -t 5 request || status=$?
 if [[ $status == 1 && $request == check ]]; then
   mode=check
-elif [[ $status == 0 && $request =~ ^deliver(\ [0-9a-f]{64}){3}(\ [0-9a-f]{40}){2}\ [1-9][0-9]{0,9}\ [0-9a-f]{64}$ ]]; then
+elif [[ $status == 0 && $request =~ ^deliver(\ [0-9a-f]{64}){3,4}(\ [0-9a-f]{40}){2}\ [1-9][0-9]{0,9}\ [0-9a-f]{64}$ ]]; then
   mode=deploy
-  read -r _ web nginx worker revision baseline bytes checksum <<< "$request"
+  read -r _ web nginx worker rest <<< "$request"
   web_image=ghcr.io/jambo-finance/web@sha256:$web
   proxy_image=ghcr.io/jambo-finance/nginx@sha256:$nginx
   worker_image=ghcr.io/jambo-finance/worker@sha256:$worker
+  document_worker_image=''
+  if [[ ${rest%% *} =~ ^[0-9a-f]{64}$ ]]; then
+    document_worker_image=ghcr.io/jambo-finance/document-worker@sha256:${rest%% *}
+    rest=${rest#* }
+  fi
+  read -r revision baseline bytes checksum <<< "$rest"
 else
   reject 'expected check or the exact approved repositories, digests and commit'
 fi
@@ -54,6 +60,8 @@ if [[ $mode == check ]]; then
   baseline_web=''
   baseline_proxy=''
   baseline_worker=''
+  baseline_document_worker=''
+  baseline_staged_document_worker=''
   if [[ -e $state || -L $state ]]; then
     for path in /etc /etc/jambo-finance "$state" "$state/releases"; do
       protected_path "$path"
@@ -89,6 +97,12 @@ if [[ $mode == check ]]; then
           WORKER_IMAGE=*)
             [[ -z $baseline_worker && ${line#WORKER_IMAGE=} =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ ]] || reject 'invalid worker'
             baseline_worker=${line#WORKER_IMAGE=} ;;
+          DOCUMENT_WORKER_IMAGE=*)
+            [[ -z $baseline_document_worker$baseline_staged_document_worker && ${line#DOCUMENT_WORKER_IMAGE=} =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ ]] || reject 'invalid document worker'
+            baseline_document_worker=${line#DOCUMENT_WORKER_IMAGE=} ;;
+          STAGED_DOCUMENT_WORKER_IMAGE=*)
+            [[ -z $baseline_document_worker$baseline_staged_document_worker && ${line#STAGED_DOCUMENT_WORKER_IMAGE=} =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ ]] || reject 'invalid staged document worker'
+            baseline_staged_document_worker=${line#STAGED_DOCUMENT_WORKER_IMAGE=} ;;
           PROXY_IMAGE=*)
             [[ $seen_proxy == false ]] || reject 'duplicate accepted proxy image'
             seen_proxy=true; baseline_proxy=${line#PROXY_IMAGE=} ;;
@@ -115,7 +129,10 @@ if [[ $mode == check ]]; then
       "$baseline_revision" "$baseline_web" "$baseline_proxy"
   fi
   [[ -z $baseline_worker ]] || printf 'JAMBO_BASELINE_WORKER_IMAGE=%s\n' "$baseline_worker"
+  [[ -z $baseline_document_worker ]] || printf 'JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=%s\n' "$baseline_document_worker"
+  [[ -z $baseline_staged_document_worker ]] || printf 'JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=%s\n' "$baseline_staged_document_worker"
   echo JAMBO_TRANSFER=1
+  echo JAMBO_DOCUMENT_TRANSFER=1
   exit 0
 fi
 
@@ -124,12 +141,15 @@ fi
 protected_path "$installation/transfer.py"
 exec 8<"$installation/receive.sh"
 flock -n 8 || reject 'delivery in progress'
+images=("$web_image" "$proxy_image" "$worker_image")
+args=("${images[@]}" "$revision")
+if [[ -n $document_worker_image ]]; then
+  images+=("$document_worker_image")
+  args+=("$document_worker_image")
+fi
 /usr/bin/env -i HOME=/root PATH="$PATH" LC_ALL=C /usr/bin/python3 -IB "$installation/transfer.py" \
-  "$revision" "$baseline" "$bytes" "$checksum" "$web_image" "$proxy_image" "$worker_image"
+  "$revision" "$baseline" "$bytes" "$checksum" "${images[@]}"
 exec </dev/null
-args=("$web_image" "$proxy_image")
-if [[ -n $worker_image ]]; then args+=("$worker_image"); fi
-args+=("$revision")
 cd /
 # Neither inherited variables nor the checkout's contents control root execution.
 # Keep the existing helper's locking, acceptance, rollback and retention behavior.

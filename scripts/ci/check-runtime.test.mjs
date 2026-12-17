@@ -1196,6 +1196,9 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     assert.match(workflow, /\$\(gh api "repos\/\$GITHUB_REPOSITORY\/git\/ref\/heads\/main" --jq .object.sha\) == "\$GITHUB_SHA"/);
     const release = workflow.slice(workflow.indexOf('\n  publish:'), workflow.indexOf('      - &restricted_connection'));
     assert.doesNotMatch(release, /secrets\.|VPS_SSH/);
+    assert.match(release, /SCANNER_TAG=ghcr\.io\/jambo-finance\/worker:document-/);
+    assert.match(release, /Dockerfile\.document-worker \.[\s\S]*--network none --read-only --cap-drop ALL[\s\S]*check-mail-worker\.mjs document-package[\s\S]*docker push --platform linux\/amd64 "\$SCANNER_TAG"/);
+    assert.match(release, /if \[\[ \$ref == "\$SCANNER" \]\]; then dest=Jambo\/document-worker; fi/);
     assert.match(release, /docker logout ghcr\.io/);
     assert.match(release, /- name: Bundle the exact[^\n]*\n        if: github\.event_name == 'push' \|\| inputs\.deploy/);
     assert.match(workflow, /- name: Clean up private delivery files\s+if: always\(\)/);
@@ -1211,8 +1214,8 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       workflow.indexOf('          for name in VPS_HOST'));
     assert.match(gate, /DEPLOY_REQUESTED/);
     assert.doesNotMatch(gate, /\bssh\s+-|\bdocker\b|\bgh\b/i);
-    const first = 'e97cd928ff652128812400d67e112d1ae5ed4a5f';
-    const previous = '1868f3ea19d398717327734d139ac32739d1d3d6';
+    const first = '32796116ebd199bd5e45204d97eefa2eacb02464';
+    const previous = '925fa695b183ba30fc53e6f2c81f7dd7c348c976';
     const sha = 'a'.repeat(40);
     const program = `
       fake_receiver() {
@@ -1220,11 +1223,13 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
           [[ $(cat) == receiver && $FAIL != refused ]] || return 95
           touch "$RUNNER_TEMP/upgraded"
         elif [[ $1 == deliver\\ * ]]; then
-          [[ $1 == "deliver \${WEB_IMAGE##*:} \${PROXY_IMAGE##*:} \${WORKER_IMAGE##*:} $SOURCE_REVISION $LIVE 7 $DELIVERY_SHA" ]] || return 92
+          [[ $1 == "deliver \${WEB_IMAGE##*:} \${PROXY_IMAGE##*:} \${WORKER_IMAGE##*:} \${SCANNER_IMAGE##*:} $SOURCE_REVISION $LIVE 7 $DELIVERY_SHA" ]] || return 92
           [[ $(cat) == fixture ]] || return 93
           touch "$RUNNER_TEMP/sent"
           [[ $FAIL != deploy ]] || return 1
           if [[ $FAIL != receipt ]]; then echo "JAMBO_DELIVERED=$SOURCE_REVISION:$DELIVERY_SHA"; fi
+          if [[ $FAIL != scanner-receipt ]]; then echo "JAMBO_DOCUMENT_DELIVERED=$local_scanner"; fi
+          if [[ $FAIL != scanner-test ]]; then echo "JAMBO_SCANNER_TESTED=$local_scanner"; fi
           touch "$RUNNER_TEMP/accepted"
         elif [[ $1 == check ]]; then
           if [[ -f "$RUNNER_TEMP/accepted" ]]; then
@@ -1232,15 +1237,26 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
             if [[ $FAIL != web ]]; then echo "JAMBO_BASELINE_WEB_IMAGE=$WEB_IMAGE"; fi
             if [[ $FAIL != proxy ]]; then echo "JAMBO_BASELINE_PROXY_IMAGE=$PROXY_IMAGE"; fi
             if [[ $FAIL != worker ]]; then echo "JAMBO_BASELINE_WORKER_IMAGE=$WORKER_IMAGE"; fi
+            case "$FAIL" in
+              missing-scanner) ;;
+              wrong-scanner) echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$SCANNER_IMAGE" ;;
+              active) echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
+              both) echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner"
+                    echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
+              *) echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
+            esac
           else
             echo "JAMBO_BASELINE_REVISION=$LIVE"
+            if [[ $FAIL == lost-active || $FAIL == active ]]; then echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner"; fi
+            if [[ $FAIL != old ]]; then echo JAMBO_TRANSFER=1; fi
             if [[ $FAIL == pending || $FAIL == refused ]]; then
-              if [[ -f "$RUNNER_TEMP/upgraded" ]]; then echo JAMBO_TRANSFER=1; else echo JAMBO_TRANSFER=pending; fi
-            elif [[ $FAIL != old ]]; then echo JAMBO_TRANSFER=1; fi
+              if [[ -f "$RUNNER_TEMP/upgraded" ]]; then echo JAMBO_DOCUMENT_TRANSFER=1; else echo JAMBO_DOCUMENT_TRANSFER=pending; fi
+            elif [[ $FAIL != no-scanner-support ]]; then echo JAMBO_DOCUMENT_TRANSFER=1; fi
           fi
         else return 92; fi
       }
       ssh_directory=$RUNNER_TEMP
+      local_scanner="ghcr.io/jambo-finance/document-worker@\${SCANNER_IMAGE#*@}"
       rm -f "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/upgraded" "$RUNNER_TEMP/sent"
       : > "$GITHUB_STEP_SUMMARY"
     ` + gate + '\n' + policy;
@@ -1252,6 +1268,7 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       RUNNER_TEMP: state, DELIVERY_SHA: createHash('sha256').update('fixture').digest('hex'),
       SOURCE_REVISION: sha, GITHUB_SHA: sha, GITHUB_RUN_ATTEMPT: '1',
       WEB_IMAGE: digest('web', 'b'), PROXY_IMAGE: digest('nginx', 'c'), WORKER_IMAGE: digest('worker', 'd'),
+      SCANNER_IMAGE: digest('worker', 'e'),
       GITHUB_REPOSITORY: 'Jambo-Finance/jambo-finance', GITHUB_REF: 'refs/heads/main',
       GITHUB_EVENT_NAME: 'push', LIVE: first, DEPLOY_REQUESTED: 'true', SSH_MODE: 'deploy',
     };
@@ -1264,6 +1281,12 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       [{ GITHUB_EVENT_NAME: 'pull_request' }, false, false], [{ GITHUB_RUN_ATTEMPT: '2' }, false, false],
       [{ GITHUB_SHA: '8'.repeat(40) }, false, false], [{ LIVE: '' }, false, false],
       [{ WORKER_IMAGE: digest('web', 'f') }, false, false], [{ FAIL: 'old' }, false, false],
+      [{ SCANNER_IMAGE: digest('document-worker', 'e') }, false, false],
+      [{ SCANNER_IMAGE: defaults.WORKER_IMAGE }, false, false], [{ FAIL: 'no-scanner-support' }, false, false],
+      [{ FAIL: 'scanner-receipt' }, false, true], [{ FAIL: 'missing-scanner' }, false, true],
+      [{ FAIL: 'scanner-test' }, false, true],
+      [{ FAIL: 'wrong-scanner' }, false, true], [{ FAIL: 'both' }, false, true],
+      [{ FAIL: 'active' }, true, true], [{ FAIL: 'lost-active' }, false, true],
       [{ FAIL: 'deploy' }, false, true], [{ FAIL: 'receipt' }, false, true],
       [{ FAIL: 'revision' }, false, true], [{ FAIL: 'web' }, false, true],
       [{ FAIL: 'proxy' }, false, true], [{ FAIL: 'worker' }, false, true],
@@ -1279,6 +1302,8 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       const summary = readFileSync(defaults.GITHUB_STEP_SUMMARY, 'utf8');
       assert.equal(summary.includes('Leaseweb confirmed release `' + sha + '`'), success && sent, JSON.stringify(changes));
       assert.equal(existsSync(join(state, 'upgraded')), changes.FAIL === 'pending' && sent);
+      assert.equal(summary.includes('Document worker healthy'), changes.FAIL === 'active');
+      assert.equal(summary.includes('Upload processing remains OFF'), success && sent && changes.FAIL !== 'active');
     }
   });
 
@@ -1287,31 +1312,38 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const load = name => readFileSync(new URL('../../infrastructure/ssh/' + name, import.meta.url), 'utf8');
     const receive = load('receive.sh');
     const parse = receive.slice(receive.indexOf('# Check ends at EOF'), receive.indexOf('installation=/'));
+    const arguments_ = receive.slice(receive.indexOf('images=('), receive.indexOf('/usr/bin/env -i'));
     const wrapper = load('command.sh').replaceAll('/usr/bin/sudo -n -H "$receiver"', 'parse_header');
-    assert.doesNotMatch(wrapper + parse, /\bsudo\b|\bdocker\b|\bssh\s/);
+    assert.doesNotMatch(wrapper + parse + arguments_, /\bsudo\b|\bdocker\b|\bssh\s/);
     const program = `
       parse_header() {
         ${parse}
         if [[ $mode == check ]]; then echo checked; else
-          printf '%s\\n' "$web_image" "$proxy_image" "$worker_image" "$revision" "$baseline" "$bytes" "$checksum"
+          ${arguments_}
+          printf '%s\\n' "\${images[@]}" -- "\${args[@]}" -- "$revision" "$baseline" "$bytes" "$checksum"
           cat
         fi
       }
     ` + wrapper;
-    const hashes = ['a','b','c'].map(x => x.repeat(64));
+    const hashes = ['a','b','c','f'].map(x => x.repeat(64));
     const revision = 'd'.repeat(40), baseline = 'e'.repeat(40);
     const input = Buffer.from([0, 255, 10, 1, 0, 31]);
     const hash = createHash('sha256').update(input).digest('hex');
-    const header = ['deliver', ...hashes, revision, baseline, input.length, hash].join(' ');
+    const headerFor = count => ['deliver', ...hashes.slice(0, count), revision, baseline, input.length, hash].join(' ');
     const run = command => spawnSync('bash', ['-c', program], {
       env: { HOME: state, SSH_ORIGINAL_COMMAND: command }, input, timeout: 3000,
     });
-    const result = run(header);
-    assert.equal(result.status, 0, result.stderr.toString());
-    const expected = [digest('web'), digest('nginx', 'b'), digest('worker', 'c'), revision, baseline, input.length, hash, ''];
-    assert.deepEqual(result.stdout, Buffer.concat([Buffer.from(expected.join('\n')), input]));
+    for (const count of [3, 4]) {
+      const result = run(headerFor(count));
+      assert.equal(result.status, 0, result.stderr.toString());
+      const images = [digest('web'), digest('nginx', 'b'), digest('worker', 'c'), digest('document-worker', 'f')].slice(0, count);
+      const expected = [...images, '--', ...images.slice(0, 3), revision, ...images.slice(3), '--', revision, baseline, input.length, hash, ''];
+      assert.deepEqual(result.stdout, Buffer.concat([Buffer.from(expected.join('\n')), input]));
+    }
+    const header = headerFor(4);
     assert.equal(run('check').stdout.toString(), 'checked\n');
     for (const invalid of ['install', 'deploy', 'other', 'check ', header + '\n', header + ' extra',
+      headerFor(2), header.replace(hashes[3], 'outside'), header.replace(hashes[3], hashes[3] + ' ' + hashes[3]),
       header.replace(hashes[2], 'outside'), header.replace(' 6 ', ' 0 '), header.slice(0, -1)]) {
       assert.equal(run(invalid).status, 64);
     }
@@ -1330,15 +1362,16 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const result = spawnSync('python3', ['-IB', '-', file('infrastructure/ssh/transfer.py'), docker ? local : ''], {
       cwd: dir, env: { HOME: dir, DOCKER_CONFIG: dir, PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin' },
       encoding: 'utf8', timeout: 90000, input: String.raw`
-import gzip, hashlib, io, json, os, runpy, secrets, subprocess, sys, tarfile, types
+import contextlib, gzip, hashlib, io, json, os, runpy, secrets, subprocess, sys, tarfile, types
 from pathlib import Path
 module = runpy.run_path(sys.argv[1])
 receive = module['receive']
 sha = lambda b: hashlib.sha256(b).hexdigest()
 encode = lambda obj: json.dumps(obj).encode()
 revision = secrets.token_hex(20)
-roles = ('web','nginx','worker')
-refs, tags = [], []
+roles = ('web','nginx','worker','document-worker')
+commands = {'web':'apps/web/server.js', 'worker':'dist/main.js', 'document-worker':'dist/document-worker/scripts/document-worker.mjs'}
+refs, tags, parts = [], [], []
 # Real tar layer, fictional contents. One shared layer must transfer just once.
 layer = io.BytesIO()
 with tarfile.open(fileobj=layer, mode='w') as t:
@@ -1356,13 +1389,15 @@ for role in roles:
     labels = {'org.opencontainers.image.revision':revision,
               'org.opencontainers.image.source':'https://github.com/Jambo-Finance/jambo-finance','fixture':role}
     cfg = encode(dict(os='linux',architecture='amd64',rootfs=dict(type='layers',diff_ids=['sha256:'+sha(data)]),
-                      config=dict(User='nginx' if role=='nginx' else 'node',Labels=labels)))
+                      config=dict(User='nginx' if role=='nginx' else 'node',Labels=labels,
+                                  Cmd=['node',commands[role]] if role in commands else ['nginx'])))
     raw = encode(dict(schemaVersion=2,mediaType='application/vnd.oci.image.manifest.v1+json',
       config=desc(cfg,'application/vnd.oci.image.config.v1+json'),
       layers=[desc(compressed,'application/vnd.oci.image.layer.v1.tar+gzip')]))
     (folder/'manifest.json').write_bytes(raw)
     refs.append('ghcr.io/jambo-finance/'+role+'@sha256:'+sha(raw))
     tags.append('ghcr.io/jambo-finance/'+role+':delivery-'+sha(raw))
+    parts.append(len(raw).to_bytes(4,'big') + raw + cfg)
     assert sha(cfg)!=sha(raw)
 exec(Path('pack').read_text(),{})
 payload = Path('release.bin').read_bytes()
@@ -1372,11 +1407,30 @@ receive(io.BytesIO(payload),out,revision,len(payload),sha(payload),refs)
 with tarfile.open(fileobj=out) as t:
     index = json.load(t.extractfile('index.json'))
     assert [x['annotations']['io.containerd.image.name'] for x in index['manifests']]==tags
-    assert len(t.getnames())==9
+    assert len(t.getnames())==11
+# The first delivery from the previous workflow still works with no scanner selected.
+assert payload.endswith(parts[2]+parts[3])
+legacy = payload[:-len(parts[3])]
+legacy_out = io.BytesIO()
+receive(io.BytesIO(legacy),legacy_out,revision,len(legacy),sha(legacy),refs[:3])
+# A shared registry repository must not allow the two workers to change roles,
+# even with a valid checksum and the exact digest of the substituted program.
+prefix = legacy[:-len(parts[2])]
+wrong_cfg = cfg.replace(commands['document-worker'].encode(), commands['worker'].encode())
+wrong_manifest = encode({**json.loads(raw), 'config':desc(wrong_cfg,'application/vnd.oci.image.config.v1+json')})
+wrong_doc = len(wrong_manifest).to_bytes(4,'big')+wrong_manifest+wrong_cfg
+for body, names, role in [
+    (prefix+parts[3]+parts[2], [*refs[:2],refs[3].replace('/document-worker@','/worker@'),refs[2].replace('/worker@','/document-worker@')], 'worker'),
+    (legacy+wrong_doc, [*refs[:3],'ghcr.io/jambo-finance/document-worker@sha256:'+sha(wrong_manifest)], 'document-worker')]:
+    try: receive(io.BytesIO(body),io.BytesIO(),revision,len(body),sha(body),names)
+    except SystemExit as error: assert 'wrong '+role+' command' in str(error)
+    else: raise AssertionError('substituted command accepted')
 for value, rev, names, signature in [
     (payload[:-1],revision,refs,sha(payload)), (payload+b'x',revision,refs,sha(payload)),
     (payload,'0'*40,refs,sha(payload)), (payload,revision,refs[::-1],sha(payload)),
     (payload,revision,refs,'0'*64), (payload,revision,refs[:2],sha(payload)),
+    (payload,revision,refs[:3],sha(payload)), (legacy,revision,refs,sha(legacy)),
+    (payload,revision,[*refs[:3],refs[3].replace('/document-worker@','/worker@')],sha(payload)),
     (payload,revision,[refs[0].replace('web','outside'),*refs[1:]],sha(payload)),
     (payload.replace(compressed,b'X'*len(compressed)),revision,refs,None)]:
     try: receive(io.BytesIO(value),io.BytesIO(),rev,len(value),signature or sha(value),names)
@@ -1384,15 +1438,16 @@ for value, rev, names, signature in [
     else: raise AssertionError('unsafe transfer accepted')
 # Simulate the root receiver with a disposable lock and a closed Docker interface.
 state = Path.cwd()/'deploy'
+saved = 'REVISION='+revision+'\n'+'\n'.join(k+'='+v for k,v in zip(('WEB_IMAGE','PROXY_IMAGE','WORKER_IMAGE'),refs))+'\n'
+active = 'DOCUMENT_WORKER_IMAGE='+refs[3]+'\n'
+staged = 'STAGED_'+active
 for slot in ('current','previous'):
     path = state/'releases'/slot
     path.mkdir(parents=True)
     (state/slot).symlink_to('releases/'+slot)
-    (path/'release.env').write_text('REVISION='+revision+'\n'+'\n'.join(
-        k+'='+v for k,v in zip(('WEB_IMAGE','PROXY_IMAGE','WORKER_IMAGE'),refs)))
 def fake_run(args,**kw):
     if args[-2:]==['load','--quiet']:
-        assert kw['stdin'].read()==out.getvalue()
+        assert kw['stdin'].read()==archive.getvalue()
         calls.append('load')
     else:
         assert args[-3:-1]==['image','inspect'] and args[-1] in refs
@@ -1403,18 +1458,37 @@ main.__globals__.update(STATE=str(state),LOCK=str(state/'lock'),subprocess=types
   shutil=types.SimpleNamespace(disk_usage=lambda _: types.SimpleNamespace(free=2**35)),
   stat=types.SimpleNamespace(S_ISREG=lambda m:True),
   os=types.SimpleNamespace(**{**vars(os),'fstat':lambda fd:types.SimpleNamespace(st_mode=0o600,st_uid=0,st_nlink=1)}))
-for condition in ('ok','stale','pending','missing-backup','missing-loaded-image'):
+for condition in ('ok','legacy','stale','pending','missing-backup','missing-loaded-image','missing-loaded-scanner',
+                  'staged','active','missing-staged-current','missing-staged-previous','mixed','legacy-active','legacy-configured'):
+    was_legacy = condition.startswith('legacy')
+    data, names, archive = (legacy,refs[:3],legacy_out) if was_legacy else (payload,refs,out)
+    current = active if condition in ('active','legacy-active') else staged if 'staged' in condition else ''
+    previous = staged if current else ''
+    if condition=='mixed': current = staged+active
+    (state/'current/release.env').write_text(saved+current)
+    (state/'previous/release.env').write_text(saved+previous)
     if condition=='pending': (state/'pending').touch()
+    if condition=='legacy-configured':
+        Path('runtime').mkdir()
+        Path('runtime/document-worker-image.env').touch()
     calls=[]
-    missing={'missing-backup':6,'missing-loaded-image':10}.get(condition)
-    main.__globals__['sys']=types.SimpleNamespace(stdin=types.SimpleNamespace(buffer=io.BytesIO(payload)))
+    missing={'missing-backup':6,'missing-loaded-image':10,'missing-loaded-scanner':11,
+             'missing-staged-current':4,'missing-staged-previous':8}.get(condition)
+    main.__globals__['sys']=types.SimpleNamespace(stdin=types.SimpleNamespace(buffer=io.BytesIO(data)))
+    success = condition in ('ok','legacy','staged','active')
+    receipt = io.StringIO()
     try:
-        main(revision,'0'*40 if condition=='stale' else revision,len(payload),sha(payload),*refs)
+        with contextlib.redirect_stdout(receipt):
+            main(revision,'0'*40 if condition=='stale' else revision,len(data),sha(data),*names)
     except (SystemExit,RuntimeError):
-        assert condition!='ok'
+        assert not success and not receipt.getvalue(), condition
+        if missing: assert len(calls)==missing, condition
     else:
-        assert condition=='ok' and calls==refs+refs+['load']+refs
-    assert ('load' in calls)==(condition in ('ok','missing-loaded-image'))
+        retained = refs if current else refs[:3]
+        assert success and calls==retained+retained+['load']+names, condition
+        assert receipt.getvalue().splitlines()==['JAMBO_DELIVERED='+revision+':'+sha(data)] + (
+            [] if was_legacy else ['JAMBO_DOCUMENT_DELIVERED='+refs[3]])
+    assert ('load' in calls)==(success or condition.startswith('missing-loaded-')), condition
     (state/'pending').unlink(missing_ok=True)
 if sys.argv[2]:
     def docker(*args, data=None, check=True):
@@ -1630,14 +1704,14 @@ if sys.argv[2]:
     const runRelease = (operation, ...args) => {
       // Use the real release functions, including the offline pair checker. Only
       // root file installation, Docker and database observations are simulated.
-      const program = ['write_release', 'check_image', 'check_release'].map(helperFunction).join('\n') + String.raw`
+      const program = ['write_release', 'check_image', 'verify_document_package', 'check_release'].map(helperFunction).join('\n') + String.raw`
 shared_edge=false; tls_gid=986; revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 source_directory=$1; runtime_source=$2/web.env; worker_runtime_source=$2/worker.env
 document_runtime_source=$2/document-worker.env; document_image_source=$2/document-worker-image.env
 checker=$3; worker_image=$(value "$2" WORKER_IMAGE); web_image=$(value "$2" WEB_IMAGE); proxy_image=$(value "$2" PROXY_IMAGE)
 shift 3
 WEB_CUSTOMER_TARGET_CHECK=true; running_image=''; socket_ready=true; unhealthy=''
-queue_state=unavailable; volume_exists=true
+queue_state=unavailable; volume_exists=true; package_ready=true; delivered_document_image=''; baseline_directory=''
 WEB_DOCUMENT_REPORT=',"intakeDocumentConfig":true,"documentWakeConfig":true'
 install() { [[ "$*" == '-o root -g root -m 0600 -- '* ]] && cp -- "$8" "$9"; }
 fixture_document_pair() {
@@ -1665,7 +1739,13 @@ compose() {
 docker() {
   case "$1 $2" in
     'volume inspect') [[ $volume_exists == true && $3 == "$(value "$directory" DOCUMENT_PROFILE_VOLUME)" ]] ;;
-    'image inspect') printf 'linux/amd64|node|%s|https://github.com/Jambo-Finance/jambo-finance\n' "$revision" ;;
+    'image inspect')
+      if [[ $3 == --format ]]; then printf 'linux/amd64|node|%s|https://github.com/Jambo-Finance/jambo-finance\n' "$revision"
+      else echo "inspect $3" >> "$state/images"; fi ;;
+    'run --rm')
+      [[ $package_ready == true && "$*" == *' --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges '* &&
+         "$*" != *'--env'* && "$*" != *'--volume'* && "$*" != *'--mount'* &&
+         "$*" == *" $delivered_document_image node /app/check-mail-worker.mjs document-host" ]] ;;
     'inspect --format')
       local health=healthy
       if [[ $4 == "$unhealthy" ]]; then health=unhealthy; fi
@@ -1698,11 +1778,25 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
       assert.doesNotMatch(result.stdout + result.stderr, /123456789012|fixture-release-intake|ep-fixture|DISPOSABLE_TOKEN_MARKER|postgresql:/);
       return result;
     };
+    const inactive = snapshot(state, 'inactive', 'zeptomail');
+    const staged = join(state, 'releases', 'staged');
+    const offline = runRelease('delivered_document_image="$1"; runtime_source="$2/web.env"; verify_document_package "$1"; save "$3"; ! has_documents "$3"', image, inactive, staged);
+    assert.equal(offline.status, 0, offline.stderr);
+    assert.equal(offline.stdout.trim(), 'JAMBO_SCANNER_TESTED=' + image);
+    assert.deepEqual(readFileSync(join(staged, 'release.env'), 'utf8').split('\n').filter(line => line.includes('DOCUMENT_')),
+      ['STAGED_DOCUMENT_WORKER_IMAGE=' + image]);
+    assert.equal(existsSync(join(staged, 'document-worker.env')), false);
+    const failedProbe = runRelease('package_ready=false; delivered_document_image="$1"; verify_document_package "$1"', image);
+    assert.equal(failedProbe.status, 1);
+    assert.doesNotMatch(failedProbe.stdout, /JAMBO_SCANNER_TESTED/);
     writeFileSync(selection, pin(image), { mode: 0o600 });
     const missing = runRelease('save "$state/releases/missing"');
     assert.equal(missing.status, 1, missing.stderr);
     writeFileSync(files, settings, { mode: 0o600 });
-    const first = runRelease('save "$1"; runtime_check "$1" readiness; staff_worker_config "$1"; start_release "$1" false staged', saved);
+    const wrongPin = runRelease('baseline_directory="$1"; delivered_document_image="$2"; save "$state/releases/wrong-pin"', staged, next);
+    assert.equal(wrongPin.status, 1);
+    assert.match(wrongPin.stderr, /First scanner image/);
+    const first = runRelease('baseline_directory="$2"; delivered_document_image="$3"; save "$1"; runtime_check "$1" readiness; staff_worker_config "$1"; start_release "$1" false staged', saved, staged, image);
     assert.equal(first.status, 0, first.stderr);
     assert.equal(readFileSync(join(saved, 'document-worker.env'), 'utf8'), settings);
     const metadata = readFileSync(join(saved, 'release.env'), 'utf8').trim().split('\n');
@@ -1711,6 +1805,11 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     }
     assert.match(first.stdout, /compose saved .* up .* document-worker\n[\s\S]*compose saved .* up .* web\n/);
     assert.equal(preflightTrace(state), 'saved:intake-document-pair\nsaved:readiness\n');
+    const updated = join(state, 'releases', 'updated');
+    const automatic = runRelease('baseline_directory="$1"; delivered_document_image="$2"; save "$3"', saved, next, updated);
+    assert.equal(automatic.status, 0, automatic.stderr);
+    assert.ok(readFileSync(join(updated, 'release.env'), 'utf8').split('\n').includes('DOCUMENT_WORKER_IMAGE=' + next));
+    assert.equal(readFileSync(selection, 'utf8'), pin(image));
     // A fresh image may rotate signatures, but cannot silently repoint an existing queue.
     for (const [name, prior] of [['branch', target.replace('ep-fixture-', 'ep-prior-')], ['store', target]]) {
       const priorProfile = name === 'store' ? { ...profile, storage: { ...profile.storage, bucket: 'fixture-previous-intake' } } : profile;
@@ -1753,7 +1852,9 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     writeFileSync(join(state, 'images'), '');
     const restored = runRelease('running_image="$1"; recover_pending', next);
     assert.equal(restored.status, 0, restored.stderr);
-    assert.ok(readFileSync(join(state, 'images'), 'utf8').includes('ensure ' + image));
+    const restoredImages = readFileSync(join(state, 'images'), 'utf8');
+    assert.ok(restoredImages.includes('inspect ' + image));
+    assert.doesNotMatch(restoredImages, /ensure ghcr.io\/jambo-finance\/document-worker/);
     assert.match(restored.stdout, /compose saved .* up .* document-worker\n/);
     assert.equal(existsSync(journal), false);
     assert.equal(existsSync(changing), false);

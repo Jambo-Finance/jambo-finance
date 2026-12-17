@@ -12,5 +12,5 @@ if [[ $request == check ]]; then
   printf check | /usr/bin/sudo -n -H "$receiver"
   exit
 fi
-[[ $request =~ ^deliver(\ [0-9a-f]{64}){3}(\ [0-9a-f]{40}){2}\ [1-9][0-9]{0,9}\ [0-9a-f]{64}$ ]] || reject
+[[ $request =~ ^deliver(\ [0-9a-f]{64}){3,4}(\ [0-9a-f]{40}){2}\ [1-9][0-9]{0,9}\ [0-9a-f]{64}$ ]] || reject
 { printf '%s\0' "$request"; cat; } | /usr/bin/sudo -n -H "$receiver"

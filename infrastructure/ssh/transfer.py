@@ -4,7 +4,12 @@ import fcntl, hashlib, io, json, os, pathlib, re, shutil, signal, stat, subproce
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 STATE = "/etc/jambo-finance/deployment"
 LOCK = "/run/lock/jambo-finance-deploy.lock"
-ROLES = ("web", "nginx", "worker")
+ROLES = ("web", "nginx", "worker", "document-worker")
+NODE_COMMANDS = {
+    "web": "apps/web/server.js",
+    "worker": "dist/main.js",
+    "document-worker": "dist/document-worker/scripts/document-worker.mjs",
+}
 
 
 def require(ok, reason):
@@ -60,7 +65,7 @@ def receive(stream, out, revision, size, checksum, refs):
         if config:
             return json.loads(raw)
 
-    require(len(refs) == 3 and 0 < size <= 2**32, "invalid package")
+    require(len(refs) in (3, 4) and 0 < size <= 2**32, "invalid package")
     with tarfile.open(fileobj=out, mode="w") as archive:
         add("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
         for role, ref in zip(ROLES, refs):
@@ -79,6 +84,11 @@ def receive(stream, out, revision, size, checksum, refs):
                     and cfg["config"]["User"] == ("nginx" if role == "nginx" else "node")
                     and labels["org.opencontainers.image.revision"] == revision
                     and labels["org.opencontainers.image.source"] == "https://github.com/Jambo-Finance/jambo-finance", "image identity")
+            # All three Node images share a user and revision. Reject a swapped
+            # worker even when the sender also supplied its matching digest.
+            if role in NODE_COMMANDS:
+                require(cfg["config"].get("Cmd") == ["node", NODE_COMMANDS[role]]
+                        and cfg["config"].get("Entrypoint") in (None, [], ["docker-entrypoint.sh"]), "wrong " + role + " command")
             require(len(cfg["rootfs"]["diff_ids"]) == len(m["layers"]), "layer count")
             for layer in m["layers"]:
                 blob(layer)
@@ -100,16 +110,31 @@ def main(revision, baseline, length, checksum, *refs):
                 and not info.st_mode & 0o022, "unprotected deployment lock")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(not os.path.lexists(state / "pending"), "pending recovery")
+        if len(refs) == 3:
+            require(not any(os.path.lexists(state.parent / "runtime" / name)
+                            for name in ("document-worker.env", "document-worker-image.env")), "scanner image required")
         for slot in ("current", "previous"):
             require(re.fullmatch("releases/[a-z0-9-]+", os.readlink(state / slot)), "saved release path")
             require(not (state / os.readlink(state / slot)).is_symlink(), "linked release directory")
             lines = (state / slot / "release.env").read_text().splitlines()
             if slot == "current":
                 require([v for v in lines if v.startswith("REVISION=")] == ["REVISION=" + baseline], "release changed")
-            for name, role in zip(("WEB_IMAGE", "PROXY_IMAGE", "WORKER_IMAGE"), ROLES):
-                ref, = [v.split("=", 1)[1] for v in lines if v.startswith(name + "=")]
-                require(re.fullmatch("ghcr[.]io/jambo-finance/" + role + "@sha256:[0-9a-f]{64}", ref), "saved image")
-                subprocess.run(DOCKER + ["image", "inspect", ref], stdout=subprocess.DEVNULL, check=True, timeout=15)
+            for name, role in zip(("WEB_IMAGE", "PROXY_IMAGE", "WORKER_IMAGE", "DOCUMENT_WORKER_IMAGE"), ROLES):
+                saved = [v.split("=", 1)[1] for v in lines if v.startswith(name + "=")]
+                if role == "document-worker":
+                    staged = [v.split("=", 1)[1] for v in lines if v.startswith("STAGED_DOCUMENT_WORKER_IMAGE=")]
+                    require(not (staged and saved), "ambiguous scanner selection")
+                    if not saved:
+                        require(not any(v.startswith("DOCUMENT_PROFILE_") for v in lines)
+                                and not os.path.lexists(state / slot / "document-worker.env"), "incomplete saved scanner")
+                        if not staged:
+                            continue
+                        saved = staged
+                    else:
+                        require(slot != "current" or len(refs) == 4, "active scanner image required")
+                require(len(saved) == 1 and re.fullmatch("ghcr[.]io/jambo-finance/" + role + "@sha256:[0-9a-f]{64}", saved[0]),
+                        "saved " + role + " image")
+                subprocess.run(DOCKER + ["image", "inspect", saved[0]], stdout=subprocess.DEVNULL, check=True, timeout=15)
         require(shutil.disk_usage(state).free > 4*size + 2**31, "low disk space")
         signal.alarm(540)
         receive(sys.stdin.buffer, out, revision, size, checksum, refs)
@@ -118,6 +143,9 @@ def main(revision, baseline, length, checksum, *refs):
         for ref in refs:
             subprocess.run(DOCKER + ["image", "inspect", ref], stdout=subprocess.DEVNULL, check=True, timeout=15)
     print("JAMBO_DELIVERED=" + revision + ":" + checksum, flush=True)
+    if len(refs) == 4:
+        # A load receipt is separate from the accepted release's scanner selection.
+        print("JAMBO_DOCUMENT_DELIVERED=" + refs[3], flush=True)
 
 
 if __name__ == "__main__":
