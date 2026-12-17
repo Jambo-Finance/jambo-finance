@@ -17,7 +17,11 @@ services:
       - /bin/sh
       - -ec
       - |
-        printf '%s  %s\n' 9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5 /etc/nginx/nginx.conf | sha256sum -c - >/dev/null
+        # Accept the old and new base files during adoption and rollback.
+        case "$$(sha256sum /etc/nginx/nginx.conf | cut -d' ' -f1)" in
+          9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5|3830e8508341b56b370741aecb9aaa3864074f3854cba5df501a7961ce4fd61c) ;;
+          *) echo "Unexpected Nginx configuration" >&2; exit 1 ;;
+        esac
         awk '
           { print }
           $$0 == "        ssl_certificate_key /etc/nginx/tls/origin.key;" {

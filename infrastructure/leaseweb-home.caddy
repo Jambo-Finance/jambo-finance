@@ -1,0 +1,22 @@
+    @languageHome {
+        method GET HEAD
+        path /
+        not header Authorization *
+        not header RSC *
+        not header Next-Action *
+        not header Next-Router-Prefetch *
+        not header Next-Router-State-Tree *
+        not header Next-Router-Segment-Prefetch *
+    }
+    @prefersSwahili expression `{http.request.cookie.JAMBO_FINANCE_LOCALE} == "sw"`
+    @withQuery expression `{http.request.uri.query} != ""`
+    route {
+        respond @untrusted 403
+        route @languageHome {
+            header Cache-Control "private, no-store"
+            vars entryLanguage en
+            vars @prefersSwahili entryLanguage sw
+            redir @withQuery /{vars.entryLanguage}?{query} 307
+            redir * /{vars.entryLanguage} 307
+        }
+    }

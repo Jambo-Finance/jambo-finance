@@ -66,7 +66,9 @@ local pnpm archive. All three temporary image tags were removed. No
 external service was contacted by these checks.
 
 CI tests both Nginx log channels and the [Web/Nginx pair](smoke-containers.sh)
-before publication. [Worker smoke check](smoke-mail-worker.sh) exercises wake,
+before publication. Run `bash scripts/ci/smoke-containers.sh WEB_IMAGE NGINX_IMAGE`
+to check saved language, homepage reuse, private requests and compression.
+[Worker smoke check](smoke-mail-worker.sh) exercises wake,
 socket permissions and idle PostgreSQL cleanup with a disposable database:
 
 ```sh
@@ -113,6 +115,14 @@ for exact host steps and the compatible two-queue rollback checkpoint.
 <a id="one-owner-transfer-window"></a>
 
 ### Proposed shared Leaseweb edge
+
+Before the first homepage push, the owner runs `bash scripts/ci/leaseweb-terminal-handoff.txt home-edge`
+on the Mac. It adds the [language rule](../../infrastructure/leaseweb-home.caddy)
+to Jambo Finance only and approves both Nginx configurations for recovery.
+The host owns Caddy. Actions delivers Web and Nginx. Check two visits to
+`/en` and `/sw` with the matching language cookie. Expect `X-Cache-Status: HIT`
+on a repeat within two seconds. An initial Swahili visit saves a private cookie.
+Other cookies, authorization and query strings bypass this cache.
 
 The owner runs `SCANNER_SETUP` in the private [Terminal handoff](leaseweb-terminal-handoff.txt)
 once before pushing the four-image release. Keep the December 16 login.

@@ -7,6 +7,8 @@ import { clientCaseConversationPath, clientIntakePath, legacyClientIntakePath,
   readClientCaseRouteSegments } from './features/tax-filing-cases/client-routes';
 
 const handleLocaleRouting = createMiddleware(routing);
+// Only / may use the saved language. The browser header is normalized below.
+const handleHome = createMiddleware({ ...routing, localeDetection: true });
 const invalidPageHeader = 'x-jambo-finance-invalid-page';
 const uuidV4Page = /^\/(?:en|sw)\/support\/([^/]+)\/?$/;
 const uuidPage = /^\/(?:en|sw)\/(?:account\/support|staff\/work\/(?:conversations|general-support))\/([^/]+)\/?$/;
@@ -72,7 +74,8 @@ export default function proxy(request: NextRequest) {
   // Preserve next-intl's URL/cookie handling without automatic browser-language selection.
   headers.set('accept-language', routing.defaultLocale);
 
-  const response = handleLocaleRouting(new NextRequest(request, { headers }));
+  const route = pathname === '/' ? handleHome : handleLocaleRouting;
+  const response = route(new NextRequest(request, { headers }));
 
   // Apply before document parsing on pages that handle credential changes.
   if (/^(?:\/(?:en|sw))?\/(?:reset-password|replace-authenticator)\/?$/.test(request.nextUrl.pathname)) {
@@ -88,6 +91,9 @@ export default function proxy(request: NextRequest) {
     response.headers.has('set-cookie')
   ) {
     response.headers.set('Cache-Control', 'private, no-store');
+  } else if (request.method === 'GET' && (pathname === '/en' || pathname === '/sw')) {
+    // Cap Nginx reuse even when the static page has a longer framework lifetime.
+    response.headers.set('X-Accel-Expires', '2');
   }
 
   return response;

@@ -226,8 +226,8 @@ jobs:
         run: |
           [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
           # Compare with the approved routing file on the host before any build.
-          echo 'b88b24a3199f34d05a72d65fa164243ea36d3ad012e889d37bdcb237ff1a6289  infrastructure/compose.nginx.leaseweb.yaml' | sha256sum -c -
-          echo '9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5  apps/nginx/nginx.conf' | sha256sum -c -
+          echo 'ccb1f032d62e0a62ae1605ecb43b4c03daad2b9f3ae92733a0f16776dd881473  infrastructure/compose.nginx.leaseweb.yaml' | sha256sum -c -
+          echo '3830e8508341b56b370741aecb9aaa3864074f3854cba5df501a7961ce4fd61c  apps/nginx/nginx.conf' | sha256sum -c -
           PROXY_IMAGE=jambo-finance-nginx:ci TLS_GID=980 docker compose -f infrastructure/compose.nginx.yaml \
             -f infrastructure/compose.nginx.leaseweb.yaml config --format json |
             jq -e '.services.nginx.ports | length==1 and .[0].host_ip=="127.0.0.1" and (.[0].published|tostring)=="18443" and .[0].target==8443' >/dev/null

@@ -292,6 +292,36 @@ for locale in en sw; do
   printf 'HTTPS /%s: 200, correct document language\n' "$locale"
 done
 
+# Direct visits must still save language changes. Only plain page requests may share HTML.
+home_headers="$temporary_directory/home.headers"
+home_request() {
+  local path=$1 expected=$2
+  shift 2
+  expect_status 200 "${https_options[@]}" --dump-header "$home_headers" --output /dev/null "$@" "$https_url/$path"
+  grep -Eiq "^x-cache-status: ($expected)[[:space:]]*$" "$home_headers"
+}
+sw_cookie='JAMBO_FINANCE_LOCALE=sw'
+home_request en 'HIT|EXPIRED|MISS'
+home_request en HIT
+home_request sw 'MISS|EXPIRED' --cookie "$sw_cookie"
+home_request sw HIT --cookie "$sw_cookie"
+if grep -iq '^set-cookie:' "$home_headers"; then exit 1; fi
+home_request sw BYPASS
+grep -iq "^set-cookie: $sw_cookie;" "$home_headers"
+grep -iq '^cache-control: .*no-store' "$home_headers"
+home_request 'en?source=test' BYPASS
+home_request en BYPASS --cookie 'session=fixture'
+home_request en BYPASS --header 'Authorization: Bearer fixture'
+# Next.js redirects this partial request to the address with its component query.
+expect_status 307 "${https_options[@]}" --header 'RSC: 1' --output /dev/null \
+  --dump-header "$home_headers" "$https_url/en"
+grep -iq '^x-cache-status: BYPASS' "$home_headers"
+expect_status 307 "${https_options[@]}" --cookie "$sw_cookie" --output /dev/null \
+  --dump-header "$home_headers" "$https_url/?source=test"
+grep -Eiq '^location: (https://jambofinance\.com(:[0-9]+)?)?/sw\?source=test[[:space:]]*$' "$home_headers"
+grep -iq '^cache-control: .*no-store' "$home_headers"
+printf 'Homepage language, cache reuse and private requests passed.\n'
+
 asset=$(node -e '
   const html=require("node:fs").readFileSync(process.argv[1],"utf8");
   const match=html.match(/\/_next\/static\/[^"\s<>]+\.(?:js|css)(?:\?[^"\s<>]*)?/);
