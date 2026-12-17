@@ -333,16 +333,23 @@ describe('Document processing jobs', () => {
     const expected = { DATABASE_URL: 'postgresql://synthetic.invalid/documents', PUBLIC_APP_ORIGIN: 'https://example.invalid',
       MAIL_POLL_SECONDS: '5', MAIL_WAKE_SOCKET_PATH: '/tmp/isolated-documents.sock' };
     const reads = [];
-    const environment = new Proxy(expected, { get(target, name) {
+    const readDocuments = values => readWorkerSettings(new Proxy(values, { get(target, name) {
       assert.ok(['DATABASE_URL', 'PUBLIC_APP_ORIGIN', 'MAIL_POLL_SECONDS', 'MAIL_WORKER_CONCURRENCY', 'MAIL_WAKE_SOCKET_PATH',
-        'JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY'].includes(name),
-        'Document-only parsing must not even read a delivery/provider activation field');
+        'CASE_NOTICE_READER_SOCKET_PATH', 'JAMBO_DOCUMENT_WAKE_SOCKET_PATH', 'JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY'].includes(name),
+        `Unexpected setting read in document-only mode: ${String(name)}`);
       reads.push(name); return target[name];
-    } });
-    const settings = readWorkerSettings(environment, { documentProcessingOnly: true });
+    } }), { documentProcessingOnly: true });
+    const settings = readDocuments(expected);
     assert.deepEqual(settings, { databaseUrl: expected.DATABASE_URL, pollSeconds: 5, concurrency: 1,
       socketPath: expected.MAIL_WAKE_SOCKET_PATH, origin: expected.PUBLIC_APP_ORIGIN, documentProcessingOnly: true });
     assert.equal(reads.includes('MAIL_WORKER_CONCURRENCY'), true);
+    const documentSocket = '/tmp/document-wake.sock';
+    const dedicated = { ...expected, MAIL_WAKE_SOCKET_PATH: undefined, JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentSocket };
+    assert.deepEqual(readDocuments(dedicated), { ...settings, socketPath: documentSocket, recoverMissedDocumentWake: true });
+    assert.throws(() => readDocuments({ ...expected, JAMBO_DOCUMENT_WAKE_SOCKET_PATH: documentSocket }),
+      /requires its own wake socket/);
+    assert.throws(() => readDocuments({ ...dedicated, CASE_NOTICE_READER_SOCKET_PATH: '/tmp/case-notices.sock' }),
+      /cannot use a Case notice reader/);
     assert.deepEqual(readWorkerSettings({ ...expected, NODE_ENV: 'development', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '2' },
       { documentProcessingOnly: true }), { ...settings, parallelDocumentChecks: true });
     assert.deepEqual(readWorkerSettings({ ...expected, NODE_ENV: 'production', JAMBO_LOCAL_DOCUMENT_CHECK_CONCURRENCY: '1' },
