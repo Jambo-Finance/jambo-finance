@@ -1125,16 +1125,12 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     assert.deepEqual(result.stdout.trimEnd().split('\n'), transitions.map(([, , accepted]) => accepted ? '0' : '1'));
   }
 
-  test('Leaseweb skips release work only for verified Web changes and checks both sites on first installation', t => {
+  test('Leaseweb skips release work only for verified Web changes', t => {
     const state = fixture(t);
     const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
     const scope = workflow.slice(workflow.indexOf('          options=()'), workflow.indexOf('          node --test "${options[@]}"'));
     assert.match(workflow, /needs\.validate\.outputs\.web_tests_only != 'true'/);
-    assert.match(workflow, /FIRST_INSTALL: \$\{\{ steps\.deploy\.outputs\.first_install == 'true' \}\}/);
-    const routes = workflow.split('      - name: Verify public Jambo Finance')[1].split('        run: |\n')[1]
-      .split('      - name: Clean up private delivery files')[0]
-      .replaceAll('curl -q', 'fake_http -q');
-    assert.doesNotMatch(scope + routes, /\b(?:curl|ssh|gh|docker|node)\b/);
+    assert.doesNotMatch(scope, /\b(?:curl|ssh|gh|docker|node)\b/);
     const env = { PATH: '/usr/bin:/bin', HOME: state, GIT_CONFIG_NOSYSTEM: '1', GITHUB_OUTPUT: join(state, 'output'),
       GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', PUSH_FORCED: 'false',
       GITHUB_SHA: 'a'.repeat(40), PUSH_BEFORE: 'b'.repeat(40), PR_BASE: 'b'.repeat(40), PR_HEAD: 'c'.repeat(40) };
@@ -1183,24 +1179,6 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       assert.equal(result.stdout.includes('Skipping saved release'), skip, files.join());
       assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').includes('web_tests_only=true'), noImages, files.join());
     }
-    const fake = `
-      fake_http() {
-        local url="\${!#}"
-        echo "$url" >&2
-        if [[ $url == *"$BAD"* ]]; then echo 503
-        elif [[ $url == https://www.jambofinance.com/* ]]; then echo "307 https://\${url#https://www.}"
-        else echo 200; fi
-      }
-    `;
-    for (const [first, failure] of [[true, 'none'], [true, 'codexchristi.shop'], [true, 'www.jambo'],
-      [false, 'none'], [false, '/healthz']]) {
-      const result = simulate(fake + routes, { FIRST_INSTALL: String(first), BAD: failure });
-      const urls = result.stderr.split('\n').filter(line => line.startsWith('https://'));
-      assert.equal(result.status, failure === 'none' ? 0 : 1, result.stderr);
-      assert.equal(urls.length, first ? 9 : 1, result.stderr);
-      assert.equal(new Set(urls).size, urls.length);
-      assert.equal(urls[0], 'https://jambofinance.com/healthz');
-    }
   });
 
   test('Leaseweb first release automatically sends only the tested images and confirms the result', t => {
@@ -1222,7 +1200,11 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     assert.match(release, /- name: Bundle the exact[^\n]*\n        if: github\.event_name == 'push' \|\| inputs\.deploy/);
     assert.match(workflow, /- name: Clean up private delivery files\s+if: always\(\)/);
     // Only the policy and receiver response handling. No keys, clients, server or Docker.
-    const policy = workflow.slice(start, workflow.indexOf('      - name: Verify public Jambo Finance', start))
+    // Leaseweb checks the private and public routes before accepting the release.
+    const cleanup = workflow.indexOf('      - name: Clean up private delivery files', start);
+    assert.ok(cleanup > start);
+    assert.doesNotMatch(workflow.slice(start), /\b(?:curl|wget)\b|jambofinance\.com|codexchristi\.(?:org|shop)|steps\.deploy\.outputs/);
+    const policy = workflow.slice(start, cleanup)
       .replace(/^          /gm, '').replaceAll('ssh "${ssh_options[@]}"', 'fake_receiver');
     assert.doesNotMatch(policy, /\bssh\b|ssh-keygen|\bgh\s|\bdocker\b/);
     const gate = workflow.slice(workflow.indexOf('          [[ $GITHUB_REPOSITORY =='),
@@ -1246,10 +1228,10 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
           touch "$RUNNER_TEMP/accepted"
         elif [[ $1 == check ]]; then
           if [[ -f "$RUNNER_TEMP/accepted" ]]; then
-            echo "JAMBO_BASELINE_REVISION=$SOURCE_REVISION"
-            echo "JAMBO_BASELINE_WEB_IMAGE=$WEB_IMAGE"
-            echo "JAMBO_BASELINE_PROXY_IMAGE=$PROXY_IMAGE"
-            if [[ $FAIL != readback ]]; then echo "JAMBO_BASELINE_WORKER_IMAGE=$WORKER_IMAGE"; fi
+            if [[ $FAIL != revision ]]; then echo "JAMBO_BASELINE_REVISION=$SOURCE_REVISION"; fi
+            if [[ $FAIL != web ]]; then echo "JAMBO_BASELINE_WEB_IMAGE=$WEB_IMAGE"; fi
+            if [[ $FAIL != proxy ]]; then echo "JAMBO_BASELINE_PROXY_IMAGE=$PROXY_IMAGE"; fi
+            if [[ $FAIL != worker ]]; then echo "JAMBO_BASELINE_WORKER_IMAGE=$WORKER_IMAGE"; fi
           else
             echo "JAMBO_BASELINE_REVISION=$LIVE"
             if [[ $FAIL == pending || $FAIL == refused ]]; then
@@ -1260,14 +1242,13 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       }
       ssh_directory=$RUNNER_TEMP
       rm -f "$RUNNER_TEMP/accepted" "$RUNNER_TEMP/upgraded" "$RUNNER_TEMP/sent"
-      : > "$GITHUB_OUTPUT"
+      : > "$GITHUB_STEP_SUMMARY"
     ` + gate + '\n' + policy;
     mkdirSync(join(state, 'delivery'));
     writeFileSync(join(state, 'delivery', 'release.bin'), 'fixture');
     writeFileSync(join(state, 'delivery', 'receiver.bin'), 'receiver');
     const defaults = {
       PATH: '/usr/bin:/bin:/sbin', HOME: state, GITHUB_STEP_SUMMARY: join(state, 'summary'), FAIL: '',
-      GITHUB_OUTPUT: join(state, 'output'),
       RUNNER_TEMP: state, DELIVERY_SHA: createHash('sha256').update('fixture').digest('hex'),
       SOURCE_REVISION: sha, GITHUB_SHA: sha, GITHUB_RUN_ATTEMPT: '1',
       WEB_IMAGE: digest('web', 'b'), PROXY_IMAGE: digest('nginx', 'c'), WORKER_IMAGE: digest('worker', 'd'),
@@ -1283,7 +1264,9 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       [{ GITHUB_EVENT_NAME: 'pull_request' }, false, false], [{ GITHUB_RUN_ATTEMPT: '2' }, false, false],
       [{ GITHUB_SHA: '8'.repeat(40) }, false, false], [{ LIVE: '' }, false, false],
       [{ WORKER_IMAGE: digest('web', 'f') }, false, false], [{ FAIL: 'old' }, false, false],
-      [{ FAIL: 'deploy' }, false, true], [{ FAIL: 'readback' }, false, true], [{ FAIL: 'receipt' }, false, true],
+      [{ FAIL: 'deploy' }, false, true], [{ FAIL: 'receipt' }, false, true],
+      [{ FAIL: 'revision' }, false, true], [{ FAIL: 'web' }, false, true],
+      [{ FAIL: 'proxy' }, false, true], [{ FAIL: 'worker' }, false, true],
       [{ FAIL: 'pending' }, true, true], [{ FAIL: 'refused' }, false, false],
       [{ FAIL: 'pending', LIVE: '7'.repeat(40) }, false, false],
       [{ DELIVERY_SHA: 'd'.repeat(64) }, false, false],
@@ -1293,9 +1276,8 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       });
       assert.equal(result.status === 0, success, JSON.stringify(changes) + result.stderr);
       assert.equal(existsSync(join(state, 'sent')), sent, JSON.stringify(changes));
-      const output = readFileSync(defaults.GITHUB_OUTPUT, 'utf8');
-      assert.equal(output.includes('accepted=true'), success && sent, JSON.stringify(changes));
-      if (success && sent) assert.equal(output.includes('first_install=true'), [first, previous].includes(changes.LIVE ?? first));
+      const summary = readFileSync(defaults.GITHUB_STEP_SUMMARY, 'utf8');
+      assert.equal(summary.includes('Leaseweb confirmed release `' + sha + '`'), success && sent, JSON.stringify(changes));
       assert.equal(existsSync(join(state, 'upgraded')), changes.FAIL === 'pending' && sent);
     }
   });

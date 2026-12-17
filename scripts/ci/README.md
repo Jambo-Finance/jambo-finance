@@ -78,13 +78,20 @@ bash scripts/ci/smoke-mail-worker.sh WORKER_IMAGE WEB_IMAGE
 | No selections | Validate only |
 | Publish | Build, test and publish the three images |
 | Deploy | Build, test, publish and deploy the current main commit |
-| SSH check | Run only the restricted SSH check |
+| SSH check | Test the restricted login without building or deploying |
 
-Complete the one-time Mac setup before pushing. Deployment runs only for
+Once the server is prepared, push a fresh commit. Deployment runs only for
 the original repository on main. It rejects stale commits and retried jobs.
-An upgrade from either November release checks nine routes across both sites.
-Routine releases confirm the installed images and check Jambo Finance
-`/healthz` once. Firewall and IPv6 checks stay in the initial setup.
+The separate login test is skipped on pushes. Delivery uses the same
+restricted `github-deploy` login to check the installed version before
+transfer and confirm the new version and all three images afterward.
+Docker checks the Web process on its own `/healthz`. Before acceptance,
+Leaseweb checks Web, Nginx, the active mail worker and the health, English
+and Swahili routes both privately and through Cloudflare. GitHub verifies
+the deployment receipt and installed images without repeating the public
+requests. Keep Bot Fight Mode enabled. Use the signed-out browser check
+below for independent public verification after routing changes.
+Firewall and IPv6 checks stay in the initial setup.
 While the source is public, keep package access separate from public readers
 and review outside contributors' workflows before allowing them to run.
 [GitHub package access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
@@ -105,13 +112,11 @@ for exact host steps and the compatible two-queue rollback checkpoint.
 
 ### Proposed shared Leaseweb edge
 
-After the December 16 host checks, resume with `complete-delivery` in the
-private [Terminal handoff](leaseweb-terminal-handoff.txt) on the owner's Mac.
-It verifies the development database, requests approval for the two password
-reset fields, saves the old login programs and pins the replacement files.
-The first automatic release
-can install only those files. Check the saved release and both public sites
-afterward. Keep the original November package for recovery.
+The owner completed the one-time Mac setup on December 16. Skip
+`complete-delivery` on this host. The private [Terminal handoff](leaseweb-terminal-handoff.txt)
+on the owner's Mac contains the current recovery steps. After the first
+automatic deployment use `RESTORE_JAMBO` for recovery with unchanged settings.
+Keep the original November package for recovery of the host tools.
 The [Leaseweb Edge Field Guide](<../../../jambo-codex-dev-edge/output/pdf/Leaseweb Edge Field Guide.pdf#page=13>)
 covers migration on pages 12–13, including Jambo Finance’s checkpoint, and
 operations and recovery on pages 14–16.

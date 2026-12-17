@@ -415,7 +415,6 @@ jobs:
       # The registry login is gone. Only this step receives the existing restricted login.
       - &restricted_connection
         name: Send the validated request through restricted SSH
-        id: deploy
         if: github.event_name == 'push' || inputs.deploy || inputs.ssh_check
         timeout-minutes: 25
         working-directory: ${{ runner.temp }}
@@ -497,10 +496,6 @@ jobs:
           live=$(sed -n 's/^JAMBO_BASELINE_REVISION=//p' <<< "$baseline")
           [[ $live =~ ^[a-f0-9]{40}$ ]] ||
             { echo 'Unknown live revision. Check the accepted release.' >&2; exit 1; }
-          case "$live" in
-            e97cd928ff652128812400d67e112d1ae5ed4a5f|1868f3ea19d398717327734d139ac32739d1d3d6)
-              echo 'first_install=true' >> "$GITHUB_OUTPUT" ;;
-          esac
           bundle="$RUNNER_TEMP/delivery/release.bin"
           [[ $DELIVERY_SHA =~ ^[a-f0-9]{64}$ && -f $bundle && ! -L $bundle ]] || exit 1
           bytes=$(wc -c < "$bundle" | tr -d '[:space:]')
@@ -525,34 +520,6 @@ jobs:
               { echo "Leaseweb has not confirmed $field. Inspect recovery before retrying." >&2; exit 1; }
           done
           printf 'Leaseweb confirmed release `%s` after the host checks.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
-          echo 'accepted=true' >> "$GITHUB_OUTPUT"
-
-      - name: Verify public Jambo Finance health and both sites on first installation
-        if: steps.deploy.outputs.accepted == 'true'
-        timeout-minutes: 3
-        env:
-          FIRST_INSTALL: ${{ steps.deploy.outputs.first_install == 'true' }}
-        run: |
-          set -euo pipefail
-          failed=0
-          routes=(jambofinance.com/healthz)
-          if [[ "$FIRST_INSTALL" == true ]]; then
-            routes+=(jambofinance.com/{en,sw} {,www.}codexchristi.{org,shop}/next-api/health/ready)
-          fi
-          for route in "${routes[@]}"; do
-            options=(--max-redirs 0)
-            if [[ $route == *codexchristi.* ]]; then options=(-L --proto-redir '=https' --max-redirs 3); fi
-            code=$(curl -qsS "${options[@]}" --max-time 12 -o /dev/null -w '%{http_code}' "https://$route") || code=failed
-            echo "$route $code"
-            [[ $code == 200 ]] || failed=1
-          done
-          if [[ "$FIRST_INSTALL" == true ]]; then
-            for page in en/sign-in sw/sign-in; do
-              reply=$(curl -qsS --max-time 12 -o /dev/null -w '%{http_code} %{redirect_url}' "https://www.jambofinance.com/$page") || reply=failed
-              [[ $reply == "307 https://jambofinance.com/$page" ]] || failed=1
-            done
-          fi
-          (( failed == 0 )) || { echo 'Release accepted locally. Pause further releases and review the failed route.' >&2; exit 1; }
 
       - name: Clean up private delivery files
         if: always()
