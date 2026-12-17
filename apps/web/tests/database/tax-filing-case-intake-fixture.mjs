@@ -90,30 +90,38 @@ export function preparationQuoteFixtureTerms() {
   return { termsId: randomUUID(), termsText, termsSha256: createHash('sha256').update(termsText).digest('hex') };
 }
 
-function releaseStorageFixture() {
+export function releaseStorageFixture({ objects = new Map(), role = 'FictionalIntake', roleId = 'AROAFICTIONALINTAKE01' } = {}) {
   const account = '111122223333';
   const profile = { bucket: 'fictional-intake-release', expectedBucketOwner: account, region: 'us-east-2',
     kmsKeyArn: `arn:aws:kms:us-east-2:${account}:key/11111111-2222-4333-8444-555555555555`,
-    keyPrefix: 'intake/quarantine/', workloadRoleArn: `arn:aws:iam::${account}:role/FictionalIntake`,
-    workloadRoleId: 'AROAFICTIONALINTAKE01' };
-  const objects = new Map();
+    keyPrefix: 'intake/quarantine/', workloadRoleArn: `arn:aws:iam::${account}:role/${role}`,
+    workloadRoleId: roleId };
   const credentials = { accessKeyId: 'fixture-access-key', secretAccessKey: 'fixture-secret', sessionToken: 'fixture-session',
     expiration: new Date(Date.now() + 3_600_000) };
+  const access = { credentials, identity: { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/${role}/browser`,
+    UserId: `${roleId}:browser` }, credentialsError: null, identityError: null, requestError: null, interruptBody: false };
+  const calls = { identities: [], commands: [], openedStreams: 0, closedStreams: 0, destroyedStreams: 0 };
   const encryption = { ServerSideEncryption: 'aws:kms', SSEKMSKeyId: profile.kmsKeyArn, BucketKeyEnabled: true };
   const sdk = {
-    credentials: async () => credentials,
+    async credentials() {
+      if (access.credentialsError) throw access.credentialsError;
+      return credentials;
+    },
     async identify(region, selected, signal) {
       signal.throwIfAborted();
       assert.equal(region, profile.region);
       assert.deepEqual(selected, credentials);
-      return { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/FictionalIntake/browser`,
-        UserId: `${profile.workloadRoleId}:browser` };
+      calls.identities.push(selected);
+      if (access.identityError) throw access.identityError;
+      return { ...access.identity };
     },
     createClient(region, checkedCredentials) {
       assert.equal(region, profile.region);
       return { async send(command, { abortSignal }) {
         abortSignal.throwIfAborted();
         assert.deepEqual(await checkedCredentials(), credentials);
+        calls.commands.push(command);
+        if (access.requestError) throw access.requestError;
         const input = command.input;
         assert.equal(input.Bucket, profile.bucket);
         assert.equal(input.ExpectedBucketOwner, account);
@@ -139,13 +147,24 @@ function releaseStorageFixture() {
         assert.equal(operation, 'GetObjectCommand');
         assert.ok(saved);
         assert.equal(input.VersionId, saved.versionId);
+        const body = (async function* () {
+          calls.openedStreams++;
+          try {
+            if (access.interruptBody) {
+              yield saved.bytes.subarray(0, Math.floor(saved.bytes.length / 2));
+              throw Object.assign(new Error('Fictional interrupted read.'), { name: 'AbortError' });
+            }
+            yield saved.bytes;
+          } finally { calls.closedStreams++; }
+        })();
+        body.destroy = () => { calls.destroyedStreams++; };
         return { ...encryption, VersionId: saved.versionId, ContentType: saved.contentType,
-          ContentLength: saved.bytes.length, Metadata: saved.metadata,
-          Body: (async function* () { yield saved.bytes; })() };
+          ContentLength: saved.bytes.length, Metadata: saved.metadata, Body: body };
       } };
     },
   };
-  return { profile, sdk, close() { for (const stored of objects.values()) stored.bytes.fill(0); objects.clear(); } };
+  return { profile, sdk, objects, access, calls,
+    close() { for (const stored of objects.values()) stored.bytes.fill(0); objects.clear(); } };
 }
 
 export function fictionalFixturePdf(lines, { attachAntivirusTest = false, additionalPages = [] } = {}) {
@@ -2327,7 +2346,7 @@ async function startDocumentOnlyWorker(settings, ports, log = () => {}) {
   return startWorker(settings, log, {
     documentProcessingOnly: true,
     documentProcessing: { ports, policy: {
-      queueName: 'case-document-processing', policy: 'singleton', expireInSeconds: 180, heartbeatSeconds: 60,
+      queueName: ports.queueName, policy: 'singleton', expireInSeconds: 180, heartbeatSeconds: 60,
       touchIntervalSeconds: 20, processorBudgetMilliseconds: 120000, retryLimit: 2, retryDelay: 5,
       retryBackoff: true, retryDelayMax: 15, maxAgeMilliseconds: 300000,
     } },
@@ -2349,7 +2368,8 @@ async function waitForDocumentWorkerIdle(worker, since = 0, timeout = 8000) {
 async function readCreatedOrdinaryJob(database, caseId, versionId = null) {
   const { rows } = await database.execute(sql`SELECT v.id,clock_timestamp() AS "visibleAt"
     FROM tax_filing_case_document_version v JOIN application_jobs.job j
-      ON j.name='case-document-processing' AND j.id=v.id
+      ON j.name=CASE WHEN v.source_metadata->'custody'->>'provider'='s3-intake'
+        THEN 'case-document-processing-hosted' ELSE 'case-document-processing' END AND j.id=v.id
     WHERE v.tax_filing_case_id=${caseId} AND (${versionId}::uuid IS NULL OR v.id=${versionId}::uuid)
       AND j.state='created' AND j.retry_count=0 AND j.started_on IS NULL
       AND j.data=jsonb_build_object('caseId',v.tax_filing_case_id::text,'versionId',v.id::text,'attemptId',v.id::text)
@@ -2371,7 +2391,8 @@ async function readCompletedDocumentTiming(owner, caseId, versionId, visibleAt, 
       j.completed_on AS "completedAt",r.outcome
       FROM tax_filing_case_document_version v JOIN tax_filing_case_document_current c
         ON c.tax_filing_case_id=v.tax_filing_case_id AND c.document_id=v.document_id AND c.version_id=v.id
-      JOIN application_jobs.job j ON j.name='case-document-processing' AND j.id=v.id
+      JOIN application_jobs.job j ON j.name=CASE WHEN v.source_metadata->'custody'->>'provider'='s3-intake'
+        THEN 'case-document-processing-hosted' ELSE 'case-document-processing' END AND j.id=v.id
       JOIN tax_filing_case_document_processing_attempt a ON a.version_id=v.id AND a.attempt_number=1
         AND a.source_sha256=v.sha256 AND a.source_binding_sha256=v.source_binding_sha256 AND a.policy_sha256=v.policy_sha256
       JOIN tax_filing_case_document_processing_result r ON r.attempt_id=a.id AND r.version_id=a.version_id
@@ -2460,7 +2481,8 @@ export async function startSavedOrdinaryStaffIntakeBackend({ publicOrigin, repor
         for (const grant of buildPgBossQueueGrantStatements(webRole, 'producer')) await fixture.pool.query(grant);
         await installDocumentQueueRole(fixture.pool);
       } else await prepareDocumentRequestBrowserMail({ owner: fixture.pool, webRole });
-      await fixture.pool.query('SELECT application_jobs.create_queue($1,$2::jsonb)', ['case-document-processing',
+      const queueName = localJoint ? 'case-document-processing' : 'case-document-processing-hosted';
+      await fixture.pool.query('SELECT application_jobs.create_queue($1,$2::jsonb)', [queueName,
         JSON.stringify({ policy: 'singleton', partition: false, notify: false, expireInSeconds: 180, heartbeatSeconds: 60,
           retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15 })]);
       const { taxFilingCaseId, recipient } = saved;
@@ -2480,8 +2502,8 @@ export async function startSavedOrdinaryStaffIntakeBackend({ publicOrigin, repor
       }
       const processorRole = 'fixture_requested_document_processor';
       const findJobs = async slotId => (await fixture.pool.query(`SELECT v.id,j.data FROM tax_filing_case_document_version v
-        JOIN application_jobs.job j ON j.name='case-document-processing' AND j.id=v.id
-        WHERE v.tax_filing_case_id=$1 AND v.upload_request_id=$2`, [taxFilingCaseId, slotId])).rows;
+        JOIN application_jobs.job j ON j.name=$3 AND j.id=v.id
+        WHERE v.tax_filing_case_id=$1 AND v.upload_request_id=$2`, [taxFilingCaseId, slotId, queueName])).rows;
       async function jointReplacement(connection, versionId) {
         const { rows } = await connection.query(`SELECT u.command_id, s.handoff_id
           FROM tax_filing_case_intake_page_request q
@@ -2910,7 +2932,8 @@ export async function startNativeGuidedIntakeBackend({
       if ((await fixture.pool.query("SELECT to_regclass('application_jobs.job') AS relation")).rows[0].relation === null) {
         await fixture.pool.query(engine.mail.get('@jambo-finance/mail/migrations').renderQueueConstruction());
       }
-      await fixture.pool.query('SELECT application_jobs.create_queue($1,$2::jsonb)', ['case-document-processing', JSON.stringify({
+      const queueName = freshCustomer ? 'case-document-processing-hosted' : 'case-document-processing';
+      await fixture.pool.query('SELECT application_jobs.create_queue($1,$2::jsonb)', [queueName, JSON.stringify({
         policy: 'singleton', partition: false, notify: false, expireInSeconds: 180, heartbeatSeconds: 60,
         retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15,
       })]);
@@ -3218,10 +3241,11 @@ export async function startNativeGuidedIntakeBackend({
                 WHERE item.value=v.source_metadata->'document')
           )))::int AS "currentReceipts",
           (count(*) FILTER (WHERE EXISTS (
-            SELECT 1 FROM application_jobs.job j WHERE j.name='case-document-processing' AND j.id=v.id
+            SELECT 1 FROM application_jobs.job j WHERE j.name=$2 AND j.id=v.id
               AND j.data=jsonb_build_object('caseId',v.tax_filing_case_id::text,'versionId',v.id::text,'attemptId',v.id::text)
           )))::int AS "processingJobs"
-          FROM tax_filing_case_document_version v WHERE v.tax_filing_case_id=$1`, [boundCaseId])).rows[0];
+          FROM tax_filing_case_document_version v WHERE v.tax_filing_case_id=$1`,
+        [boundCaseId, freshCustomer ? 'case-document-processing-hosted' : 'case-document-processing'])).rows[0];
       },
       async counts() {
         if (boundCaseId === null) return { revision: 0, commands: 0, guided_commands: 0, handoffs: 0 };

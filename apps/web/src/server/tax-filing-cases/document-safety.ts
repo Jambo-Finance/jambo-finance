@@ -281,13 +281,16 @@ export function documentPreviewGrantPredicate(grantId: string, input: Readonly<{
 
 /** Server-owned application composition. Upload receipts cannot supply or
  * select this service. No worker credentials, processing or byte release here. */
-export function createIntakeDocumentSafetyService({ wakeAfterCommit = false } = {}) {
+export function createIntakeDocumentSafetyService({ wakeAfterCommit = false, processingStoreId }: {
+  wakeAfterCommit?: boolean; processingStoreId?: string;
+} = {}) {
   return Object.freeze({
     async registerDocumentVersion(transaction: TaxFilingCaseTransaction,
       input: Parameters<typeof registerDocumentVersion>[1]): Promise<void> {
       await registerDocumentVersion(transaction, input);
       await enqueueDocumentProcessing(transaction, { caseId: input.taxFilingCaseId,
-        versionId: input.documentReceipt.versionId, attemptId: input.documentReceipt.versionId }, { wakeMailWorker: !wakeAfterCommit });
+        versionId: input.documentReceipt.versionId, attemptId: input.documentReceipt.versionId },
+      { wakeMailWorker: !wakeAfterCommit, processingStoreId });
     },
     readDocumentSafety, readReplacementDocument, assertDocumentWriteSlot, assertDocumentSubject,
     readDocumentDerivative, documentSafetyPredicate,

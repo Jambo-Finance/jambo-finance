@@ -114,14 +114,18 @@ for exact host steps and the compatible two-queue rollback checkpoint.
 
 ### Proposed shared Leaseweb edge
 
-The owner runs `SCANNER_SETUP` in the private [Terminal handoff](leaseweb-terminal-handoff.txt)
-once before pushing the four-image release. Keep the December 16 login.
-The check runs the engine offline with clean and marked samples. A staged
-image does not consume jobs. Only an owner-selected profile can start it.
-Use `pnpm test ci-runtime document-worker-release` for recovery and the
-[native scanner check](../../apps/web/scripts/apply-neon-development.md#native-scanner-check)
-with current signed definitions before activation. Restore with unchanged
-settings only. Never drop a scanner with work still queued.
+Before pushing, the owner uses the private [Terminal handoff](leaseweb-terminal-handoff.txt)
+to check both renewable storage logins, the selected test draft and the
+two worker database logins. Keep signup restricted. `SCANNER_SETUP` accepts
+the reviewed installer once. The first development release must match
+`DOCUMENT_APPROVED_REVISION` in the protected image settings. CI requires
+an active scanner, its connection to Web and a running hourly update timer.
+The [updater](../../infrastructure/refresh-scanner.py) isolates downloads
+from documents and verifies signatures and clean and marked samples
+before switching both services. Unchanged files keep their original expiry.
+Use `pnpm test ci-runtime document-worker-release` for offline recovery and
+the [native check](../../apps/web/scripts/apply-neon-development.md#native-scanner-check)
+on the exact Linux image. Preserve queued work and the previous release.
 Keep the original November package for recovery of the host tools.
 The [Leaseweb Edge Field Guide](<../../../jambo-codex-dev-edge/output/pdf/Leaseweb Edge Field Guide.pdf#page=13>)
 covers migration on pages 12–13, including Jambo Finance’s checkpoint, and

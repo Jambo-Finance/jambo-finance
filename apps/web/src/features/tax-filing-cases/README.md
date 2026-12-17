@@ -257,9 +257,81 @@ went through native signup and Dashboard Start, saved one checked W-2 under
 fake S3 custody and reopened its exact receipt. It stopped before ordinary
 Review and Send. The separate [development S3 result](#private-development-storage-setup)
 already covers exact-version checked upload, preview and page replacement.
-The release still needs its supervised Linux worker and one real automatic
-queue-to-checked-preview run on the selected bucket and key. Independent
-restore and warm browser p95 remain unverified.
+The December 16 temporary-access check passed all eight Web/scanner
+scenarios (11 test entries). Renewed access reads the same stored version;
+wrong roles, refused access and expiry stop the read. Interrupted identity
+lookups and partial responses allow an exact retry, with response cleanup
+checked directly. This uses the existing fictional storage, with no database
+or network. From the repository root, select only this case in the
+**Document safety and preview** section:
+
+```sh
+pnpm --filter @jambo-finance/web exec node --test --test-name-pattern 'release storage temporary access' tests/database/tax-filing-case-services.test.mjs
+```
+
+The December 16 `release storage recovery` check passed all three scenarios
+(4 test entries) on its own PostgreSQL 17.12 cluster, with fictional S3 and
+a controlled processor. An unsignaled job remained durable, reconciliation
+kept one job, and replay reused its saved result without rescanning. A page
+published before interruption stayed unavailable until the exact attempt
+recovered. Replacement refused the earlier checked selection and preserved
+both original receipts. The queue, database, socket/data directory and
+temporary storage closed and were removed. The run explicitly fetched the
+job; automatic timed pickup retains the existing
+[missed-wake evidence](../../../../../apps/worker/README.md#optional-case-document-processing).
+Use the approved local fixture window with existing PostgreSQL server tools.
+Run outside the macOS sandbox so PostgreSQL can allocate shared memory.
+
+```sh
+pnpm --filter @jambo-finance/web exec node --test --test-name-pattern 'release storage recovery' tests/database/tax-filing-case-services.test.mjs
+```
+
+The December 17 Case checks passed with temporary PostgreSQL and fictional
+storage. The hosted worker found one missing job behind 26 older disk
+versions. Local and wrong-store attempts, retries and a wrong-store replay
+were denied. The selected worker scanned once. The expired-file check kept
+the original receipt and also refused another store. Both databases and
+temporary files closed. Only the unused allocation from this run's failed
+initialization was removed. Before activation, register the separate
+[hosted queue](../../../../../apps/worker/README.md#optional-case-document-processing)
+and check for older jobs under the wrong name. The first real automatic S3
+upload through checked preview, independent restore and warm p95 remain open.
+
+<a id="linux-scanner-refresh"></a>
+#### Linux scanner updates
+
+Leaseweb owns the hourly [FreshClam](https://docs.clamav.net/manual/Usage/SignatureManagement.html)
+check outside the app, with no customer files or database access. Stage
+only the full `daily`, `main` and `bytecode` CVD files and their three
+versioned `.cvd.sign` files under `/run/jambo-scanner-check/signatures`.
+Keep the running volume read-only. Respect publisher retry delays.
+
+Run [prepareLinuxScannerRefresh](../../server/tax-filing-cases/document-processor-node.ts)
+offline in the selected Linux x86-64 image. Pass the published `registryDigest`
+and local `imageId` (both `sha256:…`), the approved `inventory` JSON bytes
+and independent `inventorySha256`. The inventory binds both identifiers,
+`sigtoolSha256` and the installed tool `profile` without signatures. Supply
+`previous` from the last installed receipt, or `null` on first install.
+An unchanged set keeps its expiry. For a candidate, save the returned
+`profileJson` and `receiptJson` bytes unchanged as `profile.json` and
+`signature-verification.json` alongside the signatures directory.
+
+Before switching Web and Worker to that one volume and `profileSha256`, run
+the [native scanner check](../../../scripts/apply-neon-development.md#native-scanner-check)
+with the exact image ID. Require the clean PDF, checked PNG and blocked
+sample results. Keep the previous pair on failure only while it is current.
+Alert before the earlier of publication or verification reaches 24 hours.
+If the publisher is late, hold scanning and never redate the files.
+
+The December 17 offline test used simulated Linux files and verifier output.
+It rejected changed pins, a wrong signer, rollback, patched or stale inputs
+and future dates. Changing the image alone did not renew either timestamp.
+The first engine-only build `fa98d812` lacks this step. The exact published
+image, fresh signed inputs, scheduled switch and recovery remain unverified.
+
+```sh
+pnpm --filter @jambo-finance/web exec node --test --test-name-pattern 'Linux scanner refresh|hosted document jobs stay separate|ordinary worker refreshes one exact expired release' tests/database/tax-filing-case-services.test.mjs
+```
 
 The Linux document launcher builds with GCC 12.5 and Linux headers. A
 native Linux arm64 rehearsal of its policy admitted the exact tool and
@@ -281,10 +353,7 @@ and child-process restrictions before launch. Pin the Linux
 profile includes the installed launcher, tool and library hashes, exact
 ELF loader, required runtime files and freshly verified signature receipt.
 Worker startup runs the installed launcher's `--check` before opening
-storage or a database. Use the existing `cases documents` check
-on the selected Linux image to prove clean-file processing, the checked
-PNG rescan, same-user file and network denial, failure without publication,
-and cleanup. The macOS profile remains available for the scoped rehearsal.
+storage or a database. The macOS profile remains available for the scoped rehearsal.
 [Linux security policy](https://docs.kernel.org/userspace-api/landlock.html) ·
 [Verified scanner package source](https://github.com/Cisco-Talos/clamav/releases/tag/clamav-1.5.5)
 

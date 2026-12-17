@@ -14692,7 +14692,7 @@ describe('Document safety and preview', () => {
       publishedAt: new Date(now.getTime() - 60_000).toISOString(), verifiedAt: now.toISOString() };
     let reads = 0;
     const worker = { database: drizzle({ client: processorPool }), processorId: 'fictional-ordinary-release-recheck',
-      storage: { async read(id, context) {
+      storage: { processingStoreId: custody.storeId, async read(id, context) {
         reads++;
         assert.equal(id, registered.uploadRequestId);
         assert.deepEqual(context, { taxFilingCaseId: caseId, userId: client.userId });
@@ -14721,6 +14721,8 @@ describe('Document safety and preview', () => {
     }
     const priorEvidence = await expireFixtureResult(source, file, previousAttemptId);
     const [priorAttempt] = await readAttempts(), [priorResult] = await readResults();
+    await refused(() => recheckExpiredDocument({ ...worker,
+      storage: { ...worker.storage, processingStoreId: 's3-intake-' + 'b'.repeat(64) } }, plan, signal, signatures));
     await refused(() => refresh({ ...signatures, publishedAt: priorEvidence.provenance.scanner.signaturePublishedAt }));
     await refused(() => refresh({ ...signatures, sha256: priorEvidence.provenance.scanner.signatureSha256 }));
     await refused(() => refresh(signatures, { ...plan, sourceBindingSha256: 'f'.repeat(64) }));
@@ -14757,7 +14759,7 @@ describe('Document safety and preview', () => {
     await expireFixtureResult(replacement.source, replacement.receipt, replacementAttemptId);
     let superseded;
     const racingWorker = { ...worker,
-      storage: { async read(id) {
+      storage: { processingStoreId: custody.storeId, async read(id) {
         assert.equal(id, replacement.registration.uploadRequestId);
         return { documentReceipt: replacement.receipt, bytes: Buffer.from(bytes), custody: replacement.locator };
       } },
@@ -15675,6 +15677,103 @@ describe('Document safety and preview', () => {
       + '. Prior Send preserved. New preview grant required. Synthetic image only. Worker wake and legibility untested.');
   });
 
+  test('Linux scanner refresh binds the selected image and signed edition without extending expiry', async () => {
+    const { EventEmitter } = await import('node:events');
+    const processorModule = 'server/tax-filing-cases/document-processor-node';
+    const registryDigest = 'sha256:' + sha('fictional registry'), imageId = 'sha256:' + sha('fictional image');
+    const pinned = path => ({ path, sha256: sha(path) });
+    const tool = (name, version) => ({ ...pinned('/usr/bin/' + name), version });
+    const certificateDirectory = '/usr/local/etc/certs', certificate = 'clamav.crt';
+    const launcher = '/usr/local/libexec/jambo-document-sandbox', verifier = '/usr/local/bin/sigtool';
+    const profile = { schema: 1, scratchRoot: '/tmp/fictional-scratch', clamscan: tool('clamscan', '1.5.5'),
+      pdfinfo: tool('pdfinfo', '22.12.0'), pdftoppm: tool('pdftoppm', '22.12.0'),
+      vips: tool('vips', '8.14.1'), vipsheader: tool('vipsheader', '8.14.1'),
+      certificateDirectory, certificateFiles: [{ name: certificate, sha256: sha(join(certificateDirectory, certificate)) }],
+      runtimeLibraries: [pinned('/lib/libc.so')], libraryDirectories: [],
+      executor: { ...pinned(launcher), arch: 'x64', policy: 'landlock-seccomp-v1', loader: pinned('/lib/loader'), runtimeFiles: [] } };
+    const inventory = Buffer.from(JSON.stringify({ registryDigest, imageId, profile, sigtoolSha256: sha(verifier) }));
+    const input = { registryDigest, imageId, inventory, inventorySha256: sha(inventory), previous: null };
+    const versions = { daily: 101, main: 63, bytecode: 339 };
+    const files = Object.entries(versions).flatMap(([name, version]) => [name + '.cvd', name + '-' + version + '.cvd.sign']);
+    const scratch = new Set(), commands = [], checkedAt = Date.now();
+    let badSigner = '', ageHours = 1, changedPath;
+    // Only the OS, inputs and sigtool transcripts are fictional. The real
+    // processor checks the pins, parses both reports and creates both hashes.
+    const fs = {
+      readdir: async () => [...files], realpath: async path => path, mkdir: async () => {},
+      mkdtemp: async prefix => { const dir = prefix + randomUUID(); scratch.add(dir); return dir; },
+      rm: async path => assert.equal(scratch.delete(path), true),
+      lstat: async () => ({ uid: 1000, mode: 0o700, isDirectory: () => true, isSymbolicLink: () => false }),
+      async open(path) {
+        const bytes = Buffer.from(path === changedPath ? 'changed' : path);
+        let position = 0;
+        return { close: async () => {}, sync: async () => {}, writeFile: async () => {},
+          stat: async () => ({ isFile: () => true, size: bytes.length, uid: 1000, mode: 0o500 }),
+          read: async chunk => {
+            const bytesRead = bytes.copy(chunk, 0, position);
+            position += bytesRead;
+            return { bytesRead };
+          } };
+      },
+    };
+    function spawn(executable, args, options) {
+      assert.equal(executable, launcher);
+      assert.equal(args[2], verifier);
+      assert.equal(options.shell, false);
+      const command = args.at(-1), [option, file] = command.split('=');
+      const name = path.basename(file, '.cvd');
+      const version = versions[name];
+      const signature = file.replace('.cvd', '-' + version + '.cvd.sign');
+      assert.ok(args.includes(signature) && args.includes(file));
+      commands.push([name, option]);
+      const stamp = new Date(checkedAt - ageHours * 3_600_000).toUTCString().slice(5, 22);
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+      setImmediate(() => {
+        child.stdout.emit('data', option === '--info' ? `Build time: ${stamp} +0000\nVersion: ${version}\nVerification OK.\n`
+          : `verify: Successfully verified file '${file}' with signature '${signature}', signed by '${badSigner || 'ClamAV_datafiles_release'}'\n`);
+        child.emit('close', 0, null);
+      });
+      return child;
+    }
+    const load = await loadSources([processorModule], new Map(), undefined, { bareReplacements: new Map([
+      ['node:process', { platform: 'linux', arch: 'x64', getuid: () => 1000 }],
+      ['node:fs/promises', fs], ['node:child_process', { spawn }],
+    ]) });
+    const refresh = overrides => load(processorModule).prepareLinuxScannerRefresh({ ...input, ...overrides }, new AbortController().signal);
+    const fresh = await refresh();
+    assert.equal(fresh.status, 'candidate');
+    const parsed = JSON.parse(fresh.profileJson);
+    assert.deepEqual(fresh.accepted.versions, versions);
+    assert.deepEqual(commands, Object.keys(versions).flatMap(name => [[name, '--info'], [name, '--verify']]));
+    assert.equal(fresh.profileSha256, sha(fresh.profileJson));
+    assert.equal(parsed.signatures.receiptSha256, sha(fresh.receiptJson));
+    assert.equal(parsed.signatures.sha256, sha(JSON.stringify(parsed.signatures.files)));
+    assert.equal(Date.parse(fresh.expiresAt) - Date.parse(parsed.signatures.publishedAt), 86_400_000);
+    assert.deepEqual(await refresh({ previous: fresh.accepted }), { status: 'unchanged', expiresAt: fresh.expiresAt });
+    const changedImage = await refresh({ previous: { ...fresh.accepted, inventorySha256: sha('previous inventory') } });
+    assert.equal(changedImage.status, 'candidate');
+    assert.equal(changedImage.expiresAt, fresh.expiresAt);
+    assert.equal(changedImage.accepted.verifiedAt, fresh.accepted.verifiedAt);
+    await assert.rejects(refresh({ imageId: registryDigest }), /integrity/);
+    await assert.rejects(refresh({ inventorySha256: sha('other engine') }), /integrity/);
+    await assert.rejects(refresh({ previous: { ...fresh.accepted, versions: { ...versions, daily: 102 } } }), /integrity/);
+    await assert.rejects(refresh({ previous: { ...fresh.accepted, publishedAt: new Date(0).toISOString() } }), /unavailable/);
+    await assert.rejects(refresh({ previous: { ...fresh.accepted, verifiedAt: new Date(0).toISOString() } }), /unavailable/);
+    changedPath = verifier;
+    await assert.rejects(refresh(), /integrity/);
+    changedPath = undefined;
+    badSigner = 'wrong publisher';
+    await assert.rejects(refresh(), /integrity/);
+    badSigner = '';
+    ageHours = 24;
+    await assert.rejects(refresh(), /unavailable/);
+    ageHours = -1;
+    await assert.rejects(refresh(), /integrity/);
+    files.push('daily.cld');
+    await assert.rejects(refresh(), /integrity/);
+    assert.equal(scratch.size, 0);
+  });
+
   test('missing processor profile never publishes a derivative', async () => {
     const load = await loadSources(['server/tax-filing-cases/document-processor', 'server/tax-filing-cases/document-processor-node'], new Map());
     let publications = 0;
@@ -15866,6 +15965,366 @@ describe('Document safety and preview', () => {
       sessionId: 'synthetic-original-session', contentType: 'application/pdf', sizeBytes: bytes.length,
       sha256: sha(bytes), fileData: bytes.toString('base64'), section: null, boxOne: null,
       subject: 'primary', kind: 'w2', caption: null, formNumber: 1, part: 'whole', ...fields };
+  }
+
+  test('release storage temporary access preserves the exact file through renewal, refusal, expiry and interruption', async t => {
+    const { releaseStorageFixture } = await import('./tax-filing-case-intake-fixture.mjs');
+    const load = await loadSources(['server/tax-filing-cases/intake-s3-custody', 'configuration/intake-document-deployment'], new Map());
+    const { createReleaseIntakeS3Custody } = load('server/tax-filing-cases/intake-s3-custody');
+    const web = releaseStorageFixture();
+    const scanner = releaseStorageFixture({ objects: web.objects,
+      role: 'FictionalIntakeScanner', roleId: 'AROAFICTIONALSCANNER01' });
+    t.after(() => { web.close(); scanner.close(); });
+    const webStorage = await createReleaseIntakeS3Custody(web.profile, web.sdk);
+    const scannerStorage = await createReleaseIntakeS3Custody(scanner.profile, scanner.sdk);
+    const bytes = pdf('temporary access to one immutable original');
+    const identity = { kind: 'original', id: randomUUID(), contentType: 'application/pdf',
+      sizeBytes: bytes.length, sha256: sha(bytes) };
+    const locator = await webStorage.put(identity, bytes);
+
+    for (const [name, fixture, storage, other] of [
+      ['Web', web, webStorage, scanner], ['scanner', scanner, scannerStorage, web],
+    ]) {
+      await t.test(name, async t => {
+        const { access, calls, sdk } = fixture;
+        async function readExact() {
+          const result = await storage.read(identity, locator);
+          try { assert.deepEqual(result, bytes); }
+          finally { result.fill(0); }
+          const request = calls.commands.at(-1);
+          assert.equal(request.constructor.name, 'GetObjectCommand');
+          assert.equal(request.input.VersionId, locator.versionId);
+          assert.equal(fixture.objects.size, 1);
+        }
+
+        await t.test('renewed access verifies the new session and keeps the same stored version', async () => {
+          const verified = calls.identities.length;
+          access.credentials.sessionToken += '-renewed';
+          access.credentials.expiration = new Date(Date.now() + 3_600_000);
+          await readExact();
+          assert.equal(calls.identities.length, verified + 1);
+          assert.equal(calls.identities.at(-1).sessionToken, access.credentials.sessionToken);
+          await readExact();
+          assert.equal(calls.identities.length, verified + 1, 'An unchanged session reuses its verified identity.');
+        });
+
+        await t.test('refused access and the other workload identity return no file and can recover', async t => {
+          t.after(() => { access.credentialsError = null; access.requestError = null; });
+          let requests = calls.commands.length;
+          access.credentialsError = new Error('Fictional private credential failure.');
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_UNAVAILABLE' });
+          assert.equal(calls.commands.length, requests);
+          access.credentialsError = null;
+
+          const approvedIdentity = { ...access.identity };
+          t.after(() => { Object.assign(access.identity, approvedIdentity); });
+          Object.assign(access.identity, other.access.identity);
+          access.credentials.sessionToken += '-identity-check';
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_DENIED' });
+          assert.equal(calls.commands.length, requests, 'A changed workload is refused before reading the object.');
+          Object.assign(access.identity, approvedIdentity);
+          await readExact();
+
+          const opened = calls.openedStreams;
+          requests = calls.commands.length;
+          access.requestError = Object.assign(new Error('Fictional storage refusal.'), { name: 'AccessDenied' });
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_DENIED' });
+          assert.equal(calls.commands.length, requests + 1);
+          assert.equal(calls.openedStreams, opened);
+          access.requestError = null;
+          await readExact();
+        });
+
+        await t.test('expired access is refused before storage and after a slow identity check', async t => {
+          let now = Date.now();
+          const startedAt = now;
+          t.mock.method(Date, 'now', () => now);
+          const identify = sdk.identify;
+          t.after(() => { sdk.identify = identify; access.credentials.expiration = new Date(startedAt + 3_600_000); });
+          const requests = calls.commands.length, verified = calls.identities.length;
+          access.credentials.expiration = new Date(now - 1);
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_DENIED' });
+          assert.equal(calls.commands.length, requests);
+          assert.equal(calls.identities.length, verified);
+
+          access.credentials.expiration = new Date(now + 1_000);
+          sdk.identify = async (...args) => {
+            const result = await identify(...args);
+            now += 1_000;
+            return result;
+          };
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_DENIED' });
+          assert.equal(calls.identities.length, verified + 1);
+          assert.equal(calls.commands.length, requests, 'Credentials expiring during verification cannot sign a read.');
+          sdk.identify = identify;
+          access.credentials.expiration = new Date(now + 3_600_000);
+          await readExact();
+        });
+
+        await t.test('interrupted identity and partial file reads close safely and allow an exact retry', async t => {
+          t.after(() => { access.identityError = null; access.interruptBody = false; });
+          access.credentials.sessionToken += '-interrupted';
+          access.identityError = Object.assign(new Error('Fictional interrupted identity lookup.'), { name: 'AbortError' });
+          const requests = calls.commands.length, verified = calls.identities.length;
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_UNAVAILABLE' });
+          assert.equal(calls.commands.length, requests);
+          access.identityError = null;
+          await readExact();
+          assert.equal(calls.identities.length, verified + 2, 'An interrupted identity lookup must be tried again.');
+
+          const opened = calls.openedStreams, closed = calls.closedStreams, destroyed = calls.destroyedStreams;
+          access.interruptBody = true;
+          await assert.rejects(() => storage.read(identity, locator), { code: 'INTAKE_S3_CUSTODY_ABORTED' });
+          assert.equal(calls.openedStreams, opened + 1);
+          assert.equal(calls.closedStreams, closed + 1, 'The interrupted partial response is closed.');
+          assert.equal(calls.destroyedStreams, destroyed + 1, 'The adapter destroys the failed response body.');
+          access.interruptBody = false;
+          await readExact();
+        });
+        assert.equal(calls.openedStreams, calls.closedStreams);
+        assert.equal(calls.openedStreams, calls.destroyedStreams);
+      });
+    }
+    assert.equal(web.calls.commands.filter(command => command.constructor.name === 'PutObjectCommand').length, 1);
+    assert.equal(scanner.calls.commands.filter(command => command.constructor.name !== 'GetObjectCommand').length, 0);
+  });
+
+  test('release storage recovery keeps unsignaled jobs and releases only the current checked version',
+    { timeout: 60_000 }, t => checkReleaseRecovery(t, false));
+  test('hosted document jobs stay separate on a shared database', { timeout: 60_000 }, t => checkReleaseRecovery(t, true));
+
+  async function checkReleaseRecovery(t, isolateQueues) {
+    const fixture = await createFixture();
+    const owner = fixture.pool;
+    let processorPool, queue;
+    t.after(async () => {
+      try { await queue?.stop(); }
+      finally { await closeCaseFixture(fixture, { pool: processorPool }); }
+      t.diagnostic('The independent PostgreSQL cluster and its socket/data directory are closed and removed.');
+    });
+    const { directory, fs, primitives } = await storageFixture(t);
+    const { releaseStorageFixture } = await import('./tax-filing-case-intake-fixture.mjs');
+    const web = releaseStorageFixture();
+    const scanner = releaseStorageFixture({ objects: web.objects,
+      role: 'FictionalIntakeScanner', roleId: 'AROAFICTIONALSCANNER01' });
+    t.after(() => { web.close(); scanner.close(); });
+    const appRequire = createRequire(new URL('../../package.json', import.meta.url));
+    const workerRequire = createRequire(new URL('../../../worker/package.json', import.meta.url));
+    const { drizzle } = appRequire('drizzle-orm/node-postgres');
+    const { Pool: ProcessorPool } = appRequire('pg');
+    const { generateDrizzleJson, generateMigration } = appRequire('drizzle-kit/api');
+    const { PgBoss, getConstructionPlans } = workerRequire('pg-boss');
+    const modelPath = 'server/tax-filing-cases/document-model';
+    const processingPath = 'server/tax-filing-cases/document-processing';
+    const schemaPath = 'database/tax-filing-case-document-safety';
+    const storagePath = 'server/tax-filing-cases/intake-document-storage';
+    const load = await loadSources([modelPath, processingPath, schemaPath, storagePath,
+      'server/tax-filing-cases/intake-s3-custody', 'configuration/intake-document-deployment',
+      'database/authentication', 'database/staff-access', 'database/tax-filing-cases',
+      'features/client-account/intake-contracts'], new Map(), undefined,
+    { bareReplacements: new Map([['./intake-file-records.mjs', primitives]]) });
+    const model = load(modelPath), processing = load(processingPath);
+    const replacements = new Map(['document-model', 'intake-guided', 'transactions'].map(name => [
+      fileURLToPath(new URL(`../../src/server/tax-filing-cases/${name}.ts`, import.meta.url)), model,
+    ]));
+    for (const name of [processingPath, schemaPath, 'features/client-account/intake-contracts']) {
+      replacements.set(fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url)), load(name));
+    }
+    const safetyLoad = await loadSources(['server/tax-filing-cases/document-safety'], replacements);
+    const safety = safetyLoad('server/tax-filing-cases/document-safety');
+    const statements = await generateMigration(generateDrizzleJson({}), generateDrizzleJson(load(schemaPath)));
+    const creates = statement => /^(?:CREATE TABLE|CREATE UNIQUE INDEX)/.test(statement);
+    for (const statement of [...statements.filter(creates), ...statements.filter(statement => !creates(statement))]) {
+      await owner.query(statement);
+    }
+    await owner.query(getConstructionPlans('application_jobs'));
+    queue = new PgBoss({ db: { executeSql: (text, values) => owner.query(text, values) }, schema: 'application_jobs',
+      migrate: false, createSchema: false, schedule: false, supervise: false, registerInstance: false,
+      useListenNotify: false, persistWarnings: false, persistQueueStats: false });
+    await queue.start();
+    const queueName = 'case-document-processing-hosted', localQueue = 'case-document-processing';
+    for (const name of [queueName, localQueue]) await queue.createQueue(name, { policy: 'singleton', partition: false, notify: false,
+      expireInSeconds: 180, heartbeatSeconds: 60, retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15 });
+    const role = 'fixture_release_storage_processor';
+    await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+    for (const grant of buildNeonDocumentGrantStatements(role, 'processor')) await owner.query(grant);
+    processorPool = new ProcessorPool({ ...owner.options, user: role, max: 1 });
+    const processorDatabase = drizzle({ client: processorPool }), ownerDatabase = drizzle({ client: owner });
+    const { rows: [connection] } = await processorPool.query(`SELECT current_user AS role,inet_server_addr() AS address`);
+    assert.deepEqual(connection, { role, address: null });
+    const userId = 'fictional-release-storage-client', caseId = randomUUID();
+    await owner.query(`INSERT INTO "user"(id,name,email,email_verified)
+      VALUES ($1,'Fictional Client','release-storage@example.invalid',true)`, [userId]);
+    await owner.query(`INSERT INTO tax_filing_case(id,tax_year,service_code,workflow_state,created_by_user_id,creation_request_id)
+      VALUES ($1,2026,'individual_return','DRAFT',$2,$3)`, [caseId, userId, randomUUID()]);
+    const createStorage = load(storagePath).createReleaseIntakeDocumentStorage;
+    const webStorage = await createStorage(directory, web.profile, web.sdk);
+    const scannerStorage = await createStorage(directory, scanner.profile, scanner.sdk);
+    const source = { type: 'employer', id: randomUUID(), record: 'w2' };
+    const context = { taxFilingCaseId: caseId, userId };
+    async function upload(label, predecessor) {
+      const bytes = pdf(label), requestId = randomUUID();
+      const received = await webStorage.stageReceive({ ...context, sessionId: 'fictional-client-session', requestId,
+        kind: 'w2', owner: 'primary', formNumber: 1, part: 'whole', caption: null, source,
+        contentType: 'application/pdf', sizeBytes: bytes.length, sha256: sha(bytes), fileData: bytes.toString('base64'),
+        ...(predecessor ? { replacesVersionId: predecessor.documentReceipt.versionId } : {}) }, predecessor?.documentReceipt);
+      await ownerDatabase.transaction(async transaction => {
+        await model.lockProcessingTaxFilingCase(transaction, caseId, true);
+        await safety.registerDocumentVersion(transaction, { taxFilingCaseId: caseId, uploaderUserId: userId,
+          uploadRequestId: requestId, documentReceipt: received.documentReceipt, custody: received.custody,
+          ...(predecessor ? { replacesVersionId: predecessor.documentReceipt.versionId } : {}) });
+        // Simulate a lost post-commit wake. The real durable job is still committed.
+        await processing.enqueueDocumentProcessing(transaction,
+          { caseId, versionId: received.documentReceipt.versionId, attemptId: received.documentReceipt.versionId },
+          { wakeMailWorker: false });
+      });
+      return { ...received, bytes };
+    }
+    let scans = 0, abortAfterPublication;
+    const processor = { async process(original, attemptId, signal, budget) {
+      signal.throwIfAborted();
+      assert.ok(budget > 0 && budget <= 120_000);
+      scans++;
+      const rendered = png('fictional checked page ' + original.sha256);
+      const page = await scannerStorage.publishDerivative(attemptId, 1, rendered);
+      const now = new Date();
+      const provenance = { schema: 1, inputSha256: original.sha256, inputSizeBytes: original.sizeBytes,
+        sourceContentType: original.contentType, content: { verdict: 'valid', encrypted: false },
+        scanner: { engine: 'clamav', version: 'fictional-release-storage', executableSha256: '1'.repeat(64),
+          signatureSha256: '2'.repeat(64), signatureReceiptSha256: '3'.repeat(64),
+          signatureVerifiedAt: now.toISOString(), signaturePublishedAt: now.toISOString(), verdict: 'clean' },
+        renderer: { name: 'fictional', version: '1', executableSha256: '4'.repeat(64) },
+        pages: [{ id: page.id, sha256: page.sha256, verdict: 'clean', parsed: true }] };
+      abortAfterPublication?.abort();
+      return { outcome: 'safe', reason: 'clean', provenance, derivativeManifest: [page],
+        validUntil: new Date(now.getTime() + 3_600_000) };
+    } };
+    const worker = storage => processing.createDocumentProcessingPorts({ database: processorDatabase, storage,
+      processor, processorId: 'fictional-release-storage', enqueue: (transaction, task) =>
+        processing.enqueueDocumentProcessing(transaction, task, { wakeMailWorker: false, processingStoreId: storage.processingStoreId }) });
+    const ports = worker(scannerStorage);
+    const states = files => ownerDatabase.transaction(transaction => safety.readDocumentSafety(transaction, caseId, files));
+    const selectPage = (file, state) => ownerDatabase.transaction(transaction =>
+      safety.readDocumentDerivative(transaction, caseId, file, state, 1));
+    const readJob = versionId => owner.query('SELECT state,data FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, versionId]);
+    const first = await upload('first saved version');
+    const firstVersion = first.documentReceipt.versionId;
+    if (isolateQueues) {
+      const signal = new AbortController().signal;
+      const neverRead = () => assert.fail('No storage read outside the selected store.');
+      const otherId = 's3-intake-' + 'b'.repeat(64);
+      const local = worker({ read: neverRead }), other = worker({ processingStoreId: otherId, read: neverRead });
+      assert.deepEqual([local.queueName, ports.queueName], [localQueue, queueName]);
+      assert.equal(scannerStorage.processingStoreId, first.custody.storeId);
+      assert.equal(processing.documentProcessingQueue('s3-development-' + 'd'.repeat(64)), localQueue);
+      assert.throws(() => processing.documentProcessingQueue('s3-intake-unknown'));
+      const task = (versionId = firstVersion) => ({ caseId, versionId, attemptId: versionId });
+      const claim = { jobId: firstVersion, retryCount: 0 };
+      assert.deepEqual((await readJob(firstVersion)).rows, [{ state: 'created', data: task() }]);
+      await denied(() => processorDatabase.transaction(tx => processing.enqueueDocumentProcessing(tx, task(),
+        { wakeMailWorker: false, processingStoreId: otherId })));
+      // Recreate an older local backlog ahead of the one missing hosted job.
+      await owner.query('DELETE FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, firstVersion]);
+      const diskIds = Array.from({ length: 26 }, () => randomUUID());
+      await ownerDatabase.transaction(async transaction => {
+        await model.lockProcessingTaxFilingCase(transaction, caseId, true);
+        for (const versionId of diskIds) {
+          const documentReceipt = { ...first.documentReceipt, versionId,
+            receipt: { ...first.documentReceipt.receipt, versionId, documentId: randomUUID() } };
+          await safety.registerDocumentVersion(transaction, { taxFilingCaseId: caseId, uploaderUserId: userId,
+            uploadRequestId: randomUUID(), documentReceipt });
+        }
+      });
+      await owner.query("UPDATE tax_filing_case_document_version SET created_at=clock_timestamp()-interval '1 hour' WHERE id=ANY($1)", [diskIds]);
+      assert.equal(await other.reconcile(signal), false);
+      assert.equal(await local.reconcile(signal), true);
+      assert.equal((await readJob(firstVersion)).rowCount, 0);
+      assert.equal(await ports.reconcile(signal), true);
+      assert.equal(await ports.reconcile(signal), false);
+      const rows = await owner.query('SELECT name,id FROM application_jobs.job');
+      assert.equal(rows.rows.filter(r => r.name === localQueue && diskIds.includes(r.id)).length, 25);
+      assert.deepEqual(rows.rows.filter(r => r.name === queueName), [{ name: queueName, id: firstVersion }]);
+      assert.equal(rows.rowCount, 26);
+      await denied(() => ports.process(task(diskIds[0]), { ...claim, jobId: diskIds[0] }, 120_000, signal));
+      for (const peer of [local, other]) {
+        await denied(() => peer.process(task(), claim, 120_000, signal));
+        await denied(() => peer.process(task(), { ...claim, retryCount: 1 }, 120_000, signal));
+      }
+      assert.equal((await owner.query('SELECT id FROM tax_filing_case_document_processing_attempt')).rowCount, 0);
+      const [job] = await queue.fetch(queueName, { includeMetadata: true });
+      assert.deepEqual(job.data, task());
+      await ports.process(job.data, claim, 120_000, signal);
+      await ports.process(job.data, claim, 120_000, signal);
+      await denied(() => other.process(job.data, claim, 120_000, signal));
+      assert.equal(scans, 1);
+      await queue.complete(queueName, job);
+      return;
+    }
+    let firstChecked;
+
+    await t.test('a committed file and job survive a missed signal and reconcile without duplicates', async () => {
+      const { rows: [saved] } = await readJob(firstVersion);
+      assert.equal(saved.state, 'created');
+      assert.deepEqual(saved.data, { caseId, versionId: firstVersion, attemptId: firstVersion });
+      assert.equal(await ports.reconcile(new AbortController().signal), false);
+      assert.equal((await readJob(firstVersion)).rowCount, 1);
+      const [job] = await queue.fetch(queueName, { includeMetadata: true });
+      assert.equal(job.id, firstVersion);
+      const claim = { jobId: job.id, retryCount: job.retryCount };
+      await ports.process(job.data, claim, 120_000, new AbortController().signal);
+      const [checked] = await states([first.documentReceipt]);
+      firstChecked = checked;
+      assert.deepEqual([checked.current, checked.status], [true, 'safe']);
+      const descriptor = await selectPage(first.documentReceipt, checked);
+      const page = await webStorage.readDerivative(descriptor.id);
+      try { assert.deepEqual(page.receipt, descriptor); assert.equal(sha(page.bytes), descriptor.sha256); }
+      finally { page.bytes.fill(0); }
+      // A lost completion acknowledgment reuses the committed result without another scan.
+      await ports.process(job.data, claim, 120_000, new AbortController().signal);
+      assert.equal(scans, 1);
+      await queue.complete(queueName, job);
+      assert.equal((await readJob(firstVersion)).rows[0].state, 'completed');
+    });
+
+    const second = await upload('replacement saved version', first);
+    const secondVersion = second.documentReceipt.versionId;
+    await t.test('an interrupted check leaves its private page unavailable until its exact attempt recovers', async () => {
+      const [job] = await queue.fetch(queueName, { includeMetadata: true });
+      assert.equal(job.id, secondVersion);
+      const claim = { jobId: job.id, retryCount: job.retryCount };
+      const stop = new AbortController();
+      abortAfterPublication = stop;
+      await assert.rejects(() => ports.process(job.data, claim, 120_000, stop.signal), { name: 'AbortError' });
+      abortAfterPublication = undefined;
+      const [interrupted] = await states([second.documentReceipt]);
+      assert.equal(interrupted.preview, null);
+      const { rows: [counts] } = await owner.query(`SELECT count(*)::int AS n
+        FROM tax_filing_case_document_processing_result WHERE version_id=$1`, [secondVersion]);
+      assert.equal(counts.n, 0);
+      const originals = web.objects.size;
+      await ports.process(job.data, claim, 120_000, new AbortController().signal);
+      assert.equal(web.objects.size, originals, 'Retry reuses the same private page and original object versions.');
+      const [checked] = await states([second.documentReceipt]);
+      assert.deepEqual([checked.current, checked.status], [true, 'safe']);
+      const descriptor = await selectPage(second.documentReceipt, checked);
+      const page = await webStorage.readDerivative(descriptor.id);
+      try { assert.equal(sha(page.bytes), descriptor.sha256); }
+      finally { page.bytes.fill(0); }
+      await queue.complete(queueName, job);
+    });
+
+    await t.test('replacement revokes the older checked selection while preserving both original receipts', async () => {
+      const [old, current] = await states([first.documentReceipt, second.documentReceipt]);
+      assert.equal(old.current, false);
+      assert.deepEqual([current.current, current.status], [true, 'safe']);
+      await assert.rejects(() => selectPage(first.documentReceipt, firstChecked), error => error.statusCode === 403);
+      const retained = await webStorage.readMetadata(first.uploadRequestId, context);
+      assert.deepEqual(retained.documentReceipt, first.documentReceipt);
+      assert.deepEqual((await webStorage.readMetadata(second.uploadRequestId, context)).documentReceipt, second.documentReceipt);
+      assert.equal(await ports.reconcile(new AbortController().signal), false);
+      assert.equal((await queue.fetch(queueName)).length, 0);
+    });
+    await fs.access(directory);
   }
 
   test('development S3 custody binds exact encrypted versions, recovers a sealed intent and preserves local originals', async t => {

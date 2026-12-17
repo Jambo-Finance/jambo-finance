@@ -49,6 +49,38 @@ disables global pg-boss supervision and uses document attempt fences. Queue
 installation is part of Case readiness. [Case guide](../web/src/features/tax-filing-cases/README.md)
 · [Queue policy and claims](src/document-processing-jobs.ts).
 
+For the shared development database, keep the existing local queue
+`case-document-processing` and select `case-document-processing-hosted` for
+the hosted development upload. Case must bind the same selected queue to the
+upload transaction, the worker composition's `policy.queueName` and its
+storage-scoped reconciliation. The hosted lane uses one processing slot and
+the same singleton timing and retry policy. Both directions of queue refusal,
+queue-specific claiming and observation, settlement and the named empty-queue
+check passed two focused offline tests on December 17. The tests used fictional
+jobs and simulated database connections. [Test result](../../docs/output/.tmp/document-queue-separation-YTvBRI0s/check.log).
+
+Before enabling the hosted upload, the database owner must register the separate
+queue on the selected development database, using the existing queue migrator
+and unchanged local queue.
+
+```sql
+SELECT application_jobs.create_queue('case-document-processing-hosted',
+  '{"policy":"singleton","partition":false,"notify":false,"expireInSeconds":180,"heartbeatSeconds":60,"retryLimit":2,"retryDelay":5,"retryBackoff":true,"retryDelayMax":15}'::jsonb);
+
+SELECT name, policy, partition, notify, expire_seconds, heartbeat_seconds,
+       retry_limit, retry_delay, retry_backoff, retry_delay_max, dead_letter
+FROM application_jobs.queue
+WHERE name = 'case-document-processing-hosted';
+```
+
+Inspect existing jobs and saved storage locations before starting the hosted
+worker. Earlier jobs remain in their original queue. On rollback, stop new
+hosted producers and use the hosted name in the empty-queue guard before
+replacing the hosted worker. The fixture exercises this selection and retains
+the original local default. The actual database registration, storage-scoped
+producer and recovery integration, and first hosted upload require their own
+coordinated checks.
+
 For the two-file development rehearsal, install the optional
 [queue owner SQL](../web/migrations/drafts/case-document-processing-two-files.sql)
 and render `buildDocumentProcessingClaimGrantStatements` for only the document

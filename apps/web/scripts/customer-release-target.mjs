@@ -1,6 +1,35 @@
 import { isIP } from 'node:net';
 import { URL } from 'node:url';
 
+const targetFields = ['authOrigin', 'databaseHost', 'databasePort', 'databaseName', 'databaseRole'];
+
+function selectedTarget(value, fields) {
+  const target = JSON.parse(value);
+  return target && typeof target === 'object' && !Array.isArray(target)
+    && Object.keys(target).length === fields.length && fields.every(field => Object.hasOwn(target, field)) ? target : undefined;
+}
+
+function matchesDatabaseTarget(env, authOrigin, target) {
+  const database = new URL(env.DATABASE_URL);
+  const databaseRole = decodeURIComponent(database.username);
+  const databaseName = database.pathname.slice(1);
+  const databaseHost = database.hostname.toLowerCase();
+  const databasePort = Number(database.port || '5432');
+  const parameters = database.searchParams;
+  const channelBinding = parameters.getAll('channel_binding');
+  // Do not let DSN query settings override the matched target or TLS mode.
+  if (!['postgresql:', 'postgres:'].includes(database.protocol) || !database.password || database.hash || databasePort < 1
+    || (!database.port && env.PGPORT !== undefined)
+    || isIP(databaseHost) || databaseHost.endsWith('.localhost') || databaseHost.length > 253
+    || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(databaseHost)
+    || !/^[a-z_][a-z0-9_]{0,62}$/.test(databaseName) || !/^[a-z_][a-z0-9_]{0,62}$/.test(databaseRole)
+    || [...parameters.keys()].some(key => key !== 'sslmode' && key !== 'channel_binding')
+    || parameters.getAll('sslmode').length !== 1 || parameters.get('sslmode') !== 'verify-full'
+    || channelBinding.length > 1 || channelBinding.length === 1 && channelBinding[0] !== 'require') return false;
+  return target.authOrigin === authOrigin && target.databaseHost === databaseHost
+    && target.databasePort === databasePort && target.databaseName === databaseName && target.databaseRole === databaseRole;
+}
+
 /**
  * Match a credential-free target to the runtime settings without opening a connection.
  * @param {NodeJS.ProcessEnv} env
@@ -11,7 +40,8 @@ export function readCustomerReleaseTargetStatus(env, authOrigin) {
   const selected = env.JAMBO_CUSTOMER_RELEASE_TARGET;
   if (selected === undefined) return 'not-selected';
   const databaseUrl = env.DATABASE_URL;
-  if (env.NODE_ENV !== 'production' || !selected || selected.length > 2048 || !databaseUrl
+  if (env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined
+    || env.NODE_ENV !== 'production' || !selected || selected.length > 2048 || !databaseUrl
     || !authOrigin || authOrigin !== env.BETTER_AUTH_URL
     || env.JAMBO_LOCAL_AUTH_ENABLED !== undefined
     || env.JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN !== undefined
@@ -22,33 +52,45 @@ export function readCustomerReleaseTargetStatus(env, authOrigin) {
     if (origin.protocol !== 'https:' || origin.origin !== authOrigin
       || origin.hostname.endsWith('.ngrok-free.dev')) return 'unavailable';
 
-    /** @type {unknown} */
-    const target = JSON.parse(selected);
-    if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).length !== 5
-      || !('authOrigin' in target && 'databaseHost' in target && 'databasePort' in target
-        && 'databaseName' in target && 'databaseRole' in target)) return 'unavailable';
-
-    const database = new URL(databaseUrl);
-    const databaseRole = decodeURIComponent(database.username);
-    const databaseName = database.pathname.slice(1);
-    const databaseHost = database.hostname.toLowerCase();
-    const databasePort = Number(database.port || '5432');
-    const parameters = database.searchParams;
-    const channelBinding = parameters.getAll('channel_binding');
-    // Do not let DSN query settings override the matched target or TLS mode.
-    if (!['postgresql:', 'postgres:'].includes(database.protocol) || !database.password || database.hash || databasePort < 1
-      || (!database.port && env.PGPORT !== undefined)
-      || isIP(databaseHost) || databaseHost.endsWith('.localhost') || databaseHost.length > 253
-      || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(databaseHost)
-      || !/^[a-z_][a-z0-9_]{0,62}$/.test(databaseName) || !/^[a-z_][a-z0-9_]{0,62}$/.test(databaseRole)
-      || [...parameters.keys()].some(key => key !== 'sslmode' && key !== 'channel_binding')
-      || parameters.getAll('sslmode').length !== 1 || parameters.get('sslmode') !== 'verify-full'
-      || channelBinding.length > 1 || channelBinding.length === 1 && channelBinding[0] !== 'require') return 'unavailable';
-
-    return target.authOrigin === authOrigin && target.databaseHost === databaseHost
-      && target.databasePort === databasePort && target.databaseName === databaseName
-      && target.databaseRole === databaseRole ? 'ready' : 'unavailable';
+    const target = selectedTarget(selected, targetFields);
+    return target && matchesDatabaseTarget(env, authOrigin, target) ? 'ready' : 'unavailable';
   } catch {
     return 'unavailable';
   }
+}
+
+/**
+ * A private Web setting selects one existing draft on the development database.
+ * Keep registration on the development policy. The caller still admits the owner.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string | undefined} authOrigin
+ * @returns {Readonly<{taxFilingCaseId: string}> | undefined}
+ */
+export function readDevelopmentUploadTargetSettings(env, authOrigin) {
+  const selected = env.JAMBO_DEVELOPMENT_UPLOAD_TARGET;
+  if (!selected || selected.length > 2048 || env.NODE_ENV !== 'production'
+    || authOrigin !== 'https://jambofinance.com' || authOrigin !== env.BETTER_AUTH_URL
+    || authOrigin !== env.PUBLIC_APP_ORIGIN || !env.DATABASE_URL
+    || env.NODE_TLS_REJECT_UNAUTHORIZED !== undefined || env.JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED !== 'true'
+    || !env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT || !env.JAMBO_DOCUMENT_WAKE_SOCKET_PATH
+    || (env.JAMBO_CUSTOMER_REGISTRATION_ENABLED !== undefined && env.JAMBO_CUSTOMER_REGISTRATION_ENABLED !== 'false')) return;
+  const incompatible = ['JAMBO_CUSTOMER_RELEASE_TARGET', 'JAMBO_DEVELOPMENT_PRACTICE_TARGET',
+    'JAMBO_DEVELOPMENT_PRACTICE_DIRECTORY', 'JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID',
+    'JAMBO_PREPARATION_QUOTE_DEPLOYMENT', 'JAMBO_REVIEWED_RETURN_DEPLOYMENT',
+    'JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT', 'JAMBO_INTAKE_STORAGE_BACKEND',
+    'JAMBO_DOCUMENT_PROCESSOR_PROFILE', 'JAMBO_INTAKE_REHEARSAL_CASE_ID'];
+  if (incompatible.some(key => env[key] !== undefined)
+    || Object.keys(env).some(key => /^JAMBO_(?:LOCAL_|INTAKE_(?:MOCK_|S3_|SECOND_PRACTICE_))/.test(key))) return;
+  try {
+    const fields = [...targetFields, 'taxFilingCaseId'];
+    const target = selectedTarget(selected, fields);
+    if (!target || selected.match(/"(?=\s*:)/g)?.length !== fields.length
+      || target.databaseRole !== 'jambo_web' || target.databasePort !== 5432
+      || typeof target.databaseHost !== 'string'
+      || !/^ep-[a-z0-9-]+-pooler(?:\.c-[0-9]+)?\.[a-z0-9-]+\.(?:aws|azure)\.neon\.tech$/.test(target.databaseHost)
+      || typeof target.taxFilingCaseId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(target.taxFilingCaseId)
+      || !matchesDatabaseTarget(env, authOrigin, target)) return;
+    return Object.freeze({ taxFilingCaseId: target.taxFilingCaseId });
+  } catch { return undefined; }
 }

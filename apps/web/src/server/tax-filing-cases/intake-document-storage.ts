@@ -247,6 +247,7 @@ export async function createIntakeDocumentStorage(root: string, custody?: Docume
   }
   return {
     cloudCustody: Boolean(custody),
+    processingStoreId: custody?.storeId,
     usesCloudCustody,
     validateReceive(value: unknown, replacement?: GuidedDocumentReceipt) {
       const input = receiveInput(value);
@@ -367,15 +368,33 @@ export async function createReleaseIntakeDocumentStorage(root: string, profile: 
 }
 
 export async function createHostedReleaseIntakeDocumentStorage(root: string, profile: IntakeS3ReleaseProfile) {
-  if (['AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE']
+  if (['AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_WEB_IDENTITY_TOKEN_FILE',
+    'AWS_CONTAINER_CREDENTIALS_FULL_URI', 'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI']
     .some(name => process.env[name] !== undefined)) fail(503, 'MOCK_DOCUMENT_CUSTODY_NOT_CONFIGURED');
-  const [{ S3Client }, { STSClient, GetCallerIdentityCommand }, { defaultProvider }] = await Promise.all([
-    import('@aws-sdk/client-s3'), import('@aws-sdk/client-sts'), import('@aws-sdk/credential-provider-node'),
+  const [{ S3Client }, { STSClient, GetCallerIdentityCommand }, { open, constants }] = await Promise.all([
+    import('@aws-sdk/client-s3'), import('@aws-sdk/client-sts'), import('node:fs/promises'),
   ]);
-  // Do not load workstation profiles even if the process home contains them.
-  // The installed default provider still supports temporary hosted credentials.
-  const credentials = defaultProvider({ filepath: '/dev/null', configFilepath: '/dev/null', ignoreCache: true,
-    clientConfig: { region: profile.region, ignoreConfiguredEndpointUrls: true } });
+  // Each container sees only its own directory. Reopen after atomic replacement
+  // so custody can verify the new session against this service's exact role.
+  const credentials: IntakeS3ReleaseSdk['credentials'] = async () => {
+    const file = await open('/run/jambo-finance-aws/credentials.json',
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.uid !== 0 || stat.gid !== 1000 || (stat.mode & 0o7777) !== 0o440
+        || stat.nlink !== 1 || stat.size < 1 || stat.size > 16_384) fail(503, 'MOCK_DOCUMENT_CUSTODY_NOT_CONFIGURED');
+      const session = JSON.parse(await file.readFile('utf8'));
+      if (session?.Version !== 1 || Object.keys(session).length !== 5
+        || ![session.AccessKeyId, session.SecretAccessKey, session.SessionToken].every(
+          value => typeof value === 'string' && /^[!-~]+$/.test(value))
+        || typeof session.Expiration !== 'string' || !(Date.parse(session.Expiration) > Date.now())) {
+        fail(503, 'MOCK_DOCUMENT_CUSTODY_NOT_CONFIGURED');
+      }
+      return { accessKeyId: session.AccessKeyId, secretAccessKey: session.SecretAccessKey,
+        sessionToken: session.SessionToken, expiration: new Date(session.Expiration) };
+    } finally { await file.close(); }
+  };
   return createReleaseIntakeDocumentStorage(root, profile, {
     credentials,
     async identify(region, verified, signal) {

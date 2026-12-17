@@ -15,21 +15,23 @@ async function wakeDocumentWorker(socketPath: string) {
 }
 
 const handleIntakeDocuments = createIntakeDocumentsHandler({
-  getRuntime: caseId => !process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT || getConfiguredIntakeMockCaseIds()?.includes(caseId)
+  getRuntime: caseId => process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET === undefined
+    && (!process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT || getConfiguredIntakeMockCaseIds()?.includes(caseId))
     ? getIntakeDocumentRuntime() : Promise.resolve(undefined),
   async forOwnDraft(headers, caseId, signal) {
     const origin = getAuthenticationOrigin();
     if (!origin) return;
-    const runtime = await getOrdinaryIntakeDocumentRuntime(origin);
+    const runtime = await getOrdinaryIntakeDocumentRuntime(origin, caseId);
     return runtime?.forOwnDraft(headers, caseId, signal);
   },
   async forOrdinaryFileRequest(origin, caseId) {
+    if (process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined) return;
     const { getOrdinaryPrivateFileRequestPolicy } = await import('@/server/tax-filing-cases/private-file-requests');
     const policy = await getOrdinaryPrivateFileRequestPolicy(origin);
     if (policy) return { policy, getStorage: () => getOrdinaryIntakeRequestedFileStorage(origin, caseId) };
   },
   async resolveJointReplacement(origin, caseId, signal) {
-    if (process.env.JAMBO_LOCAL_JOINT_W2_REPLACEMENT === undefined) return;
+    if (process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined || process.env.JAMBO_LOCAL_JOINT_W2_REPLACEMENT === undefined) return;
     const { getLocalJointReplacementRuntime } = await import('@/server/tax-filing-cases/intake-document-runtime');
     signal.throwIfAborted();
     return getLocalJointReplacementRuntime(origin, caseId);

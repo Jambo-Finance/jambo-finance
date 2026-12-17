@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
-import { readCustomerReleaseTargetStatus } from './customer-release-target.mjs';
+import { readCustomerReleaseTargetStatus, readDevelopmentUploadTargetSettings } from './customer-release-target.mjs';
 
 const canonicalOrigin = 'https://jambofinance.com';
 const caseNoticeReaderPath = '/run/jambo-finance-case-notice/reader.sock';
@@ -160,8 +160,14 @@ export function validateRuntime(env) {
       checks.providerCheckoutOnly = true;
     }
   }
+  if (env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined) {
+    checks.developmentUploadTarget = check('DEVELOPMENT_UPLOAD_TARGET_INVALID',
+      Boolean(readDevelopmentUploadTargetSettings(env, canonicalOrigin)));
+    checks.developmentRegistrationRestricted = check('DEVELOPMENT_REGISTRATION_REQUIRED',
+      env.JAMBO_CUSTOMER_RELEASE_TARGET === undefined && (registration === undefined || registration === 'false'));
+  }
   if (env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT !== undefined) {
-    const profile = checks.customerReleaseTarget === true && readRuntimeConfiguration(
+    const profile = (checks.customerReleaseTarget === true || checks.developmentUploadTarget === true) && readRuntimeConfiguration(
       'intake-document-deployment', 'readIntakeDocumentDeployment', env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT);
     checks.intakeDocumentConfig = check('INTAKE_DOCUMENT_CONFIG_INVALID', usesDocumentReleaseMounts(profile));
   }

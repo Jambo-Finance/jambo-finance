@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
@@ -91,7 +91,8 @@ function snapshotExecutor(executor: DocumentProcessorToolProfile['executor'] | u
     runtimeFiles: Object.freeze(executor.runtimeFiles.map(file => Object.freeze({ ...file }))) });
 }
 
-function snapshotProfile(value: DocumentProcessorToolProfile | undefined): DocumentProcessorToolProfile | null {
+type ProcessorEngine = Omit<DocumentProcessorToolProfile, 'signatures'>;
+function snapshotEngine(value: ProcessorEngine | undefined): ProcessorEngine | null {
   if (!value || value.schema !== 1 || !safePath(value.scratchRoot)) return null;
   const executor = snapshotExecutor(value.executor);
   const tools = [value.clamscan, value.pdfinfo, value.pdftoppm, value.vips, value.vipsheader];
@@ -110,7 +111,20 @@ function snapshotProfile(value: DocumentProcessorToolProfile | undefined): Docum
     || value.certificateFiles.length < 1 || value.certificateFiles.length > 32
     || !value.certificateFiles.every(file => file && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(file.name) && hash(file.sha256))
     || new Set(value.certificateFiles.map(file => file.name)).size !== value.certificateFiles.length) return null;
-  const signatures = value.signatures;
+  const copyTool = (tool: Tool) => Object.freeze({ path: tool.path, sha256: tool.sha256, version: tool.version });
+  return Object.freeze({ schema: 1, scratchRoot: value.scratchRoot,
+    clamscan: copyTool(value.clamscan), pdfinfo: copyTool(value.pdfinfo), pdftoppm: copyTool(value.pdftoppm),
+    vips: copyTool(value.vips), vipsheader: copyTool(value.vipsheader),
+    runtimeLibraries: Object.freeze(value.runtimeLibraries.map(file => Object.freeze({ path: file.path, sha256: file.sha256 }))),
+    libraryDirectories: Object.freeze([...value.libraryDirectories]), executor,
+    certificateDirectory: value.certificateDirectory,
+    certificateFiles: Object.freeze(value.certificateFiles.map(file => Object.freeze({ name: file.name, sha256: file.sha256 }))) });
+}
+
+function snapshotProfile(value: DocumentProcessorToolProfile | undefined): DocumentProcessorToolProfile | null {
+  const engine = snapshotEngine(value);
+  if (!engine) return null;
+  const signatures = value?.signatures;
   if (!signatures || !safePath(signatures.directory) || !safePath(signatures.receiptPath)
     || !hash(signatures.sha256) || !hash(signatures.receiptSha256)
     || typeof signatures.verifiedAt !== 'string' || typeof signatures.publishedAt !== 'string'
@@ -120,14 +134,7 @@ function snapshotProfile(value: DocumentProcessorToolProfile | undefined): Docum
     || new Set(signatures.files.map(file => file.name)).size !== signatures.files.length
     || !['main', 'daily', 'bytecode'].every(name => signatures.files
       .filter(file => file.name === `${name}.cvd` || file.name === `${name}.cld`).length === 1)) return null;
-  const copyTool = (tool: Tool) => Object.freeze({ path: tool.path, sha256: tool.sha256, version: tool.version });
-  return Object.freeze({ schema: 1, scratchRoot: value.scratchRoot,
-    clamscan: copyTool(value.clamscan), pdfinfo: copyTool(value.pdfinfo), pdftoppm: copyTool(value.pdftoppm),
-    vips: copyTool(value.vips), vipsheader: copyTool(value.vipsheader),
-    runtimeLibraries: Object.freeze(value.runtimeLibraries.map(file => Object.freeze({ path: file.path, sha256: file.sha256 }))),
-    libraryDirectories: Object.freeze([...value.libraryDirectories]), executor,
-    certificateDirectory: value.certificateDirectory,
-    certificateFiles: Object.freeze(value.certificateFiles.map(file => Object.freeze({ name: file.name, sha256: file.sha256 }))),
+  return Object.freeze({ ...engine,
     signatures: Object.freeze({ directory: signatures.directory, sha256: signatures.sha256,
       receiptPath: signatures.receiptPath, receiptSha256: signatures.receiptSha256,
       verifiedAt: signatures.verifiedAt, publishedAt: signatures.publishedAt,
@@ -236,6 +243,15 @@ async function privateDirectory(directory: string) {
   const state = await lstat(directory);
   if (!state.isDirectory() || state.isSymbolicLink() || state.uid !== process.getuid?.() || (state.mode & 0o077) !== 0) fail('unavailable');
 }
+async function jobDirectories(scratch: string): Promise<JobDirectories> {
+  await privateDirectory(scratch);
+  const root = await realpath(scratch);
+  const job = Object.freeze({ root, input: join(root, 'input'), database: join(root, 'signatures'), work: join(root, 'work') });
+  for (const directory of [job.input, job.database, job.work]) {
+    await mkdir(directory, { mode: 0o700 }); await privateDirectory(directory);
+  }
+  return job;
+}
 async function inspectFile(path: string, maximum: number, active: Budget, copyTo?: string) {
   active.active();
   const canonical = await realpath(path), handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -276,14 +292,15 @@ async function ownedBytes(path: string, active: Budget): Promise<Buffer> {
   } finally { await handle.close(); }
 }
 
-function signatureExpiry(profile: DocumentProcessorToolProfile, now: Date): Date {
-  const verified = Date.parse(profile.signatures.verifiedAt), published = Date.parse(profile.signatures.publishedAt);
+type SignatureDates = Pick<DocumentProcessorToolProfile['signatures'], 'verifiedAt' | 'publishedAt'>;
+function signatureExpiry({ signatures }: { signatures: SignatureDates }, now: Date): Date {
+  const verified = Date.parse(signatures.verifiedAt), published = Date.parse(signatures.publishedAt);
   if (!Number.isFinite(now.getTime()) || !Number.isFinite(verified) || !Number.isFinite(published)
     || verified > now.getTime() || published > now.getTime()
     || now.getTime() - verified >= maximumSignatureAge || now.getTime() - published >= maximumSignatureAge) fail('unavailable');
   return new Date(Math.min(verified, published) + maximumSignatureAge);
 }
-async function runtimeLibraries(profile: DocumentProcessorToolProfile, active: Budget) {
+async function runtimeLibraries(profile: ProcessorEngine, active: Budget) {
   const files: string[] = [];
   for (const expected of profile.runtimeLibraries) {
     const saved = await inspectFile(expected.path, maximumToolBytes, active);
@@ -307,7 +324,7 @@ async function runtimeLibraries(profile: DocumentProcessorToolProfile, active: B
   return { files, path: directories.join(':') };
 }
 
-async function assertPinnedExecutor(profile: DocumentProcessorToolProfile, active: Budget) {
+async function assertPinnedExecutor(profile: ProcessorEngine, active: Budget) {
   const { executor } = profile;
   if (executor.path === '/usr/local/libexec/jambo-document-sandbox'
     ? process.platform !== 'linux' || process.arch !== executor.arch
@@ -342,8 +359,9 @@ export async function assertDocumentProcessorHost(profile: DocumentProcessorTool
   } finally { active.close(); }
 }
 
-async function prepare(profile: DocumentProcessorToolProfile, job: JobDirectories, input: string, active: Budget, now: Date) {
-  signatureExpiry(profile, now);
+const toolNames = ['clamscan', 'pdfinfo', 'pdftoppm', 'vips', 'vipsheader'] as const;
+async function pinnedTools(profile: ProcessorEngine, job: JobDirectories, signatureNames: readonly string[],
+  active: Budget, input?: string) {
   await assertPinnedExecutor(profile, active);
   const { executor } = profile;
   const libraries = await runtimeLibraries(profile, active);
@@ -380,19 +398,24 @@ async function prepare(profile: DocumentProcessorToolProfile, job: JobDirectorie
       platformFiles.push(saved.path);
     }
     const readPaths = [...new Set([...platformFiles, ...libraries.files,
-      job.input, input, certificateDirectory, job.database,
+      job.input, ...(input ? [input] : []), certificateDirectory, job.database,
       ...profile.certificateFiles.map(file => join(certificateDirectory, file.name)),
-      ...profile.signatures.files.map(file => join(job.database, file.name))])];
+      ...signatureNames.map(name => join(job.database, name))])];
     execution = Object.freeze({ ...directories, path: executor.path, loader: loader.path,
       readPaths: Object.freeze(readPaths.filter(file => file !== loader.path)) });
   }
-  const entries = ['clamscan', 'pdfinfo', 'pdftoppm', 'vips', 'vipsheader'] as const;
-  const tools = {} as Record<typeof entries[number], PreparedTool>;
-  for (const name of entries) {
+  const tools = {} as Record<typeof toolNames[number], PreparedTool>;
+  for (const name of toolNames) {
     const expected = profile[name], saved = await inspectFile(expected.path, maximumToolBytes, active);
     if (saved.sha256 !== expected.sha256 || (saved.mode & 0o111) === 0) fail('unavailable');
     tools[name] = { ...expected, path: saved.path, execution };
   }
+  return tools;
+}
+
+async function prepare(profile: DocumentProcessorToolProfile, job: JobDirectories, input: string, active: Budget, now: Date) {
+  signatureExpiry(profile, now);
+  const tools = await pinnedTools(profile, job, profile.signatures.files.map(file => file.name), active, input);
   const receipt = await inspectFile(profile.signatures.receiptPath, 1024 * 1024, active);
   if (receipt.sha256 !== profile.signatures.receiptSha256) fail('unavailable');
   const signatureDirectory = job.database;
@@ -408,7 +431,7 @@ async function prepare(profile: DocumentProcessorToolProfile, job: JobDirectorie
   if (sha256(JSON.stringify(manifest)) !== profile.signatures.sha256) fail('unavailable');
   // Inputs, certificates, full DB snapshot, executables and libraries are pinned
   // BEFORE even a version command enters the deny-default executor.
-  for (const name of entries) {
+  for (const name of toolNames) {
     const expected = tools[name];
     const output = await command(expected, name === 'pdfinfo' || name === 'pdftoppm' ? ['-v'] : ['--version'], job.work, active);
     const text = `${output.stdout}\n${output.stderr}`;
@@ -417,6 +440,106 @@ async function prepare(profile: DocumentProcessorToolProfile, job: JobDirectorie
       && ['/', ' ', ''].includes(line.slice(prefix.length + expected.version.length, prefix.length + expected.version.length + 1)))) fail('unavailable');
   }
   return { tools, signatureDirectory };
+}
+
+const definitionNames = ['daily', 'main', 'bytecode'] as const;
+type DefinitionVersions = Record<typeof definitionNames[number], number>;
+type ScannerImage = Readonly<{ registryDigest: string; imageId: string }>;
+type AcceptedDefinitions = SignatureDates & Readonly<{ versions: DefinitionVersions; manifestSha256: string; inventorySha256: string }>;
+
+/** Run offline inside the selected image, with a fresh read-only input mount.
+ * The installer supplies independent image and inventory pins and the last
+ * accepted receipt. This step cannot install files or change the live pins. */
+export async function prepareLinuxScannerRefresh(input: ScannerImage & Readonly<{
+  inventory: Buffer; inventorySha256: string; previous: AcceptedDefinitions | null;
+}>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const { registryDigest, imageId, inventory, inventorySha256, previous } = input;
+  if (process.platform !== 'linux' || process.arch !== 'x64' || process.getuid?.() !== 1000
+    || ![registryDigest, imageId].every(id => /^sha256:[a-f0-9]{64}$/.test(id))
+    || inventory.length > 65_536 || sha256(inventory) !== inventorySha256) fail('integrity');
+  const pins = JSON.parse(inventory.toString('utf8'));
+  const engine = snapshotEngine(pins.profile);
+  if (pins.registryDigest !== registryDigest || pins.imageId !== imageId || !hash(pins.sigtoolSha256)
+    || !engine || engine.executor.path !== '/usr/local/libexec/jambo-document-sandbox'
+    || !engine.runtimeLibraries.length || engine.certificateDirectory !== '/usr/local/etc/certs'
+    || engine.certificateFiles.length !== 1 || engine.certificateFiles[0].name !== 'clamav.crt') fail('integrity');
+  if (previous !== null && (!hash(previous?.manifestSha256) || !hash(previous.inventorySha256)
+    || ![previous.publishedAt, previous.verifiedAt].every(date => Number.isFinite(Date.parse(date)) && Date.parse(date) <= Date.now())
+    || !definitionNames.every(name => Number.isSafeInteger(previous.versions[name]) && previous.versions[name] > 0))) fail('integrity');
+
+  const directory = '/run/jambo-scanner-check/signatures';
+  const names = (await readdir(directory)).sort();
+  const versions = {} as DefinitionVersions;
+  if (names.length !== 6) fail('integrity');
+  for (const name of definitionNames) {
+    const detached = names.find(file => file.startsWith(name + '-') && file.endsWith('.cvd.sign'));
+    const version = Number(detached?.slice(name.length + 1, -'.cvd.sign'.length));
+    if (!names.includes(name + '.cvd') || !Number.isSafeInteger(version) || version < 1
+      || detached !== name + '-' + version + '.cvd.sign' || previous && version < previous.versions[name]) fail('integrity');
+    versions[name] = version;
+  }
+  const scratch = await mkdtemp('/tmp/jambo-scanner-refresh-');
+  const active = budget(signal, maximumAttemptMilliseconds);
+  try {
+    const job = await jobDirectories(scratch);
+    const files: { name: string; sha256: string }[] = [];
+    let remaining = maximumSignatureBytes;
+    for (const name of names) {
+      const source = join(directory, name);
+      const saved = await inspectFile(source, remaining, active, join(job.database, name));
+      if (saved.path !== source) fail('integrity');
+      remaining -= saved.sizeBytes;
+      files.push({ name, sha256: saved.sha256 });
+    }
+    const manifestSha256 = sha256(JSON.stringify(files));
+    const sameFiles = previous && manifestSha256 === previous.manifestSha256;
+    if (sameFiles && inventorySha256 === previous.inventorySha256) {
+      // A successful poll must never renew yesterday's verification.
+      return { status: 'unchanged', expiresAt: signatureExpiry({ signatures: previous }, new Date()).toISOString() } as const;
+    }
+    const { clamscan } = await pinnedTools(engine, job, names, active);
+    const path = '/usr/local/bin/sigtool';
+    const verifier = await inspectFile(path, maximumToolBytes, active);
+    if (verifier.path !== path || verifier.sha256 !== pins.sigtoolSha256 || !(verifier.mode & 0o111)) fail('integrity');
+    const sigtool = { ...clamscan, path, sha256: verifier.sha256 };
+    const run = async (...args: string[]) => {
+      const result = await command(sigtool, args, job.work, active);
+      if (result.code !== 0 || result.stderr.trim()) fail('integrity');
+      return result.stdout.trim();
+    };
+    const published = {} as Record<typeof definitionNames[number], string>;
+    for (const name of definitionNames) {
+      const archive = join(job.database, name + '.cvd');
+      const detached = join(job.database, name + '-' + versions[name] + '.cvd.sign');
+      const info = await run('--info=' + archive);
+      const build = /^Build time: (\d{1,2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2} [+-]\d{4})$/m.exec(info);
+      if (!build || !Number.isFinite(Date.parse(build[1])) || Date.parse(build[1]) > Date.now()
+        || !info.split('\n').includes('Verification OK.') || !info.split('\n').includes('Version: ' + versions[name])) fail('integrity');
+      const proof = await run('--cvdcertsdir=' + sigtool.execution.certificateDirectory, '--verify=' + archive);
+      if (proof !== `verify: Successfully verified file '${archive}' with signature '${detached}', signed by 'ClamAV_datafiles_release'`) fail('integrity');
+      published[name] = new Date(build[1]).toISOString();
+    }
+    const publishedAt = published.daily;
+    if (previous && !sameFiles && (versions.daily <= previous.versions.daily
+      || Date.parse(publishedAt) <= Date.parse(previous.publishedAt))) fail('integrity');
+    if (sameFiles && publishedAt !== previous.publishedAt) fail('integrity');
+    const verifiedAt = sameFiles ? previous.verifiedAt : new Date().toISOString();
+    const accepted = { versions, publishedAt, verifiedAt, inventorySha256, manifestSha256 };
+    const receiptJson = JSON.stringify({ schema: 1, registryDigest, imageId,
+      ...accepted, published, files, signer: 'ClamAV_datafiles_release' });
+    const profile = snapshotProfile({ ...engine, signatures: { directory, files, sha256: manifestSha256,
+      receiptPath: '/run/jambo-scanner-check/signature-verification.json', receiptSha256: sha256(receiptJson), publishedAt, verifiedAt } });
+    if (!profile) fail('integrity');
+    const profileJson = JSON.stringify(profile);
+    if (Buffer.byteLength(profileJson) > 65_536) fail('integrity');
+    active.active();
+    return { status: 'candidate', profileJson, profileSha256: sha256(profileJson), receiptJson, accepted,
+      expiresAt: signatureExpiry(profile, new Date()).toISOString() } as const;
+  } finally {
+    active.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 async function scan(path: string, scanner: PreparedTool, database: string, scratch: string, active: Budget) {
@@ -498,13 +621,8 @@ export function createDocumentProcessor(profile: DocumentProcessorToolProfile | 
         || source.contentType === 'image/jpeg' && bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])))) fail('unsupported');
       const scratchRoot = resolve(pinned.scratchRoot);
       await mkdir(scratchRoot, { recursive: true, mode: 0o700 }); await privateDirectory(scratchRoot);
-      scratch = await mkdtemp(join(scratchRoot, 'document-processor-')); await privateDirectory(scratch);
-      const canonicalRoot = await realpath(scratch);
-      const job: JobDirectories = Object.freeze({ root: canonicalRoot, input: join(canonicalRoot, 'input'),
-        database: join(canonicalRoot, 'signatures'), work: join(canonicalRoot, 'work') });
-      for (const directory of [job.input, job.database, job.work]) {
-        await mkdir(directory, { mode: 0o700 }); await privateDirectory(directory);
-      }
+      scratch = await mkdtemp(join(scratchRoot, 'document-processor-'));
+      const job = await jobDirectories(scratch);
       const work = job.work;
       const input = join(job.input, source.contentType === 'application/pdf' ? 'source.pdf' : source.contentType === 'image/png' ? 'source.png' : 'source.jpg');
       await writeFile(input, bytes, { flag: 'wx', mode: 0o600, flush: true });

@@ -43,6 +43,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       web_tests_only: ${{ steps.runtime.outputs.web_tests_only }}
+      scan_samples: ${{ steps.scan_samples.outputs.samples }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,6 +127,17 @@ jobs:
         run: |
           pnpm --filter @jambo-finance/mail test
           pnpm --filter @jambo-finance/worker test
+
+      - name: Prepare the two fictional scanner samples
+        id: scan_samples
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy)
+        run: |
+          node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
+          import { fictionalFixturePdf } from './apps/web/tests/database/tax-filing-case-intake-fixture.mjs';
+          const make = attachAntivirusTest => fictionalFixturePdf(
+            ['FICTIONAL DOCUMENT FOR THE NATIVE SCANNER CHECK'], { attachAntivirusTest }).toString('base64');
+          console.log('samples=' + JSON.stringify({ cleanFictionalPdf: make(false), blockedFictionalPdf: make(true) }));
+          NODE
 
       - name: Validate the production Compose definitions
         env:
@@ -394,16 +406,23 @@ jobs:
           PROXY: ${{ steps.release.outputs.proxy_image }}
           WORKER: ${{ steps.release.outputs.worker_image }}
           SCANNER: ${{ steps.release.outputs.scanner_image }}
+          SCAN_SAMPLES: ${{ needs.validate.outputs.scan_samples }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -m 700 "$RUNNER_TEMP/delivery"
           # A first-use installer on Leaseweb checks its own owner-pinned hash.
-          for file in ssh/command.sh ssh/receive.sh ssh/transfer.py deploy.sh compose.web.yaml compose.web-mail.yaml compose.worker.yaml compose.nginx.yaml; do
+          for file in ssh/command.sh ssh/receive.sh ssh/transfer.py deploy.sh compose.web.yaml compose.web-mail.yaml compose.worker.yaml compose.nginx.yaml refresh-scanner.py; do
             cat "infrastructure/$file"
             printf '\0'
           done > "$RUNNER_TEMP/delivery/receiver.bin"
           cd "$RUNNER_TEMP/delivery"
+          scanner_id=$(docker image inspect --format '{{.Id}}' "$SCANNER_TAG")
+          printf '{"registryDigest":"%s","imageId":"%s"}' "${SCANNER#*@}" "$scanner_id" |
+            docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=768m \
+              "$scanner_id" node /app/check-mail-worker.mjs document-inventory > inventory.json
+          printf '%s' "$SCAN_SAMPLES" > samples.json
           mkdir Jambo
           trap 'rm -rf -- "$RUNNER_TEMP/delivery/Jambo"' EXIT
           for ref in "$WEB" "$PROXY" "$WORKER" "$SCANNER"; do
@@ -414,7 +433,7 @@ jobs:
             echo "${ref##*:}  $dest/manifest.json" | sha256sum -c -
           done
           python3 -I -B - <<'PY'
-          import json, pathlib, re, shutil
+          import hashlib, json, pathlib, re, shutil
           # No paths or tags cross SSH. Each manifest fixes the size and SHA of its blobs.
           seen = set()
           with open('release.bin','xb') as out:
@@ -431,6 +450,13 @@ jobs:
                           with (folder / digest[7:]).open('rb') as source:
                               shutil.copyfileobj(source,out)
                           seen.add(digest)
+              inventory = pathlib.Path('inventory.json').read_bytes()
+              samples = pathlib.Path('samples.json').read_bytes()
+              if not (0 < len(inventory) <= 65536 and 0 < len(samples) <= 16384):
+                  raise SystemExit('Missing scanner inventory or samples')
+              out.write(hashlib.sha256(inventory).digest())
+              for record in (inventory, samples):
+                  out.write(len(record).to_bytes(4,'big') + record)
           PY
           (( $(stat -c%s release.bin) <= 4294967296 ))
           echo "sha=$(sha256sum release.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -545,11 +571,16 @@ jobs:
           fi
           grep -Fxq JAMBO_TRANSFER=1 <<< "$baseline" || { echo 'Check the approved delivery receiver.' >&2; exit 1; }
           grep -Fxq JAMBO_DOCUMENT_TRANSFER=1 <<< "$baseline" || { echo 'Run the one-time scanner setup in Leaseweb admin.' >&2; exit 1; }
+          grep -Fxq JAMBO_SCANNER_REFRESH=1 <<< "$baseline" || { echo 'Install the reviewed scanner updater before delivery.' >&2; exit 1; }
           DOCUMENT_WORKER_IMAGE="ghcr.io/jambo-finance/document-worker@${SCANNER_IMAGE#*@}"
           request="deliver ${WEB_IMAGE##*:} ${PROXY_IMAGE##*:} ${WORKER_IMAGE##*:} ${SCANNER_IMAGE##*:} $SOURCE_REVISION $live $bytes $DELIVERY_SHA"
           if ! ssh "${ssh_options[@]}" "$request" < "$bundle" > "$ssh_directory/result" 2>&1; then
             if grep -Fxq JAMBO_SCANNER_ISOLATION_FAILED "$ssh_directory/result"; then
               echo 'Leaseweb scanner isolation failed before service replacement. Check native Linux support.' >&2
+            elif grep -Eq '^STOP: (FreshClam download failed|Missing signed scanner files)' "$ssh_directory/result"; then
+              grep -E '^STOP: (FreshClam download failed \((exit [0-9]+|timed out)\)|Missing signed scanner files)\. Next download after [0-9-]+ [0-9:]+ UTC$' "$ssh_directory/result" >&2 || true
+            elif grep -Fxq 'Release accepted. Check the automatic scanner update service.' "$ssh_directory/result"; then
+              echo 'Release accepted. Repair the hourly scanner timer in Leaseweb admin.' >&2
             else
               echo 'Leaseweb did not confirm delivery. Check the accepted release before retrying.' >&2
             fi
@@ -558,6 +589,8 @@ jobs:
           grep -Fxq "JAMBO_DELIVERED=$SOURCE_REVISION:$DELIVERY_SHA" "$ssh_directory/result"
           grep -Fxq "JAMBO_DOCUMENT_DELIVERED=$DOCUMENT_WORKER_IMAGE" "$ssh_directory/result"
           grep -Fxq "JAMBO_SCANNER_TESTED=$DOCUMENT_WORKER_IMAGE" "$ssh_directory/result"
+          grep -Exq 'JAMBO_SCANNER_VERIFIED=[0-9a-f]{64}' "$ssh_directory/result"
+          grep -Fxq JAMBO_SCANNER_SCHEDULED=1 "$ssh_directory/result"
           accepted=$(ssh "${ssh_options[@]}" check)
           for field in REVISION WEB_IMAGE PROXY_IMAGE WORKER_IMAGE; do
             value=$SOURCE_REVISION
@@ -568,9 +601,7 @@ jobs:
           active=$(sed -n 's/^JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=//p' <<< "$accepted")
           staged=$(sed -n 's/^JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=//p' <<< "$accepted")
           if [[ $active == "$DOCUMENT_WORKER_IMAGE" && -z $staged ]]; then
-            echo 'Document worker healthy and connected to Web.' >> "$GITHUB_STEP_SUMMARY"
-          elif [[ $staged == "$DOCUMENT_WORKER_IMAGE" && -z $active ]] && ! grep -q '^JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=' <<< "$baseline"; then
-            echo 'Scanner engine installed and tested. Upload processing remains OFF pending owner settings.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Document worker healthy and connected to Web. Hourly updates scheduled.' >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'Scanner image or activation state changed unexpectedly.' >&2; exit 1
           fi

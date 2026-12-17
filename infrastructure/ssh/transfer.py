@@ -95,9 +95,23 @@ def receive(stream, out, revision, size, checksum, refs):
             tag = "delivery-" + sha
             entries.append(dict(mediaType=m["mediaType"], digest="sha256:" + sha, size=len(raw),
                                 annotations={"io.containerd.image.name": repo + ":" + tag, "org.opencontainers.image.ref.name": tag}))
+        evidence = None
+        if len(refs) == 4:
+            pin = take(32).hex()
+            inventory = take(int.from_bytes(take(4), "big"))
+            samples = take(int.from_bytes(take(4), "big"))
+            require(len(inventory) <= 65536 and len(samples) <= 16384 and hashlib.sha256(inventory).hexdigest() == pin,
+                    "scanner inventory")
+            tools, tests = json.loads(inventory), json.loads(samples)
+            require(tools["registryDigest"] == ref.split("@")[1] and tools["imageId"] == m["config"]["digest"],
+                    "scanner image mismatch")
+            require(set(tests) == {"cleanFictionalPdf", "blockedFictionalPdf"}
+                    and all(isinstance(v, str) and v.startswith("JVBERi0") for v in tests.values()), "scanner samples")
+            evidence = dict(inventory=inventory.decode(), inventorySha256=pin, samples=tests)
         require(total == size and not stream.read(1) and digest.hexdigest() == checksum, "delivery checksum or length")
         add("index.json", json.dumps(dict(schemaVersion=2, manifests=entries)).encode())
     out.seek(0)
+    return evidence
 
 
 def main(revision, baseline, length, checksum, *refs):
@@ -137,11 +151,18 @@ def main(revision, baseline, length, checksum, *refs):
                 subprocess.run(DOCKER + ["image", "inspect", saved[0]], stdout=subprocess.DEVNULL, check=True, timeout=15)
         require(shutil.disk_usage(state).free > 4*size + 2**31, "low disk space")
         signal.alarm(540)
-        receive(sys.stdin.buffer, out, revision, size, checksum, refs)
+        evidence = receive(sys.stdin.buffer, out, revision, size, checksum, refs)
         signal.alarm(0)
         subprocess.run(DOCKER + ["image", "load", "--quiet"], stdin=out, stdout=subprocess.DEVNULL, timeout=240, check=True)
         for ref in refs:
             subprocess.run(DOCKER + ["image", "inspect", ref], stdout=subprocess.DEVNULL, check=True, timeout=15)
+        if evidence:
+            destination = state / ("scanner-" + refs[3].split(":")[-1] + ".json")
+            with tempfile.TemporaryDirectory(dir=state) as tmp:
+                part = pathlib.Path(tmp) / "inventory"
+                part.write_text(json.dumps(evidence))
+                part.chmod(0o600)
+                part.replace(destination)
     print("JAMBO_DELIVERED=" + revision + ":" + checksum, flush=True)
     if len(refs) == 4:
         # A load receipt is separate from the accepted release's scanner selection.

@@ -5387,8 +5387,10 @@ async function runAccountRouteChecks() {
       'x-forwarded-port': '443', 'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' } },
   };
   const names = ['configuration/authentication-access', 'server/authentication/account-handler',
+    'configuration/customer-release', 'server/authentication/development-signup-policy',
+    'server/tax-filing-cases/intake-document-runtime',
     'server/authentication/session-policy-handler', 'app/api/account/intake/route', 'app/api/account/dashboard/route',
-    'app/api/account/intake/documents/route',
+    'app/api/account/intake/documents/route', 'lib/route-identifiers',
     'features/client-account/intake-contracts', 'server/tax-filing-cases/intake-handler', 'server/tax-filing-cases/request',
     ...Object.keys(operations).map(path => `app/api/account/${path}/route`)];
   const sources = Object.fromEntries(await Promise.all(names.map(async name => [name,
@@ -5581,6 +5583,136 @@ async function runAccountRouteChecks() {
       assert.ok(!f.imports.includes('@/server/tax-filing-cases/intake-document-runtime'));
       assert.deepEqual(f.traces, profile === 'local' ? ['intake', 'intake'] : []);
     }
+  });
+
+  test('Development upload target keeps registration restricted and admits only the selected draft owner', async () => {
+    const origin = profiles.deployed.origin, taxFilingCaseId = randomUUID(), other = randomUUID();
+    const target = { authOrigin: origin, databaseHost: 'ep-test-123-pooler.us-east-2.aws.neon.tech',
+      databasePort: 5432, databaseName: 'fictional', databaseRole: 'jambo_web', taxFilingCaseId };
+    const parser = await import('../../scripts/customer-release-target.mjs');
+    const deployment = require('../../src/configuration/intake-document-deployment.ts');
+    const signatures = { publishedAt: new Date().toISOString(), verifiedAt: new Date().toISOString() };
+    let bytes = Buffer.from(JSON.stringify({ signatures }));
+    const profile = { root: '/var/lib/jambo-finance-intake', processorProfilePath: '/run/jambo-scanner-check/profile.json',
+      processorProfileSha256: createHash('sha256').update(bytes).digest('hex'),
+      storage: { region: 'us-east-2', bucket: 'fictional-private-uploads', expectedBucketOwner: '123456789012',
+        kmsKeyArn: 'arn:aws:kms:us-east-2:123456789012:key/' + randomUUID(), keyPrefix: 'intake/quarantine/',
+        workloadRoleArn: 'arn:aws:iam::123456789012:role/test-web', workloadRoleId: 'AROA0123456789ABCDEF' } };
+    const settings = { ...profiles.deployed.settings, PUBLIC_APP_ORIGIN: origin,
+      DATABASE_URL: `postgresql://jambo_web:fictional@${target.databaseHost}/fictional?sslmode=verify-full`,
+      JAMBO_DEVELOPMENT_UPLOAD_TARGET: JSON.stringify(target), JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true',
+      JAMBO_INTAKE_DOCUMENT_DEPLOYMENT: JSON.stringify(profile), JAMBO_DOCUMENT_WAKE_SOCKET_PATH: deployment.documentWakeSocketPath };
+    const boundary = evaluate('configuration/authentication-access', settings, require);
+    const release = evaluate('configuration/customer-release', settings, name => ({
+      'server-only': {}, '../../scripts/customer-release-target.mjs': parser, './authentication-access': boundary,
+    })[name]);
+    const signup = evaluate('server/authentication/development-signup-policy', settings, name => ({
+      'server-only': {}, 'better-auth/api': { APIError }, '../../configuration/customer-release': release,
+      '../../configuration/authentication-access': boundary,
+    })[name]);
+    assert.equal(release.readCustomerReleaseStatus(), 'not-selected');
+    assert.equal(release.readCustomerRegistrationPolicy().state, 'development');
+    signup.requireDevelopmentSignupEmail('/sign-up/email', { email: 'codex+user@placeq.com' });
+    assert.throws(() => signup.requireDevelopmentSignupEmail('/sign-up/email', { email: 'stranger@example.invalid' }),
+      error => error.body.code === 'DEVELOPMENT_SIGNUP_RESTRICTED');
+    assert.deepEqual(release.readDevelopmentUploadTarget(origin), { taxFilingCaseId });
+    assert.equal(release.readDevelopmentUploadTarget(tunnelOrigin), undefined);
+    const raw = settings.JAMBO_DEVELOPMENT_UPLOAD_TARGET;
+    for (const override of [
+      { NODE_ENV: 'development' }, { JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' }, { JAMBO_CUSTOMER_RELEASE_TARGET: raw },
+      { JAMBO_DEVELOPMENT_PRACTICE_TARGET: raw }, { JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: other },
+      { JAMBO_INTAKE_MOCK_ENABLED: 'true' }, { JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'false' },
+      { DATABASE_URL: settings.DATABASE_URL.replace('verify-full', 'require') },
+      { DATABASE_URL: settings.DATABASE_URL + '&host=unselected.invalid' },
+      { JAMBO_DEVELOPMENT_UPLOAD_TARGET: raw.replace('{', `{"taxFilingCaseId":"${other}",`) },
+      ...[{ authOrigin: tunnelOrigin }, { databaseHost: 'unselected.invalid' }, { databasePort: 5433 }, { databaseName: 'other' },
+        { databaseRole: 'operator' }, { taxFilingCaseId: 'all' }, { extra: 'ignored' }].map(change =>
+        ({ JAMBO_DEVELOPMENT_UPLOAD_TARGET: JSON.stringify({ ...target, ...change }) })),
+    ]) assert.equal(parser.readDevelopmentUploadTargetSettings({ ...settings, ...override }, origin), undefined);
+
+    let reader = 'owner', opens = 0, admissions = 0;
+    const query = { from() { return this; }, innerJoin() { return this; }, where() { return this; }, limit() { return this; },
+      for: () => reader === 'owner' ? [{ revision: 2 }] : [] };
+    const storage = { cloudCustody: true, processingStoreId: 's3-intake-' + 'a'.repeat(64),
+      usesCloudCustody: id => id === taxFilingCaseId };
+    const dependencies = {
+      'server-only': {}, 'better-auth/api': { APIError }, '../../configuration/authentication-access': boundary,
+      '../../configuration/customer-release': release, '../../configuration/intake-document-deployment': deployment,
+      '../../lib/route-identifiers': evaluate('lib/route-identifiers', settings, require),
+      '../../features/client-account/intake-contracts': { currentGuidedQuestionnaireVersion: 1 },
+      '../../database/audit-events': { auditEvent: {} }, '../../database/authentication': { user: {} },
+      '../../database/tax-filing-cases': { taxFilingCase: {}, taxFilingCaseClientAccess: {} },
+      '../../database/tax-filing-case-guided-intake': { taxFilingCaseGuidedIntake: {}, taxFilingCaseGuidedIntakeCommand: {} },
+      '../../database/tax-filing-case-intake': { taxFilingCaseIntakeCommand: {} },
+      '../database': { getDatabase: () => ({ transaction: work => work({ select: () => query }) }) },
+      '../authentication/current-session': { resolveCurrentSession: () => ({ userId: reader }) },
+      '../authentication/session-access': { lockDashboardSessionAccess: () => ({ assertCurrent: predicate => {
+        assert.equal(Boolean(predicate), reader === 'owner'); admissions++;
+      } }) },
+      './intake': { lockIntakeAccount() {} }, './document-safety': { documentSafetyPolicy: { maximumEvidenceHours: 24 },
+        createIntakeDocumentSafetyService: options => options },
+      './intake-mock-runtime': { getConfiguredIntakeMockCaseIds: () => undefined,
+        createIntakeCaseRuntime: (config, _storage, _guard, safety) => ({ config, safety }) },
+      './intake-document-storage': { createHostedReleaseIntakeDocumentStorage: () => storage },
+      'node:fs/promises': { open: async filename => {
+        assert.equal(filename, profile.processorProfilePath); opens++;
+        return { stat: () => ({ isFile: () => true, size: bytes.length }), readFile: () => bytes, close() {} };
+      } },
+    };
+    const documents = evaluate('server/tax-filing-cases/intake-document-runtime', settings, name =>
+      Object.hasOwn(dependencies, name) ? dependencies[name] : require(name));
+    const select = id => documents.getOrdinaryIntakeDocumentRuntime(origin, id);
+    assert.equal(await select(other), undefined);
+    assert.equal(await select(undefined), undefined);
+    assert.equal(opens, 0);
+    const selected = await select(taxFilingCaseId);
+    assert.equal(selected.previewStorage, undefined);
+    assert.equal(selected.requestedFileStorage(taxFilingCaseId), undefined);
+    assert.equal(await selected.forOwnDraft(new Headers(), other), null);
+    assert.equal(admissions, 0);
+    const ports = {
+      '@/configuration/authentication-access': boundary, '@/configuration/intake-document-deployment': deployment,
+      '@/server/tax-filing-cases/intake-document-runtime': documents, '@/server/tax-filing-cases/intake-mock-runtime': {},
+      '@/server/tax-filing-cases/intake-documents-handler': { createIntakeDocumentsHandler: options => options },
+      '@/server/tax-filing-cases/intake-guided': { createQuestionsOnlyGuidedIntakeAdapter: () => ({}) },
+      '@/server/tax-filing-cases/intake-handler': { createIntakeRequestHandler: options => async input => {
+        const { caseId } = await input.json();
+        assert.equal(options.forOwnReview, undefined);
+        return Response.json({ viewer: await options.readCheckedDocumentsViewer(input.headers, caseId, input.signal) });
+      } },
+      'next/server': {}, '@jambo-finance/mail/wake': {},
+    };
+    const mounted = evaluate('app/api/account/intake/documents/route', settings, name => ports[name]).GET;
+    const intake = evaluate('app/api/account/intake/route', settings, name => ports[name]);
+    async function readDraft(caseId) {
+      const response = await intake.POST(request('deployed', 'intake', { method: 'POST', body: { caseId } }));
+      assert.equal(response.status, 200);
+      return (await response.json()).viewer;
+    }
+    const headers = new Headers();
+    assert.equal(await readDraft(other), undefined);
+    assert.equal(await mounted.forOwnDraft(headers, other), undefined);
+    assert.equal(await mounted.getRuntime(taxFilingCaseId), undefined);
+    assert.equal(await mounted.forOrdinaryFileRequest(origin, taxFilingCaseId), undefined);
+    assert.equal(await mounted.resolveJointReplacement(origin, taxFilingCaseId), undefined);
+    assert.equal(admissions, 0);
+    assert.equal(await readDraft(taxFilingCaseId), 'owner');
+    const admitted = await mounted.forOwnDraft(headers, taxFilingCaseId);
+    assert.deepEqual(admitted.runtime.config.caseIds, [taxFilingCaseId]);
+    assert.equal(admitted.runtime.safety.wakeAfterCommit, true);
+    assert.equal(admitted.runtime.safety.processingStoreId, storage.processingStoreId);
+    reader = 'unrelated';
+    assert.equal(await readDraft(taxFilingCaseId), undefined);
+    assert.equal(await mounted.forOwnDraft(headers, taxFilingCaseId), null);
+    assert.equal(admissions, 4);
+    settings.JAMBO_DEVELOPMENT_UPLOAD_TARGET = JSON.stringify({ ...target, taxFilingCaseId: other });
+    assert.equal(await select(taxFilingCaseId), undefined);
+    await assert.rejects(select(other), error => error.body.code === 'INTAKE_UNAVAILABLE');
+    bytes = Buffer.from(JSON.stringify({ signatures: { ...signatures, publishedAt: new Date(0).toISOString() } }));
+    settings.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT = JSON.stringify({ ...profile,
+      processorProfileSha256: createHash('sha256').update(bytes).digest('hex') });
+    settings.JAMBO_DEVELOPMENT_UPLOAD_TARGET = raw;
+    await assert.rejects(select(taxFilingCaseId), error => error.body.code === 'INTAKE_UNAVAILABLE');
   });
 
   test('An exact draft can reopen its W-2 while ordinary joint readiness changes', async () => {

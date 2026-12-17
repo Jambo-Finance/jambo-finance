@@ -149,6 +149,7 @@ const webSuites = {
       'intake-db': 'Account intake in PostgreSQL',
     },
     profileSections: {
+      'development-upload': { profile: 'account-routes', pattern: 'Development upload target' },
       'intake-rule-versions': { profile: 'intake-db', pattern: 'versioned intake rules and separate TaxSlayer mappings preserve an older case' },
       'intake-questions': { profile: 'intake-db', pattern: 'registered0019 questions-only route preserves legacy drafts, upgrades, receipts and restricted grants' },
       'intake-submissions': { profile: 'intake-db', pattern: 'normal intake submissions preserve versioned packages and staff access' },
