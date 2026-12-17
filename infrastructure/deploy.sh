@@ -1430,10 +1430,10 @@ if [[ -n $delivered_document_image ]]; then
 fi
 # Call only after release acceptance, while holding the deployment lock.
 # keep_images must contain every current and previous release image reference.
-# This function never removes volumes, build caches, or other projects' images.
+# Stopped services can be waiting for recovery. Keep their images too.
 cleanup_project_resources() {
   local reference image_id keep_ids=$'\n' image_ids used_by references
-  local project remaining removal_output incomplete=0 unrelated
+  local remaining removal_output incomplete=0 unrelated
   local -a owned_refs
 
   declare -p keep_images >/dev/null 2>&1 ||
@@ -1445,13 +1445,6 @@ cleanup_project_resources() {
     [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] ||
       { printf 'Cleanup refused: invalid retained image identity.\n' >&2; return 1; }
     keep_ids+="$image_id"$'\n'
-  done
-
-  for project in jambo-finance-web jambo-finance-nginx jambo-finance-worker; do
-    if ! docker container prune --force --filter "label=com.docker.compose.project=$project"; then
-      printf 'Cleanup incomplete: could not remove stopped %s containers.\n' "$project" >&2
-      incomplete=1
-    fi
   done
 
   if ! image_ids=$(docker image ls --all --no-trunc --quiet | sort -u); then
@@ -1504,35 +1497,66 @@ cleanup_project_resources() {
   return "$incomplete"
 }
 
-keep_images=()
-current=$(pointer current)
-previous=none
-if [[ -L $state/previous ]]; then previous=$(pointer previous); fi
-for retained in "$current" "$previous"; do
-  [[ $retained != none ]] || continue
-  directory=$(release_path "$retained")
-  keep_images+=("$(value "$directory" WEB_IMAGE)" "$(value "$directory" PROXY_IMAGE)")
-  if has_worker "$directory"; then keep_images+=("$(value "$directory" WORKER_IMAGE)"); fi
-  if has_documents "$directory"; then keep_images+=("$(value "$directory" DOCUMENT_WORKER_IMAGE)"); fi
-  if grep -q '^STAGED_DOCUMENT_WORKER_IMAGE=' "$directory/release.env"; then
-    keep_images+=("$(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE)")
+# Recognize only snapshots produced by write_release. A recovery copy or
+# unexpected file is never a reason to recursively erase a directory.
+cleanup_saved_release() {
+  local directory=$1 action=$2 file entries web proxy worker scanner staged
+  local -a files=("$directory/release.env" "$directory/web.env" "$directory/worker.env"
+    "$directory/compose.web.yaml" "$directory/compose.web-mail.yaml"
+    "$directory/compose.worker.yaml" "$directory/compose.nginx.yaml")
+  [[ $directory == "$state/releases/${directory##*/}" && -d $directory && ! -L $directory &&
+    -f $directory/release.env && ! -L $directory/release.env ]] || return 1
+  if [[ $shared_edge == true ]]; then files+=("$directory/$edge_compose"); fi
+  if has_documents "$directory"; then files+=("$directory/document-worker.env"); fi
+  for file in "${files[@]}"; do [[ -f $file ]] || return 1; done
+  protected_paths runtime "$directory/release.env" "$directory" "${files[@]}" || return 1
+  web=$(value "$directory" WEB_IMAGE) && proxy=$(value "$directory" PROXY_IMAGE) &&
+    worker=$(value "$directory" WORKER_IMAGE) && scanner=$(value "$directory" DOCUMENT_WORKER_IMAGE) &&
+    staged=$(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE) || return 1
+  [[ $(value "$directory" REVISION) =~ ^[0-9a-f]{40}$ &&
+    $web =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
+    $proxy =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ &&
+    $worker =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ ]] &&
+    check_saved_runtime "$directory" || return 1
+  if [[ $action == keep ]]; then
+    keep_images+=("$web" "$proxy" "$worker")
+    if [[ -n ${scanner:-$staged} ]]; then keep_images+=("${scanner:-$staged}"); fi
+    return 0
   fi
-done
-cleanup_status=0
-cleanup_project_resources || cleanup_status=1
-if [[ -n $delivered_document_image ]]; then retire_scanner_profiles; fi
-for directory in "$state/releases/"*; do
-  [[ -d $directory && ! -L $directory ]] || continue
-  retained=${directory##*/}
-  [[ $retained == "$current" || $retained == "$previous" ]] && continue
-  rm -rf -- "$directory" || cleanup_status=1
-done
-for temporary in "$state"/.current-* "$state"/.previous-* "$state"/.pending-*; do
-  [[ -L $temporary || -f $temporary ]] || continue
-  rm -f -- "$temporary" || cleanup_status=1
-done
+  [[ $action == remove && ${directory##*/} =~ ^release-[0-9]{8}t([0-9]{6}|[0-9]{14})z-[1-9][0-9]*$ ]] || return 1
+  # Count hidden entries, subdirectories and links too. Delete named files only.
+  entries=$(shopt -s dotglob nullglob; set -- "$directory"/*; printf '%s' "$#") || return 1
+  (( entries == ${#files[@]} )) || return 1
+  rm -- "${files[@]}" && rmdir -- "$directory" || return 2
+}
 
-if [[ $clear_cache == true ]]; then
+cleanup_release_snapshots() {
+  local current previous directory retained
+  local -a keep_images=()
+  [[ ! -e $state/pending && ! -L $state/pending ]] &&
+    protected_paths baseline "$state" "$state/releases" &&
+    current=$(pointer current) && previous=$(pointer previous) &&
+    [[ $current != "$previous" && ! $state/current -ef $state/previous ]] &&
+    cleanup_saved_release "$state/releases/$current" keep &&
+    cleanup_saved_release "$state/releases/$previous" keep ||
+    { printf 'Cleanup refused: check recovery and both saved releases.\n' >&2; return 1; }
+  cleanup_project_resources || return 1
+  for directory in "$state/releases/"*; do
+    retained=${directory##*/}
+    [[ $retained == "$current" || $retained == "$previous" ]] && continue
+    [[ $retained == release-* && -d $directory && ! -L $directory ]] || continue
+    cleanup_saved_release "$directory" remove || {
+      [[ $? == 1 ]] || { printf 'Could not remove an obsolete release snapshot.\n' >&2; return 1; }
+      printf 'Kept an unrecognized or incomplete release directory for review.\n' >&2
+    }
+  done
+}
+
+cleanup_status=0
+cleanup_release_snapshots || cleanup_status=1
+if [[ $cleanup_status == 0 && -n $delivered_document_image ]]; then retire_scanner_profiles; fi
+
+if [[ $cleanup_status == 0 && $clear_cache == true ]]; then
   # Explicit opt-in for this dedicated VPS's old default-builder cache. Future
   # image-only deployments create no local build cache. Volumes are never pruned.
   docker buildx --builder default prune --all --force || cleanup_status=1

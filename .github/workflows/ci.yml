@@ -417,11 +417,6 @@ jobs:
             printf '\0'
           done > "$RUNNER_TEMP/delivery/receiver.bin"
           cd "$RUNNER_TEMP/delivery"
-          scanner_id=$(docker image inspect --format '{{.Id}}' "$SCANNER_TAG")
-          printf '{"registryDigest":"%s","imageId":"%s"}' "${SCANNER#*@}" "$scanner_id" |
-            docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-              --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=768m \
-              "$scanner_id" node /app/check-mail-worker.mjs document-inventory > inventory.json
           printf '%s' "$SCAN_SAMPLES" > samples.json
           mkdir Jambo
           trap 'rm -rf -- "$RUNNER_TEMP/delivery/Jambo"' EXIT
@@ -432,6 +427,16 @@ jobs:
             skopeo copy --preserve-digests --authfile "$HOME/.docker/config.json" "docker://$ref" "dir:$dest"
             echo "${ref##*:}  $dest/manifest.json" | sha256sum -c -
           done
+          # Docker can report either the manifest ID or the configuration ID.
+          # Take both from the verified publication and run the tested local image.
+          scanner_id=$(python3 -IB -c 'import json; print(json.load(open("Jambo/document-worker/manifest.json"))["config"]["digest"])')
+          local_id=$(docker image inspect --format '{{.Id}}' "$SCANNER_TAG")
+          [[ $scanner_id =~ ^sha256:[a-f0-9]{64}$ && $scanner_id != "${SCANNER#*@}" &&
+              ( $local_id == "$scanner_id" || $local_id == "${SCANNER#*@}" ) ]] || exit 1
+          printf '{"registryDigest":"%s","imageId":"%s"}' "${SCANNER#*@}" "$scanner_id" |
+            docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=768m \
+              "$local_id" node /app/check-mail-worker.mjs document-inventory > inventory.json
           python3 -I -B - <<'PY'
           import hashlib, json, pathlib, re, shutil
           # No paths or tags cross SSH. Each manifest fixes the size and SHA of its blobs.
@@ -564,7 +569,7 @@ jobs:
           (( bytes > 0 && bytes <= 4294967296 )) || exit 1
           printf '%s  %s\n' "$DELIVERY_SHA" "$bundle" | sha256sum -c -
           if grep -Fxq JAMBO_DOCUMENT_TRANSFER=pending <<< "$baseline"; then
-            [[ $live == 32796116ebd199bd5e45204d97eefa2eacb02464 ]] || exit 1
+            [[ $live == fa98d812039f74eca1389c65d6a0756302bb9080 ]] || exit 1
             ssh "${ssh_options[@]}" install < "$RUNNER_TEMP/delivery/receiver.bin"
             baseline=$(ssh "${ssh_options[@]}" check)
             grep -Fxq "JAMBO_BASELINE_REVISION=$live" <<< "$baseline"

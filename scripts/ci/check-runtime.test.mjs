@@ -1200,7 +1200,7 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       workflow.indexOf('          for name in VPS_HOST'));
     assert.match(gate, /DEPLOY_REQUESTED/);
     assert.doesNotMatch(gate, /\bssh\s+-|\bdocker\b|\bgh\b/i);
-    const first = '32796116ebd199bd5e45204d97eefa2eacb02464';
+    const first = 'fa98d812039f74eca1389c65d6a0756302bb9080';
     const previous = '925fa695b183ba30fc53e6f2c81f7dd7c348c976';
     const sha = 'a'.repeat(40);
     const program = `
@@ -1608,6 +1608,93 @@ if sys.argv[2]:
       assert.notEqual(unsafeGroup.status, 0);
       assert.equal(unsafeGroup.stdout, '');
     }
+
+    // The real cleanup can remove files in this fixture only. Simulate Docker,
+    // including one stopped container that may be needed for recovery.
+    const profile = intakeDocumentProfile();
+    const scanner = digest('document-worker', 'b'), staged = digest('document-worker', 'c');
+    const stopped = digest('worker', 'd'), obsolete = digest('worker', 'e');
+    const current = 'release-20261217t120000z-123', previous = 'release-20261216t120000z-122';
+    const target = customerReleaseTarget({ databaseHost: pooler.split('/')[0], databaseName: 'neondb', databaseRole: 'jambo_web' });
+    function savedRelease(name, settings = '', options) {
+      const folder = snapshot(state, name, 'zeptomail', options);
+      writeFileSync(join(folder, 'release.env'), 'REVISION=' + 'a'.repeat(40) + '\n' + settings, { flag: 'a' });
+      for (const service of ['web', 'web-mail', 'worker', 'nginx', 'nginx.leaseweb']) {
+        writeFileSync(join(folder, 'compose.' + service + '.yaml'), '# fixture\n', { mode: 0o600 });
+      }
+      return folder;
+    }
+    const active = savedRelease(current, `DOCUMENT_WORKER_IMAGE=${scanner}\nDOCUMENT_PROFILE_EXTERNAL=true\n` +
+      `DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-${profile.processorProfileSha256}\n`, {
+      webMail: zeptomail + `JAMBO_CUSTOMER_RELEASE_TARGET=${target}\n` +
+        `JAMBO_INTAKE_DOCUMENT_DEPLOYMENT=${JSON.stringify(profile)}\nJAMBO_DOCUMENT_WAKE_SOCKET_PATH=${documentWakePath}\n`,
+    });
+    const login = role => `postgresql://jambo_document_${role}:fixture@${pooler}?sslmode=verify-full`;
+    writeFileSync(join(active, 'document-worker.env'), `DATABASE_URL=${login('queue')}\n` +
+      `DOCUMENT_PROCESSOR_DATABASE_URL=${login('processor')}\n` +
+      `JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT=${JSON.stringify(scannerDeployment(profile))}\n`, { mode: 0o600 });
+    const recovery = savedRelease(previous, `STAGED_DOCUMENT_WORKER_IMAGE=${staged}\n`);
+    const old = savedRelease('release-20261215t12000000000001z-121', '', { workerImage: obsolete });
+    const unknown = savedRelease('release-20261214t120000z-120');
+    writeFileSync(join(unknown, '.owner-copy'), 'keep');
+    const retained = [active, recovery, unknown, directory];
+    const contents = retained.map(folder => readdirSync(folder).sort());
+    const trace = join(state, 'docker-calls');
+    const imageId = ref => ref.split('@')[1];
+    const cleanup = ['cleanup_project_resources', 'cleanup_saved_release', 'cleanup_release_snapshots']
+      .map(helperFunction).join('\n') + `
+      shared_edge=true; edge_compose=compose.nginx.leaseweb.yaml
+      fail=$1
+      docker() {
+        echo "$*" >> "$state/docker-calls"
+        case "$*" in
+          "image inspect --format {{.Id}} ghcr.io/jambo-finance/"*) echo "\${5#*@}" ;;
+          "image ls --all --no-trunc --quiet")
+            printf '%s\\n' ${[digest('web'), scanner, staged, stopped].map(imageId).join(' ')}
+            [[ -f $state/removed ]] || echo '${imageId(obsolete)}' ;;
+          "ps --all --quiet --filter ancestor=${imageId(stopped)}") echo stopped-container ;;
+          "ps --all --quiet --filter ancestor=${imageId(obsolete)}") return 0 ;;
+          "image inspect --format "*" ${imageId(obsolete)}") echo '${obsolete}' ;;
+          "image rm --no-prune ${obsolete}") [[ $fail == no ]] || return 1; : > "$state/removed" ;;
+          *) return 1 ;;
+        esac
+      }
+      cleanup_release_snapshots
+    `;
+    const clean = (fail = 'no') => run(state, cleanup, fail);
+    function refused() {
+      const result = clean();
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Cleanup refused/);
+      assert.equal(existsSync(trace), false);
+      assert.ok(existsSync(old));
+    }
+    symlinkSync('releases/' + current, join(state, 'current'));
+    refused();
+    symlinkSync('releases/' + current, join(state, 'previous'));
+    refused();
+    rmSync(join(state, 'previous'));
+    symlinkSync('releases/' + previous, join(state, 'previous'));
+    writeFileSync(join(state, 'pending'), 'switch in progress');
+    refused();
+    rmSync(join(state, 'pending'));
+    const route = join(recovery, 'compose.nginx.leaseweb.yaml');
+    rmSync(route);
+    refused();
+    writeFileSync(route, '# fixture\n', { mode: 0o600 });
+    const failure = clean('yes');
+    assert.equal(failure.status, 1, failure.stderr);
+    assert.match(failure.stderr, /retained unused image/);
+    assert.ok(existsSync(join(old, 'release.env')));
+    const success = clean();
+    assert.equal(success.status, 0, success.stderr);
+    assert.equal(existsSync(old), false, success.stderr);
+    assert.deepEqual(retained.map(folder => readdirSync(folder).sort()), contents);
+    const calls = readFileSync(trace, 'utf8').trim().split('\n');
+    assert.ok(calls.includes('ps --all --quiet --filter ancestor=' + imageId(stopped)));
+    for (const image of [scanner, staged]) assert.ok(calls.includes('image inspect --format {{.Id}} ' + image));
+    assert.deepEqual(calls.filter(call => !/^(?:image (?:inspect|ls)|ps --all) /.test(call)),
+      Array(2).fill('image rm --no-prune ' + obsolete));
   });
 
   test('reviewed Guided Intake guards survive the credential-helper integration', t => {
@@ -1659,7 +1746,7 @@ for name in ('daily','main','bytecode'):
 (cache/'freshclam.dat').write_bytes(b'cooldown')
 events=[]
 def docker(*args,**kw):
-    if args[:2]==('image','inspect'): return image.encode()
+    if args[:2]==('image','inspect'): return displayed.encode()
     if args[:2]==('volume','create'):
         events.append('volume')
         return b''
@@ -1668,7 +1755,7 @@ def docker(*args,**kw):
     return json.dumps([dict(Driver='local',Labels={'jambo.finance.scanner':pin},
         Options={'device':str(root/pin),'type':'none','o':'bind,ro'})]).encode()
 def container(i,mode,request=None,folder=None):
-    assert i==image
+    assert i==ref
     events.append(mode)
     if mode=='freshclam': return
     if mode=='document-smoke':
@@ -1693,6 +1780,10 @@ def ownership(self,*a,**kw):
     if self not in (root,cache): return info
     return types.SimpleNamespace(st_uid=1000 if self==cache else 0,st_mode=info.st_mode)
 with patch.object(Path,'stat',ownership):
+    displayed='sha256:'+'c'*64
+    refuse(lambda:refresh(ref))
+    assert not events
+    displayed=image
     unchanged=False
     reject=True
     refuse(lambda:refresh(ref))
@@ -1702,6 +1793,7 @@ with patch.object(Path,'stat',ownership):
     assert events[-3:]==['document-refresh','document-smoke','volume']
     saved=(root/'verified.json').read_bytes()
     unchanged=True
+    displayed=identity['registryDigest']
     assert refresh(ref)==pin and events[-2:]==['document-refresh','volume']
     assert events.count('freshclam')==1 and (root/'verified.json').read_bytes()==saved
     (cache/'main-1.cvd.sign').unlink()

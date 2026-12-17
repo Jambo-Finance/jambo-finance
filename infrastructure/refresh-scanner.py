@@ -228,9 +228,13 @@ def refresh(ref):
     require(re.fullmatch(r'sha256:[a-f0-9]{64}', image), 'missing scanner image')
     metadata = json.loads((STATE / ('scanner-' + ref.split(':')[-1] + '.json')).read_bytes())
     inventory = metadata['inventory'].encode()
-    identity = {'registryDigest': ref.split('@')[1], 'imageId': image}
     tools = json.loads(inventory)
-    require(digest(inventory) == metadata['inventorySha256'] and all(tools[k] == v for k, v in identity.items()),
+    # transfer.py verifies the inventory against the manifest and its config
+    # blob separately. Docker's local store can present either identifier.
+    identity = {'registryDigest': ref.split('@')[1], 'imageId': tools['imageId']}
+    require(digest(inventory) == metadata['inventorySha256'] and tools['registryDigest'] == identity['registryDigest']
+            and re.fullmatch(r'sha256:[a-f0-9]{64}', identity['imageId'])
+            and identity['imageId'] != identity['registryDigest'] and image in identity.values(),
             'image does not match published inventory')
     ROOT.mkdir(mode=0o700, exist_ok=True)
     require(not ROOT.is_symlink() and ROOT.stat().st_uid == 0 and stat.S_IMODE(ROOT.stat().st_mode) == 0o700,
@@ -248,7 +252,7 @@ def refresh(ref):
     if not stamp.exists() or time.time() - stamp.stat().st_mtime >= 3600:
         save(stamp, b'')
         try:
-            container(image, 'freshclam')
+            container(ref, 'freshclam')
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             reason = 'timed out' if isinstance(error, subprocess.TimeoutExpired) else 'exit ' + str(error.returncode)
             sys.exit('STOP: FreshClam download failed (' + reason + '). Next download after ' + retry_time())
@@ -259,7 +263,7 @@ def refresh(ref):
             copy_signatures(cache, folder / 'signatures')
         except FileNotFoundError:
             sys.exit('STOP: Missing signed scanner files. Next download after ' + retry_time())
-        result = container(image, 'document-refresh', dict(identity, inventoryBase64=base64.b64encode(inventory).decode(),
+        result = container(ref, 'document-refresh', dict(identity, inventoryBase64=base64.b64encode(inventory).decode(),
                            inventorySha256=metadata['inventorySha256'], previous=last['accepted'] if last else None),
                            folder / 'signatures')
         if result['status'] == 'unchanged':
@@ -278,7 +282,7 @@ def refresh(ref):
         receipt = verify_installed(folder, pin)
         require(all(receipt[k] == v for k, v in {**identity, **result['accepted']}.items())
                 and receipt['inventorySha256'] == metadata['inventorySha256'], 'wrong verification receipt')
-        checked = container(image, 'document-smoke', dict(metadata['samples'], profileSha256=pin), folder)
+        checked = container(ref, 'document-smoke', dict(metadata['samples'], profileSha256=pin), folder)
         require(checked == dict(host='linux/x64', sandbox='ready', cleanPdf=True, cleanPng=True, antivirusTestBlocked=True),
                 'native clean and blocked samples failed')
         expiry(receipt, time.time())
