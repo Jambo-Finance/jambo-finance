@@ -19,7 +19,7 @@ services:
       - |
         # Accept the old and new base files during adoption and rollback.
         case "$$(sha256sum /etc/nginx/nginx.conf | cut -d' ' -f1)" in
-          9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5|3830e8508341b56b370741aecb9aaa3864074f3854cba5df501a7961ce4fd61c) ;;
+          9dfd026c60d726afcdd3b49c33c5f44036961103ef24e6539e3246958b31def5|b190992dfa22c049d82d4e64282649715d210d1dc2f881d472a8d6eae80fe02a) ;;
           *) echo "Unexpected Nginx configuration" >&2; exit 1 ;;
         esac
         awk '
