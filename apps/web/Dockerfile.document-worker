@@ -77,7 +77,7 @@ COPY --from=build /deploy/package.json ./package.json
 COPY --from=build /app/apps/web/dist/document-worker/ ./dist/document-worker/
 COPY --chown=node:node infrastructure/check-mail-worker.mjs ./
 RUN ldconfig \
-    && /usr/local/bin/freshclam --version \
+    && /usr/local/bin/freshclam --config-file=/dev/null --version \
     && install -d -m 0700 -o node -g node /var/lib/jambo-finance-intake \
       /var/lib/jambo-finance-intake/processor-scratch /run/jambo-finance-document \
     && test -x /usr/local/libexec/jambo-document-sandbox
