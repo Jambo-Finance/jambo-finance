@@ -10,6 +10,8 @@ usage() {
   printf '       sudo -H bash %s --rehearse-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf '       sudo -H bash %s --rehearse-edge-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf '       sudo -H bash %s --rollback-staff-notices CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
+  printf '       sudo -H bash %s --start-upload-test | --end-upload-test SOURCE_COMMIT\n' "$0"
+  printf '       sudo -H bash %s --refresh-scanner | --recover-only\n' "$0" >&2
   printf 'Images: full ghcr.io/jambo-finance/...@sha256: digest or downloaded sha256: image ID.\n' >&2
   exit 2
 }
@@ -19,11 +21,20 @@ clear_cache=false
 mode=deploy
 delivered_document_image=''
 case ${1:-} in
+  --start-upload-test) mode=start-test ;;
+  --end-upload-test) mode=end-test ;;
+  --refresh-scanner) mode=scanner-refresh ;;
+  --recover-only) mode=recover-only ;;
   --rehearse-rollback) mode=rehearse ;;
   --rehearse-edge-rollback) mode=edge-rehearsal ;;
   --rollback-staff-notices) mode=staff-rollback ;;
 esac
-if [[ $mode != deploy ]]; then
+if [[ $mode == scanner-refresh || $mode == recover-only ]]; then
+  (( $# == 1 )) || usage
+elif [[ $mode == start-test || $mode == end-test ]]; then
+  (( $# == 2 )) && [[ $2 =~ ^[0-9a-f]{40}$ ]] || usage
+  revision=$2
+elif [[ $mode != deploy ]]; then
   (( $# == 3 )) || usage
   reviewed_current=$2
   reviewed_previous=$3
@@ -55,8 +66,16 @@ unset WEB_IMAGE PROXY_IMAGE WORKER_IMAGE TLS_GID COMPOSE_FILE COMPOSE_PROJECT_NA
 unset DOCUMENT_WORKER_IMAGE DOCUMENT_PROFILE_VOLUME DOCUMENT_PROFILE_EXTERNAL
 unset COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE DOCKER_CONTEXT DOCKER_HOST
 install -d -o root -g root -m 0700 "$state" "$state/releases"
+if [[ $mode == scanner-refresh || $mode == recover-only || $mode == start-test || $mode == end-test ]]; then
+  exec 8<"$source_directory/receive.sh"
+  flock -n 8 || stop 'A delivery is in progress. Leave the accepted release running.'
+fi
 exec 9>/run/lock/jambo-finance-deploy.lock
 flock -n 9 || stop 'Another deployment is running.'
+if [[ $mode == scanner-refresh && ( -e $state/pending || -L $state/pending ) ]]; then
+  [[ -f $state/pending && ! -L $state/pending && $(<"$state/pending") =~ ^[a-z0-9-]+\ [a-z0-9-]+\ [a-z0-9-]+\ (scanner-refresh|upload-close|upload-open)$ ]] ||
+    stop 'Finish deployment recovery before updating the scanner.'
+fi
 
 edge_settings=/etc/jambo-finance/leaseweb
 edge_compose=compose.nginx.leaseweb.yaml
@@ -160,7 +179,29 @@ compose() {
     local -x TLS_GID="$edge_tls_gid"
   fi
   if [[ $2 == web ]] && has_worker "$1"; then files+=(--file "$1/compose.web-mail.yaml"); fi
-  if [[ $2 == web ]] && has_documents "$1"; then files+=(--profile documents); fi
+  # Bind the directories so atomic session replacements survive rotation.
+  # Saved releases and settings-only probes never contain credentials.
+  if [[ $2 == web ]] && has_documents "$1"; then
+    docker compose --project-name jambo-finance-web --env-file "$1/release.env" "${files[@]}" \
+      --file - --profile documents "${@:3}" <<'DOCUMENT_MOUNTS'
+services:
+  web:
+    volumes:
+      - type: bind
+        source: /run/jambo-finance-aws/web
+        target: /run/jambo-finance-aws
+        read_only: true
+        bind: {create_host_path: false}
+  document-worker:
+    volumes:
+      - type: bind
+        source: /run/jambo-finance-aws/scanner
+        target: /run/jambo-finance-aws
+        read_only: true
+        bind: {create_host_path: false}
+DOCUMENT_MOUNTS
+    return $?
+  fi
   docker compose --project-name "jambo-finance-$2" --env-file "$1/release.env" "${files[@]}" "${@:3}"
 }
 
@@ -188,9 +229,9 @@ check_runtime_file() {
     key=${line%%=*}
     case $transport:$scope:$key in
       zeptomail:documents:DATABASE_URL|zeptomail:documents:DOCUMENT_PROCESSOR_DATABASE_URL|zeptomail:documents:JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT) ;;
-      zeptomail:document-image:DOCUMENT_WORKER_IMAGE|zeptomail:document-image:DOCUMENT_PROFILE_VOLUME) ;;
+      zeptomail:document-image:DOCUMENT_WORKER_IMAGE|zeptomail:document-image:DOCUMENT_PROFILE_VOLUME|zeptomail:document-image:DOCUMENT_APPROVED_REVISION) ;;
       *:documents:*|*:document-image:*) printf 'Unsupported document worker setting.\n' >&2; return 1 ;;
-      zeptomail:web:JAMBO_INTAKE_DOCUMENT_DEPLOYMENT|zeptomail:web:JAMBO_DOCUMENT_WAKE_SOCKET_PATH) ;;
+      zeptomail:web:JAMBO_INTAKE_DOCUMENT_DEPLOYMENT|zeptomail:web:JAMBO_DOCUMENT_WAKE_SOCKET_PATH|zeptomail:web:JAMBO_DEVELOPMENT_UPLOAD_TARGET) ;;
       zeptomail:web:JAMBO_PREPARATION_QUOTE_DEPLOYMENT) ;;
       zeptomail:web:JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID)
         [[ ${line#*=} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
@@ -302,11 +343,11 @@ check_document_settings() {
     ! has_documents "$directory" &&
       [[ $(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE) =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ ]] || return 1
   fi
-  local target profile socket worker_profile queue processor
+  local target development profile socket worker_profile queue processor
   if ! has_documents "$directory"; then
     [[ ! -e $file && ! -L $file ]] &&
       ! grep -Eq '^DOCUMENT_PROFILE_(EXTERNAL|VOLUME)=' "$directory/release.env" &&
-      { [[ ! -f $web ]] || ! grep -Eq '^JAMBO_(INTAKE_DOCUMENT_DEPLOYMENT|DOCUMENT_WAKE_SOCKET_PATH|ORDINARY_INTAKE_RELEASE_APPROVAL_ID)=' "$web"; }
+      { [[ ! -f $web ]] || ! grep -Eq '^JAMBO_(DEVELOPMENT_UPLOAD_TARGET|INTAKE_DOCUMENT_DEPLOYMENT|DOCUMENT_WAKE_SOCKET_PATH|ORDINARY_INTAKE_RELEASE_APPROVAL_ID)=' "$web"; }
     return $?
   fi
   [[ $(release_mail_transport "$directory") == zeptomail &&
@@ -316,9 +357,15 @@ check_document_settings() {
     $(grep -Ec '^DOCUMENT_(WORKER_IMAGE|PROFILE_VOLUME|PROFILE_EXTERNAL)=' "$directory/release.env") == 3 ]] || return 1
   check_runtime_file "$file" documents zeptomail || return 1
   read_fields $'\n'"$(<"$web")" target:JAMBO_CUSTOMER_RELEASE_TARGET profile:JAMBO_INTAKE_DOCUMENT_DEPLOYMENT \
-    socket:JAMBO_DOCUMENT_WAKE_SOCKET_PATH endpoint:DATABASE_URL
+    development:JAMBO_DEVELOPMENT_UPLOAD_TARGET socket:JAMBO_DOCUMENT_WAKE_SOCKET_PATH endpoint:DATABASE_URL
   read_fields $'\n'"$(<"$file")" queue:DATABASE_URL processor:DOCUMENT_PROCESSOR_DATABASE_URL worker_profile:JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT
-  [[ -n $target && -n $profile && -n $worker_profile && $socket == /run/jambo-finance-document/worker.sock ]] || return 1
+  [[ -n $profile && -n $worker_profile && $socket == /run/jambo-finance-document/worker.sock ]] || return 1
+  if grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=' "$web"; then
+    [[ -n $development ]] && grep -qx 'JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true' "$web" &&
+      ! grep -Eq '^JAMBO_(CUSTOMER_RELEASE_TARGET|ORDINARY_INTAKE_RELEASE_APPROVAL_ID|REVIEWED_RETURN_DEPLOYMENT)=' "$web" || return 1
+  else
+    [[ -n $target ]] || return 1
+  fi
   if grep -q '^JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID=' "$web"; then
     grep -qx 'JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true' "$web" || return 1
   fi
@@ -340,6 +387,17 @@ check_document_image() {
   [[ $revision =~ ^[a-f0-9]{40}$ ]] && docker image inspect "$image" >/dev/null &&
     check_image "$image" node && docker volume inspect "$(value "$directory" DOCUMENT_PROFILE_VOLUME)" >/dev/null 2>&1
 }
+check_document_sessions() {
+  local root=/run/jambo-finance-aws role folder file
+  [[ -d $root && ! -L $root && $(stat -c '%u %a' -- "$root") == '0 700' ]] || return 1
+  for role in web scanner; do
+    folder=$root/$role
+    file=$folder/credentials.json
+    [[ -d $folder && ! -L $folder && -f $file && ! -L $file && -s $file &&
+      $(stat -c '%u %g %a' -- "$folder" "$file") == $'0 1000 750\n0 1000 440' ]] || return 1
+  done
+  [[ ! $root/web/credentials.json -ef $root/scanner/credentials.json ]]
+}
 
 # A transferred scanner has its own local repository name. Never pull a
 # substitute for that name or give an engine check access to real documents.
@@ -350,6 +408,35 @@ verify_document_package() {
     --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=32m \
     "$image" node /app/check-mail-worker.mjs document-host || return 1
   echo "JAMBO_SCANNER_TESTED=$image"
+}
+
+# The updater only writes new, verified, read-only volumes. Replace the
+# paired pins in a new candidate, never in the running or recovery snapshot.
+refresh_scanner_profile() {
+  local ref=$1 helper=$source_directory/refresh-scanner.py
+  protected_edge_file "$helper" || return 1
+  scanner_pin=$(/usr/bin/python3 -IB "$helper" "$ref") || return 1
+  [[ $scanner_pin =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf 'JAMBO_SCANNER_VERIFIED=%s\n' "$scanner_pin"
+}
+retire_scanner_profiles() {
+  /usr/bin/python3 -IB "$source_directory/refresh-scanner.py" --remove-superseded ||
+    echo 'Previous scanner files retained. Check the update service journal.' >&2
+}
+select_scanner_profile() {
+  local directory=$1 pin=$2 old file key
+  old=$(value "$directory" DOCUMENT_PROFILE_VOLUME) || return 1
+  [[ $old =~ ^jambo-finance-scanner-[a-f0-9]{64}$ && $pin =~ ^[a-f0-9]{64}$ ]] || return 1
+  old=${old#jambo-finance-scanner-}
+  for file in web document-worker; do
+    key=JAMBO_INTAKE_DOCUMENT_DEPLOYMENT
+    if [[ $file == document-worker ]]; then key=JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT; fi
+    grep -Eq "^$key=.*\"processorProfileSha256\"[ ]*:[ ]*\"$old\"" "$directory/$file.env" || return 1
+    sed -E "/^$key=/s/(\"processorProfileSha256\"[ ]*:[ ]*\")$old\"/\\1$pin\"/" "$directory/$file.env" > "$directory/$file.next" &&
+      mv -Tf "$directory/$file.next" "$directory/$file.env" || return 1
+  done
+  sed "s/^DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-$old$/DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-$pin/" "$directory/release.env" > "$directory/release.next" &&
+    mv -Tf "$directory/release.next" "$directory/release.env"
 }
 
 # Keep the name available to the failure trap until removal is confirmed.
@@ -368,11 +455,21 @@ check_document_pair() {
   DOCUMENT_PROFILE_VOLUME=$(value "$directory" DOCUMENT_PROFILE_VOLUME) || return 1
   # Never swap databases or storage under queued work. A branch move needs a separate drain.
   local -x JAMBO_PRIOR_DOCUMENT_DEPLOYMENT=''
-  if [[ -n ${baseline_directory:-} && $directory != "$baseline_directory" ]] && has_documents "$baseline_directory"; then
-    local prior current
-    read_fields $'\n'"$(<"$baseline_directory/web.env")" prior:JAMBO_CUSTOMER_RELEASE_TARGET JAMBO_PRIOR_DOCUMENT_DEPLOYMENT:JAMBO_INTAKE_DOCUMENT_DEPLOYMENT
-    read_fields $'\n'"$(<"$directory/web.env")" current:JAMBO_CUSTOMER_RELEASE_TARGET
-    [[ -n $prior && $prior == "$current" && -n $JAMBO_PRIOR_DOCUMENT_DEPLOYMENT ]] || return 1
+  if [[ -n ${baseline_directory:-} && $directory != "$baseline_directory" ]]; then
+    if has_documents "$baseline_directory"; then
+      same_document_target "$baseline_directory" "$directory" || return 1
+      read_fields $'\n'"$(<"$baseline_directory/web.env")" JAMBO_PRIOR_DOCUMENT_DEPLOYMENT:JAMBO_INTAKE_DOCUMENT_DEPLOYMENT
+      [[ -n $JAMBO_PRIOR_DOCUMENT_DEPLOYMENT ]] || return 1
+    elif grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=' "$directory/web.env"; then
+      # A matching pair of newly edited settings alone cannot establish that
+      # this is the same development database as the accepted website.
+      local before after
+      read_fields $'\n'"$(<"$baseline_directory/web.env")" before:DATABASE_URL
+      read_fields $'\n'"$(<"$directory/web.env")" after:DATABASE_URL
+      [[ -n $before && ${before##*@} == "${after##*@}" ]] &&
+        ! grep -q '^JAMBO_CUSTOMER_RELEASE_TARGET=' "$baseline_directory/web.env" ||
+        { echo 'Keep the accepted development database and signup policy for the test draft.' >&2; return 1; }
+    fi
   fi
   runtime_check_container=jambo-finance-runtime-check-$$
   output=$(timeout 15s docker --config /root/.docker --host unix:///var/run/docker.sock \
@@ -485,7 +582,13 @@ has_zeptomail_feedback_settings() {
   [[ -f $1/web.env ]] && grep -Eq '^ZEPTOMAIL_FEEDBACK_(ENABLED|AGENT_KEY|SIGNING_KEY|DATABASE_URL)=' "$1/web.env"
 }
 has_customer_settings() {
-  [[ -f $1/web.env ]] && grep -Eq '^JAMBO_CUSTOMER_(RELEASE_TARGET|REGISTRATION_ENABLED)=' "$1/web.env"
+  [[ -f $1/web.env ]] && grep -Eq '^JAMBO_(CUSTOMER_RELEASE_TARGET|CUSTOMER_REGISTRATION_ENABLED|DEVELOPMENT_UPLOAD_TARGET)=' "$1/web.env"
+}
+same_document_target() {
+  local pattern='^JAMBO_(CUSTOMER_RELEASE_TARGET|DEVELOPMENT_UPLOAD_TARGET)=' prior current
+  prior=$(grep -E "$pattern" "$1/web.env") && current=$(grep -E "$pattern" "$2/web.env") || return 1
+  [[ $prior != *$'\n'* && $prior == "$current" ]] ||
+    { echo 'The selected upload target or draft changed. Keep the saved release.' >&2; return 1; }
 }
 # Only trust complete fields in a single successful checker record. Ignore Compose chatter.
 require_checks() {
@@ -514,7 +617,12 @@ check_web_report() {
   if [[ $report == *'"officePreparationFee":true'* ]]; then
     require_checks "$report" 'This image must keep checkout closed without a direct provider link.' providerCheckoutOnly || return 1
   fi
-  if has_customer_settings "$directory"; then
+  if [[ -f $directory/web.env ]] && grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=' "$directory/web.env"; then
+    has_documents "$directory" &&
+      require_checks "$report" 'Web did not confirm the selected draft and restricted signup.' \
+        developmentUploadTarget developmentRegistrationRestricted || return 1
+    [[ $report != *'"customerReleaseTarget":true'* && $report != *'"customerRegistrationOpen":true'* ]] || return 1
+  elif has_customer_settings "$directory"; then
     if grep -q '^JAMBO_CUSTOMER_RELEASE_TARGET=' "$directory/web.env"; then
       require_checks "$report" 'Customer release requires a compatible Web image and a matching production data target.' customerReleaseTarget || return 1
       policy=Held
@@ -553,6 +661,9 @@ check_web_report() {
 }
 check_registration_restore() {
   local source=$1 restore=$2
+  if has_documents "$source" && has_documents "$restore"; then
+    same_document_target "$source" "$restore" || return 1
+  fi
   if [[ -f $restore/web.env ]] && grep -qx 'JAMBO_CUSTOMER_REGISTRATION_ENABLED=true' "$restore/web.env" &&
      ! grep -qx 'JAMBO_CUSTOMER_REGISTRATION_ENABLED=true' "$source/web.env"; then
     printf 'Recovery would reopen customer registration. Keep the journal for owner review.\n' >&2; return 1
@@ -589,6 +700,8 @@ runtime_check() {
   has_runtime "$directory" || return 0
   check_saved_runtime "$directory" || return 1
   if has_documents "$directory"; then
+    check_document_sessions ||
+      { echo 'Prepare separate protected Web and scanner sessions before starting uploads.' >&2; return 1; }
     check_document_image "$directory" && check_document_pair "$directory" || return 1
   fi
   compose_probe "$directory" web "$mode"
@@ -635,7 +748,7 @@ service_container() {
   printf '%s\n' "$ids"
 }
 write_release() {
-  local directory=$1 image volume
+  local directory=$1 image volume approved
   mkdir -m 0700 "$directory"
   printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\nTLS_GID=%s\nREVISION=%s\n' \
     "$2" "$3" "$tls_gid" "$4" > "$directory/release.env"
@@ -652,6 +765,19 @@ write_release() {
       check_runtime_file "$document_runtime_source" documents zeptomail || return 1
     image=$(sed -n 's/^DOCUMENT_WORKER_IMAGE=//p' "$document_image_source") || return 1
     volume=$(sed -n 's/^DOCUMENT_PROFILE_VOLUME=//p' "$document_image_source") || return 1
+    if grep -q '^DOCUMENT_APPROVED_REVISION=' "$document_image_source"; then
+      # An owner can select the exact first source before CI knows its
+      # digest. This is only for one restricted development draft. The
+      # delivered image and signed profile were both verified above.
+      approved=$(sed -n 's/^DOCUMENT_APPROVED_REVISION=//p' "$document_image_source") || return 1
+      [[ $approved =~ ^[a-f0-9]{40}$ && -n ${delivered_document_image:-} && -n ${baseline_directory:-} &&
+         ${scanner_pin:-} =~ ^[a-f0-9]{64}$ ]] &&
+        ! grep -q '^DOCUMENT_WORKER_IMAGE=' "$document_image_source" &&
+        grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=.' "$directory/web.env" &&
+        { has_documents "$baseline_directory" || [[ $approved == "$4" ]]; } ||
+        { echo 'Check the first approved upload revision and the selected draft.' >&2; return 1; }
+      image=$delivered_document_image
+    fi
     [[ $image =~ ^ghcr\.io/jambo-finance/document-worker@sha256:[0-9a-f]{64}$ &&
        $volume =~ ^jambo-finance-scanner-[0-9a-f]{64}$ ]] || return 1
     if [[ -n ${delivered_document_image:-} ]]; then
@@ -926,6 +1052,39 @@ check_edge_bridge() {
   compose "$directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
 }
 
+# A single development draft may use the scanner already staged with this
+# release. Restore the same Web image without uploads before draining its jobs.
+finish_upload_test() {
+  local live=$1 saved=$2 current=$3 prior field
+  prior=$(value "$live" UPLOAD_TEST_PREVIOUS) || return 1
+  [[ -n $prior && $prior != "${live##*/}" && $prior != "${saved##*/}" &&
+     ( $current == "${live##*/}" || $current == "${saved##*/}" ) ]] &&
+    release_path "$prior" >/dev/null && check_saved_runtime "$live" && check_saved_runtime "$saved" &&
+    grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=' "$live/web.env" &&
+    has_documents "$live" && ! has_documents "$saved" &&
+    same_runtime "$live" "$saved" worker.env &&
+    [[ $(value "$saved" STAGED_DOCUMENT_WORKER_IMAGE) == "$(value "$live" DOCUMENT_WORKER_IMAGE)" ]] || return 1
+  for field in REVISION WEB_IMAGE PROXY_IMAGE WORKER_IMAGE; do
+    [[ -n $(value "$live" "$field") && $(value "$live" "$field") == "$(value "$saved" "$field")" ]] || return 1
+  done
+  # The original, upload-free website can serve while the scanner finishes.
+  start_release "$saved" && stop_document_worker "$live" || return 1
+  if [[ -f /etc/systemd/system/jambo-finance-scanner-refresh.timer ]]; then
+    systemctl disable --now jambo-finance-scanner-refresh.timer || return 1
+  fi
+  set_pointer current "${saved##*/}" && set_pointer previous "$prior" || return 1
+  local root=/run/jambo-finance-aws item
+  if [[ -e $root || -L $root ]]; then
+    [[ -d $root && ! -L $root && $(stat -c '%u %a' -- "$root") == '0 700' ]] || return 1
+    for item in "$root"/{web,scanner}; do
+      [[ ! -L $item && ( ! -e $item || -d $item ) ]] || return 1
+      rm -f -- "$item/credentials.json" || return 1
+    done
+    rm -f -- "$root"/{web,document-worker,document-worker-image}.env || return 1
+  fi
+  rm -- "$state/pending"
+}
+
 # A journal is written before replacing either service. A crash before the
 # current pointer advances restores the baseline; after it advances, acceptance
 # already passed and the next invocation only finishes the bookkeeping.
@@ -946,18 +1105,46 @@ recover_pending() {
     rm -- "$state/pending"
     return $?
   fi
+  if [[ $action == upload-close && $prior == none ]]; then
+    finish_upload_test "$directory" "$interrupted" "$current"
+    return $?
+  fi
   if [[ $action == staff-rollback && $prior == none ]]; then
     finish_staff_rollback "$directory" "$interrupted" "$current"
     return $?
   fi
-  [[ -z $action ]] || return 1
+  if [[ $action == upload-open ]]; then
+    [[ $prior != none && $(value "$interrupted" UPLOAD_TEST_PREVIOUS) == "$prior" ]] || return 1
+    if [[ $current == "$baseline" ]] || ! check_document_sessions; then
+      finish_upload_test "$interrupted" "$directory" "$current"
+      return $?
+    fi
+  fi
+  [[ -z $action || $action == scanner-refresh || $action == upload-open ]] || return 1
+  if [[ $action == scanner-refresh ]]; then
+    [[ $prior != none && $prior != "$baseline" && $(pointer previous) == "$prior" ]] &&
+      has_documents "$directory" && has_documents "$interrupted" &&
+      same_document_target "$directory" "$interrupted" || return 1
+    # The timer is only allowed to rotate definitions for the same release.
+    local field saved
+    for field in REVISION WEB_IMAGE PROXY_IMAGE WORKER_IMAGE DOCUMENT_WORKER_IMAGE; do
+      saved=$(value "$directory" "$field") || return 1
+      [[ -n $saved && $saved == "$(value "$interrupted" "$field")" ]] || return 1
+    done
+  fi
+  if [[ $action == scanner-refresh && -n $(value "$directory" UPLOAD_TEST_PREVIOUS) ]] && ! check_document_sessions; then
+    saved=$(release_path "$prior") || return 1
+    finish_upload_test "$state/releases/$current" "$saved" "$current"
+    return $?
+  fi
   if [[ $current == "$candidate" ]]; then
     if ! check_saved_runtime "$interrupted" ||
+       { has_documents "$directory" && has_documents "$interrupted" && ! same_document_target "$directory" "$interrupted"; } ||
        { has_customer_settings "$interrupted" && ! runtime_check "$interrupted" readiness; }; then
       stop_interrupted_web "$interrupted" || return 1
       return 1
     fi
-    set_pointer previous "$baseline" || return 1
+    if [[ $action != scanner-refresh ]]; then set_pointer previous "$baseline" || return 1; fi
   else
     [[ $current == "$baseline" ]] || return 1
     printf 'Restoring the last accepted release %s.\n' "$baseline"
@@ -1079,8 +1266,78 @@ baseline_directory=$(release_path "$baseline")
 protected_paths baseline /etc /etc/jambo-finance "$state" "$state/releases" "$baseline_directory" "$baseline_directory/release.env" &&
   [[ -f $baseline_directory/release.env ]] || stop 'Accepted baseline path is missing, linked or unprotected.'
 check_saved_runtime "$baseline_directory"
+if [[ $mode == recover-only ]]; then
+  check_release "$baseline_directory" false
+  echo 'Recovery complete. The accepted release passed its service checks.'
+  exit 0
+fi
 accepted_proxy_image=$(value "$baseline_directory" PROXY_IMAGE)
 [[ $accepted_proxy_image =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ ]] || accepted_proxy_image=''
+# Only the owner can open this window. GitHub can stage the fourth image,
+# but cannot supply the private settings or displace the saved recovery pair.
+test_prior=$(value "$baseline_directory" UPLOAD_TEST_PREVIOUS)
+if [[ $mode == scanner-refresh && -n $test_prior ]] && ! check_document_sessions; then
+  # On a reboot /run is empty. Recover the original Web without its mounts.
+  mode=end-test
+  revision=$(value "$baseline_directory" REVISION)
+fi
+if [[ $mode == end-test ]]; then
+  [[ -n $test_prior ]] || { echo 'No active upload test.'; exit 0; }
+  [[ $(value "$baseline_directory" REVISION) == "$revision" ]] || stop 'The selected upload test changed.'
+  saved=$(pointer previous) && [[ $saved != "$baseline" && $saved != "$test_prior" ]] ||
+    stop 'Check the saved website before ending the test.'
+  write_pending "$baseline" "$saved" none upload-close
+  sync -f "$state/pending"
+  recover_pending || stop 'Keep the scanner and recovery record. Check pending jobs before retrying.'
+  echo 'The saved website is serving again. The test scanner stopped.'
+  exit 0
+fi
+if [[ $mode == start-test ]]; then
+  [[ -z $test_prior && $(value "$baseline_directory" REVISION) == "$revision" &&
+     $shared_edge == true ]] && saved=$(pointer previous) && [[ $saved != "$baseline" ]] &&
+    ! has_documents "$baseline_directory" && same_runtime "$baseline_directory" /etc/jambo-finance/runtime &&
+    same_runtime "$baseline_directory" /etc/jambo-finance/runtime worker.env ||
+    stop 'Check the staged release and unchanged runtime before starting the upload test.'
+  delivered_document_image=$(value "$baseline_directory" STAGED_DOCUMENT_WORKER_IMAGE)
+  [[ $delivered_document_image =~ ^ghcr[.]io/jambo-finance/document-worker@sha256:[a-f0-9]{64}$ ]] ||
+    stop 'This release has no staged scanner.'
+  runtime_source=/run/jambo-finance-aws/web.env
+  document_image_source=/run/jambo-finance-aws/document-worker-image.env
+  document_runtime_source=/run/jambo-finance-aws/document-worker.env
+  [[ -f $document_image_source && -f $document_runtime_source ]] && check_document_sessions ||
+    stop 'Complete the protected owner transfer first.'
+  set -- "$(value "$baseline_directory" WEB_IMAGE)" "$(value "$baseline_directory" PROXY_IMAGE)" \
+    "$(value "$baseline_directory" WORKER_IMAGE)" "$revision"
+elif [[ -n $test_prior && $mode != scanner-refresh ]]; then
+  stop 'Finish the owner upload test before another release.'
+fi
+if [[ $mode == scanner-refresh ]]; then
+  selected=$(value "$baseline_directory" DOCUMENT_WORKER_IMAGE)
+  [[ -n $selected ]] || stop 'No active scanner. Check the selected release.'
+  check_document_image "$baseline_directory"
+  refresh_scanner_profile "$selected"
+  if [[ $(value "$baseline_directory" DOCUMENT_PROFILE_VOLUME) == "jambo-finance-scanner-$scanner_pin" ]]; then
+    echo 'The current scanner definitions are still valid. No service changed.'
+    exit 0
+  fi
+  prior=$(pointer previous)
+  [[ $prior != "$baseline" ]] || stop 'Review the previous release before changing scanner settings.'
+  candidate=release-$(date -u +%Y%m%dt%H%M%Sz)-$$
+  candidate_directory=$state/releases/$candidate
+  cp -aT -- "$baseline_directory" "$candidate_directory"
+  select_scanner_profile "$candidate_directory" "$scanner_pin"
+  runtime_check "$candidate_directory" readiness
+  write_pending "$baseline" "$candidate" "$prior" scanner-refresh
+  sync -f "$state/pending"
+  start_release "$candidate_directory" false staged
+  set_pointer current "$candidate"
+  recover_pending
+  [[ $(pointer previous) == "$prior" && $(pointer current) == "$candidate" ]] || stop 'Check recovery pointers.'
+  rm -rf -- "$baseline_directory"
+  retire_scanner_profiles
+  echo 'Accepted new signed scanner definitions for Web and scanner. Previous app release retained.'
+  exit 0
+fi
 if [[ $mode == edge-rehearsal ]]; then
   rehearse_edge_rollback "$reviewed_current" "$reviewed_previous"
   exit 0
@@ -1179,7 +1436,12 @@ worker_image=$(resolve_image "$3" ghcr.io/jambo-finance/worker)
 # Web and worker images must be published from the same source revision.
 check_image "$web_image" node
 check_image "$worker_image" node
-if [[ -n $delivered_document_image ]]; then verify_document_package "$delivered_document_image"; fi
+if [[ -n $delivered_document_image ]]; then
+  verify_document_package "$delivered_document_image"
+  if [[ -e $document_image_source || -e $document_runtime_source ]]; then
+    refresh_scanner_profile "$delivered_document_image"
+  fi
+fi
 
 stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
 prior=none
@@ -1203,6 +1465,14 @@ done
 candidate=release-$stamp
 candidate_directory=$state/releases/$candidate
 write_release "$candidate_directory" "$web_image" "$proxy_image" "$revision" "$source_directory" "$runtime_source"
+if [[ $mode == start-test ]]; then
+  grep -q '^JAMBO_DEVELOPMENT_UPLOAD_TARGET=' "$candidate_directory/web.env"
+  has_documents "$candidate_directory"
+  printf 'UPLOAD_TEST_PREVIOUS=%s\n' "$prior" >> "$candidate_directory/release.env"
+fi
+if has_documents "$candidate_directory" && [[ -n $delivered_document_image ]]; then
+  select_scanner_profile "$candidate_directory" "$scanner_pin"
+fi
 if has_documents "$baseline_directory" && ! has_documents "$candidate_directory"; then
   printf 'Removing a live document worker requires a separate plan for pending uploads.\n' >&2; false
 fi
@@ -1242,7 +1512,13 @@ if cmp -s <(sed "${release_metadata_filter[@]}" "$candidate_directory/release.en
   rm -rf -- "$candidate_directory"
   printf 'The requested images and configuration are already running; no new source release was accepted.\n'
 else
-  write_pending "$baseline" "$candidate" "$prior"
+  if [[ $mode == start-test ]]; then
+    /usr/bin/python3 -IB "$source_directory/refresh-scanner.py" --install-timer
+    write_pending "$baseline" "$candidate" "$prior" upload-open
+    sync -f "$state/pending"
+  else
+    write_pending "$baseline" "$candidate" "$prior"
+  fi
   start_release "$candidate_directory" false staged
   set_pointer current "$candidate"
   recover_pending
@@ -1251,12 +1527,28 @@ fi
 
 # A cleanup problem must never undo an accepted, healthy deployment.
 trap - ERR INT TERM
+if [[ -n $delivered_document_image ]]; then
+  if has_documents "$state/current"; then
+    if [[ $mode != start-test ]]; then
+      /usr/bin/python3 -IB "$source_directory/refresh-scanner.py" --install-timer ||
+        stop 'Release accepted. Check the automatic scanner update service.'
+    fi
+    echo JAMBO_SCANNER_SCHEDULED=1
+  else
+    [[ $(value "$state/current" STAGED_DOCUMENT_WORKER_IMAGE) == "$delivered_document_image" ]] ||
+      stop 'Staged scanner differs from the delivered image.'
+    echo JAMBO_SCANNER_STAGED=1
+  fi
+fi
 # Call only after release acceptance, while holding the deployment lock.
+# Keep the original recovery pair intact until the test has closed.
+if [[ $mode == start-test ]]; then exit 0; fi
+
 # keep_images must contain every current and previous release image reference.
-# This function never removes volumes, build caches, or other projects' images.
+# Stopped services can be waiting for recovery. Keep their images too.
 cleanup_project_resources() {
   local reference image_id keep_ids=$'\n' image_ids used_by references
-  local project remaining removal_output incomplete=0 unrelated
+  local remaining removal_output incomplete=0 unrelated
   local -a owned_refs
 
   declare -p keep_images >/dev/null 2>&1 ||
@@ -1268,13 +1560,6 @@ cleanup_project_resources() {
     [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] ||
       { printf 'Cleanup refused: invalid retained image identity.\n' >&2; return 1; }
     keep_ids+="$image_id"$'\n'
-  done
-
-  for project in jambo-finance-web jambo-finance-nginx jambo-finance-worker; do
-    if ! docker container prune --force --filter "label=com.docker.compose.project=$project"; then
-      printf 'Cleanup incomplete: could not remove stopped %s containers.\n' "$project" >&2
-      incomplete=1
-    fi
   done
 
   if ! image_ids=$(docker image ls --all --no-trunc --quiet | sort -u); then
@@ -1327,34 +1612,66 @@ cleanup_project_resources() {
   return "$incomplete"
 }
 
-keep_images=()
-current=$(pointer current)
-previous=none
-if [[ -L $state/previous ]]; then previous=$(pointer previous); fi
-for retained in "$current" "$previous"; do
-  [[ $retained != none ]] || continue
-  directory=$(release_path "$retained")
-  keep_images+=("$(value "$directory" WEB_IMAGE)" "$(value "$directory" PROXY_IMAGE)")
-  if has_worker "$directory"; then keep_images+=("$(value "$directory" WORKER_IMAGE)"); fi
-  if has_documents "$directory"; then keep_images+=("$(value "$directory" DOCUMENT_WORKER_IMAGE)"); fi
-  if grep -q '^STAGED_DOCUMENT_WORKER_IMAGE=' "$directory/release.env"; then
-    keep_images+=("$(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE)")
+# Recognize only snapshots produced by write_release. A recovery copy or
+# unexpected file is never a reason to recursively erase a directory.
+cleanup_saved_release() {
+  local directory=$1 action=$2 file entries web proxy worker scanner staged
+  local -a files=("$directory/release.env" "$directory/web.env" "$directory/worker.env"
+    "$directory/compose.web.yaml" "$directory/compose.web-mail.yaml"
+    "$directory/compose.worker.yaml" "$directory/compose.nginx.yaml")
+  [[ $directory == "$state/releases/${directory##*/}" && -d $directory && ! -L $directory &&
+    -f $directory/release.env && ! -L $directory/release.env ]] || return 1
+  if [[ $shared_edge == true ]]; then files+=("$directory/$edge_compose"); fi
+  if has_documents "$directory"; then files+=("$directory/document-worker.env"); fi
+  for file in "${files[@]}"; do [[ -f $file ]] || return 1; done
+  protected_paths runtime "$directory/release.env" "$directory" "${files[@]}" || return 1
+  web=$(value "$directory" WEB_IMAGE) && proxy=$(value "$directory" PROXY_IMAGE) &&
+    worker=$(value "$directory" WORKER_IMAGE) && scanner=$(value "$directory" DOCUMENT_WORKER_IMAGE) &&
+    staged=$(value "$directory" STAGED_DOCUMENT_WORKER_IMAGE) || return 1
+  [[ $(value "$directory" REVISION) =~ ^[0-9a-f]{40}$ &&
+    $web =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
+    $proxy =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ &&
+    $worker =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ ]] &&
+    check_saved_runtime "$directory" || return 1
+  if [[ $action == keep ]]; then
+    keep_images+=("$web" "$proxy" "$worker")
+    if [[ -n ${scanner:-$staged} ]]; then keep_images+=("${scanner:-$staged}"); fi
+    return 0
   fi
-done
-cleanup_status=0
-cleanup_project_resources || cleanup_status=1
-for directory in "$state/releases/"*; do
-  [[ -d $directory && ! -L $directory ]] || continue
-  retained=${directory##*/}
-  [[ $retained == "$current" || $retained == "$previous" ]] && continue
-  rm -rf -- "$directory" || cleanup_status=1
-done
-for temporary in "$state"/.current-* "$state"/.previous-* "$state"/.pending-*; do
-  [[ -L $temporary || -f $temporary ]] || continue
-  rm -f -- "$temporary" || cleanup_status=1
-done
+  [[ $action == remove && ${directory##*/} =~ ^release-[0-9]{8}t([0-9]{6}|[0-9]{14})z-[1-9][0-9]*$ ]] || return 1
+  # Count hidden entries, subdirectories and links too. Delete named files only.
+  entries=$(shopt -s dotglob nullglob; set -- "$directory"/*; printf '%s' "$#") || return 1
+  (( entries == ${#files[@]} )) || return 1
+  rm -- "${files[@]}" && rmdir -- "$directory" || return 2
+}
 
-if [[ $clear_cache == true ]]; then
+cleanup_release_snapshots() {
+  local current previous directory retained
+  local -a keep_images=()
+  [[ ! -e $state/pending && ! -L $state/pending ]] &&
+    protected_paths baseline "$state" "$state/releases" &&
+    current=$(pointer current) && previous=$(pointer previous) &&
+    [[ $current != "$previous" && ! $state/current -ef $state/previous ]] &&
+    cleanup_saved_release "$state/releases/$current" keep &&
+    cleanup_saved_release "$state/releases/$previous" keep ||
+    { printf 'Cleanup refused: check recovery and both saved releases.\n' >&2; return 1; }
+  cleanup_project_resources || return 1
+  for directory in "$state/releases/"*; do
+    retained=${directory##*/}
+    [[ $retained == "$current" || $retained == "$previous" ]] && continue
+    [[ $retained == release-* && -d $directory && ! -L $directory ]] || continue
+    cleanup_saved_release "$directory" remove || {
+      [[ $? == 1 ]] || { printf 'Could not remove an obsolete release snapshot.\n' >&2; return 1; }
+      printf 'Kept an unrecognized or incomplete release directory for review.\n' >&2
+    }
+  done
+}
+
+cleanup_status=0
+cleanup_release_snapshots || cleanup_status=1
+if [[ $cleanup_status == 0 && -n $delivered_document_image ]]; then retire_scanner_profiles; fi
+
+if [[ $cleanup_status == 0 && $clear_cache == true ]]; then
   # Explicit opt-in for this dedicated VPS's old default-builder cache. Future
   # image-only deployments create no local build cache. Volumes are never pruned.
   docker buildx --builder default prune --all --force || cleanup_status=1

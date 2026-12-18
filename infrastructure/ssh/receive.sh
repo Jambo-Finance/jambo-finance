@@ -50,6 +50,7 @@ done
 if [[ $mode == deploy && -n $worker_image ]]; then
   protected_path "$installation/compose.worker.yaml"
   protected_path "$installation/compose.web-mail.yaml"
+  if [[ -n $document_worker_image ]]; then protected_path "$installation/refresh-scanner.py"; fi
 fi
 
 if [[ $mode == check ]]; then
@@ -133,6 +134,7 @@ if [[ $mode == check ]]; then
   [[ -z $baseline_staged_document_worker ]] || printf 'JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=%s\n' "$baseline_staged_document_worker"
   echo JAMBO_TRANSFER=1
   echo JAMBO_DOCUMENT_TRANSFER=1
+  echo JAMBO_SCANNER_REFRESH=1
   exit 0
 fi
 

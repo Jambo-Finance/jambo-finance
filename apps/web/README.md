@@ -210,6 +210,12 @@ capability before the exact case evidence is checked. The offline check used a
 Case service stand-in to verify that Account forwards the resulting refusal.
 The same route section verifies the separate, throttled document worker wake.
 
+Run `pnpm test account development-upload` from the workspace root to check
+the main website's single-draft upload setting offline. It uses fictional
+storage and access records. It checks the selected owner, rejects a different
+draft or conflicting settings, and keeps development signup restricted.
+See the [hosted test prerequisites](../../docs/architecture/DEVELOPMENT_HANDOFF.md#development-upload-selection).
+
 #### Before ordinary joint Review
 
 The primary filer can record the couple’s intent to file together. In the

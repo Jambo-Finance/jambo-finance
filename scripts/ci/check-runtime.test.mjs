@@ -337,6 +337,35 @@ test('Intake document release config uses the mounted runtime parser without ope
   assert.equal(JSON.parse(ready.stdout).checks.intakeDocumentConfig, true);
   assert.doesNotMatch(ready.stdout + ready.stderr, /fixture-release-intake|fixture-scan|123456789012/);
 
+  const taxFilingCaseId = randomUUID();
+  const development = { ...env, DATABASE_URL: env.DATABASE_URL.replace('fixture_runtime:', 'jambo_web:'),
+    JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true', JAMBO_CUSTOMER_RELEASE_TARGET: undefined,
+    JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ taxFilingCaseId, databaseRole: 'jambo_web' }) };
+  for (const [name, change, allowed] of [
+    ['one draft', {}, true],
+    ['explicitly restricted', { JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'false' }, true],
+    ['signup', { JAMBO_CUSTOMER_REGISTRATION_ENABLED: 'true' }, false],
+    ['customer release', { JAMBO_CUSTOMER_RELEASE_TARGET: customerReleaseTarget({ databaseRole: 'jambo_web' }) }, false],
+    ['practice', { JAMBO_DEVELOPMENT_PRACTICE_DIRECTORY: '/tmp/fictional' }, false],
+    ['branch', { DATABASE_URL: development.DATABASE_URL.replace('ep-fixture-', 'ep-other-') }, false],
+    ['draft', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ databaseRole: 'jambo_web' }) }, false],
+    ['without wake', { JAMBO_DOCUMENT_WAKE_SOCKET_PATH: undefined }, false],
+    ['without guided questions', { JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'false' }, false],
+  ]) {
+    const result = runPackaged('config', { ...development, ...change });
+    assert.equal(result.status, allowed ? 0 : 1, name);
+    const { ok, checks } = JSON.parse(result.stdout);
+    assert.equal(ok, allowed, name);
+    if (allowed) {
+      for (const key of ['developmentUploadTarget', 'developmentRegistrationRestricted', 'intakeDocumentConfig', 'documentWakeConfig']) {
+        assert.equal(checks[key], true, key);
+      }
+      assert.equal(checks.customerReleaseTarget, undefined);
+    }
+    assert.ok(!(result.stdout + result.stderr).includes(taxFilingCaseId));
+    assert.doesNotMatch(result.stdout + result.stderr, /fixture-release-intake|ep-fixture|123456789012|DISPOSABLE_PRIVATE/);
+  }
+
   const web = env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT;
   const worker = scannerDeployment(profile);
   assert.equal(intakeDocumentDeploymentsMatch(web, JSON.stringify(worker)), true);
@@ -365,53 +394,6 @@ test('Intake document release config uses the mounted runtime parser without ope
   });
 });
 
-async function runPackagedDocumentScannerSmoke(profileSha256, cleanFictionalPdf, blockedFictionalPdf) {
-  const { default: assert } = await import('node:assert/strict');
-  const { createHash, randomUUID } = await import('node:crypto');
-  const { lstat, readFile, readdir } = await import('node:fs/promises');
-  const { assertDocumentProcessorHost, createDocumentProcessor } = await import(
-    '/app/dist/document-worker/src/server/tax-filing-cases/document-processor-node.js');
-  assert.equal(process.platform, 'linux');
-  assert.equal(process.arch, 'x64');
-  assert.equal(process.getuid(), 1000);
-  const hash = value => createHash('sha256').update(value).digest('hex');
-  const profilePath = '/run/jambo-scanner-check/profile.json';
-  const state = await lstat(profilePath);
-  assert.ok(state.isFile() && state.nlink === 1 && [0, 1000].includes(state.uid)
-    && (state.mode & 0o022) === 0 && state.size > 0 && state.size <= 65_536);
-  const bytes = await readFile(profilePath);
-  assert.equal(hash(bytes) === profileSha256, true, 'The pinned tool profile does not match.');
-  const profile = { ...JSON.parse(bytes), scratchRoot: '/tmp/jambo-document-smoke' };
-  assert.equal(profile.executor?.path, '/usr/local/libexec/jambo-document-sandbox');
-  assert.equal(profile.executor?.policy, 'landlock-seccomp-v1');
-  assert.equal(profile.executor?.arch, 'x64');
-  await assertDocumentProcessorHost(profile);
-  let published = [];
-  const processor = createDocumentProcessor(profile, { async publishDerivative(attemptId, page, data) {
-    published.push(data);
-    return { id: hash(`${attemptId}:${page}`), page, sha256: hash(data), sizeBytes: data.length, contentType: 'image/png' };
-  } });
-  function scan(data, contentType) {
-    return processor.process({ bytes: data, sha256: hash(data), sizeBytes: data.length, contentType },
-      randomUUID(), new AbortController().signal, 120_000);
-  }
-  const clean = await scan(Buffer.from(cleanFictionalPdf, 'base64'), 'application/pdf');
-  assert.ok(clean.outcome === 'safe' && published.length === 1, `Clean PDF check failed: ${clean.reason}`);
-  assert.equal(clean.provenance.renderer.name, 'poppler-pdftoppm');
-  assert.equal(clean.provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
-  const [preview] = published;
-  published = [];
-  const image = await scan(preview, 'image/png');
-  assert.ok(image.outcome === 'safe' && published.length === 1, `Clean image check failed: ${image.reason}`);
-  assert.equal(image.provenance.renderer.name, 'libvips');
-  const blocked = await scan(Buffer.from(blockedFictionalPdf, 'base64'), 'application/pdf');
-  assert.ok(blocked.outcome === 'blocked' && blocked.reason === 'malware', `Antivirus test file was not blocked: ${blocked.reason}`);
-  assert.deepEqual(blocked.derivativeManifest, []);
-  assert.equal(published.length, 1);
-  assert.deepEqual(await readdir(profile.scratchRoot), []);
-  console.log(JSON.stringify({ host: 'linux/x64', sandbox: 'ready', cleanPdf: true, cleanPng: true, antivirusTestBlocked: true }));
-}
-
 test('Native x86-64 packaged document scanner checks clean and blocked files offline', {
   skip: process.env.JAMBO_TEST_SECTION !== 'document-scanner-linux', timeout: 360_000,
 }, async t => {
@@ -436,8 +418,8 @@ test('Native x86-64 packaged document scanner checks clean and blocked files off
   assert.equal(inspected.stdout.trim(), 'linux/amd64');
   const { fictionalFixturePdf } = await import('../../apps/web/tests/database/tax-filing-case-intake-fixture.mjs');
   const lines = ['FICTIONAL DOCUMENT FOR THE NATIVE SCANNER CHECK'];
-  const args = [profileSha256, fictionalFixturePdf(lines).toString('base64'),
-    fictionalFixturePdf(lines, { attachAntivirusTest: true }).toString('base64')];
+  const input = JSON.stringify({ profileSha256, cleanFictionalPdf: fictionalFixturePdf(lines).toString('base64'),
+    blockedFictionalPdf: fictionalFixturePdf(lines, { attachAntivirusTest: true }).toString('base64') });
   const name = 'jambo-scanner-check-' + randomUUID();
   t.after(() => {
     const owned = docker(['container', 'inspect', '--format', '{{.Id}}', name]);
@@ -447,8 +429,8 @@ test('Native x86-64 packaged document scanner checks clean and blocked files off
     '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
     '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=768m',
     '--mount', `type=bind,source=${root},target=/run/jambo-scanner-check,readonly`,
-    '--entrypoint', 'node', image, '--input-type=module', '-'],
-  { input: `await (${runPackagedDocumentScannerSmoke.toString()})(...${JSON.stringify(args)});\n`, timeout: 330_000 });
+    '--entrypoint', 'node', image, '/app/check-mail-worker.mjs', 'document-smoke'],
+  { input, timeout: 330_000 });
   assert.equal(result.error, undefined, 'The exact scanner image run could not complete.');
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
@@ -892,10 +874,11 @@ describe('Saved mail release and rollback', () => {
   const functions = ['value', 'read_fields', 'protected_paths', 'release_path', 'pointer', 'set_pointer', 'check_runtime_file',
     'same_runtime', 'has_documents', 'check_document_settings', 'check_document_pair', 'check_document_image',
     'stop_document_worker', 'compose_probe', 'finish_probe', 'running_service', 'require_checks', 'check_web_report',
-    'has_customer_settings', 'check_registration_restore',
+    'has_customer_settings', 'same_document_target', 'check_registration_restore',
     'has_runtime', 'has_worker', 'has_case_reference_settings', 'check_mail_pair', 'check_staff_pair', 'staff_profile', 'release_staff_profile',
     'release_mail_transport', 'check_saved_runtime', 'has_zeptomail_feedback_settings', 'runtime_check', 'staff_worker_config', 'check_staff_transition', 'start_release',
-    'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending'].map(helperFunction).join('\n');
+    'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending', 'check_document_sessions']
+    .map(helperFunction).join('\n').replace('root=/run/jambo-finance-aws', 'root="$state/sessions"');
 
   const shared = 'PUBLIC_APP_ORIGIN=https://jambofinance.com\nMAIL_DELIVERY_KEY=' + Buffer.alloc(32, 7).toString('base64') + '\n';
   const legacy = 'AWS_REGION=us-east-2\nSES_FROM_ADDRESS=accounts@jambofinance.com\nSES_CONFIGURATION_SET=fixture\n';
@@ -985,6 +968,9 @@ WEB_FEEDBACK_WRITER_CHECK=false
 # These disposable fixtures exercise provider decisions without host root access.
 mv() { [ "$1" = '-Tf' ] || return 1; node --input-type=module -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' "$2" "$3"; }
 stat() {
+  if [[ $1 == -c && $2 == '%u %g %a' && $4 == "$state/sessions/"* ]]; then
+    printf '0 1000 750\n0 1000 440\n'; return
+  fi
   [[ $1 == -c && $2 == '%u %a' && $3 == -- ]] || return 1
   shift 3
   local path
@@ -1214,7 +1200,7 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       workflow.indexOf('          for name in VPS_HOST'));
     assert.match(gate, /DEPLOY_REQUESTED/);
     assert.doesNotMatch(gate, /\bssh\s+-|\bdocker\b|\bgh\b/i);
-    const first = '32796116ebd199bd5e45204d97eefa2eacb02464';
+    const first = '53c0ec3bc52b8f09ddbc56bd411f02ebcd87d148';
     const previous = '925fa695b183ba30fc53e6f2c81f7dd7c348c976';
     const sha = 'a'.repeat(40);
     const program = `
@@ -1229,7 +1215,17 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
           [[ $FAIL != deploy ]] || return 1
           if [[ $FAIL != receipt ]]; then echo "JAMBO_DELIVERED=$SOURCE_REVISION:$DELIVERY_SHA"; fi
           if [[ $FAIL != scanner-receipt ]]; then echo "JAMBO_DOCUMENT_DELIVERED=$local_scanner"; fi
-          if [[ $FAIL != scanner-test ]]; then echo "JAMBO_SCANNER_TESTED=$local_scanner"; fi
+          if [[ $FAIL != scanner-test && $FAIL != staged-untested ]]; then echo "JAMBO_SCANNER_TESTED=$local_scanner"; fi
+          case "$FAIL" in
+            staged*|pending|lost-active|both|wrong-scanner)
+              if [[ $FAIL != staged-missing ]]; then echo JAMBO_SCANNER_STAGED=1; fi
+              if [[ $FAIL == staged-verified ]]; then printf 'JAMBO_SCANNER_VERIFIED=%064d\n' 0; fi
+              if [[ $FAIL == staged-timer ]]; then echo JAMBO_SCANNER_SCHEDULED=1; fi ;;
+            *)
+              if [[ $FAIL == active-staged ]]; then echo JAMBO_SCANNER_STAGED=1; fi
+              if [[ $FAIL != scanner-refresh ]]; then printf 'JAMBO_SCANNER_VERIFIED=%064d\n' 0; fi
+              if [[ $FAIL != timer ]]; then echo JAMBO_SCANNER_SCHEDULED=1; fi ;;
+          esac
           touch "$RUNNER_TEMP/accepted"
         elif [[ $1 == check ]]; then
           if [[ -f "$RUNNER_TEMP/accepted" ]]; then
@@ -1240,10 +1236,10 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
             case "$FAIL" in
               missing-scanner) ;;
               wrong-scanner) echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$SCANNER_IMAGE" ;;
-              active) echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
+              staged*|pending|lost-active) echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
               both) echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner"
                     echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
-              *) echo "JAMBO_BASELINE_STAGED_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
+              *) echo "JAMBO_BASELINE_DOCUMENT_WORKER_IMAGE=$local_scanner" ;;
             esac
           else
             echo "JAMBO_BASELINE_REVISION=$LIVE"
@@ -1252,6 +1248,7 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
             if [[ $FAIL == pending || $FAIL == refused ]]; then
               if [[ -f "$RUNNER_TEMP/upgraded" ]]; then echo JAMBO_DOCUMENT_TRANSFER=1; else echo JAMBO_DOCUMENT_TRANSFER=pending; fi
             elif [[ $FAIL != no-scanner-support ]]; then echo JAMBO_DOCUMENT_TRANSFER=1; fi
+            if [[ $FAIL != old-scanner ]]; then echo JAMBO_SCANNER_REFRESH=1; fi
           fi
         else return 92; fi
       }
@@ -1285,6 +1282,11 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       [{ SCANNER_IMAGE: defaults.WORKER_IMAGE }, false, false], [{ FAIL: 'no-scanner-support' }, false, false],
       [{ FAIL: 'scanner-receipt' }, false, true], [{ FAIL: 'missing-scanner' }, false, true],
       [{ FAIL: 'scanner-test' }, false, true],
+      [{ FAIL: 'scanner-refresh' }, false, true], [{ FAIL: 'old-scanner' }, false, false],
+      [{ FAIL: 'timer' }, false, true], [{ FAIL: 'staged' }, true, true],
+      [{ FAIL: 'staged-untested' }, false, true], [{ FAIL: 'staged-missing' }, false, true],
+      [{ FAIL: 'staged-verified' }, false, true], [{ FAIL: 'staged-timer' }, false, true],
+      [{ FAIL: 'active-staged' }, false, true],
       [{ FAIL: 'wrong-scanner' }, false, true], [{ FAIL: 'both' }, false, true],
       [{ FAIL: 'active' }, true, true], [{ FAIL: 'lost-active' }, false, true],
       [{ FAIL: 'deploy' }, false, true], [{ FAIL: 'receipt' }, false, true],
@@ -1302,8 +1304,9 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       const summary = readFileSync(defaults.GITHUB_STEP_SUMMARY, 'utf8');
       assert.equal(summary.includes('Leaseweb confirmed release `' + sha + '`'), success && sent, JSON.stringify(changes));
       assert.equal(existsSync(join(state, 'upgraded')), changes.FAIL === 'pending' && sent);
-      assert.equal(summary.includes('Document worker healthy'), changes.FAIL === 'active');
-      assert.equal(summary.includes('Upload processing remains OFF'), success && sent && changes.FAIL !== 'active');
+      const staged = changes.FAIL === 'staged' || changes.FAIL === 'pending';
+      assert.equal(summary.includes('Scanner installed and tested.'), success && sent && staged);
+      assert.equal(summary.includes('Document worker healthy and connected to Web. Hourly updates scheduled.'), success && sent && !staged);
     }
   });
 
@@ -1399,6 +1402,10 @@ for role in roles:
     tags.append('ghcr.io/jambo-finance/'+role+':delivery-'+sha(raw))
     parts.append(len(raw).to_bytes(4,'big') + raw + cfg)
     assert sha(cfg)!=sha(raw)
+inventory = encode(dict(registryDigest=refs[3].split('@')[1],imageId='sha256:'+sha(cfg)))
+samples = encode(dict(cleanFictionalPdf='JVBERi0x',blockedFictionalPdf='JVBERi0y'))
+Path('inventory.json').write_bytes(inventory)
+Path('samples.json').write_bytes(samples)
 exec(Path('pack').read_text(),{})
 payload = Path('release.bin').read_bytes()
 assert payload.count(compressed)==1
@@ -1409,8 +1416,9 @@ with tarfile.open(fileobj=out) as t:
     assert [x['annotations']['io.containerd.image.name'] for x in index['manifests']]==tags
     assert len(t.getnames())==11
 # The first delivery from the previous workflow still works with no scanner selected.
-assert payload.endswith(parts[2]+parts[3])
-legacy = payload[:-len(parts[3])]
+trailer = hashlib.sha256(inventory).digest()+len(inventory).to_bytes(4,'big')+inventory+len(samples).to_bytes(4,'big')+samples
+assert payload.endswith(parts[2]+parts[3]+trailer)
+legacy = payload[:-len(parts[3]+trailer)]
 legacy_out = io.BytesIO()
 receive(io.BytesIO(legacy),legacy_out,revision,len(legacy),sha(legacy),refs[:3])
 # A shared registry repository must not allow the two workers to change roles,
@@ -1426,6 +1434,8 @@ for body, names, role in [
     except SystemExit as error: assert 'wrong '+role+' command' in str(error)
     else: raise AssertionError('substituted command accepted')
 for value, rev, names, signature in [
+    (payload.replace(inventory,inventory.replace(sha(cfg).encode(),b'a'*64)),revision,refs,None),
+    (payload.replace(samples,samples.replace(b'JVBERi0x',b'other123')),revision,refs,None),
     (payload[:-1],revision,refs,sha(payload)), (payload+b'x',revision,refs,sha(payload)),
     (payload,'0'*40,refs,sha(payload)), (payload,revision,refs[::-1],sha(payload)),
     (payload,revision,refs,'0'*64), (payload,revision,refs[:2],sha(payload)),
@@ -1489,6 +1499,9 @@ for condition in ('ok','legacy','stale','pending','missing-backup','missing-load
         assert receipt.getvalue().splitlines()==['JAMBO_DELIVERED='+revision+':'+sha(data)] + (
             [] if was_legacy else ['JAMBO_DOCUMENT_DELIVERED='+refs[3]])
     assert ('load' in calls)==(success or condition.startswith('missing-loaded-')), condition
+    if success and not was_legacy:
+        stored = json.loads((state/('scanner-'+refs[3].split(':')[-1]+'.json')).read_bytes())
+        assert stored == dict(inventory=inventory.decode(),inventorySha256=sha(inventory),samples=json.loads(samples))
     (state/'pending').unlink(missing_ok=True)
 if sys.argv[2]:
     def docker(*args, data=None, check=True):
@@ -1608,6 +1621,93 @@ if sys.argv[2]:
       assert.notEqual(unsafeGroup.status, 0);
       assert.equal(unsafeGroup.stdout, '');
     }
+
+    // The real cleanup can remove files in this fixture only. Simulate Docker,
+    // including one stopped container that may be needed for recovery.
+    const profile = intakeDocumentProfile();
+    const scanner = digest('document-worker', 'b'), staged = digest('document-worker', 'c');
+    const stopped = digest('worker', 'd'), obsolete = digest('worker', 'e');
+    const current = 'release-20261217t120000z-123', previous = 'release-20261216t120000z-122';
+    const target = customerReleaseTarget({ databaseHost: pooler.split('/')[0], databaseName: 'neondb', databaseRole: 'jambo_web' });
+    function savedRelease(name, settings = '', options) {
+      const folder = snapshot(state, name, 'zeptomail', options);
+      writeFileSync(join(folder, 'release.env'), 'REVISION=' + 'a'.repeat(40) + '\n' + settings, { flag: 'a' });
+      for (const service of ['web', 'web-mail', 'worker', 'nginx', 'nginx.leaseweb']) {
+        writeFileSync(join(folder, 'compose.' + service + '.yaml'), '# fixture\n', { mode: 0o600 });
+      }
+      return folder;
+    }
+    const active = savedRelease(current, `DOCUMENT_WORKER_IMAGE=${scanner}\nDOCUMENT_PROFILE_EXTERNAL=true\n` +
+      `DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-${profile.processorProfileSha256}\n`, {
+      webMail: zeptomail + `JAMBO_CUSTOMER_RELEASE_TARGET=${target}\n` +
+        `JAMBO_INTAKE_DOCUMENT_DEPLOYMENT=${JSON.stringify(profile)}\nJAMBO_DOCUMENT_WAKE_SOCKET_PATH=${documentWakePath}\n`,
+    });
+    const login = role => `postgresql://jambo_document_${role}:fixture@${pooler}?sslmode=verify-full`;
+    writeFileSync(join(active, 'document-worker.env'), `DATABASE_URL=${login('queue')}\n` +
+      `DOCUMENT_PROCESSOR_DATABASE_URL=${login('processor')}\n` +
+      `JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT=${JSON.stringify(scannerDeployment(profile))}\n`, { mode: 0o600 });
+    const recovery = savedRelease(previous, `STAGED_DOCUMENT_WORKER_IMAGE=${staged}\n`);
+    const old = savedRelease('release-20261215t12000000000001z-121', '', { workerImage: obsolete });
+    const unknown = savedRelease('release-20261214t120000z-120');
+    writeFileSync(join(unknown, '.owner-copy'), 'keep');
+    const retained = [active, recovery, unknown, directory];
+    const contents = retained.map(folder => readdirSync(folder).sort());
+    const trace = join(state, 'docker-calls');
+    const imageId = ref => ref.split('@')[1];
+    const cleanup = ['cleanup_project_resources', 'cleanup_saved_release', 'cleanup_release_snapshots']
+      .map(helperFunction).join('\n') + `
+      shared_edge=true; edge_compose=compose.nginx.leaseweb.yaml
+      fail=$1
+      docker() {
+        echo "$*" >> "$state/docker-calls"
+        case "$*" in
+          "image inspect --format {{.Id}} ghcr.io/jambo-finance/"*) echo "\${5#*@}" ;;
+          "image ls --all --no-trunc --quiet")
+            printf '%s\\n' ${[digest('web'), scanner, staged, stopped].map(imageId).join(' ')}
+            [[ -f $state/removed ]] || echo '${imageId(obsolete)}' ;;
+          "ps --all --quiet --filter ancestor=${imageId(stopped)}") echo stopped-container ;;
+          "ps --all --quiet --filter ancestor=${imageId(obsolete)}") return 0 ;;
+          "image inspect --format "*" ${imageId(obsolete)}") echo '${obsolete}' ;;
+          "image rm --no-prune ${obsolete}") [[ $fail == no ]] || return 1; : > "$state/removed" ;;
+          *) return 1 ;;
+        esac
+      }
+      cleanup_release_snapshots
+    `;
+    const clean = (fail = 'no') => run(state, cleanup, fail);
+    function refused() {
+      const result = clean();
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Cleanup refused/);
+      assert.equal(existsSync(trace), false);
+      assert.ok(existsSync(old));
+    }
+    symlinkSync('releases/' + current, join(state, 'current'));
+    refused();
+    symlinkSync('releases/' + current, join(state, 'previous'));
+    refused();
+    rmSync(join(state, 'previous'));
+    symlinkSync('releases/' + previous, join(state, 'previous'));
+    writeFileSync(join(state, 'pending'), 'switch in progress');
+    refused();
+    rmSync(join(state, 'pending'));
+    const route = join(recovery, 'compose.nginx.leaseweb.yaml');
+    rmSync(route);
+    refused();
+    writeFileSync(route, '# fixture\n', { mode: 0o600 });
+    const failure = clean('yes');
+    assert.equal(failure.status, 1, failure.stderr);
+    assert.match(failure.stderr, /retained unused image/);
+    assert.ok(existsSync(join(old, 'release.env')));
+    const success = clean();
+    assert.equal(success.status, 0, success.stderr);
+    assert.equal(existsSync(old), false, success.stderr);
+    assert.deepEqual(retained.map(folder => readdirSync(folder).sort()), contents);
+    const calls = readFileSync(trace, 'utf8').trim().split('\n');
+    assert.ok(calls.includes('ps --all --quiet --filter ancestor=' + imageId(stopped)));
+    for (const image of [scanner, staged]) assert.ok(calls.includes('image inspect --format {{.Id}} ' + image));
+    assert.deepEqual(calls.filter(call => !/^(?:image (?:inspect|ls)|ps --all) /.test(call)),
+      Array(2).fill('image rm --no-prune ' + obsolete));
   });
 
   test('reviewed Guided Intake guards survive the credential-helper integration', t => {
@@ -1630,6 +1730,261 @@ if sys.argv[2]:
   });
 
   const documentRelease = { skip: process.env.JAMBO_TEST_SECTION !== 'document-worker-release' };
+  test('Document worker release stages verified hourly updates and keeps the previous pair on failure', documentRelease, t => {
+    const state = fixture(t);
+    const updater = fileURLToPath(new URL('../../infrastructure/refresh-scanner.py', import.meta.url));
+    const result = spawnSync('python3', ['-IB', '-', updater], { cwd: state, encoding: 'utf8', timeout: 15000,
+      input: String.raw`
+import datetime, hashlib, json, os, runpy, sys, time, types
+from pathlib import Path
+from unittest.mock import patch
+code = runpy.run_path(sys.argv[1])
+refresh = code['refresh']
+env = refresh.__globals__
+root = Path.cwd()/'private'
+root.mkdir(mode=0o700)
+cache = root/'cache'
+cache.mkdir(mode=0o700)
+image, fingerprint = 'sha256:'+'a'*64, 'b'*64
+ref = 'ghcr.io/jambo-finance/document-worker@sha256:'+fingerprint
+identity = dict(registryDigest='sha256:'+fingerprint, imageId=image)
+sha = code['digest']
+inventory = json.dumps(identity).encode()
+metadata = dict(inventory=inventory.decode(),inventorySha256=sha(inventory),samples={})
+(root/('scanner-'+fingerprint+'.json')).write_text(json.dumps(metadata))
+for name in ('daily','main','bytecode'):
+    (cache/(name+'.cvd')).write_bytes(b'ClamAV-VDB:fixture:1:'.ljust(512))
+    (cache/(name+'-1.cvd.sign')).write_bytes(b'marked')
+(cache/'daily-2.cvd.sign').write_bytes(b'unrelated')
+(cache/'freshclam.dat').write_bytes(b'cooldown')
+events=[]
+def docker(*args,**kw):
+    if args[:2]==('image','inspect'): return displayed.encode()
+    if args[:2]==('volume','create'):
+        events.append('volume')
+        return b''
+    assert args[:2]==('volume','inspect')
+    pin=args[-1][-64:]
+    return json.dumps([dict(Driver='local',Labels={'jambo.finance.scanner':pin},
+        Options={'device':str(root/pin),'type':'none','o':'bind,ro'})]).encode()
+def container(i,mode,request=None,folder=None):
+    assert i==ref
+    events.append(mode)
+    if mode=='freshclam': return
+    if mode=='document-smoke':
+        return dict(host='linux/x64',sandbox='ready',cleanPdf=True,cleanPng=True,antivirusTestBlocked=not reject)
+    assert mode=='document-refresh' and len(list(folder.iterdir()))==6
+    assert request['inventorySha256']==metadata['inventorySha256']
+    if unchanged: return dict(status='unchanged')
+    now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    accepted=dict(inventorySha256=sha(inventory),manifestSha256='d'*64,publishedAt=now,verifiedAt=now,versions={})
+    receipt=json.dumps(dict(identity,**accepted))
+    files=[dict(name=p.name,sha256=sha(p.read_bytes())) for p in folder.iterdir()]
+    profile=json.dumps(dict(signatures=dict(files=files, receiptSha256=sha(receipt.encode()))))
+    return dict(status='candidate',profileSha256=sha(profile.encode()),profileJson=profile,receiptJson=receipt,accepted=accepted)
+def refuse(action):
+    try: action()
+    except (OSError,ValueError): return
+    raise AssertionError('accepted invalid update')
+env.update(STATE=root,ROOT=root,docker=docker,container=container)
+real=Path.stat
+def ownership(self,*a,**kw):
+    info=real(self,*a,**kw)
+    if self not in (root,cache): return info
+    return types.SimpleNamespace(st_uid=1000 if self==cache else 0,st_mode=info.st_mode)
+with patch.object(Path,'stat',ownership):
+    displayed='sha256:'+'c'*64
+    refuse(lambda:refresh(ref))
+    assert not events
+    displayed=image
+    unchanged=False
+    reject=True
+    refuse(lambda:refresh(ref))
+    assert 'volume' not in events and not (root/'verified.json').exists()
+    reject=False
+    pin=refresh(ref)
+    assert events[-3:]==['document-refresh','document-smoke','volume']
+    saved=(root/'verified.json').read_bytes()
+    unchanged=True
+    displayed=identity['registryDigest']
+    assert refresh(ref)==pin and events[-2:]==['document-refresh','volume']
+    assert events.count('freshclam')==1 and (root/'verified.json').read_bytes()==saved
+    (cache/'main-1.cvd.sign').unlink()
+    (cache/'main-1.cvd.sign').symlink_to('daily-1.cvd.sign')
+    refuse(lambda:refresh(ref))
+    assert (root/'verified.json').read_bytes()==saved
+    refuse(lambda: code['expiry'](json.loads(saved)['accepted'], time.time()+86400))
+units = code['timer_units']('/installer')
+assert b'OnUnitInactiveSec=1h' in units['jambo-finance-scanner-refresh.timer']
+assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner-refresh.service']
+` });
+    assert.equal(result.status, 0, result.stderr);
+    const previous = 'a'.repeat(64), next = '2'.repeat(64);
+    const release = snapshot(state, 'hourly', 'zeptomail');
+    for (const [name, setting] of [['web', 'JAMBO_INTAKE_DOCUMENT_DEPLOYMENT'], ['document-worker', 'JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT']]) {
+      writeFileSync(join(release, name + '.env'), setting + '={"processorProfileSha256":"' + previous + '"}\nOTHER=' + previous + '\n');
+    }
+    writeFileSync(join(release, 'release.env'), 'DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-' + previous + '\n', { flag: 'a' });
+    const selected = run(state, helperFunction('select_scanner_profile') + '\nselect_scanner_profile "$1" "$2"', release, next);
+    assert.equal(selected.status, 0, selected.stderr);
+    for (const name of ['web', 'document-worker']) {
+      const settings = readFileSync(join(release, name + '.env'), 'utf8');
+      assert.ok(settings.includes('"processorProfileSha256":"' + next + '"') && settings.includes('OTHER=' + previous));
+    }
+    assert.ok(readFileSync(join(release, 'release.env'), 'utf8').includes('jambo-finance-scanner-' + next));
+  });
+  test('Document worker release refreshes only its mounted AWS session and checks the store identity', documentRelease, t => {
+    const state = fixture(t), profile = intakeDocumentProfile();
+    // One isolated process with real file replacement. Simulate the container's
+    // ownership and the two AWS clients. No account, socket or host file is used.
+    async function check(directory, web, worker) {
+      const { default: assert } = await import('node:assert/strict');
+      const { registerHooks } = await import('node:module');
+      const { open, rename, symlink, unlink, writeFile } = await import('node:fs/promises');
+      const file = directory + '/credentials.json';
+      let refresh, role = web, owner = 0, calls = 0;
+      globalThis.ports = {
+        async open(path, flags) {
+          assert.equal(path, '/run/jambo-finance-aws/credentials.json');
+          const handle = await open(file, flags);
+          return { async stat() { return Object.assign(await handle.stat(), { uid: owner, gid: 1000 }); },
+            readFile: encoding => handle.readFile(encoding), close: () => handle.close() };
+        },
+        STSClient: class {
+          async send() {
+            calls++;
+            return { Account: role.expectedBucketOwner, UserId: role.workloadRoleId + ':fixture',
+              Arn: role.workloadRoleArn.replace(':iam:', ':sts:').replace(':role/', ':assumed-role/') + '/fixture' };
+          }
+          destroy() {}
+        },
+        S3Client: class {
+          constructor(options) { refresh = options.credentials; }
+          send() { throw new Error('Unexpected storage call'); }
+        },
+      };
+      const stub = source => ({ url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true });
+      registerHooks({ resolve(name, context, next) {
+        if (name === '@aws-sdk/client-sts') return stub('export const { STSClient } = globalThis.ports; export class GetCallerIdentityCommand {}');
+        if (name === '@aws-sdk/client-s3') return stub('export const { S3Client } = globalThis.ports; export class GetObjectCommand {} export class ListObjectVersionsCommand {} export class PutObjectCommand {}');
+        if (name === 'node:fs/promises' && context.parentURL?.endsWith('/intake-document-storage.ts')) {
+          return stub("export * from 'node:fs/promises'; export const { open } = globalThis.ports;");
+        }
+        return next(name, context);
+      } });
+      const { createHostedReleaseIntakeDocumentStorage: hosted, createIntakeDocumentStorage: local } =
+        await import('./src/server/tax-filing-cases/intake-document-storage.ts');
+      const replace = async (fields = {}, mode = 0o440) => {
+        await writeFile(file + '.new', JSON.stringify({ Version: 1, AccessKeyId: 'fixture',
+          SecretAccessKey: 'fixture', SessionToken: 'fixture', Expiration: new Date(Date.now() + 600000), ...fields }), { mode });
+        await rename(file + '.new', file);
+      };
+      const root = directory + '/state';
+      assert.equal((await local(root)).processingStoreId, undefined);
+      await assert.rejects(hosted(root, web));
+      await replace();
+      const original = await hosted(root, web);
+      assert.match(original.processingStoreId, /^s3-intake-[a-f0-9]{64}$/);
+      assert.equal((await refresh()).sessionToken, 'fixture');
+      assert.equal(calls, 1);
+      await replace({ SessionToken: 'renewed' });
+      assert.equal((await refresh()).sessionToken, 'renewed');
+      assert.equal(calls, 2);
+      role = worker;
+      await replace({ SessionToken: 'another-role' });
+      await assert.rejects(refresh(), /DENIED/);
+      assert.equal((await hosted(root, worker)).processingStoreId, original.processingStoreId);
+      for (const fields of [{ SessionToken: undefined }, { Version: 2 }, { Expiration: 'invalid' },
+        { Expiration: new Date(0) }, { SecretAccessKey: 'x'.repeat(17000) }]) {
+        await replace(fields);
+        await assert.rejects(refresh());
+      }
+      await replace({}, 0o444);
+      await assert.rejects(refresh());
+      await replace();
+      owner = 1000;
+      await assert.rejects(refresh());
+      owner = 0;
+      await rename(file, file + '.old');
+      await symlink(file + '.old', file);
+      await assert.rejects(refresh());
+      await unlink(file);
+      await replace();
+      process.env.AWS_PROFILE = 'fixture';
+      await assert.rejects(hosted(root, worker));
+    }
+    const args = [state, profile.storage, scannerDeployment(profile).storage];
+    const result = spawnSync(process.execPath, ['--experimental-transform-types', '--input-type=module'], {
+      cwd: join(dirname(script), '..'), encoding: 'utf8', timeout: 10000, env: { NODE_ENV: 'production' },
+      input: `await (${check.toString()})(...${JSON.stringify(args)});`,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  });
+  test('Document worker release binds two private sessions and keeps the same selected draft', documentRelease, t => {
+    const state = fixture(t), profile = intakeDocumentProfile();
+    const draft = randomUUID(), target = customerReleaseTarget({ databaseRole: 'jambo_web',
+      databaseHost: pooler.split('/')[0], databaseName: 'neondb', taxFilingCaseId: draft });
+    const development = 'JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true\n' +
+      `JAMBO_DEVELOPMENT_UPLOAD_TARGET=${target}\nJAMBO_INTAKE_DOCUMENT_DEPLOYMENT=${JSON.stringify(profile)}\n` +
+      `JAMBO_DOCUMENT_WAKE_SOCKET_PATH=${documentWakePath}\n`;
+    const saved = (name, flags, active = true) => {
+      const directory = snapshot(state, name, 'zeptomail', { webMail: zeptomail + flags });
+      if (active) {
+        writeFileSync(join(directory, 'release.env'), `DOCUMENT_WORKER_IMAGE=${digest('document-worker')}\n` +
+          `DOCUMENT_PROFILE_VOLUME=jambo-finance-scanner-${profile.processorProfileSha256}\nDOCUMENT_PROFILE_EXTERNAL=true\n`, { flag: 'a' });
+        const url = role => `postgresql://jambo_document_${role}:${'b'.repeat(43)}@${pooler}?sslmode=verify-full`;
+        writeFileSync(join(directory, 'document-worker.env'), `DATABASE_URL=${url('queue')}\nDOCUMENT_PROCESSOR_DATABASE_URL=${url('processor')}\n` +
+          `JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT=${JSON.stringify(scannerDeployment(profile))}\n`, { mode: 0o600 });
+      }
+      return directory;
+    };
+    const selected = saved('one', development), prior = saved('prior', development);
+    const other = saved('other', development.replace(draft, randomUUID()));
+    const inactive = saved('inactive', '', false);
+    const pass = run(state, 'check_saved_runtime "$1"; check_registration_restore "$1" "$2"', selected, prior);
+    assert.equal(pass.status, 0, pass.stderr);
+    assert.equal(run(state, 'check_registration_restore "$1" "$2"', selected, inactive).status, 0);
+    const wrongBranch = saved('wrong-branch', '', false);
+    writeFileSync(join(wrongBranch, 'web.env'), web.replace('ep-fixture-', 'ep-other-') + zeptomail);
+    const branch = run(state, 'baseline_directory="$1"; check_document_pair "$2"', wrongBranch, selected);
+    assert.equal(branch.status, 1);
+    assert.match(branch.stderr, /accepted development database/);
+    const missing = run(state, 'runtime_check "$1" readiness', selected);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /separate protected/);
+    for (const action of ['check_registration_restore "$1" "$2"', 'baseline_directory="$1"; check_document_pair "$2"']) {
+      const refused = run(state, action, selected, other);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, /selected upload target/);
+      assert.ok(!refused.stderr.includes(draft));
+    }
+    for (const invalid of [saved('missing', development, false),
+      saved('mixed', development + 'JAMBO_CUSTOMER_RELEASE_TARGET={}\n'),
+      saved('signup', development + 'JAMBO_CUSTOMER_REGISTRATION_ENABLED=true\n'),
+      saved('unguided', development.replace('ENABLED=true', 'ENABLED=false'))]) {
+      assert.equal(run(state, 'check_saved_runtime "$1"', invalid).status, 1);
+    }
+    const flags = { developmentUploadTarget: true, developmentRegistrationRestricted: true,
+      intakeDocumentConfig: true, documentWakeConfig: true, guidedIntakeSchema: true, guidedIntakePrivileges: true };
+    for (const mode of ['readiness', 'running']) {
+      const verify = checks => run(state, 'check_web_report "$1" "$2" "$3" 0 failed',
+        selected, mode, JSON.stringify({ ok: true, checks }));
+      assert.equal(verify(flags).status, 0);
+      for (const field of Object.keys(flags).slice(0, 4)) assert.equal(verify({ ...flags, [field]: undefined }).status, 1);
+      assert.equal(verify({ ...flags, customerRegistrationOpen: true }).status, 1);
+    }
+    const mounts = directory => run(state, helperFunction('compose') + '\n' + String.raw`
+      shared_edge=false
+      docker() { if [[ "$*" == *' --file - --profile documents '* ]]; then cat; fi; }
+      compose "$1" web config --quiet`, directory);
+    assert.equal(mounts(inactive).stdout, '');
+    const overlay = mounts(selected);
+    assert.equal(overlay.status, 0, overlay.stderr);
+    assert.match(overlay.stdout, /  web:\n[\s\S]*source: \/run\/jambo-finance-aws\/web\n[\s\S]*  document-worker:\n[\s\S]*source: \/run\/jambo-finance-aws\/scanner\n/);
+    for (const field of ['target: /run/jambo-finance-aws', 'read_only: true', 'create_host_path: false']) {
+      assert.equal(overlay.stdout.split(field).length, 3);
+    }
+  });
   test('Document worker release refuses fee images that can still open a stored checkout link', documentRelease, t => {
     const state = fixture(t);
     const directory = snapshot(state, 'fee-guard', 'zeptomail');
@@ -1699,12 +2054,19 @@ if sys.argv[2]:
     const image = digest('document-worker', 'c'), next = digest('document-worker', 'd');
     const pin = reference => `DOCUMENT_WORKER_IMAGE=${reference}\nDOCUMENT_PROFILE_VOLUME=${volume}\n`;
     const files = join(source, 'document-worker.env'), selection = join(source, 'document-worker-image.env');
+    for (const name of ['web', 'scanner']) {
+      const directory = join(state, 'sessions', name);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'credentials.json'), name);
+    }
     const saved = join(state, 'releases', 'saved'), changing = join(state, 'releases', 'changing');
     const journal = join(state, 'pending');
     const runRelease = (operation, ...args) => {
       // Use the real release functions, including the offline pair checker. Only
       // root file installation, Docker and database observations are simulated.
-      const program = ['write_release', 'check_image', 'verify_document_package', 'check_release'].map(helperFunction).join('\n') + String.raw`
+      const program = ['write_release', 'check_image', 'verify_document_package', 'check_release', 'finish_upload_test']
+        .map(helperFunction).join('\n').replaceAll('/run/jambo-finance-aws', '"$state/sessions"')
+        .replace('/etc/systemd/system/', '"$state"/') + String.raw`
 shared_edge=false; tls_gid=986; revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 source_directory=$1; runtime_source=$2/web.env; worker_runtime_source=$2/worker.env
 document_runtime_source=$2/document-worker.env; document_image_source=$2/document-worker-image.env
@@ -1780,7 +2142,7 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     };
     const inactive = snapshot(state, 'inactive', 'zeptomail');
     const staged = join(state, 'releases', 'staged');
-    const offline = runRelease('delivered_document_image="$1"; runtime_source="$2/web.env"; verify_document_package "$1"; save "$3"; ! has_documents "$3"', image, inactive, staged);
+    const offline = runRelease('delivered_document_image="$1"; runtime_source="$2/web.env"; verify_document_package "$1"; save "$3"', image, inactive, staged);
     assert.equal(offline.status, 0, offline.stderr);
     assert.equal(offline.stdout.trim(), 'JAMBO_SCANNER_TESTED=' + image);
     assert.deepEqual(readFileSync(join(staged, 'release.env'), 'utf8').split('\n').filter(line => line.includes('DOCUMENT_')),
@@ -1793,6 +2155,22 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     const missing = runRelease('save "$state/releases/missing"');
     assert.equal(missing.status, 1, missing.stderr);
     writeFileSync(files, settings, { mode: 0o600 });
+    const approved = 'a'.repeat(40);
+    const restricted = snapshot(state, 'restricted', 'zeptomail', { webMail: zeptomail +
+      'JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true\n' +
+      'JAMBO_DEVELOPMENT_UPLOAD_TARGET=' + JSON.stringify({ ...JSON.parse(target), taxFilingCaseId: randomUUID() }) + '\n' +
+      'JAMBO_INTAKE_DOCUMENT_DEPLOYMENT=' + JSON.stringify(profile) + '\n' +
+      'JAMBO_DOCUMENT_WAKE_SOCKET_PATH=' + documentWakePath + '\n' });
+    for (const [name, revision, runtime, extra, ok] of [
+      ['exact', approved, restricted, '', true], ['wrong', 'b'.repeat(40), restricted, '', false],
+      ['public', approved, source, '', false], ['mixed', approved, restricted, 'DOCUMENT_WORKER_IMAGE=' + image + '\n', false],
+    ]) {
+      writeFileSync(selection, 'DOCUMENT_APPROVED_REVISION=' + revision + '\nDOCUMENT_PROFILE_VOLUME=' + volume + '\n' + extra);
+      const attempt = runRelease('baseline_directory="$1"; delivered_document_image="$2"; runtime_source="$3/web.env"; scanner_pin="$4"; save "$5"',
+        inactive, image, runtime, profile.processorProfileSha256, join(state, 'releases', 'first-' + name));
+      assert.equal(attempt.status === 0, ok, name + attempt.stderr);
+    }
+    writeFileSync(selection, pin(image));
     const wrongPin = runRelease('baseline_directory="$1"; delivered_document_image="$2"; save "$state/releases/wrong-pin"', staged, next);
     assert.equal(wrongPin.status, 1);
     assert.match(wrongPin.stderr, /First scanner image/);
@@ -1860,6 +2238,51 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     assert.equal(existsSync(changing), false);
     assert.equal(readFileSync(join(saved, 'document-worker.env'), 'utf8'), settings);
 
+    // A refresh can be interrupted on either side of the switch. It must
+    // never replace the last distinct app release or change the image.
+    const refreshed = join(state, 'releases', 'refreshed');
+    cpSync(saved, refreshed, { recursive: true });
+    symlinkSync('releases/inactive', join(state, 'previous'));
+    writeFileSync(journal, 'saved refreshed inactive scanner-refresh\n');
+    const meta = join(refreshed, 'release.env');
+    const original = readFileSync(meta, 'utf8');
+    writeFileSync(meta, original.replace(image, next));
+    assert.equal(runRelease('recover_pending').status, 1);
+    assert.ok(existsSync(journal));
+    writeFileSync(meta, original);
+    const finished = runRelease('set_pointer current refreshed; recover_pending; test "$(pointer previous)" = inactive');
+    assert.equal(finished.status, 0, finished.stderr);
+    assert.equal(existsSync(journal), false);
+    writeFileSync(journal, 'saved refreshed inactive scanner-refresh\n');
+    const undone = runRelease('set_pointer current saved; running_image="$1"; recover_pending; test "$(pointer previous)" = inactive', image);
+    assert.equal(undone.status, 0, undone.stderr);
+    assert.ok(!existsSync(journal) && !existsSync(refreshed));
+
+    // Close only the selected trial. Restore ordinary Web before testing
+    // the hosted queue. A busy scanner keeps the journal and its access.
+    const trial = join(state, 'releases', 'first-exact');
+    writeFileSync(join(trial, 'release.env'), 'UPLOAD_TEST_PREVIOUS=inactive\n', { flag: 'a' });
+    writeFileSync(journal, 'staged first-exact inactive upload-open\n');
+    const interrupted = runRelease('set_pointer current first-exact; set_pointer previous staged; running_image="$1"; queue_state=empty; rm "$state/sessions/web/credentials.json"; recover_pending', image);
+    assert.equal(interrupted.status, 0, interrupted.stderr);
+    assert.ok(!existsSync(journal) && !existsSync(join(state, 'sessions/scanner/credentials.json')));
+    for (const name of ['web', 'scanner']) writeFileSync(join(state, 'sessions', name, 'credentials.json'), name);
+    writeFileSync(journal, 'first-exact staged none upload-close\n');
+    const close = 'set_pointer current first-exact; set_pointer previous staged; running_image="$1"; queue_state="$2"; recover_pending';
+    const busy = runRelease(close, image, 'busy');
+    assert.equal(busy.status, 1, busy.stderr);
+    assert.match(busy.stdout, /compose staged .* web up .* web/);
+    assert.doesNotMatch(busy.stdout, /rm --stop/);
+    assert.ok(existsSync(journal) && existsSync(join(state, 'sessions/web/credentials.json')));
+    const closed = runRelease(close + '; test "$(pointer current)" = staged && test "$(pointer previous)" = inactive', image, 'empty');
+    assert.equal(closed.status, 0, closed.stderr);
+    writeFileSync(journal, 'first-exact staged none upload-close\n');
+    const retry = runRelease('queue_state=empty; recover_pending');
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(closed.stdout, /compose first-exact .* web rm --stop --force document-worker/);
+    assert.ok(!existsSync(journal) && !existsSync(join(state, 'sessions/scanner/credentials.json'))
+      && !existsSync(join(state, 'sessions/web/credentials.json')));
+
     // An interrupted first enable must leave unrelated containers alone.
     snapshot(state, 'disabled', 'zeptomail');
     writeFileSync(journal, 'disabled saved none\n');
@@ -1887,6 +2310,20 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
     mkdirSync(join(state, 'mail-wake'));
     cpSync(new URL('../../infrastructure/check-mail-worker.mjs', import.meta.url), checker);
     writeFileSync(join(state, 'package.json'), '{"type":"module"}');
+    const packagedWorker = join(state, 'dist/document-worker/scripts');
+    const workerPackage = join(state, 'node_modules/@jambo-finance/worker');
+    mkdirSync(packagedWorker, { recursive: true });
+    mkdirSync(workerPackage, { recursive: true });
+    writeFileSync(join(packagedWorker, 'document-worker.mjs'), 'export const documentQueueForRecovery = env => env.DATABASE_URL;');
+    writeFileSync(join(workerPackage, 'package.json'), '{"type":"module","exports":"./worker.js"}');
+    writeFileSync(join(workerPackage, 'worker.js'), `export function requireEmptyDocumentQueue(connection, queue) {
+      if (connection !== 'fixture' || queue !== 'case-document-processing-hosted' || process.env.BUSY === 'true') throw new Error();
+    }`);
+    for (const busy of [false, true]) {
+      const status = spawnSync(process.execPath, [checker, 'document-queue-empty'], {
+        env: { DATABASE_URL: 'fixture', BUSY: String(busy) }, timeout: 5000, encoding: 'utf8' });
+      assert.equal(status.status, busy ? 1 : 0);
+    }
     writeFileSync(join(mail, 'package.json'), '{"type":"module","exports":{"./wake":"./wake.js"}}');
     // Keep both packaged import paths. The reader returns fictional snapshots
     // and enforces that each image uses its own copy. No socket is opened.

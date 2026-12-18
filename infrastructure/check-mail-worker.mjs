@@ -2,8 +2,10 @@ try {
   const [mode, ...extra] = process.argv.slice(2);
   if (extra.length || (mode !== undefined && !['staff-config', 'staff-ready', 'case-alert-config', 'case-mailbox-config',
     'case-reference-config', 'case-reference-readiness', 'case-notice-reader-config', 'document-ready',
-    'document-queue-empty', 'document-package', 'document-host'].includes(mode))) throw new Error();
-  if (mode === 'document-package' || mode === 'document-host') {
+    'document-queue-empty', 'document-package', 'document-host', 'document-inventory', 'document-refresh', 'document-smoke'].includes(mode))) throw new Error();
+  if (mode === 'document-inventory' || mode === 'document-refresh' || mode === 'document-smoke') {
+    await scannerUpdate(mode);
+  } else if (mode === 'document-package' || mode === 'document-host') {
     // Only run in an isolated disposable container. No worker login, stored
     // document or production signature directory is used for this engine check.
     const { spawnSync } = await import('node:child_process');
@@ -35,7 +37,7 @@ try {
   } else if (mode === 'document-queue-empty') {
     const { documentQueueForRecovery } = await import('./dist/document-worker/scripts/document-worker.mjs');
     const { requireEmptyDocumentQueue } = await import('@jambo-finance/worker');
-    await requireEmptyDocumentQueue(documentQueueForRecovery(process.env));
+    await requireEmptyDocumentQueue(documentQueueForRecovery(process.env), 'case-document-processing-hosted');
   } else if (mode === 'document-ready') {
     const socket = process.env.JAMBO_DOCUMENT_WAKE_SOCKET_PATH;
     const worker = process.env.JAMBO_INTAKE_DOCUMENT_WORKER_DEPLOYMENT;
@@ -103,4 +105,178 @@ try {
   }
 } catch {
   process.exitCode = 1;
+}
+
+// These commands run in a fresh copy of the exact image. No service settings,
+// data or installation permissions are required. Only the owner installs a result.
+async function scannerUpdate(mode) {
+  const { readFile, readdir } = await import('node:fs/promises');
+  const refresh = mode === 'document-refresh';
+  if (process.platform !== 'linux' || process.arch !== 'x64' || process.getuid() !== 1000
+    || Object.keys(process.env).some(key => !/^(?:PATH|PWD|HOME|HOSTNAME|NODE_VERSION|YARN_VERSION|NODE_ENV|LANG|LC_ALL|TERM|SHLVL|_)$/.test(key))
+    || (await readdir('/sys/class/net')).join() !== 'lo') throw new Error();
+  const status = await readFile('/proc/self/status', 'utf8');
+  if (!/^NoNewPrivs:\s+1$/m.test(status) || !/^CapEff:\s+0+$/m.test(status)) throw new Error();
+  const source = refresh ? '/run/jambo-scanner-check/signatures'
+    : mode === 'document-smoke' ? '/run/jambo-scanner-check' : null;
+  const mounts = new Map();
+  for (const row of (await readFile('/proc/self/mountinfo', 'utf8')).trim().split('\n')) {
+    const [, , , , path, options] = row.split(' ');
+    if (path !== '/' && path !== '/tmp' && path !== source
+      && !/^\/(?:dev|proc|sys)(?:\/|$)|^\/etc\/(?:hosts|hostname|resolv\.conf)$/.test(path)) throw new Error();
+    mounts.set(path, options.split(','));
+  }
+  if (!mounts.get('/')?.includes('ro') || !mounts.get('/tmp')?.includes('noexec')
+    || source && !mounts.get(source)?.includes('ro')) throw new Error();
+
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > 96 * 1024) throw new Error();
+    chunks.push(chunk);
+  }
+  const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (mode === 'document-smoke') {
+    const { profileSha256, cleanFictionalPdf, blockedFictionalPdf } = request;
+    if (Object.keys(request).length !== 3 || typeof profileSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(profileSha256)
+      || ![cleanFictionalPdf, blockedFictionalPdf].every(value => typeof value === 'string'
+        && value.startsWith('JVBERi0') && Buffer.from(value, 'base64').toString('base64') === value)) throw new Error();
+    await runPackagedDocumentScannerSmoke(profileSha256, cleanFictionalPdf, blockedFictionalPdf);
+    return;
+  }
+  const { registryDigest, imageId, inventorySha256, inventoryBase64, previous } = request;
+  if (Object.keys(request).length !== (refresh ? 5 : 2) || imageId === registryDigest
+    || ![registryDigest, imageId].every(id => typeof id === 'string' && /^sha256:[0-9a-f]{64}$/.test(id))) throw new Error();
+  if (!refresh) {
+    const inventory = JSON.stringify(await scannerInventory(registryDigest, imageId));
+    if (Buffer.byteLength(inventory) > 65_536) throw new Error();
+    process.stdout.write(inventory);
+    return;
+  }
+  if (typeof inventoryBase64 !== 'string' || typeof inventorySha256 !== 'string'
+    || !/^[0-9a-f]{64}$/.test(inventorySha256) || previous === undefined) throw new Error();
+  const inventory = Buffer.from(inventoryBase64, 'base64');
+  if (inventory.toString('base64') !== inventoryBase64) throw new Error();
+  const { prepareLinuxScannerRefresh } = await import('./dist/document-worker/src/server/tax-filing-cases/document-processor-node.js');
+  const result = await prepareLinuxScannerRefresh({ registryDigest, imageId, inventory, inventorySha256, previous },
+    AbortSignal.timeout(120_000));
+  process.stdout.write(JSON.stringify(result));
+}
+
+async function scannerInventory(registryDigest, imageId) {
+  const { execFileSync } = await import('node:child_process');
+  const { createHash } = await import('node:crypto');
+  const { constants, open, readdir, realpath } = await import('node:fs/promises');
+  const { dirname } = await import('node:path');
+  async function pin(path, executable = false) {
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const state = await handle.stat();
+      if (!state.isFile() || state.uid !== 0 || (state.mode & 0o6022) !== 0 || executable && !(state.mode & 0o111)
+        || state.size < 1 || state.size > 256 * 1024 * 1024 || await realpath(path) !== path) throw new Error();
+      const hash = createHash('sha256');
+      for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
+      return { path, sha256: hash.digest('hex') };
+    } finally { await handle.close(); }
+  }
+  // Docker pins the package versions. The native document check runs all
+  // five --version/-v commands inside the sandbox before accepting a profile.
+  const tools = {};
+  for (const [name, version] of Object.entries({ clamscan: '1.5.5', pdfinfo: '22.12.0',
+    pdftoppm: '22.12.0', vips: '8.14.1', vipsheader: '8.14.1' })) {
+    const path = (name === 'clamscan' ? '/usr/local/bin/' : '/usr/bin/') + name;
+    tools[name] = { ...await pin(path, true), version };
+  }
+  const verifier = await pin('/usr/local/bin/sigtool', true);
+  const launcher = await pin('/usr/local/libexec/jambo-document-sandbox', true);
+  const loader = await pin(await realpath('/lib64/ld-linux-x86-64.so.2'), true);
+  const certificateDirectory = '/usr/local/etc/certs';
+  const certificate = await pin(certificateDirectory + '/clamav.crt');
+  // Ask glibc for the actual transitive list, including ClamAV's dynamically
+  // opened archive readers. No shell, caller paths or neighboring libraries.
+  const libraries = new Set();
+  const readers = ['/usr/local/lib/libclamunrar_iface.so.12', '/usr/local/lib/libclamunrar.so.12'];
+  for (const file of readers) libraries.add(await realpath(file));
+  for (const file of [...Object.values(tools).map(tool => tool.path), verifier.path, ...readers]) {
+    const list = execFileSync(loader.path, ['--list', file], {
+      env: { LANG: 'C', LC_ALL: 'C' }, encoding: 'utf8', timeout: 5000, maxBuffer: 128 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    for (const line of list.trim().split('\n')) {
+      if (/^\s*linux-vdso\.so\.1\s+\(0x[0-9a-f]+\)$/.test(line)) continue;
+      const match = /^\s*(?:\S+\s+=>\s+)?(\/\S+)\s+\(0x[0-9a-f]+\)$/.exec(line);
+      if (!match) throw new Error();
+      const path = await realpath(match[1]);
+      if (!/^\/usr\/(?:local\/lib|lib\/x86_64-linux-gnu)\//.test(path)) throw new Error();
+      if (path !== loader.path) libraries.add(path);
+    }
+  }
+  // The sandbox grants individual files, including font data used to
+  // render a PDF with no embedded font. Never grant a directory tree.
+  const files = ['/etc/ld.so.cache', '/etc/fonts/fonts.conf', '/etc/ssl/openssl.cnf'];
+  for (const [directory, pattern] of [
+    ['/usr/share/fonts/truetype/dejavu', /^DejaVu[A-Za-z-]+\.ttf$/],
+    ['/var/cache/fontconfig', /^[0-9a-f]{32}-le64\.cache-8$/],
+  ]) {
+    for (const name of await readdir(directory)) if (pattern.test(name)) files.push(directory + '/' + name);
+  }
+  // Keep space in the native sandbox's 192 paths for the job, certificate,
+  // six signed inputs and current document.
+  if (!libraries.size || libraries.size > 128 || files.length > 64 || libraries.size + files.length + 11 > 192) throw new Error();
+  const runtimeLibraries = [], runtimeFiles = [];
+  for (const file of [...libraries].sort()) runtimeLibraries.push(await pin(file));
+  for (const file of files.sort()) runtimeFiles.push(await pin(file));
+  const profile = { schema: 1, scratchRoot: '/var/lib/jambo-finance-intake/processor-scratch', ...tools,
+    runtimeLibraries, libraryDirectories: [...new Set(runtimeLibraries.map(file => dirname(file.path)))],
+    executor: { ...launcher, policy: 'landlock-seccomp-v1', arch: 'x64', loader, runtimeFiles },
+    certificateDirectory, certificateFiles: [{ name: 'clamav.crt', sha256: certificate.sha256 }] };
+  return { registryDigest, imageId, profile, sigtoolSha256: verifier.sha256 };
+}
+
+async function runPackagedDocumentScannerSmoke(profileSha256, cleanFictionalPdf, blockedFictionalPdf) {
+  const { default: assert } = await import('node:assert/strict');
+  const { createHash, randomUUID } = await import('node:crypto');
+  const { lstat, readFile, readdir } = await import('node:fs/promises');
+  const { assertDocumentProcessorHost, createDocumentProcessor } = await import(
+    '/app/dist/document-worker/src/server/tax-filing-cases/document-processor-node.js');
+  assert.equal(process.platform, 'linux');
+  assert.equal(process.arch, 'x64');
+  assert.equal(process.getuid(), 1000);
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const profilePath = '/run/jambo-scanner-check/profile.json';
+  const state = await lstat(profilePath);
+  assert.ok(state.isFile() && state.nlink === 1 && [0, 1000].includes(state.uid)
+    && (state.mode & 0o022) === 0 && state.size > 0 && state.size <= 65_536);
+  const bytes = await readFile(profilePath);
+  assert.equal(hash(bytes) === profileSha256, true, 'The pinned tool profile does not match.');
+  const profile = { ...JSON.parse(bytes), scratchRoot: '/tmp/jambo-document-smoke' };
+  assert.equal(profile.executor?.path, '/usr/local/libexec/jambo-document-sandbox');
+  assert.equal(profile.executor?.policy, 'landlock-seccomp-v1');
+  assert.equal(profile.executor?.arch, 'x64');
+  await assertDocumentProcessorHost(profile);
+  let published = [];
+  const processor = createDocumentProcessor(profile, { async publishDerivative(attemptId, page, data) {
+    published.push(data);
+    return { id: hash(`${attemptId}:${page}`), page, sha256: hash(data), sizeBytes: data.length, contentType: 'image/png' };
+  } });
+  function scan(data, contentType) {
+    return processor.process({ bytes: data, sha256: hash(data), sizeBytes: data.length, contentType },
+      randomUUID(), new AbortController().signal, 120_000);
+  }
+  const clean = await scan(Buffer.from(cleanFictionalPdf, 'base64'), 'application/pdf');
+  assert.ok(clean.outcome === 'safe' && published.length === 1, `Clean PDF check failed: ${clean.reason}`);
+  assert.equal(clean.provenance.renderer.name, 'poppler-pdftoppm');
+  assert.equal(clean.provenance.scanner.signatureReceiptSha256, profile.signatures.receiptSha256);
+  const [preview] = published;
+  published = [];
+  const image = await scan(preview, 'image/png');
+  assert.ok(image.outcome === 'safe' && published.length === 1, `Clean image check failed: ${image.reason}`);
+  assert.equal(image.provenance.renderer.name, 'libvips');
+  const blocked = await scan(Buffer.from(blockedFictionalPdf, 'base64'), 'application/pdf');
+  assert.ok(blocked.outcome === 'blocked' && blocked.reason === 'malware', `Antivirus test file was not blocked: ${blocked.reason}`);
+  assert.deepEqual(blocked.derivativeManifest, []);
+  assert.equal(published.length, 1);
+  assert.deepEqual(await readdir(profile.scratchRoot), []);
+  console.log(JSON.stringify({ host: 'linux/x64', sandbox: 'ready', cleanPdf: true, cleanPng: true, antivirusTestBlocked: true }));
 }

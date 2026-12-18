@@ -127,14 +127,14 @@ describe('Document processing jobs', () => {
     return { promise, resolve };
   };
   const copy = value => ({ ...value, data: { ...value.data } });
-  function documentFixture(fixtureTask = task) {
+  function documentFixture(fixtureTask = task, selectedPolicy = policy) {
     const clock = new Date();
-    const state = { row: { name: policy.queueName, id: fixtureTask.attemptId, data: { ...fixtureTask }, state: 'active',
+    const state = { row: { name: selectedPolicy.queueName, id: fixtureTask.attemptId, data: { ...fixtureTask }, state: 'active',
       policy: 'singleton', retryCount: 0, retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15,
       expireInSeconds: 180, heartbeatSeconds: 60, heartbeatOn: new Date(clock), startedOn: new Date(clock),
       createdOn: new Date(clock.getTime() - 1000), singletonKey: null, singletonOn: null,
       groupId: null, groupTier: null, blocked: false, blocking: false, pendingDependencies: 0, deadLetter: null },
-      queue: { name: policy.queueName, ...policy, partition: false, notify: false, deadLetter: null },
+      queue: { name: selectedPolicy.queueName, ...selectedPolicy, partition: false, notify: false, deadLetter: null },
       active: 0, opened: 0, released: 0, ended: 0, touches: 0, completes: 0, failures: 0,
       callbacks: [], reconciles: 0, events: [], hookErrors: [], claimExclusions: [] };
     const behavior = {};
@@ -206,19 +206,19 @@ describe('Document processing jobs', () => {
     const boss = {
       async getQueue(name) { state.events.push(['queue', name]); return { ...state.queue }; },
       async findJobs(name, options) {
-        assert.equal(name, policy.queueName); assert.ok(options.db); assert.equal(options.limit, 1);
+        assert.equal(name, selectedPolicy.queueName); assert.ok(options.db); assert.equal(options.limit, 1);
         return (await options.db.executeSql('fixture:find', [options.id])).rows;
       },
       async touch(name, attempt, options) {
-        assert.equal(name, policy.queueName); assert.ok(options.db);
+        assert.equal(name, selectedPolicy.queueName); assert.ok(options.db);
         return (await options.db.executeSql('fixture:touch', [attempt.id, attempt.retryCount])).rows[0];
       },
       async complete(name, attempt, data, options) {
-        assert.equal(name, policy.queueName); assert.equal(data, undefined); assert.ok(options.db);
+        assert.equal(name, selectedPolicy.queueName); assert.equal(data, undefined); assert.ok(options.db);
         return (await options.db.executeSql('fixture:complete', [attempt.id, attempt.retryCount])).rows[0];
       },
       async fail(name, attempt, data, options) {
-        assert.equal(name, policy.queueName); assert.deepEqual(data, { reason: 'document-processing-failed' }); assert.ok(options.db);
+        assert.equal(name, selectedPolicy.queueName); assert.deepEqual(data, { reason: 'document-processing-failed' }); assert.ok(options.db);
         return (await options.db.executeSql('fixture:fail', [attempt.id, attempt.retryCount])).rows[0];
       },
     };
@@ -232,7 +232,7 @@ describe('Document processing jobs', () => {
       },
     };
     return { state, behavior, boss, pool, ports, job: () => copy(state.row),
-      create: (changes = {}) => createDocumentProcessingJobs({ boss, queuePool: pool, ports, policy, ...changes }),
+      create: (changes = {}) => createDocumentProcessingJobs({ boss, queuePool: pool, ports, policy: selectedPolicy, ...changes }),
       clean() { assert.equal(state.active, 0); assert.equal(state.opened, state.released); assert.equal(state.ended, 0); } };
   }
 
@@ -407,6 +407,104 @@ describe('Document processing jobs', () => {
       await assert.rejects(adapter.process({ ...f.job(), ...delta }, performance.now(), new AbortController().signal), /unavailable/);
     }
     assert.equal(f.state.opened, 0); assert.equal(f.state.callbacks.length, 0); f.clean();
+  });
+
+  test('hosted document queue isolates claim, observation and settlement from the local queue', async t => {
+    const hostedPolicy = { ...policy, queueName: 'case-document-processing-hosted' };
+    const local = documentFixture(), hosted = documentFixture(task, hostedPolicy);
+    const signal = new AbortController().signal;
+    const adapters = [local.create(), hosted.create()];
+    await assert.rejects(adapters[0].process(hosted.job(), performance.now(), signal), /unavailable/);
+    await assert.rejects(adapters[1].process(local.job(), performance.now(), signal), /unavailable/);
+    assert.equal(local.state.opened + hosted.state.opened, 0);
+    assert.throws(() => hosted.create({ concurrency: 2 }), /unavailable/);
+    assert.throws(() => hosted.create({ policy: { ...hostedPolicy, queueName: 'arbitrary-queue' } }), /unavailable/);
+
+    const { PgBoss } = await import('pg-boss');
+    const { Pool } = await import('pg');
+    const operations = [];
+    let selected, installed = true, closed = 0;
+    t.mock.method(PgBoss.prototype, 'start', async () => {});
+    t.mock.method(PgBoss.prototype, 'stop', async () => {});
+    t.mock.method(PgBoss.prototype, 'getQueue', async name => {
+      operations.push(['readiness', name]);
+      return installed ? { ...selected, name: selected.queueName, partition: false, notify: false, deadLetter: null } : null;
+    });
+    t.mock.method(PgBoss.prototype, 'supervise', async name => { operations.push(['supervise', name]); });
+    t.mock.method(PgBoss.prototype, 'fetch', async name => { operations.push(['claim', name]); return []; });
+    t.mock.method(Pool.prototype, 'connect', () => assert.fail('The isolated selection check does not open a database'));
+    t.mock.method(Pool.prototype, 'end', async () => { closed++; });
+    t.mock.method(Pool.prototype, 'query', async (_sql, values) => {
+      if (values) operations.push(['observe', ...values[0]]);
+      return { rows: [{ observedAt: new Date(), queueCount: 1, queuedCount: 0, oldestQueuedAt: null, nextDueAt: null }] };
+    });
+    const settings = { databaseUrl: 'postgresql://fixture.invalid/documents', pollSeconds: 1, concurrency: 1,
+      documentProcessingOnly: true, recoverMissedDocumentWake: true, origin: 'https://example.invalid' };
+    const drains = [];
+    const drain = ports => drainMail({ settings, documentProcessingOnly: true, documentProcessing: { ports, policy: selected },
+      log() {}, signal, generation: () => 0, observe: value => drains.push(value),
+      startupCleanup: () => assert.fail('Document selection must not start Mail cleanup') });
+
+    for (const [index, fixture] of [local, hosted].entries()) {
+      selected = [policy, hostedPolicy][index];
+      await drain(fixture.ports);
+      assert.ok(operations.some(([action]) => action === 'claim'));
+      assert.ok(operations.some(([action]) => action === 'supervise'));
+      assert.ok(operations.some(([action]) => action === 'observe'));
+      assert.ok(operations.every(([, name]) => name === selected.queueName));
+      operations.length = 0;
+      const other = index === 0 ? hostedPolicy.queueName : policy.queueName;
+      const originalQueue = fixture.state.queue;
+      fixture.state.queue = { ...originalQueue, name: other };
+      await assert.rejects(adapters[index].validate(signal), /unavailable/);
+      fixture.state.queue = originalQueue;
+      await adapters[index].validate(signal);
+      await adapters[index].process(fixture.job(), performance.now(), signal);
+      assert.equal(fixture.state.callbacks.length, 1);
+      assert.equal(fixture.state.completes, 1);
+      assert.equal(fixture.state.failures, 0);
+      fixture.clean();
+    }
+    assert.equal(closed, 4);
+    installed = false;
+    selected = hostedPolicy;
+    const before = drains.length, beforeReconcile = hosted.state.reconciles;
+    await drain(hosted.ports);
+    assert.equal(drains.filter(Boolean).length, drains.slice(0, before).filter(Boolean).length);
+    assert.equal(hosted.state.reconciles, beforeReconcile);
+    assert.ok(operations.every(([action, name]) => action === 'readiness' && name === hostedPolicy.queueName));
+    assert.equal(closed, 6);
+    for (const unsafeSettings of [{ ...settings, parallelDocumentChecks: true }, { ...settings, recoverMissedDocumentWake: undefined }]) {
+      if (unsafeSettings.recoverMissedDocumentWake === undefined) delete unsafeSettings.recoverMissedDocumentWake;
+      await assert.rejects(drainMail({ settings: unsafeSettings, documentProcessingOnly: true,
+        documentProcessing: { ports: hosted.ports, policy: hostedPolicy }, signal }), /dedicated singleton worker/);
+    }
+    await assert.rejects(drainMail({ settings: { concurrency: 2 }, documentProcessing: { ports: hosted.ports, policy: hostedPolicy },
+      signal }), /dedicated singleton worker/);
+    assert.equal(closed, 6);
+  });
+
+  test('hosted document queue recovery checks the selected name without changing the local default', async t => {
+    const { Client } = await import('pg');
+    const { requireEmptyDocumentQueue } = await import('../dist/main.js');
+    const connection = 'postgresql://jambo_document_queue@fixture.invalid/documents?sslmode=verify-full';
+    const hosted = 'case-document-processing-hosted';
+    const checked = [];
+    let connects = 0, ends = 0;
+    t.mock.method(Client.prototype, 'connect', async () => { connects++; });
+    t.mock.method(Client.prototype, 'end', async () => { ends++; });
+    t.mock.method(Client.prototype, 'query', async (sql, values) => {
+      if (!sql.startsWith('SELECT')) return;
+      assert.match(sql, /WHERE name = \$1/);
+      checked.push(values[0]);
+      return { rows: [{ empty: values[0] === policy.queueName }] };
+    });
+    await requireEmptyDocumentQueue(connection);
+    await assert.rejects(requireEmptyDocumentQueue(connection, hosted), /unavailable/);
+    await assert.rejects(requireEmptyDocumentQueue(connection, 'arbitrary-queue'), /unavailable/);
+    assert.deepEqual(checked, [policy.queueName, hosted]);
+    assert.equal(connects, 2);
+    assert.equal(ends, 2);
   });
 
   test('parallel mode admits only the reviewed alternate slot and the database claim’s exact native retry', async () => {

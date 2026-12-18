@@ -8,8 +8,9 @@ export type DocumentProcessingPorts = Readonly<{
   process(task: DocumentProcessingTask, claim: Readonly<{ jobId: string; retryCount: number }>,
     remainingMilliseconds: number, signal: AbortSignal): Promise<void>;
 }>;
+export type DocumentProcessingQueueName = 'case-document-processing' | 'case-document-processing-hosted';
 export type DocumentProcessingPolicy = Readonly<{
-  queueName: 'case-document-processing'; policy: 'singleton';
+  queueName: DocumentProcessingQueueName; policy: 'singleton';
   expireInSeconds: 180; heartbeatSeconds: 60; touchIntervalSeconds: 20;
   processorBudgetMilliseconds: 120000; retryLimit: 2; retryDelay: 5;
   retryBackoff: true; retryDelayMax: 15; maxAgeMilliseconds: 300000;
@@ -17,10 +18,11 @@ export type DocumentProcessingPolicy = Readonly<{
 type Boss = Pick<PgBoss, 'getQueue' | 'findJobs' | 'touch' | 'complete' | 'fail'>;
 type Job = JobWithMetadata<DocumentProcessingTask>;
 type Attempt = Readonly<{ id: string; retryCount: number }>;
-const queueName = 'case-document-processing';
+const localQueueName = 'case-document-processing';
+const hostedQueueName = 'case-document-processing-hosted';
 const secondSlot = 'document-check-slot-2';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const fixed: DocumentProcessingPolicy = Object.freeze({ queueName, policy: 'singleton', expireInSeconds: 180,
+const fixed: DocumentProcessingPolicy = Object.freeze({ queueName: localQueueName, policy: 'singleton', expireInSeconds: 180,
   heartbeatSeconds: 60, touchIntervalSeconds: 20, processorBudgetMilliseconds: 120000,
   retryLimit: 2, retryDelay: 5, retryBackoff: true, retryDelayMax: 15, maxAgeMilliseconds: 300000 });
 // An ignored callback retains its slot across factories and restarted drains.
@@ -29,9 +31,15 @@ let callbackOwner: symbol | undefined;
 const activeCallbacks = new Map<string | null, string | null>();
 const unavailable = () => new Error('Document processing jobs are unavailable.');
 
+function isDocumentProcessingQueueName(value: unknown): value is DocumentProcessingQueueName {
+  return value === localQueueName || value === hostedQueueName;
+}
+
 /** The deployment caller must first stop producers. A parked worker snapshot
  * cannot prove that active jobs and future retries have finished. */
-export async function requireEmptyDocumentQueue(connectionString: string): Promise<void> {
+export async function requireEmptyDocumentQueue(connectionString: string,
+  queueName: DocumentProcessingQueueName = localQueueName): Promise<void> {
+  if (!isDocumentProcessingQueueName(queueName)) throw unavailable();
   const client = new Client({ connectionString, enableChannelBinding: true, connectionTimeoutMillis: 5000,
     query_timeout: 10_000, application_name: 'jambo-finance-document-queue-check' });
   client.on('error', () => {});
@@ -68,13 +76,13 @@ function task(value: DocumentProcessingTask): DocumentProcessingTask {
 function sameTask(left: DocumentProcessingTask, right: DocumentProcessingTask) {
   return left.caseId === right.caseId && left.versionId === right.versionId && left.attemptId === right.attemptId;
 }
-function requireQueue(value: Queue | null) {
+function requireQueue(value: Queue | null, queueName: DocumentProcessingQueueName) {
   if (!value || value.name !== queueName || value.policy !== 'singleton' || value.partition !== false
     || value.notify !== false || value.deadLetter != null || value.expireInSeconds !== fixed.expireInSeconds
     || value.heartbeatSeconds !== fixed.heartbeatSeconds || value.retryLimit !== fixed.retryLimit
     || value.retryDelay !== fixed.retryDelay || value.retryBackoff !== true || value.retryDelayMax !== fixed.retryDelayMax) throw unavailable();
 }
-function requireJob(value: Job, expected: DocumentProcessingTask, concurrency: 1 | 2) {
+function requireJob(value: Job, expected: DocumentProcessingTask, concurrency: 1 | 2, queueName: DocumentProcessingQueueName) {
   if (!value || value.name !== queueName || value.id !== expected.attemptId || value.state !== 'active'
     || !sameTask(task(value.data), expected) || value.policy !== 'singleton'
     || (value.singletonKey !== null && (concurrency === 1 || value.singletonKey !== secondSlot))
@@ -107,12 +115,17 @@ export function createDocumentProcessingJobs(options: Readonly<{
   concurrency?: 1 | 2;
 }>) {
   if (!options || !plain(options.policy, Object.keys(fixed))
-    || Object.keys(fixed).some(key => options.policy[key as keyof DocumentProcessingPolicy] !== fixed[key as keyof DocumentProcessingPolicy])
+    || !isDocumentProcessingQueueName(options.policy.queueName)
+    || Object.keys(fixed).some(key => key !== 'queueName'
+      && options.policy[key as keyof DocumentProcessingPolicy] !== fixed[key as keyof DocumentProcessingPolicy])
     || options.concurrency !== undefined && options.concurrency !== 1 && options.concurrency !== 2
+    // The optional two-slot native claim function is tied to the legacy local queue.
+    || options.policy.queueName === hostedQueueName && options.concurrency === 2
     || typeof options.queuePool?.connect !== 'function'
     || ['getQueue', 'findJobs', 'touch', 'complete', 'fail'].some(key => typeof options.boss?.[key as keyof Boss] !== 'function')
     || typeof options.ports?.reconcile !== 'function' || typeof options.ports.process !== 'function') throw unavailable();
   const { boss, queuePool } = options;
+  const { queueName } = options.policy;
   const concurrency = options.concurrency ?? 1;
   const owner = Symbol();
   const reconcile = options.ports.reconcile.bind(options.ports), processTask = options.ports.process.bind(options.ports);
@@ -174,7 +187,7 @@ export function createDocumentProcessingJobs(options: Readonly<{
       const found = await boss.findJobs<DocumentProcessingTask>(queueName, { id: attempt.id, limit: 1, db });
       active(signal);
       if (found.length !== 1) throw unavailable();
-      const current = found[0]; requireJob(current, expected, concurrency);
+      const current = found[0]; requireJob(current, expected, concurrency, queueName);
       if (current.retryCount !== attempt.retryCount || current.singletonKey !== slot) throw unavailable();
       const clock = await db.executeSql('SELECT clock_timestamp() AS now', []);
       const now = clock.rows[0]?.now;
@@ -196,7 +209,7 @@ export function createDocumentProcessingJobs(options: Readonly<{
     queueName,
     async validate(signal: AbortSignal = new AbortController().signal) {
       if (callbackOwner !== undefined) throw unavailable();
-      requireQueue(await boss.getQueue(queueName));
+      requireQueue(await boss.getQueue(queueName), queueName);
       if (concurrency === 2) await queueTransaction(signal, async db => {
         const configured = await db.executeSql(`SELECT pg_catalog.has_function_privilege(
           pg_catalog.to_regprocedure('application_jobs.claim_document_processing_job(uuid[])'),'EXECUTE') AS allowed`, []);
@@ -218,7 +231,7 @@ export function createDocumentProcessingJobs(options: Readonly<{
         const jobs = await boss.findJobs<DocumentProcessingTask>(queueName, { id: winner.id, limit: 1, db });
         const [job] = jobs;
         if (jobs.length !== 1 || job.id !== winner.id || job.retryCount !== winner.retryCount) throw unavailable();
-        requireJob(job, task(job.data), concurrency);
+        requireJob(job, task(job.data), concurrency, queueName);
         return job;
       }, job => {
         if (job) requireCallbackSlot(job.data.versionId, job.id);
@@ -244,7 +257,7 @@ export function createDocumentProcessingJobs(options: Readonly<{
     },
     async process(job: Job, fetchStarted: number, signal: AbortSignal): Promise<void> {
       active(signal);
-      const expected = task(job?.data); requireJob(job, expected, concurrency);
+      const expected = task(job?.data); requireJob(job, expected, concurrency, queueName);
       const attempt: Attempt = Object.freeze({ id: job.id, retryCount: job.retryCount });
       const slot = job.singletonKey;
       const elapsed = performance.now() - fetchStarted;

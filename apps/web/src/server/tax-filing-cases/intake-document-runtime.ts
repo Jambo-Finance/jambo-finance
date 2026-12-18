@@ -17,7 +17,7 @@ import { isUuidV4 } from '../../lib/route-identifiers';
 import { resolveCurrentSession } from '../authentication/current-session';
 import { lockDashboardSessionAccess } from '../authentication/session-access';
 import { getDatabase } from '../database';
-import { createIntakeDocumentSafetyService } from './document-safety';
+import { createIntakeDocumentSafetyService, documentSafetyPolicy } from './document-safety';
 import { lockIntakeAccount } from './intake';
 import { createIntakeCaseRuntime, getConfiguredIntakeMockCaseIds, getIntakeMockConfiguration,
   getIntakeMockRuntime } from './intake-mock-runtime';
@@ -44,6 +44,7 @@ async function assertPinnedProcessorProfile(path: string, expectedSha256 = proce
       if (!state.isFile() || state.size < 1 || state.size > 2_097_152) unavailable();
       const bytes = await file.readFile();
       if (bytes.length !== state.size || createHash('sha256').update(bytes).digest('hex') !== expectedSha256) unavailable();
+      return bytes;
     } finally { await file.close(); }
   } catch { unavailable(); }
 }
@@ -162,25 +163,40 @@ function bindDocumentRuntime<Config extends Parameters<typeof createIntakeCaseRu
       const result = await transaction.execute<{ admitted: boolean }>(sql`SELECT ${accessPredicate(binding)} AS admitted`);
       if (result.rows[0]?.admitted !== true) forbidden();
     },
-  }, createIntakeDocumentSafetyService({ wakeAfterCommit }));
+  }, createIntakeDocumentSafetyService({ wakeAfterCommit, processingStoreId: storage.processingStoreId }));
 }
 
 /** The owning server installs an explicit custody and processor. Case scope
  * comes from the active native session and the current saved owner grant. */
 export async function createOrdinaryDraftDocumentRuntime({ processorProfilePath, processorProfileSha256: expectedSha256,
-  root, storage, reservedPracticeCaseIds, wakeAfterCommit }:
-  DocumentRuntimeOptions & Readonly<{ reservedPracticeCaseIds: readonly string[]; wakeAfterCommit?: true }>) {
+  root, storage, reservedPracticeCaseIds, wakeAfterCommit, hostedDraftId }:
+  DocumentRuntimeOptions & Readonly<{ reservedPracticeCaseIds: readonly string[]; wakeAfterCommit?: true; hostedDraftId?: string }>) {
   if (!isAbsolute(root) || root.includes('\0') || !storage || !reservedPracticeCaseIds.every(exactUuid)) unavailable();
   const reserved = new Set([...reservedPracticeCaseIds, ...(getConfiguredIntakeMockCaseIds() ?? [])]);
-  await assertPinnedProcessorProfile(processorProfilePath, expectedSha256);
+  const bytes = await assertPinnedProcessorProfile(processorProfilePath, expectedSha256);
+  let validUntil = Infinity;
+  if (hostedDraftId !== undefined) {
+    if (!exactUuid(hostedDraftId) || reserved.has(hostedDraftId) || !wakeAfterCommit
+      || !expectedSha256 || !storage.cloudCustody || !storage.processingStoreId || !storage.usesCloudCustody(hostedDraftId)) unavailable();
+    const { signatures } = JSON.parse(bytes.toString('utf8'));
+    const now = Date.now();
+    for (const date of [signatures?.publishedAt, signatures?.verifiedAt]) {
+      const time = Date.parse(date);
+      if (!Number.isFinite(time) || time > now) unavailable();
+      validUntil = Math.min(validUntil, time + documentSafetyPolicy.maximumEvidenceHours * 3_600_000);
+    }
+    if (now >= validUntil) unavailable();
+  }
   return Object.freeze({
-    previewStorage: Object.freeze({ readDerivative: storage.readDerivative }),
+    previewStorage: hostedDraftId ? undefined : Object.freeze({ readDerivative: storage.readDerivative }),
     requestedFileStorage(caseId: string) {
-      if (!exactUuid(caseId) || reserved.has(caseId) || !storage.usesCloudCustody(caseId)) return;
+      if (hostedDraftId || !exactUuid(caseId) || reserved.has(caseId) || !storage.usesCloudCustody(caseId)) return;
       return Object.freeze({ usesCloudCustody: storage.usesCloudCustody, readDerivative: storage.readDerivative,
         stageReceive: storage.stageReceive, stageRetry: storage.stageRetry, receive: storage.receive, retry: storage.retry });
     },
     async forOwnDraft(headers: Headers, caseId: string, signal?: AbortSignal) {
+      if (hostedDraftId && caseId !== hostedDraftId) return null;
+      if (Date.now() >= validUntil) unavailable();
       if (!exactUuid(caseId) || reserved.has(caseId) || storage.cloudCustody && !storage.usesCloudCustody(caseId)) return null;
       signal?.throwIfAborted();
       const binding = await resolveCurrentSession(headers);
@@ -221,6 +237,7 @@ export async function createOrdinaryDraftDocumentRuntime({ processorProfilePath,
       }, { isolationLevel: 'read committed' });
       signal?.throwIfAborted();
       if (!scope) return null;
+      if (Date.now() >= validUntil) unavailable();
       const configuration = Object.freeze({ root, caseIds: Object.freeze([caseId]) });
       return { viewerUserId: scope.clientUserId,
         runtime: bindDocumentRuntime(configuration, storage, scope, undefined, wakeAfterCommit) };
@@ -228,22 +245,29 @@ export async function createOrdinaryDraftDocumentRuntime({ processorProfilePath,
   });
 }
 
-let deployedDocuments: { settings: string; runtime: ReturnType<typeof createOrdinaryDraftDocumentRuntime> } | undefined;
+let deployedDocuments: { settings: string; hostedDraftId?: string;
+  runtime: ReturnType<typeof createOrdinaryDraftDocumentRuntime> } | undefined;
 
 /** Release origin and database selection precede any provider construction.
- * A missing release setting leaves ordinary document capability unavailable. */
-export async function getOrdinaryIntakeDocumentRuntime(origin: string) {
+ * The development website also requires its exact selected draft. */
+export async function getOrdinaryIntakeDocumentRuntime(origin: string, caseId?: string) {
   const settings = process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT;
   if (!settings || origin !== getAuthenticationOrigin()) return;
-  const [{ readCustomerReleaseStatus }, { readIntakeDocumentDeployment, documentWakeSocketPath }] = await Promise.all([
+  const [{ readCustomerReleaseStatus, readDevelopmentUploadTarget }, { readIntakeDocumentDeployment, documentWakeSocketPath }] = await Promise.all([
     import('../../configuration/customer-release'), import('../../configuration/intake-document-deployment'),
   ]);
-  if (readCustomerReleaseStatus() !== 'ready'
-    || process.env.JAMBO_DOCUMENT_WAKE_SOCKET_PATH !== documentWakeSocketPath
+  let hostedDraftId: string | undefined;
+  if (process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined) {
+    hostedDraftId = readDevelopmentUploadTarget(origin)?.taxFilingCaseId;
+    if (!hostedDraftId || hostedDraftId !== caseId) return;
+  } else if (readCustomerReleaseStatus() !== 'ready') return;
+  if (process.env.JAMBO_DOCUMENT_WAKE_SOCKET_PATH !== documentWakeSocketPath
     || process.env.MAIL_WAKE_SOCKET_PATH === documentWakeSocketPath) return;
-  if (deployedDocuments?.settings === settings) return deployedDocuments.runtime;
+  if (deployedDocuments?.settings === settings && deployedDocuments.hostedDraftId === hostedDraftId) return deployedDocuments.runtime;
   const profile = readIntakeDocumentDeployment(settings);
   if (!profile || process.platform === 'linux' && !profile.processorProfileSha256) return;
+  if (hostedDraftId && (!profile.processorProfileSha256 || profile.root !== '/var/lib/jambo-finance-intake'
+    || profile.processorProfilePath !== '/run/jambo-scanner-check/profile.json')) return;
   const runtime = (async () => {
     // Verify the pinned bytes before constructing any hosted credential provider.
     await assertPinnedProcessorProfile(profile.processorProfilePath, profile.processorProfileSha256);
@@ -251,9 +275,9 @@ export async function getOrdinaryIntakeDocumentRuntime(origin: string) {
     const storage = await createHostedReleaseIntakeDocumentStorage(profile.root, profile.storage);
     return createOrdinaryDraftDocumentRuntime({ processorProfilePath: profile.processorProfilePath,
       processorProfileSha256: profile.processorProfileSha256, root: profile.root,
-      storage, reservedPracticeCaseIds: getConfiguredIntakeMockCaseIds() ?? [], wakeAfterCommit: true });
+      storage, hostedDraftId, reservedPracticeCaseIds: getConfiguredIntakeMockCaseIds() ?? [], wakeAfterCommit: true });
   })();
-  deployedDocuments = { settings, runtime };
+  deployedDocuments = { settings, hostedDraftId, runtime };
   try { return await runtime; }
   catch {
     if (deployedDocuments?.runtime === runtime) deployedDocuments = undefined;

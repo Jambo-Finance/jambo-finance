@@ -8,6 +8,9 @@ function closeRequest(): Response {
 }
 
 async function createIntakeResponse(admitted: Request): Promise<Response> {
+  if (process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined
+    && (process.env.JAMBO_INTAKE_MOCK_ENABLED === 'true' || process.env.JAMBO_INTAKE_MOCK_CASE_IDS !== undefined
+      || process.env.JAMBO_LOCAL_JOINT_W2_REPLACEMENT !== undefined)) return closeRequest();
   const { createIntakeRequestHandler } = await import('@/server/tax-filing-cases/intake-handler');
   const fallbackGuided = process.env.JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED === 'true'
     ? (await import('@/server/tax-filing-cases/intake-guided')).createQuestionsOnlyGuidedIntakeAdapter(process.env) : undefined;
@@ -52,7 +55,7 @@ async function createIntakeResponse(admitted: Request): Promise<Response> {
     ...(process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT ? {
       async readCheckedDocumentsViewer(headers: Headers, caseId: string, signal: AbortSignal) {
         const { getOrdinaryIntakeDocumentRuntime } = await import('@/server/tax-filing-cases/intake-document-runtime');
-        const runtime = await getOrdinaryIntakeDocumentRuntime(origin);
+        const runtime = await getOrdinaryIntakeDocumentRuntime(origin, caseId);
         return (await runtime?.forOwnDraft(headers, caseId, signal))?.viewerUserId;
       },
     } : {}),

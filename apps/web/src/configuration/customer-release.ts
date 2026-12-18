@@ -1,11 +1,16 @@
 import 'server-only';
 
-import { readCustomerReleaseTargetStatus } from '../../scripts/customer-release-target.mjs';
+import { readCustomerReleaseTargetStatus, readDevelopmentUploadTargetSettings } from '../../scripts/customer-release-target.mjs';
 import { getAuthenticationOrigin } from './authentication-access';
 
 /** Opt in only after the operator has verified the separate customer database. */
 export function readCustomerReleaseStatus(): 'not-selected' | 'ready' | 'unavailable' {
   return readCustomerReleaseTargetStatus(process.env, getAuthenticationOrigin());
+}
+
+export function readDevelopmentUploadTarget(origin: string) {
+  if (origin !== getAuthenticationOrigin()) return;
+  return readDevelopmentUploadTargetSettings(process.env, origin);
 }
 
 type CustomerRegistrationPolicy = { state: 'development' | 'open' }

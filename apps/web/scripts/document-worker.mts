@@ -7,7 +7,7 @@ import { Pool } from 'pg';
 import { startWorker } from '@jambo-finance/worker';
 import { documentWakeSocketPath, readIntakeDocumentWorkerDeployment } from '../src/configuration/intake-document-deployment.ts';
 import { createDocumentProcessingDatabase, documentSafetyPolicy } from '../src/server/tax-filing-cases/document-model.ts';
-import { createDocumentProcessingPorts, enqueueDocumentProcessing, recheckExpiredDocument,
+import { createDocumentProcessingPorts, documentProcessingQueue, enqueueDocumentProcessing, recheckExpiredDocument,
   type ExactExpiredDocumentRecheck } from '../src/server/tax-filing-cases/document-processing.ts';
 import { assertDocumentProcessorHost, createDocumentProcessor, type DocumentProcessorToolProfile }
   from '../src/server/tax-filing-cases/document-processor-node.ts';
@@ -17,7 +17,7 @@ import type { IntakeS3ReleaseSdk } from '../src/server/tax-filing-cases/intake-s
 
 // The selected processor and queue policy are owned by the operator.
 export const documentProcessorProfileSha256 = '31ff1d316c193bf0b52f97a6b6f3177e74d1e88203a546f46c042c0369d616ab';
-const policy = Object.freeze({ queueName: 'case-document-processing', policy: 'singleton',
+const policy = Object.freeze({ policy: 'singleton',
   expireInSeconds: 180, heartbeatSeconds: 60, touchIntervalSeconds: 20,
   processorBudgetMilliseconds: 120000, retryLimit: 2, retryDelay: 5,
   retryBackoff: true, retryDelayMax: 15, maxAgeMilliseconds: 300000 } as const);
@@ -124,6 +124,11 @@ export async function startDocumentWorker(environment: NodeJS.ProcessEnv, log = 
   const configured = configuration(environment);
   const profile = await readWorkerProfile(configured);
   const storage = await createDocumentWorkerStorage(configured, environment);
+  const { processingStoreId } = storage;
+  const queueName = documentProcessingQueue(processingStoreId);
+  if (Boolean(configured.release) !== (queueName === 'case-document-processing-hosted')) {
+    throw new Error('Document storage and worker queue do not match.');
+  }
   const processor = createDocumentProcessor(profile, storage);
   const pool = new Pool({ connectionString: configured.domain, enableChannelBinding: true, max: 1,
     idleTimeoutMillis: 5000, connectionTimeoutMillis: 5000,
@@ -136,8 +141,8 @@ export async function startDocumentWorker(environment: NodeJS.ProcessEnv, log = 
     const database = createDocumentProcessingDatabase(pool);
     const ports = createDocumentProcessingPorts({ database, storage, processor, processorId,
       // Reconciliation already runs inside an active document drain.
-      enqueue: (transaction, task) => enqueueDocumentProcessing(transaction, task, { wakeMailWorker: false }) });
-    const documentProcessing = { ports, policy,
+      enqueue: (transaction, task) => enqueueDocumentProcessing(transaction, task, { wakeMailWorker: false, processingStoreId }) });
+    const documentProcessing = { ports, policy: { ...policy, queueName },
       requireCurrentSignatures: configured.release ? () => requireCurrentSignatures(profile) : undefined };
     const worker = await startWorker(environment, log, { documentProcessingOnly: true, documentProcessing });
     let stopped: Promise<void> | undefined;

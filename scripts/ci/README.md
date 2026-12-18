@@ -124,14 +124,17 @@ The host owns Caddy. Actions delivers Web and Nginx. Check two visits to
 on a repeat within two seconds. An initial Swahili visit saves a private cookie.
 Other cookies, authorization and query strings bypass this cache.
 
-The owner runs `SCANNER_SETUP` in the private [Terminal handoff](leaseweb-terminal-handoff.txt)
-once before pushing the four-image release. Keep the December 16 login.
-The check runs the engine offline with clean and marked samples. A staged
-image does not consume jobs. Only an owner-selected profile can start it.
-Use `pnpm test ci-runtime document-worker-release` for recovery and the
-[native scanner check](../../apps/web/scripts/apply-neon-development.md#native-scanner-check)
-with current signed definitions before activation. Restore with unchanged
-settings only. Never drop a scanner with work still queued.
+For the one-draft exercise, the owner uses the private [Terminal handoff](leaseweb-terminal-handoff.txt).
+`scanner-install` checks the running website and the exact saved release before
+accepting new delivery tools. Actions stages the scanner and tests Linux
+isolation. Only `upload-start` opens the test, using the same four images
+and two temporary storage logins. The [updater](../../infrastructure/refresh-scanner.py)
+checks signed definitions, clean examples and a blocked example before
+activation. Hourly updates leave unchanged expiry dates intact. `upload-stop`
+restores Web first and keeps the scanner if work remains. Hold releases
+until the original pair is restored. Use `pnpm test ci-runtime document-worker-release`
+for offline recovery and the [native check](../../apps/web/scripts/apply-neon-development.md#native-scanner-check)
+on the exact Linux image.
 Keep the original November package for recovery of the host tools.
 The [Leaseweb Edge Field Guide](<../../../jambo-codex-dev-edge/output/pdf/Leaseweb Edge Field Guide.pdf#page=13>)
 covers migration on pages 12–13, including Jambo Finance’s checkpoint, and

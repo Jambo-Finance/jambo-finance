@@ -14,6 +14,7 @@ export type CustodyLocator = Readonly<{
 }>;
 export type DocumentCustody = Readonly<{
   provider: CustodyProvider;
+  storeId: string;
   validateLocator(identity: CustodyIdentity, locator: CustodyLocator): void;
   put(identity: CustodyIdentity, bytes: Buffer): Promise<CustodyLocator>;
   recover(identity: CustodyIdentity): Promise<CustodyLocator | null>;
@@ -354,5 +355,5 @@ function createS3Custody(config: IntakeS3CustodyConfiguration, namespace: typeof
     try { return await readExact(identity, locator, signal); }
     catch (error) { throw safeError(error, signal); }
   }
-  return Object.freeze({ provider, validateLocator, put, recover, read });
+  return Object.freeze({ provider, storeId, validateLocator, put, recover, read });
 }

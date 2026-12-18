@@ -112,6 +112,10 @@ export async function drainMail(options: DrainOptions) {
   }
   const documentConcurrency = documentProcessingOnly && 'parallelDocumentChecks' in settings
     && settings.parallelDocumentChecks === true ? 2 : 1;
+  if (options.documentProcessing?.policy?.queueName === 'case-document-processing-hosted'
+    && (!documentProcessingOnly || !('recoverMissedDocumentWake' in settings) || documentConcurrency !== 1)) {
+    throw new Error('Hosted document processing requires its dedicated singleton worker.');
+  }
   const { readReviewReadyLink, readReplacementNeededLink, readFilingUpdateLink, readDocumentRequestLink } = options;
   const caseNoticeReaders = [readReviewReadyLink, readReplacementNeededLink, readFilingUpdateLink, readDocumentRequestLink]
     .filter(reader => reader !== undefined);
