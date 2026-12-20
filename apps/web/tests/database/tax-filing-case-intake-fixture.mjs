@@ -1978,7 +1978,7 @@ export async function createIntakeRuntime(pool, options) {
         getIntakeMockConfiguration: () => features && (!features.guided || !features.mock) ? undefined : normalDocuments.configuration,
       }]] : []),
     ]);
-    if (realDocumentConfiguration?.staffFacts || freshCustomer) {
+    if (realDocumentConfiguration?.staffFacts || freshCustomer || normalMock) {
       replacements.set(file('server/staff-session/founder-evidence'), runtime);
     }
     if (realDocumentConfiguration?.staffFacts || ordinaryStaffHandoff) {

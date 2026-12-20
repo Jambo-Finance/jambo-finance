@@ -2954,6 +2954,7 @@ describe('Reviewed preparation facts', () => {
 
   test('synthetic W-2 facts bind native authority, exact sources and append-only review outcomes', { timeout: 180_000 }, async t => {
     const manualFilingOnly = process.env.JAMBO_CASE_MANUAL_FILING_EVIDENCE === '1';
+    const filingSummaryOnly = process.env.JAMBO_CASE_MANUAL_FILING_EVIDENCE === 'dashboard';
     const manualFilingRegistrarOnly = process.env.JAMBO_TEST_SECTION === 'manual-filing-registrar';
     const preparationFeeEvidence = manualFilingOnly && process.env.JAMBO_CASE_PREPARATION_FEE_EVIDENCE === '1';
     const joinedOrdinarySend = process.env.JAMBO_TEST_SECTION === 'review-send-checkout-mail';
@@ -3032,7 +3033,8 @@ describe('Reviewed preparation facts', () => {
     runtime = await createIntakeRuntime(pool, { fixtureOwnerPool: owner, normalMock, nativeBrowserOrigin, currentRuntime });
     const replacements = preparationDependencies(runtime, [['server/tax-filing-cases/case-lists', runtime]]);
     const service = 'server/tax-filing-cases/preparation-facts';
-    const names = [service, 'server/tax-filing-cases/reviewed-return', 'server/tax-filing-cases/reviewed-return-model',
+    const names = [service, 'database/tax-filing-case-file-requests',
+      'server/tax-filing-cases/reviewed-return', 'server/tax-filing-cases/reviewed-return-model',
       'server/tax-filing-cases/reviewed-return-handler', 'server/tax-filing-cases/reviewed-return-custody', 'server/tax-filing-cases/request',
       'server/tax-filing-cases/preparation-notice-issues',
       'server/tax-filing-cases/document-original-export', 'server/tax-filing-cases/document-original-export-custody',
@@ -3347,6 +3349,14 @@ describe('Reviewed preparation facts', () => {
       grant_id,assignment_id,eligibility_kind,qualification_id,actor_user_id,actor_session_id,membership_revision,policy_version,
       source_snapshot,source_token FROM tax_filing_preparation_fact_review WHERE case_id=$1 ORDER BY revision`, [prepared.caseId])).rows;
 
+    function approvalOf({ returnVersionId, reviewRevision }) {
+      return { returnVersionId, reviewRevision };
+    }
+    if (filingSummaryOnly) {
+      await t.test('a verified unsent return keeps its approval without a transmission', verifyDeployedReviewedReturn);
+      await t.test('filing results follow the approval for each jurisdiction', runFilingScenarios);
+      return;
+    }
     if (manualFilingRegistrarOnly) {
       await t.test('restricted ProWeb registrar binds verified office evidence and exact native filing actions', verifyDeployedReviewedReturn);
       return;
@@ -3935,13 +3945,15 @@ describe('Reviewed preparation facts', () => {
       });
       async function saveTransmission(id, revision, outcome) {
         const evidenceId = randomUUID();
+        const followUp = outcome === 'NOT_TRANSMITTED'
+          ? sql`'validation',${worker.userId},clock_timestamp()+interval '1 day'` : sql`NULL,NULL,NULL`;
         await operator(async tx => {
           await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_evidence
             (id,case_id,office_id,lane,jurisdiction,return_version_id,review_revision,kind,package_evidence_id,outcome,
-             transmission_binding_id,source_sha256,custody_id,occurred_at,verified_at,verified_by_user_id)
+             transmission_binding_id,source_sha256,custody_id,occurred_at,verified_at,verified_by_user_id,reason_code,follow_up_user_id,due_at)
             VALUES(${evidenceId},${caseId},${officeId},'office','federal',${approved.returnVersionId},${approved.reviewRevision},
               'transmission',${packageEvidenceId},${outcome},${transmissionBindingId},${copy.sha256},${randomUUID()},
-              clock_timestamp(),clock_timestamp(),${backup.userId})`);
+              clock_timestamp(),clock_timestamp(),${backup.userId},${followUp})`);
           await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_event
             (id,case_id,office_id,lane,jurisdiction,revision,package_evidence_id,evidence_id,return_version_id,review_revision,
              grant_id,action,outcome,attempt_id,attempt_number,transmission_binding_id,actor_user_id,actor_session_id,request_id,payload_hash)
@@ -3954,6 +3966,16 @@ describe('Reviewed preparation facts', () => {
       const uncertain = await readDashboard(officePolicy);
       assert.deepEqual(uncertain.review.allowedActions, ['request-changes', 'decline']);
       assert.equal(uncertain.verifiedFiling, undefined);
+      if (filingSummaryOnly) {
+        await saveTransmission(randomUUID(), 2, 'NOT_TRANSMITTED');
+        const unsent = await readDashboard(officePolicy);
+        const [result] = unsent.verifiedFiling.jurisdictions;
+        assert.deepEqual(result.approval, approvalOf(approved));
+        assert.equal(result.status, 'VALIDATION_FAILED');
+        assert.equal(result.nextAction, 'staff-correction');
+        assert.equal(result.transmission, null);
+        return;
+      }
       await saveTransmission(randomUUID(), 2, 'SUBMITTED');
       const sent = await readDashboard(officePolicy);
       assert.deepEqual(sent.review.allowedActions, []);
@@ -3961,6 +3983,7 @@ describe('Reviewed preparation facts', () => {
       assert.equal(sent.review.published.returnCopy.sha256, copy.sha256);
       assert.equal(sent.verifiedFiling.source, 'verified-agency');
       assert.equal(sent.verifiedFiling.taxFilingCaseId, caseId);
+      assert.deepEqual(sent.verifiedFiling.jurisdictions[0].approval, approvalOf(approved));
       assert.deepEqual(sent.verifiedFiling.jurisdictions.map(({ jurisdiction, status, transmission }) =>
         [jurisdiction.kind, status, transmission.returnVersionId, transmission.reviewRevision]),
       [['federal', 'SUBMITTED', approved.returnVersionId, approved.reviewRevision]]);
@@ -4677,7 +4700,8 @@ describe('Reviewed preparation facts', () => {
         if (!blocked.ok) throw blocked.error;
         return saved.value;
       }
-      const scenarios = manualFilingOnly ? ['California correction'] : ['Texas clean', 'California correction', 'Texas validation failure'];
+      const scenarios = manualFilingOnly ? ['California correction'] :
+        [...(filingSummaryOnly ? [] : ['Texas clean']), 'California correction', 'Texas validation failure'];
       for (const scenario of scenarios) await t.test(scenario, async () => {
         const hasState = scenario === 'California correction';
         const { caseId, worker, client, submission } = await prepare({ residenceState: hasState ? 'CA' : 'TX' });
@@ -4811,7 +4835,9 @@ describe('Reviewed preparation facts', () => {
           assert.equal(failed.status, 'VALIDATION_FAILED');
           assert.deepEqual(await write(administrator, warning), failed);
           await write(reconciler, observe(failed, 1, 'ACCEPTED'), 409, 'FILING_ATTEMPT_UNAVAILABLE');
-          assert.equal((await dashboard()).filingSummary.jurisdictions[0].nextAction, 'staff-correction');
+          const [validation] = (await dashboard()).filingSummary.jurisdictions;
+          assert.equal(validation.nextAction, 'staff-correction');
+          assert.deepEqual(validation.approval, approvalOf(starting));
           assert.equal((await read(administrator)).entries.length, 1);
           const ready = await clientReview();
           assert.ok(ready.allowedActions.includes('request-changes'));
@@ -4847,7 +4873,12 @@ describe('Reviewed preparation facts', () => {
         assert.deepEqual(await reviewHistory(), historyBeforeRelease);
         assert.deepEqual((await read(administrator)).releaseOptions, []);
         assert.deepEqual((await read(reconciler)).observationOptions, [observationOption(submittedFederal)]);
-        assert.equal((await dashboard()).filingSummary.jurisdictions[0].nextAction, 'await-acknowledgment');
+        const [pending, unfiled] = (await dashboard()).filingSummary.jurisdictions;
+        assert.equal(pending.nextAction, 'await-acknowledgment');
+        if (hasState) {
+          assert.equal(unfiled.status, 'NOT_CREATED');
+          assert.ok(!Object.hasOwn(unfiled, 'approval'));
+        }
         assert.equal(await dashboard(reconciler), null);
         if (!hasState) {
           const acknowledgment = observe(submittedFederal, 1, 'ACCEPTED');
@@ -4917,7 +4948,11 @@ describe('Reviewed preparation facts', () => {
         assert.equal(late.action, 'evidence-conflict');
         assert.equal(late.status, 'REJECTED_RETRYABLE'); assert.equal(late.reportedStatus, 'ACCEPTED');
         assert.equal(late.artifactVersionId, earlierState.artifactVersionId);
-        assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(row => row.status), ['ACCEPTED', 'SUBMITTED']);
+        assert.notDeepEqual(approvalOf(starting), approvalOf(corrected));
+        const currentFilings = async () => (await dashboard()).filingSummary.jurisdictions
+          .map(({ jurisdiction, status, attemptNumber, approval }) => [jurisdiction, status, attemptNumber, approval]);
+        const originalFederal = [federal, 'ACCEPTED', 1, approvalOf(starting)];
+        assert.deepEqual(await currentFilings(), [originalFederal, [california, 'SUBMITTED', 2, approvalOf(corrected)]]);
         assert.deepEqual((await read(reconciler)).observationOptions, [observationOption(correctedAttempt)]);
         const stateAccepted = await write(reconciler, observe(correctedAttempt, 6, 'ACCEPTED'));
         assert.equal(stateAccepted.artifactVersionId, correctedState.artifactVersionId);
@@ -4937,7 +4972,7 @@ describe('Reviewed preparation facts', () => {
         const retained = (await read(administrator)).entries;
         assert.deepEqual(retained.filter(row => row.jurisdiction.kind === 'federal'), [acceptedFederal, submittedFederal]);
         assert.deepEqual((await read(administrator, 4)).entries.map(row => row.revision), [3, 2, 1]);
-        assert.deepEqual((await dashboard()).filingSummary.jurisdictions.map(row => [row.status, row.attemptNumber]), [['ACCEPTED', 1], ['ACCEPTED', 2]]);
+        assert.deepEqual(await currentFilings(), [originalFederal, [california, 'ACCEPTED', 2, approvalOf(corrected)]]);
         await assert.rejects(owner.query('UPDATE tax_filing_case_filing_practice_artifact SET sha256=$2 WHERE artifact_version_id=$1',
           [federalArtifact.artifactVersionId, '0'.repeat(64)]), { code: '23503' });
         await operator(async tx => {
@@ -13484,7 +13519,7 @@ describe('Case notifications — Staff alerts', () => {
     assert.equal(reads, 0);
   });
 
-  test('actual assignment and client-reply staff alerts retain atomic, generation-bound fake delivery', { timeout: 180000 }, async t => {
+  function enableFixtureStaffAlerts(t) {
     const environment = { CASE_STAFF_NOTICES_ENABLED: 'true', STAFF_NOTICE_DELIVERY_ENABLED: 'true',
       CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', MAIL_WAKE_SOCKET_PATH: undefined, MAIL_WAKE_RELAY_SECRET: undefined };
     const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
@@ -13496,6 +13531,68 @@ describe('Case notifications — Staff alerts', () => {
     }
     t.after(() => setEnvironment(previous));
     setEnvironment(environment);
+  }
+
+  test('reviewed page questions stay in the authorized conversation without mail or alerts', { timeout: 90000 }, async t => {
+    enableFixtureStaffAlerts(t);
+    const { owner, runtime, policy, person, mail } = await createNoticeFixture(t, { staffNotices: true });
+    const client = await person('Fictional client'), spouse = await person('Fictional spouse');
+    const founder = await person('Fictional founder', 'founder');
+    const filing = await createIndividualCase(runtime, client, policy);
+    const taxFilingCaseId = filing.id;
+    await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+      VALUES($1,$2,$3)`, [filing.id, spouse.userId, founder.userId]);
+    await runtime.assignSupport(founder.headers, { taxFilingCaseId, staffUserId: founder.userId, kind: 'primary',
+      expectedTaxFilingCaseRevision: filing.revision, reason: 'Fictional case support', requestId: randomUUID() }, policy);
+    const load = await loadSources(['server/tax-filing-cases/transactions', 'server/tax-filing-cases/document-model',
+      'features/client-account/intake-contracts', 'database/authentication', 'database/staff-access', 'database/tax-filing-cases'],
+    preparationDependencies(runtime));
+    const { withTaxFilingCase } = load('server/tax-filing-cases/transactions');
+    // Signing supplies these fields only after checking its per-page receipt.
+    const expected = { taxFilingCaseId, taxYear: 2026, returnVersionId: randomUUID(), returnRevision: 2, reviewRevision: 5,
+      returnCopy: { artifactVersionId: randomUUID() }, form8879: { artifactVersionId: randomUUID() } };
+    const question = { expected, taxFilingCaseId, taxYear: expected.taxYear, returnVersionId: expected.returnVersionId,
+      reviewRevision: expected.reviewRevision, membershipRevision: 1, form: 'return', page: 2, locale: 'en',
+      artifactVersionId: expected.returnCopy.artifactVersionId, clientRequestId: randomUUID(), body: 'Which line should I check?' };
+    const ask = (changes = {}, actor = client) => withTaxFilingCase(actor.headers, filing.id, { ...policy, write: true },
+      context => runtime.appendReviewedPageQuestion(context, { ...question, ...changes }));
+    const deliveries = async () => (await owner.query(`SELECT
+      (SELECT count(*) FROM mail_delivery) AS mail, (SELECT count(*) FROM application_jobs.job) AS jobs,
+      (SELECT count(*) FROM tax_filing_case_staff_notice) AS notices, (SELECT count(*) FROM staff_notice_delivery) AS alerts`)).rows[0];
+    const before = await deliveries(), initial = await conversationCounts(owner, filing.id);
+    await denied(() => ask({ taxFilingCaseId: randomUUID() }));
+    await denied(() => ask({ taxYear: 2025 }));
+    await denied(() => ask({}, founder));
+    for (const changed of [{ returnVersionId: randomUUID() }, { reviewRevision: 4 }, { form: 'form-8879' },
+      { artifactVersionId: randomUUID() }]) await denied(() => ask(changed), 409, 'RETURN_CHANGED');
+    await denied(() => ask({ page: 0 }), 400);
+    assert.deepEqual(await conversationCounts(owner, filing.id), initial);
+    const saved = await ask();
+    assert.deepEqual(await ask(), saved);
+    assert.equal(saved.body, '2026 · Return copy 2 · Page 2\nWhich line should I check?');
+    await denied(() => ask({ page: 1 }), 409, 'REQUEST_KEY_REUSED');
+    const form = await ask({ form: 'form-8879', artifactVersionId: expected.form8879.artifactVersionId,
+      page: 1, locale: 'sw', clientRequestId: randomUUID(), body: 'Nisome sehemu gani?' }, spouse);
+    assert.equal(form.body, '2026 · Nakala ya ritani namba 2 · Fomu 8879 · Ukurasa wa 1\nNisome sehemu gani?');
+    const thread = await runtime.readClientCaseConversation(spouse.headers, { taxFilingCaseId,
+      expectedViewerUserId: spouse.userId, expectedViewerSessionId: spouse.sessionId });
+    assert.deepEqual(thread.workspace.messages.map(row => [row.id, row.body]), [[saved.id, saved.body], [form.id, form.body]]);
+    await owner.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,revoked_at=clock_timestamp(),
+      revoked_by_user_id=$3,revocation_reason='Fictional revocation' WHERE tax_filing_case_id=$1 AND user_id=$2`,
+    [filing.id, client.userId, founder.userId]);
+    await denied(() => ask());
+    await owner.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+      revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL WHERE tax_filing_case_id=$1 AND user_id=$2`,
+    [filing.id, client.userId]);
+    await denied(() => ask());
+    assert.deepEqual(await conversationCounts(owner, filing.id), { ...initial, last_message_number: '2',
+      messages: 2, audits: initial.audits + 2 });
+    assert.deepEqual(await deliveries(), before);
+    assert.equal(mail.captured.length + mail.staffCaptured.length, 0);
+  });
+
+  test('actual assignment and client-reply staff alerts retain atomic, generation-bound fake delivery', { timeout: 180000 }, async t => {
+    enableFixtureStaffAlerts(t);
     const { engine, fixture, owner, pool, runtime, mail, policy, person } = await createNoticeFixture(t, { staffNotices: true });
     const queueName = engine.mail.get('@jambo-finance/mail/contracts').staffNoticeQueueName;
     t.diagnostic('Local Staff alerts with a restricted worker, ID-only jobs and a fake sender.');

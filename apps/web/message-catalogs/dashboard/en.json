@@ -63,7 +63,7 @@
   "caseView": {
     "title": "Your {year} tax case",
     "nextTitle": "Your next step",
-    "resultsTitle": "Approved return figures",
+    "resultsTitle": "Return results and filing status",
     "federal": "Federal",
     "refund": "Refund",
     "due": "Amount due",
@@ -109,7 +109,7 @@
         "californiaPayments": "California payment options"
       }
     },
-    "practiceAuthorization": "Open practice confirmation",
+    "practiceAuthorization": "Check your practice signing step",
     "practiceNextSteps": {
       "refund": "Ask your team about direct deposit for this refund.",
       "federalDue": "Follow the IRS payment instructions.",
@@ -120,18 +120,40 @@
     "openReplacement": "Open replacement request",
     "fileRequest": {
       "awaiting": "Files needed",
+      "remainingOne": "1 file still needed",
+      "remainingMany": "{count} files still needed",
       "received": "Requested files received",
+      "receivedHelp": "We may still need to check files or ask for clearer copies.",
       "upload": "Upload requested files",
       "view": "View requested files"
     },
     "copyUnavailable": "This approved return copy is unavailable. Ask your case team for help.",
     "filingTitle": "Filing updates",
     "practiceFilingTitle": "Practice filing updates",
+    "filingVersion": {
+      "current": "Filing status for this version",
+      "practiceCurrent": "Practice filing status for this version",
+      "earlier": "Earlier return version",
+      "unconfirmed": "Return version for this update unconfirmed",
+      "historyCorrection": "This filing update showed that a correction was needed.",
+      "unavailable": "Filing status for this version is unavailable."
+    },
+    "filingNext": {
+      "staff-follow-up": "Your team needs to follow up."
+    },
+    "practiceSigningStep": {
+      "review": "Review your return and Form 8879 for practice",
+      "verify": "Complete the practice check",
+      "sign": "Add your practice signature",
+      "waiting-spouse": "Waiting for your spouse’s practice signature",
+      "waiting-officer": "Waiting for the filing officer’s practice signature",
+      "complete": "Practice signing complete"
+    },
     "correctionNeeded": "Your team needs to make a correction",
     "noFilingUpdates": "Filing updates will appear here after your team records them.",
     "statuses": {
       "notFiled": "Not filed",
-      "pending": "Awaiting acceptance",
+      "pending": "Awaiting tax agency response",
       "accepted": "Accepted",
       "rejected": "Rejected",
       "unknown": "Status unavailable"

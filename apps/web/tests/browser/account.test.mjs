@@ -21,6 +21,8 @@ import { createPracticeW2Storage, practiceW2UploadPath, restorePracticeW2Backup 
 import { createPracticeJointCase, practiceJointCasePath, practiceJointWalkthroughPath } from './practice-joint-case-state-fixture.mjs';
 import { createPracticeSelfEmployment, practiceSelfEmploymentPath } from './practice-self-employment-state-fixture.mjs';
 
+const fictionalCheckedPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6p9K0AAAAASUVORK5CYII=';
+
 const sections = {
   page: runAccountPageChecks,
   'account-policy': runAccountPolicyChecks,
@@ -3470,7 +3472,7 @@ test('the spouse editor reads and writes only the exact current participant sect
       const result = () => ({ viewerUserId: 'client-a', intake: intake() });
       const list = () => ({ viewerUserId: 'client-a', drafts: [{ taxFilingCaseId: caseId, taxYear: 2026, revision: 0, updatedAt: intake().updatedAt }] });
       const previewInput = { caseId, versionId: requestId, previewId: guidedIds.version, page: 1 };
-      const previewPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6p9K0AAAAASUVORK5CYII=', 'base64');
+      const previewPng = Buffer.from(fictionalCheckedPng, 'base64');
       const response = (data, options = {}) => Response.json({ data }, options);
       const fixture = loadIntakeClient;
       function safeFailure(statusCode, code) {
@@ -9244,6 +9246,9 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const practiceIntakeReviewPath = '/api/account/practice-intake-review';
   const intakeDocumentsPath = '/api/account/intake/documents';
   const reviewedReturnPath = '/api/tax-filing-cases/reviewed-return';
+  const clientCaseFlowMode = process.env.JAMBO_ACCOUNT_CLIENT_CASE_FLOW;
+  const clientCaseHeadingsOnly = clientCaseFlowMode === 'headings';
+  const clientCaseFlowSelected = clientCaseFlowMode === '1' || clientCaseHeadingsOnly;
   const ordinaryStaffInApp = process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === 'in-app';
   const ordinaryStaffHandoffSelected = ordinaryStaffInApp || process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === '1';
   const freshCustomerLockReturn = process.env.JAMBO_ACCOUNT_FRESH_CUSTOMER === 'lock-return';
@@ -9332,6 +9337,9 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const jointViewportEvidence = `${jointPhotoAssetPath}viewport-evidence`;
   const { AbortSignal, Buffer, fetch } = globalThis;
   const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const caseFlowQuestion = { entry: { taxFilingCaseId: caseId, returnVersionId: randomUUID(), reviewRevision: 3,
+    expectedViewer: { userId: 'synthetic-client-a', sessionId: 'synthetic-native-session' } },
+    originals: { return: randomUUID(), form: randomUUID() }, path: '/dashboard/fixture-question' };
   const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const otherViewerCaseId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const selfEmploymentCaseId = '77777777-7777-4777-8777-777777777777';
@@ -9456,6 +9464,8 @@ async function runAccountBrowser(args, startWorkspaceHost) {
       'migrations/0039_tax_filing_case_file_requests.sql',
       'migrations/0040_tax_filing_case_file_request_instruction.sql',
     );
+    if (clientCaseFlowSelected) names.push(
+      'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/requested-files/[requestId]/page.tsx');
     if (databaseRun?.documentRequestMail) names.push('migrations/0041_document_request_mail.sql',
       'tests/database/case-notification-runtime.mjs');
     for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
@@ -9519,7 +9529,7 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     await mkdir(conversation);
     const casePage = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx');
     await writeFile(path.join(conversation, 'page.tsx'), `export {default,generateMetadata,viewport} from ${JSON.stringify(casePage)};\n`);
-    if (databaseRun?.privateFileReturn) {
+    if (databaseRun?.privateFileReturn || clientCaseFlowSelected) {
       const folder = path.join(dashboard, 'tax-filing-cases', '[caseId]', 'requested-files', '[requestId]');
       const page = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/requested-files/[requestId]/page.tsx');
       await mkdir(folder, { recursive: true });
@@ -9533,6 +9543,28 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     }
     const fixtureImport = JSON.stringify(fixtureFile);
     const source = name => JSON.stringify(path.join(app, 'src', name));
+    if (clientCaseHeadingsOnly) {
+      // Only the disposable app enables the fictional viewer. The Identity
+      // browser check covers authorization and saving a question separately.
+      await writeFile(path.join(temporaryDirectory, '.env.development.local'),
+        'NEXT_PUBLIC_JAMBO_LOCAL_SIGNING=fictional\n', { flag: 'wx' });
+      const folder = path.join(dashboard, 'fixture-question');
+      await mkdir(folder);
+      await writeFile(path.join(folder, 'page.tsx'), `'use client';
+import {use} from 'react';
+import {PracticeSigning} from ${source('features/client-identity/practice-signing')};
+import ${source('features/client-identity/identity.css')};
+export default function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){
+  const {locale}=use(params);
+  return <section className='client-dashboard' data-fixture-question>
+    <PracticeSigning entry={${JSON.stringify(caseFlowQuestion.entry)}} audience='client'
+      locale={locale} taxYear={2026} returnRevision={1} verificationStep='review' passed={false} pending={false}
+      originals={${JSON.stringify(caseFlowQuestion.originals)}} review={null} isCurrent={()=>true}
+      onDisplayed={()=>{}} onReviewed={async()=>{}}>{originals=>originals}</PracticeSigning>
+  </section>;
+}
+`);
+    }
     // The locale is a root parameter in the real application. Remove only the
     // launcher's generated temporary entry so this fixture has the same lifetime.
     await rm(path.join(appDirectory, 'layout.tsx'));
@@ -10645,6 +10677,30 @@ export default function Page(){return <SyntheticDestination destination='public-
         if (state.profileGate) await state.profileGate.promise;
         return reply(profile());
       }
+      if (clientCaseFlowSelected && url.pathname === intakeDocumentsPath) {
+        const selected = state.caseFlowRequest;
+        if (request.method !== 'GET' || !selected || selected.viewerUserId !== state.viewer
+          || url.searchParams.size !== 2 || url.searchParams.get('caseId') !== selected.taxFilingCaseId
+          || url.searchParams.get('fileRequestId') !== selected.requestId) return reply({ code: 'FORBIDDEN' }, 403);
+        call.fileRequestId = selected.requestId;
+        return reply(selected);
+      }
+      if (clientCaseHeadingsOnly && url.pathname === '/api/practice-signing') {
+        if (request.method !== 'POST' || !isDeepStrictEqual(input?.entry, caseFlowQuestion.entry)
+          || state.viewer !== caseFlowQuestion.entry.expectedViewer.userId) return reply({ code: 'FORBIDDEN' }, 403);
+        if (input.operation === 'read') return reply({ data: { role: 'primary', bindingHash: 'a'.repeat(64),
+          canSign: false, signed: false, copyId: null, actions: [] } });
+        if (input.operation !== 'return' || input.bindingHash !== 'a'.repeat(64)
+          || input.artifactVersionId !== caseFlowQuestion.originals.return || ![1, 2].includes(input.page)) {
+          return reply({ code: 'FORBIDDEN' }, 403);
+        }
+        if (Object.hasOwn(input, 'question')) return input.question === null && input.count === 3 && input.receipt === String(input.page).repeat(64)
+          ? reply({ data: { questionSaved: false } }) : reply({ code: 'FORBIDDEN' }, 403);
+        if (input.previous !== (input.page === 1 ? null : '1'.repeat(64))) return reply({ code: 'FORBIDDEN' }, 403);
+        return reply({ data: { page: input.page, count: 3, png: fictionalCheckedPng,
+          text: Array.from({ length: 28 }, (_, index) => `Fictional return page ${input.page}, example line ${index + 1}`).join('\n'),
+          receipt: String(input.page).repeat(64) } });
+      }
       if (url.pathname === '/api/account/dashboard' && request.method === 'GET') {
         if (state.dashboardGate) await state.dashboardGate.promise;
         const session = policy();
@@ -10657,7 +10713,8 @@ export default function Page(){return <SyntheticDestination destination='public-
         const answeredCount = [filingStatus, residenceState, dependentCount].filter(answer => answer !== null).length;
         const summary = { viewerUserId: state.viewer, drafts: drafts().map(draft => ({ ...draft,
           answeredCount: recoverySignIn && draft.taxFilingCaseId !== secondCaseId && !guidedCase ? 0 : answeredCount })) };
-        return reply({ session, profile: profile(session), drafts: summary, staffAccess: false });
+        return reply({ session, profile: profile(session), drafts: summary, staffAccess: false,
+          ...(clientCaseFlowSelected && state.caseView && { caseView: state.caseView }) });
       }
       if (url.pathname === '/api/account/passkeys' && request.method === 'GET') {
         if (state.passkeysGate) await state.passkeysGate.promise;
@@ -11602,11 +11659,17 @@ export default function Page(){return <SyntheticDestination destination='public-
     const recoverySignIn = ['intake-recovery', 'guided-intake', 'guided-loading', 'review-checks'].includes(selection);
     const before = await hashes(recoverySignIn);
     const receipt = { selection,
-      scope: databaseRun?.ordinaryStaffHandoff ? 'Fresh Texas joint Intake through ordinary Send and assigned Staff pickup.'
+      scope: clientCaseHeadingsOnly ? 'Client case headings and page question dialog with fictional HTTP replies.'
+        : clientCaseFlowSelected ? 'Client case actions with fictional HTTP replies.'
+        : databaseRun?.ordinaryStaffHandoff ? 'Fresh Texas joint Intake through ordinary Send and assigned Staff pickup.'
         : databaseRun?.californiaTiming ? 'Standard local app routes, native sign-in and automatic file checks in the California rehearsal.'
         : databaseRun ? 'Actual Intake UI and native signed session with an owned socket PostgreSQL fixture.'
         : 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
-      limits: databaseRun?.ordinaryStaffHandoff
+      limits: clientCaseFlowSelected
+        ? [clientCaseHeadingsOnly ? 'Actual Client Dashboard and question dialog with simulated return pages.'
+          : 'Actual Client Dashboard and requested-files components with separate fictional admitted states.',
+          'No native sign-in, database, upload, Send, provider delivery, filing, or physical-device claim.']
+        : databaseRun?.ordinaryStaffHandoff
         ? [ordinaryStaffInApp
           ? 'The automated Client seeds one ordinary Send. A separate native Staff session uses the Codex in-app browser for the queue, Pick up and Work.'
           : 'The Client completes native signup and signs in. Staff uses a separate seeded native session for the pickup request and opens the worksheet in the browser.',
@@ -11840,9 +11903,9 @@ export default function Page(){return <SyntheticDestination destination='public-
         return covering;
       } catch (error) { await covering.close(); throw error; }
     }
-    async function captureAccess(page, name) {
+    async function captureAccess(page, name, fullPage = false) {
       const file = name + '.png';
-      await page.screenshot({ path: path.join(output, file), format: 'png' });
+      await page.screenshot({ path: path.join(output, file), format: 'png', fullPage });
       receipt.screenshots.push({ file });
     }
     async function scenario(theme = 'light', width = 1440, height = 900, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor,
@@ -21863,6 +21926,334 @@ export default function Page(){return <SyntheticDestination destination='public-
       } finally { activity.resolve(); await conversation.close(); }
     }
 
+    async function clientCaseFlow() {
+      const ts = createRequire(import.meta.url)('typescript');
+      const modules = new Map();
+      for (const name of ['lib/route-identifiers', 'features/client-account/residence-states',
+        'features/client-identity/practice-authorization-contracts', 'features/tax-filing-cases/client-routes',
+        'features/client-dashboard/case-view-contract']) {
+        const compiled = ts.transpileModule(await readFile(path.join(app, 'src', name + '.ts'), 'utf8'), {
+          compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        const entry = { exports: {} };
+        new Function('module', 'exports', 'require', compiled)(entry, entry.exports, request => {
+          const dependency = path.posix.join(path.posix.dirname(name), request);
+          assert.ok(modules.has(dependency), 'Unexpected Client case projection import: ' + dependency);
+          return modules.get(dependency);
+        });
+        modules.set(name, entry.exports);
+      }
+      const { projectDashboardSentSubmission, projectDashboardPrivateFileRequest, projectDashboardReviewedCase,
+        isClientCaseViewRecord, officialFilingReferences } = modules.get('features/client-dashboard/case-view-contract');
+      const requestId = randomUUID(), submissionId = randomUUID(), returnVersionId = randomUUID();
+      const previousReturnVersionId = randomUUID(), artifactVersionId = randomUUID();
+      const sentAt = '2026-12-19T12:00:00.000Z';
+      const submission = { id: submissionId, taxFilingCaseId: caseId, sentAt, revision: 9, mode: 'ordinary' };
+      const requestPath = `/dashboard/tax-filing-cases/${caseId}/requested-files/${requestId}`;
+      const received = () => ({ documentId: randomUUID(), versionId: randomUUID(), sizeBytes: 128,
+        sha256: 'b'.repeat(64), state: 'received' });
+      const slots = ['supporting-document', 'business-income', 'business-expenses'].map(tag => ({
+        slotId: randomUUID(), tag, allowedContentTypes: ['application/pdf'], receipt: received(), safety: null,
+      }));
+      const review = { taxFilingCaseId: caseId, taxYear: 2026, caseRevision: 10, returnVersionId, reviewRevision: 6,
+        phase: 'approved', filingReleased: true, allowedActions: [], published: { approvedAt: sentAt,
+          results: [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 100_000 },
+            { jurisdiction: 'state', stateCode: 'CA', outcome: 'due', amountCents: 100_000 }],
+          agreedPreparationFeeCents: 15_000, returnCopy: { artifactVersionId, sha256: 'a'.repeat(64) } } };
+      const approval = { returnVersionId, reviewRevision: review.reviewRevision };
+      const earlierApproval = { returnVersionId: previousReturnVersionId, reviewRevision: 3 };
+      const jurisdictions = [
+        { jurisdiction: { kind: 'federal' }, status: 'ACCEPTED', attemptNumber: 1, recordedAt: sentAt, nextAction: 'none',
+          approval, transmission: { ...approval, transmittedAt: sentAt } },
+        { jurisdiction: { kind: 'state', stateCode: 'CA' }, status: 'SUBMITTED', attemptNumber: 2, recordedAt: sentAt,
+          nextAction: 'await-acknowledgment', approval, transmission: { ...approval, transmittedAt: sentAt } },
+      ];
+      function projectedFiling(rows, current = review, practice = false) {
+        const summary = { taxFilingCaseId: caseId, jurisdictions: rows };
+        const projected = projectDashboardReviewedCase({ review: current, submission, receivedFileCount: 3,
+          ...(practice && { filingSummary: summary }) }, practice ? {} : {
+          customer: { filingSummary: { ...summary, source: 'verified-agency' } },
+        });
+        assert.equal(isClientCaseViewRecord(projected), true);
+        return projected;
+      }
+      const currentFiling = projectedFiling(jurisdictions);
+      const priorFederal = { ...jurisdictions[0], approval: earlierApproval,
+        transmission: { ...earlierApproval, transmittedAt: sentAt } };
+      const earlierFiling = projectedFiling([priorFederal, jurisdictions[1]]);
+      const practiceFiling = projectedFiling([priorFederal, jurisdictions[1]], review, true);
+      const practiceReady = projectDashboardReviewedCase({ review: { ...review, filingReleased: undefined }, submission,
+        receivedFileCount: 3 }, { practiceAuthorizationEnabled: true });
+      const changedPractice = projectDashboardReviewedCase({ review: { ...review, phase: 'changes-requested', published: null },
+        submission, receivedFileCount: 3 }, { practiceAuthorizationEnabled: true });
+      assert.ok(isClientCaseViewRecord(practiceReady) && isClientCaseViewRecord(changedPractice));
+      const proof = { name: 'Requested-file counts and version-bound jurisdiction results', profiles: [],
+        caseId, requestId, submissionId, returnVersionId, reviewRevision: review.reviewRevision,
+        simulatedAdmission: true, currentFiling, earlierFiling, practiceFiling };
+      receipt.flows.push(proof);
+
+      function summary(attempts) {
+        const successes = attempts.filter(row => row.ms !== undefined).map(row => row.ms);
+        return { ...(successes.length ? measurePracticeTiming(successes) : {}), attempts: attempts.length,
+          failures: attempts.length - successes.length, rawAttempts: attempts };
+      }
+
+      for (const locale of ['en', 'sw']) for (const [width, height] of [[390, 844], [1440, 900]]) {
+        const current = await scenario('light', width, height);
+        const { page, model } = current;
+        const copy = catalog[locale].dashboard.caseView;
+        const profile = { locale, width, height, requests: [], dashboardReturns: [], filingOpens: [] };
+        proof.profiles.push(profile);
+        model.state.draft = false;
+        const dashboard = `/${locale}/dashboard`;
+        const destination = `/${locale}${requestPath}`;
+        const requestLink = `.dashboard-case-next a[href="${destination}"]`;
+        const dashboardLink = `.client-account-navigation a[href="${dashboard}"]`;
+        const account = `/${locale}/account`;
+        const accountLink = `.client-account-navigation a[href="${account}"]`;
+        const setRequest = count => {
+          const selectedSlots = slots.map((slot, index) => ({ ...slot, receipt: index < count ? slot.receipt : null }));
+          const request = { taxFilingCaseId: caseId, requestId, viewerUserId: model.state.viewer,
+            requestedFileCount: selectedSlots.length, receivedFileCount: count, slots: selectedSlots,
+            status: count === selectedSlots.length ? 'files-received' : 'awaiting-files' };
+          model.state.caseFlowRequest = request;
+          const view = projectDashboardSentSubmission({ confirmation: submission, taxYear: 2026, receivedFileCount: count });
+          const projected = projectDashboardPrivateFileRequest(request, { viewerUserId: model.state.viewer, taxFilingCaseId: caseId });
+          assert.ok(projected);
+          model.state.caseView = { ...view, privateFileRequest: projected };
+          assert.equal(isClientCaseViewRecord(model.state.caseView), true);
+        };
+        async function waitForCount(count) {
+          const title = count === 1 ? copy.fileRequest.remainingOne
+            : copy.fileRequest.remainingMany.replace('{count}', String(count));
+          await waitFor(page, ({ destination, count, title }) => {
+            const next = document.querySelector('.dashboard-case-next');
+            const label = next?.querySelector(`[data-remaining-files="${count}"]`);
+            const action = next?.querySelector(`a[href="${destination}"]`);
+            return label?.checkVisibility() && label.textContent.trim() === title && action?.checkVisibility();
+          }, { destination, count, title });
+        }
+        async function waitForRequest() {
+          await waitFor(page, ({ destination, total, receivedCount }) => location.pathname === destination
+            && document.querySelector('[data-intake-requested-files][aria-busy="false"]')?.checkVisibility()
+            && document.querySelectorAll('[data-requested-file-slot]').length === total
+            && document.querySelectorAll('[data-requested-file-receipt]').length === receivedCount,
+          { destination, total: slots.length, receivedCount: 1 });
+        }
+        async function captureTop(name) {
+          await page.eval(() => window.scrollTo(0, 0));
+          await captureAccess(page, `client-case-${locale}-${width}-${name}`);
+          return page.eval(() => {
+            const root = document.querySelector('.dashboard-case-view');
+            const action = root?.querySelector('.dashboard-case-next a');
+            const title = root?.querySelector('.dashboard-case-next-title');
+            return { titleBottom: title?.getBoundingClientRect().bottom ?? null,
+              actionBottom: action?.getBoundingClientRect().bottom ?? null,
+              viewportHeight: innerHeight, requestActions: root?.querySelectorAll('.dashboard-case-next a').length ?? 0,
+              overflow: document.documentElement.scrollWidth > innerWidth + 1 };
+          });
+        }
+        async function showFiling(record) {
+          model.state.caseView = record;
+          await current.goto(dashboard);
+          await waitFor(page, () => document.querySelector('.dashboard-case-view[data-return-state="ready"]')?.checkVisibility()
+            && document.querySelectorAll('.dashboard-result').length === 2);
+        }
+        async function filingVisible() {
+          return page.eval(() => ({ results: [...document.querySelectorAll('.dashboard-result')].map(row => ({
+            title: row.querySelector('dt')?.textContent?.trim(), amount: row.querySelector('.dashboard-result-amount')?.textContent?.trim(),
+            status: row.querySelector('[data-filing-status]')?.getAttribute('data-filing-status') ?? null,
+            scope: row.querySelector('[data-filing-scope]')?.getAttribute('data-filing-scope') ?? null,
+            text: row.innerText, links: [...row.querySelectorAll('a')].map(link => ({ href: link.href, policy: link.referrerPolicy })),
+          })), history: [...document.querySelectorAll('[data-filing-scope="history"]')].map(row => ({
+            title: row.parentElement.querySelector('dt')?.textContent?.trim(), status: row.dataset.filingStatus,
+            text: row.innerText, links: [...row.querySelectorAll('a')].map(link => link.href),
+          })), fee: document.querySelector('.dashboard-preparation-fee')?.innerText,
+          feeHasFilingStatus: Boolean(document.querySelector('.dashboard-preparation-fee [data-filing-status]')),
+          overflow: document.documentElement.scrollWidth > innerWidth + 1 }));
+        }
+        try {
+          setRequest(1);
+          await current.goto(dashboard);
+          await waitForCount(2);
+          profile.requestLayout = await captureTop('two-files');
+          assert.equal(profile.requestLayout.overflow, false);
+          assert.equal(profile.requestLayout.requestActions, 1);
+          if (clientCaseHeadingsOnly) {
+            const heading = '.dashboard-case-heading .dashboard-title';
+            profile.fileHeading = await page.eval(selector => document.querySelector(selector)?.textContent?.trim(), heading);
+            assert.equal(profile.fileHeading, copy.fileRequest.awaiting);
+            assert.equal(await page.eval(() => Boolean(document.querySelector('.dashboard-case-heading .dashboard-hero-description'))), false);
+            for (const [record, expected, name] of [[currentFiling, copy.filingTitle, 'filing-current'],
+              [practiceFiling, copy.practiceFilingTitle, 'filing-practice']]) {
+              await showFiling(record);
+              const title = await page.eval(selector => document.querySelector(selector)?.textContent?.trim(), heading);
+              assert.equal(title, expected);
+              assert.equal(await page.eval(text => document.querySelector('.dashboard-case-next')?.innerText.includes(text),
+                copy.actionBody.followUp), true);
+              profile[name] = title;
+              await captureAccess(page, `client-case-${locale}-${width}-${name}`, true);
+            }
+            const { practice, pageQuestion: ask } = catalog[locale].identity;
+            const documentPage = '[role="dialog"] [role="region"][aria-busy="false"]';
+            await current.goto(`/${locale}${caseFlowQuestion.path}`);
+            await waitFor(page, title => [...document.querySelectorAll('[data-fixture-question] button')]
+              .some(button => !button.disabled && button.checkVisibility() && button.textContent.trim() === title), practice.viewReturn);
+            await clickText(page, practice.viewReturn);
+            await waitFor(page, selector => Boolean(document.querySelector(selector)?.checkVisibility()), documentPage);
+            await clickText(page, catalog[locale].intake.Documents.Safety.next);
+            const pageLabel = catalog[locale].intake.Documents.Safety.page.replace('{page}', '2').replace('{count}', '3');
+            await waitFor(page, ({ selector, label }) => document.querySelector(selector)?.getAttribute('aria-label')?.endsWith(label),
+              { selector: documentPage, label: pageLabel });
+            const position = await page.eval(selector => {
+              const region = document.querySelector(selector);
+              region.scrollTop = 180;
+              return region.scrollTop;
+            }, documentPage);
+            assert.ok(position > 0);
+            await clickText(page, ask.ask);
+            await waitFor(page, () => document.querySelector('[role="dialog"] textarea') === document.activeElement);
+            const layer = profile.questionLayout = await page.eval(() => {
+              const reader = [...document.querySelectorAll('.dialog-content')].find(node => node.querySelector('[role="region"]'));
+              const question = [...document.querySelectorAll('.dialog-content')].find(node => node.querySelector('textarea'));
+              const overlays = [...document.querySelectorAll('.dialog-overlay')].map(node => ({ node,
+                z: Number(getComputedStyle(node).zIndex), background: getComputedStyle(node).backgroundColor }));
+              const top = overlays.toSorted((a, b) => b.z - a.z)[0];
+              const box = reader.getBoundingClientRect();
+              const hit = document.elementFromPoint(box.left + 8, box.top + 8);
+              return { layers: [overlays.find(item => item !== top).z, Number(getComputedStyle(reader).zIndex), top.z,
+                Number(getComputedStyle(question).zIndex)], background: top.background, dimmerCoversReader: top.node === hit,
+                questionFocus: question.querySelector('textarea') === document.activeElement,
+                fitsViewport: question.getBoundingClientRect().width <= innerWidth && question.getBoundingClientRect().height <= innerHeight };
+            });
+            assert.deepEqual(layer.layers, [70, 71, 72, 73]);
+            assert.match(layer.background, /^rgba\(/u);
+            assert.ok(layer.dimmerCoversReader && layer.questionFocus && layer.fitsViewport);
+            await captureAccess(page, `client-case-${locale}-${width}-question-layer`);
+            await clickText(page, ask.cancel);
+            await waitFor(page, ({ selector, position, label }) => !document.querySelector('[role="dialog"] textarea')
+              && document.querySelector(selector)?.scrollTop === position && document.activeElement?.textContent?.trim() === label,
+            { selector: documentPage, position, label: ask.ask });
+            profile.questionRestored = true;
+            continue;
+          }
+          // Warm the exact same request and Dashboard once before timing.
+          await click(page, requestLink); await waitForRequest();
+          await captureAccess(page, `client-case-${locale}-${width}-request`);
+          await click(page, dashboardLink); await waitForCount(2);
+          for (let attempt = 1; attempt <= 20; attempt++) {
+            const opened = performance.now();
+            try {
+              await click(page, requestLink); await waitForRequest();
+              profile.requests.push({ attempt, ms: performance.now() - opened });
+            } catch (error) {
+              profile.requests.push({ attempt, failure: error.message });
+              await current.goto(destination); await waitForRequest();
+            }
+            const returned = performance.now();
+            try {
+              await click(page, dashboardLink); await waitForCount(2);
+              profile.dashboardReturns.push({ attempt, ms: performance.now() - returned });
+            } catch (error) {
+              profile.dashboardReturns.push({ attempt, failure: error.message });
+              await current.goto(dashboard); await waitForCount(2);
+            }
+          }
+          setRequest(2);
+          await current.goto(dashboard); await waitForCount(1);
+          await captureAccess(page, `client-case-${locale}-${width}-one-file`);
+          setRequest(3);
+          await current.goto(dashboard);
+          await waitFor(page, ({ text, help }) => {
+            const next = document.querySelector('.dashboard-case-next');
+            return next?.innerText.includes(text) && next.innerText.includes(help) && !next.querySelector('[data-remaining-files]');
+          }, { text: copy.fileRequest.received, help: copy.fileRequest.receivedHelp });
+          await captureAccess(page, `client-case-${locale}-${width}-received`);
+
+          await showFiling(currentFiling);
+          const money = amount => new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'sw-TZ', {
+            style: 'currency', currency: 'USD', minimumFractionDigits: 2,
+          }).format(amount);
+          const comparableMoney = value => value.replace(/\s+/gu, '');
+          const currentResult = profile.currentResult = await filingVisible();
+          assert.deepEqual(currentResult.results.map(row => [row.title, row.scope, row.status]),
+            [[copy.federal, 'current', 'accepted'], ['California', 'current', 'pending']]);
+          for (const [index, outcome, reference] of [[0, 'refund', officialFilingReferences.irsRefund],
+            [1, 'due', officialFilingReferences.californiaPayments]]) {
+            const row = currentResult.results[index];
+            assert.equal(comparableMoney(row.amount), comparableMoney(money(1000)));
+            assert.ok(row.text.includes(copy[outcome]) && row.text.includes(copy.filingVersion.current));
+            assert.deepEqual(row.links, [{ href: reference, policy: 'no-referrer' }]);
+          }
+          assert.ok(currentResult.results[1].text.includes(copy.statuses.pending));
+          assert.equal(currentResult.history.length, 0);
+          assert.ok(comparableMoney(currentResult.fee).includes(comparableMoney(money(150))));
+          assert.equal(currentResult.feeHasFilingStatus, false);
+          assert.equal(currentResult.overflow, false);
+          await captureAccess(page, `client-case-${locale}-${width}-filing-current`, true);
+          await showFiling(earlierFiling);
+          const earlierResult = profile.earlierResult = await filingVisible();
+          assert.deepEqual(earlierResult.results.map(row => [row.scope, row.status]),
+            [['current-unavailable', null], ['current', 'pending']]);
+          assert.ok(earlierResult.results[0].text.includes(copy.filingVersion.unavailable));
+          assert.deepEqual(earlierResult.results[0].links, []);
+          assert.deepEqual(earlierResult.history.map(row => [row.title, row.status]), [[copy.federal, 'accepted']]);
+          assert.ok(earlierResult.history[0].text.includes(copy.filingVersion.earlier));
+          assert.deepEqual(earlierResult.history[0].links, []);
+          await captureAccess(page, `client-case-${locale}-${width}-filing-earlier`, true);
+          await showFiling(practiceFiling);
+          const practiceResult = profile.practiceResult = await filingVisible();
+          assert.deepEqual(practiceResult.results.map(row => [row.scope, row.status]),
+            [['current-unavailable', null], ['current', 'pending']]);
+          assert.ok(practiceResult.results[1].text.includes(copy.filingVersion.practiceCurrent));
+          assert.ok(practiceResult.results.every(row => row.links.length === 0)
+            && practiceResult.history.every(row => row.links.length === 0));
+          await captureAccess(page, `client-case-${locale}-${width}-filing-practice`, true);
+          await showFiling(practiceReady);
+          await waitFor(page, () => {
+            const action = document.querySelector('.dashboard-case-next .dashboard-practice-authorization');
+            return action?.querySelector('summary')?.checkVisibility() && !action.open
+              && !document.querySelector('[data-dashboard-signing-step], [data-practice-authorization]');
+          });
+          profile.signingEntry = await page.eval(() => {
+            const action = document.querySelector('.dashboard-case-next .dashboard-practice-authorization summary');
+            return { text: action.textContent.trim(), bottom: action.getBoundingClientRect().bottom, viewportHeight: innerHeight };
+          });
+          await captureAccess(page, `client-case-${locale}-${width}-signing-entry`);
+          model.state.caseView = changedPractice;
+          await current.goto(dashboard);
+          await waitFor(page, () => document.querySelector('[data-return-state="changed"]')?.checkVisibility()
+            && !document.querySelector('.dashboard-practice-authorization, [data-dashboard-signing-step]'));
+          profile.revisedPracticeWithheld = true;
+          // Keep a stable approved record in place for repeatable warm opens.
+          await showFiling(currentFiling);
+          for (let attempt = 1; attempt <= 20; attempt++) {
+            await click(page, accountLink);
+            await waitFor(page, account => location.pathname === account && document.querySelector('#profile')?.checkVisibility(), account);
+            const started = performance.now();
+            try {
+              await click(page, dashboardLink);
+              await waitFor(page, () => document.querySelectorAll('.dashboard-result').length === 2
+                && document.querySelectorAll('[data-filing-status]').length === 2
+                && document.querySelector('.dashboard-preparation-fee')?.checkVisibility());
+              profile.filingOpens.push({ attempt, ms: performance.now() - started });
+            } catch (error) {
+              profile.filingOpens.push({ attempt, failure: error.message });
+              await showFiling(currentFiling);
+            }
+          }
+          assert.equal(model.calls.filter(call => call.fileRequestId === requestId).length >= 21, true);
+          assert.equal(model.calls.some(call => call.path === intakeDocumentsPath && call.method !== 'GET'), false);
+        } finally {
+          if (!clientCaseHeadingsOnly) profile.timings = { requests: summary(profile.requests), dashboardReturns: summary(profile.dashboardReturns),
+            filingOpens: summary(profile.filingOpens) };
+          await current.close();
+        }
+      }
+      if (!clientCaseHeadingsOnly) assert.ok(proof.profiles.every(profile => Object.values(profile.timings)
+        .every(timing => timing.attempts === 20 && timing.failures === 0)), 'Each warm action must have 20 successful observations per profile.');
+    }
+
     async function dashboardAccessLayout() {
       const protectedSelector = '[data-dashboard-draft],.dashboard-hero img,.dashboard-draft-row h2';
       const pageShell = ['.account-masthead', '.account-session'];
@@ -22605,7 +22996,8 @@ export default function Page(){return <SyntheticDestination destination='public-
         const runFlows = selection === 'all' || selection === '--flows-only';
         if (runFlows || selection === 'keep-working') await keepWorking();
         if (runFlows || selection === 'session-retry') await retrySession();
-        if (ordinaryReceiptReplay) await verifyOrdinaryReceiptReplay();
+        if (clientCaseFlowSelected) await clientCaseFlow();
+        else if (ordinaryReceiptReplay) await verifyOrdinaryReceiptReplay();
         else if (databaseRun) {
           if (databaseRun.reviewReadyMail) await nativeReviewReadyMail();
           else if (databaseRun.jointWorksheet) await nativeJointWorksheet();
@@ -23929,6 +24321,12 @@ export async function GET(request: Request) {
     }
     const guidedIntakeSelected = selection === 'guided-intake';
     const guidedLoadingSelected = selection === 'guided-loading';
+    if (clientCaseFlowSelected) {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for the Client case flow.');
+      await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare: options => prepare(options, false, null),
+        onReady: options => run(options, 'client-case-flow', null) });
+      return;
+    }
     const receiptReport = process.env.JAMBO_ACCOUNT_ORDINARY_RECEIPT_REPLAY;
     if (receiptReport) {
       assert.ok(guidedIntakeSelected && /^run-[a-zA-Z0-9_-]+$/.test(receiptReport));

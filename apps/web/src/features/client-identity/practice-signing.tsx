@@ -10,7 +10,8 @@ import { intakeLabels } from '@/features/client-account/labels';
 import { isUuidV4 } from '@/lib/route-identifiers';
 import { createIdentityJsonRequest, IdentityRequestError } from './http-client';
 import { clientIdentityLabels } from './labels';
-import { validReadPracticeAuthorization, type PracticeVerification, type ReadPracticeAuthorization } from './practice-authorization-contracts';
+import { practicePageQuestionLimit, practiceSigningStep, validReadPracticeAuthorization, type PracticeSigningStep, type PracticeVerification,
+  type ReadPracticeAuthorization } from './practice-authorization-contracts';
 
 export const fictionalSigningEnabled = process.env.NODE_ENV === 'development'
   && process.env.NEXT_PUBLIC_JAMBO_LOCAL_SIGNING === 'fictional';
@@ -28,7 +29,11 @@ type Copy = 'pdf' | 'audit' | Original;
 type Operation = 'read' | 'sign' | Copy;
 type Preview = {
   kind: Copy; opener: HTMLElement; url?: string; loaded?: boolean;
-  page: number; count?: number; text?: string; receipts: string[];
+  page: number; count?: number; text?: string; receipts: string[]; questionSaved?: boolean;
+};
+type PageQuestion = {
+  opener: HTMLElement; body: string; clientRequestId: string;
+  pending?: 'send' | 'back'; error?: 'uncertain' | 'unavailable'; retry?: boolean;
 };
 const pageNumber = z.number().int().min(1).max(20);
 const pageResponse = z.strictObject({ data: z.strictObject({
@@ -60,6 +65,10 @@ type Props = {
   isCurrent: () => boolean;
 } & ({
   audience: 'client';
+  taxYear: number;
+  returnRevision: number;
+  verificationStep?: PracticeVerification['step'];
+  onSigningStepChange?: (status: PracticeSigningStep | null) => void;
   approvedCopyFallback?: ReactNode;
   passed: boolean;
   pending: boolean;
@@ -118,6 +127,7 @@ export function PracticeSigning(props: Props) {
   const { entry, locale } = props;
   const common = clientIdentityLabels[locale], labels = common.practiceSigning;
   const heading = useId(), note = useId(), pageId = useId();
+  const questionId = useId(), audienceId = useId(), ask = common.pageQuestion;
   const headingRef = useRef<HTMLHeadingElement>(null);
   const sizes = intakeLabels[locale].Documents.Safety;
   const staff = props.audience === 'ero';
@@ -126,6 +136,7 @@ export function PracticeSigning(props: Props) {
   const [error, setError] = useState<'forbidden' | 'unavailable' | 'uncertain' | null>(null);
   const [accepted, setAccepted] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [question, setQuestion] = useState<PageQuestion | null>(null);
   const [textMode, setTextMode] = useState(true);
   const pageRegion = useRef<HTMLDivElement>(null);
   const [actualSize, setActualSize] = useState(false);
@@ -134,6 +145,17 @@ export function PracticeSigning(props: Props) {
   const url = useRef<string | null>(null);
   const intent = useRef<{ requestId: string; bindingHash: string } | null>(null);
   const canSign = status?.canSign && !status.signed && (props.audience === 'ero' || props.passed);
+
+  const reportStep = useEffectEvent((step: PracticeSigningStep | null) => {
+    if (props.audience === 'client') props.onSigningStepChange?.(step);
+  });
+  const verificationStep = props.audience === 'client' && !props.pending ? props.verificationStep : undefined;
+  const admitted = props.audience === 'client' && !props.pending && !error && busy !== 'read' && busy !== 'sign';
+  const stillCurrent = useEffectEvent(() => !document.hidden && props.isCurrent());
+  useEffect(() => {
+    reportStep(admitted && stillCurrent() ? practiceSigningStep(entry, verificationStep, status) : null);
+    return () => reportStep(null);
+  }, [entry, admitted, verificationStep, status]);
 
   function releasePage() {
     if (url.current) URL.revokeObjectURL(url.current);
@@ -145,10 +167,11 @@ export function PracticeSigning(props: Props) {
     active.current = null;
     releasePage();
     setBusy(null);
+    setQuestion(null);
     setPreview(null);
   }
 
-  async function run(operation: Operation, opener?: HTMLElement, turn?: number | 'displayed') {
+  async function run(operation: Operation, opener?: HTMLElement, turn?: number | 'displayed' | 'send' | 'back') {
     if (!fictionalSigningEnabled || active.current || document.hidden || !props.isCurrent()
       || !validReadPracticeAuthorization(entry)) return;
     const pending = new AbortController();
@@ -164,6 +187,22 @@ export function PracticeSigning(props: Props) {
         const request = original && props.audience === 'client'
           ? { operation, entry, bindingHash: status.bindingHash, artifactVersionId: props.originals[operation] }
           : { operation, entry, copyId: status.copyId };
+        if (turn === 'send' || turn === 'back') {
+          if (!original || !question || !preview?.loaded || preview.kind !== operation
+            || preview.url !== url.current || !preview.count || (turn === 'send' && !question.body.trim())) return;
+          const { page, count, receipts } = preview;
+          setQuestion({ ...question, pending: turn, error: undefined });
+          const raw = await createIdentityJsonRequest({})(path, pending.signal, JSON.stringify({
+            ...request, page, count, receipt: receipts.at(-1), question: turn === 'back' ? null
+              : { locale, body: question.body.trim(), clientRequestId: question.clientRequestId },
+          }));
+          z.strictObject({ data: z.strictObject({ questionSaved: z.literal(turn === 'send') }) }).parse(raw);
+          if (current() && preview.url === url.current) {
+            setQuestion(null);
+            setPreview({ ...preview, questionSaved: turn === 'send' });
+          }
+          return;
+        }
         if (turn === 'displayed') {
           if (!original || props.audience !== 'client' || !props.review || !preview?.url
             || preview.url !== url.current || preview.kind !== operation || preview.page !== preview.count) return;
@@ -223,6 +262,11 @@ export function PracticeSigning(props: Props) {
     } catch (cause) {
       if (!current()) return;
       const code = cause instanceof IdentityRequestError ? cause.statusCode : 0;
+      if (question && (turn === 'send' || turn === 'back') && ![401, 403, 404, 409].includes(code)) {
+        setQuestion({ ...question, pending: undefined, error: turn === 'send' ? 'uncertain' : 'unavailable',
+          retry: question.retry || turn === 'send' });
+        return;
+      }
       const denied = code >= 400 && code < 500;
       if (operation !== 'read' && operation !== 'sign') {
         if (!denied) {
@@ -254,7 +298,9 @@ export function PracticeSigning(props: Props) {
     }
     function visibility() {
       if (!document.hidden) return refresh();
+      reportStep(null);
       cancel();
+      setQuestion(null);
       setPreview(null);
       setAccepted(false);
       setStatus(null);
@@ -287,7 +333,7 @@ export function PracticeSigning(props: Props) {
   const next = preview?.kind === 'return' ? 'form' : 'return';
   const showText = original && textMode;
   const pageLabel = preview?.count ? sizes.page.replace('{page}', String(preview.page)).replace('{count}', String(preview.count)) : '';
-  const canTurn = original && !!preview?.loaded && busy === null && !fileError;
+  const canTurn = original && !question && !!preview?.loaded && busy === null && !fileError;
   const hasNext = !!preview?.count && preview.page < preview.count;
   function turnPage(step: 1 | -1) {
     if (!preview || !canTurn || (step === 1 ? !hasNext : preview.page === 1)) return;
@@ -305,7 +351,8 @@ export function PracticeSigning(props: Props) {
       <div className='flex items-center justify-between gap-2'>
         <div>
           <DialogTitle className='text-lg font-semibold leading-tight'>{pageTitle}</DialogTitle>
-          {original && <p className='text-sm tabular-nums' role='status' aria-atomic='true'>{pageLabel}</p>}
+          {original && <p className='text-sm tabular-nums' role='status' aria-atomic='true'>{pageLabel}
+            {preview.questionSaved && ' · ' + ask.sent}</p>}
         </div>
         <DialogDescription className='sr-only'>{labels.scope}</DialogDescription>
         <Button variant='secondary' size='icon' aria-label={labels.close} title={labels.close} onClick={closePreview}>
@@ -357,6 +404,13 @@ export function PracticeSigning(props: Props) {
           onClick={() => void run(preview.kind)}>
           {original ? common.practice.download : preview.kind === 'pdf' ? labels.downloadForm : labels.downloadAudit}
         </Button>
+        {original && props.audience === 'client' && !fileError && <Button type='button' variant='secondary'
+          className='col-span-full' aria-haspopup='dialog' disabled={!canTurn || props.pending}
+          onClick={event => {
+            if (document.hidden || !props.isCurrent()) return;
+            setPreview({ ...preview, questionSaved: false });
+            setQuestion({ opener: event.currentTarget, body: '', clientRequestId: crypto.randomUUID() });
+          }}>{ask.ask}</Button>}
         {original && <div className='col-span-full flex min-w-0 items-center gap-2 empty:hidden sm:ms-auto'>
           {preview.page > 1 && <Button variant='secondary' size='icon' aria-controls={pageId} aria-label={sizes.previous}
             title={sizes.previous} disabled={!canTurn} onClick={() => turnPage(-1)}><ChevronLeft aria-hidden='true' /></Button>}
@@ -374,6 +428,39 @@ export function PracticeSigning(props: Props) {
             }}>{review.returnOpened && review.formOpened ? common.practice.reviewed : titles[next]}</Button>}
         </div>}
       </div>
+      {question && original && props.audience === 'client' && <Dialog open onOpenChange={open => {
+        if (!open && !question.pending) void run(preview.kind, undefined, 'back');
+      }}>
+        <DialogContent lang={locale} overlayClassName='z-[72]!' returnFocus={{ opener: question.opener, fallbackRef: pageRegion }}
+          className='z-[73]! grid max-h-[calc(100dvh_-_2rem)] w-[min(30rem,calc(100%_-_2rem))] gap-3 overflow-y-auto rounded-xl bg-background p-4 text-foreground shadow-lg'>
+          <DialogTitle className='text-lg font-semibold'>{ask.ask}</DialogTitle>
+          <DialogDescription>{ask.context.replace('{year}', String(props.taxYear)).replace('{form}', preview.kind === 'return' ? ask.return : ask.form)
+            .replace('{version}', String(props.returnRevision)).replace('{page}', String(preview.page))}</DialogDescription>
+          <form className='grid min-w-0 gap-3' onSubmit={event => {
+            event.preventDefault();
+            if (!question.pending) void run(preview.kind, undefined, 'send');
+          }}>
+            <label htmlFor={questionId}>{ask.question}</label>
+            <textarea id={questionId} required autoComplete='off' rows={4} maxLength={practicePageQuestionLimit}
+              aria-describedby={audienceId} readOnly={!!question.pending || question.retry} value={question.body}
+              onChange={event => setQuestion({ ...question, body: event.currentTarget.value })}
+              className='w-full resize-y rounded-md border border-border bg-background p-3 text-base focus-visible:outline-2 focus-visible:outline-ring' />
+            <div id={audienceId} className='grid gap-2 text-sm'>
+              <p>{ask.scope}</p><p>{ask.audience}</p>
+            </div>
+            {question.error && <p role='alert'>{ask[question.error]}</p>}
+            <div className='flex flex-wrap gap-2'>
+              <Button type='submit' disabled={!!question.pending || !question.body.trim()}>
+                {question.pending === 'send' ? ask.sending : question.retry ? common.retry : ask.send}
+              </Button>
+              <Button type='button' variant='secondary' disabled={!!question.pending}
+                onClick={() => void run(preview.kind, undefined, 'back')}>
+                {question.pending === 'back' ? ask.checking : ask.cancel}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>}
     </DialogContent>
   </Dialog>;
   if (status && props.audience === 'client' && !status.signed && !props.passed) {

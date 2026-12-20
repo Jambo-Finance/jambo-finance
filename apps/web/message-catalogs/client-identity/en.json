@@ -42,6 +42,22 @@
     "saving": "Saving practice details…",
     "saved": "Sample details and photo ID saved."
   },
+  "pageQuestion": {
+    "ask": "Ask about this page",
+    "return": "Tax return",
+    "form": "Form 8879",
+    "context": "{year} · {form} · Return copy {version} · Page {page}",
+    "question": "Your question",
+    "scope": "Use only sample details. A question does not request a correction.",
+    "audience": "People who have access to this case conversation can read your question.",
+    "send": "Send question",
+    "sending": "Sending question…",
+    "sent": "Question saved in your case conversation",
+    "cancel": "Back to page",
+    "checking": "Checking access…",
+    "uncertain": "We couldn’t confirm that your question was saved. Try sending the same question again.",
+    "unavailable": "We couldn’t check your access. Return to the page and try again."
+  },
   "practiceSigning": {
     "title": "Practice signing for Form 8879",
     "scope": "This exercise uses fictional records. It creates no legal signature and files no return.",

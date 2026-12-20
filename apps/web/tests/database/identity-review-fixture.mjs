@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { clearTimeout, setTimeout } from 'node:timers';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import { createIntakeRuntime } from './tax-filing-case-intake-fixture.mjs';
@@ -607,4 +610,312 @@ export function createSyntheticIdentityCustody() {
       return { ...artifact };
     },
   };
+}
+
+// Cancel the load timeout immediately. The shared Page.goto leaves it running after navigation.
+async function navigatePracticePage(page, url, settleMs = 0) {
+  const { promise, resolve } = Promise.withResolvers();
+  const off = page.browser.on(page.sessionId, 'Page.loadEventFired', () => resolve(true));
+  const timer = setTimeout(() => resolve(false), 60_000);
+  try {
+    const navigation = await page.send('Page.navigate', { url }, 60_000);
+    assert.ok(!navigation.errorText && await promise, 'The local practice page must finish loading.');
+  } finally {
+    clearTimeout(timer);
+    off();
+  }
+  if (settleMs) await delay(settleMs);
+}
+
+// Use a separate browser context and fresh native sign-in for each adult.
+async function withPageQuestionBrowser({ browser, origin, login, role, destination, note, output }, check) {
+  const { Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+  const { writeFile } = await import('node:fs/promises');
+  const { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
+  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId, newWindow: true });
+  const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+  const page = new Page(browser, targetId, sessionId);
+  const review = '[data-practice-authorization]';
+  const dialog = '[role="dialog"][data-state="open"]';
+  await page.send('Page.enable');
+  await page.send('Runtime.enable');
+  await page.send('Network.enable');
+  const failures = [];
+  browser.on(sessionId, 'Network.responseReceived', ({ response }) => {
+    const url = new URL(response.url);
+    if (url.origin === origin && url.pathname.startsWith('/api/') && response.status >= 400) {
+      failures.push([url.pathname.replace(/[a-f0-9-]{32,}/gi, 'record'), response.status]);
+    }
+  });
+  await page.setViewport({ width: 412, height: 915, dsf: 1, mobile: true });
+  await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  async function waitFor(step, test, input) {
+    const start = Date.now();
+    while (Date.now() - start < 45_000) {
+      if (await page.eval(test, input)) return;
+      await delay(90);
+    }
+    await note({ role, timeout: step, failures, errors: page.consoleErrors.length });
+    throw new Error('The practice browser did not reach ' + step);
+  }
+  async function press(scope, label) {
+    await waitFor(label, ([selector, title]) => {
+      const button = [...globalThis.document.querySelectorAll(selector + ' button')].find(element =>
+        element.checkVisibility() && !element.disabled && (element.textContent.trim() === title || element.getAttribute('aria-label') === title));
+      if (!button) return false;
+      button.scrollIntoView({ block: 'center', behavior: 'instant' });
+      button.click();
+      return true;
+    }, [scope, label]);
+  }
+  async function capture(name, selector) {
+    // Capture only the fictional dialog, with no login or tax details.
+    assert.equal(selector, dialog);
+    await page.eval(selector => globalThis.document.querySelector(selector)?.scrollIntoView({ block: 'center', behavior: 'instant' }), selector);
+    await delay(340);
+    const clip = await page.eval(selector => {
+      const node = globalThis.document.querySelector(selector);
+      if (!node?.checkVisibility() || node.querySelector('input:not([type=checkbox]), .identity-filing-form')
+        || /@|\$\s?150\.00|Social Security number/.test(node.innerText)) return null;
+      const rect = node.getBoundingClientRect();
+      return { x: Math.ceil(rect.x + globalThis.scrollX), y: Math.ceil(rect.y + globalThis.scrollY),
+        width: Math.floor(rect.width), height: Math.floor(rect.height), scale: 1 };
+    }, selector);
+    assert.ok(clip && clip.width > 120 && clip.height > 45, 'A safe fictional view is required.');
+    const { data } = await page.send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: true });
+    await writeFile(path.join(output, role + '-' + name + '.png'), Buffer.from(data, 'base64'), { flag: 'wx', mode: 0o600 });
+  }
+  async function authenticate() {
+    await page.send('Page.bringToFront');
+    await navigatePracticePage(page, origin + '/en/sign-in', 350);
+    const post = (endpoint, body) => page.eval(async ([expected, endpoint, body]) => {
+      if (globalThis.location.origin !== expected) return false;
+      const response = await globalThis.fetch('/api/auth/' + endpoint, {
+        method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      return response.ok && (endpoint !== 'sign-in/email' || (await response.json()).twoFactorRedirect === true);
+    }, [origin, endpoint, body]);
+    await note(role + '-sign-in-page');
+    assert.ok(await post('sign-in/email', { email: login.email, password: login.password }), 'The fictional account must pass sign-in.');
+    assert.ok(await post('two-factor/verify-totp', { code: await login.getTotpCode() }), 'The enrolled second factor must pass.');
+    assert.ok(await page.eval(async ([userId, previous]) => {
+      const { session, account } = await (await globalThis.fetch('/api/onboarding/status')).json();
+      return !!session?.id && session.id !== previous && account?.id === userId;
+    }, [login.person.userId, login.person.sessionId]));
+    await note(role + '-native-sign-in');
+  }
+  try {
+    await authenticate();
+    await navigatePracticePage(page, origin + destination, 300);
+    assert.equal(await page.eval(() => globalThis.location.origin), origin);
+    await check({ page, sessionId, waitFor, press, capture, review, dialog });
+  } finally {
+    await page.close();
+    await browser.send('Target.disposeBrowserContext', { browserContextId });
+  }
+}
+
+// Ask about the restored documents without confirming review or signing.
+export async function checkPracticePageQuestions(t, setup, owner, origin) {
+  assert.equal(owner.options.user, 'tax_filing_case_schema_fixture');
+  assert.match(owner.options.host, /^\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+$/);
+  assert.match(origin, /^http:\/\/localhost:(?!3000$)\d+$/);
+  const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+  const { mkdtemp } = await import('node:fs/promises');
+  const output = await mkdtemp(path.resolve(app, '../../docs/output/.tmp/joint-8879-'));
+  t.diagnostic('Fictional page evidence ' + path.basename(output));
+  const browser = await Browser.launch({ extraArgs: ['--disable-background-networking', '--disable-sync',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'] });
+  const note = async step => t.diagnostic(typeof step === 'string' ? step : JSON.stringify(step));
+  const { taxFilingCaseId: caseId, people } = setup;
+  const count = async () => (await owner.query('select count(*)::int n from tax_filing_case_message where tax_filing_case_id=$1',
+    [caseId])).rows[0].n;
+  let downloads = 0;
+  try {
+    const before = await count();
+    await browser.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: true });
+    browser.on('', 'Browser.downloadWillBegin', () => { downloads++; });
+    for (const [i, locale] of ['en', 'sw'].entries()) {
+      const readLabels = async directory => JSON.parse(await readFile(path.join(app, 'message-catalogs', directory, locale + '.json'), 'utf8'));
+      const { pageQuestion: ask, practice, filingDetails, retry } = await readLabels('client-identity');
+      const sizes = (await readLabels('account/intake')).Documents.Safety;
+      const role = i ? 'spouse' : 'primary', login = people[i];
+      const destination = '/' + locale + '/dashboard?' + setup.selection;
+      const context = { browser, origin, role, login, destination, output, note };
+      await withPageQuestionBrowser(context, async ({ page, sessionId, waitFor, press, capture, review, dialog }) => {
+        const input = '.identity-filing-form', region = dialog + ' [role=region][aria-busy=false]';
+        const open = dialog + ':has(textarea)';
+        const key = async (key, code) => {
+          for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent',
+            { type, key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code });
+        };
+        await press(input, filingDetails.fill);
+        await press(input, filingDetails.useId);
+        await press(input, filingDetails.save);
+        await waitFor('next step is review', () => !!globalThis.document.querySelector('[data-dashboard-signing-step=review]'));
+        await press(review, i ? practice.viewForm : practice.viewReturn);
+        if (!i) await press(dialog, sizes.next);
+        const pageLabel = sizes.page.replace('{page}', i ? '1' : '2').replace('{count}', i ? '1' : '3');
+        await waitFor('exact page', ([selector, title]) => globalThis.document.querySelector(selector)
+          ?.getAttribute('aria-label')?.endsWith(title), [region, pageLabel]);
+        await press(dialog, practice.showImage);
+        await press(dialog, sizes.actualSize);
+        const readPosition = set => page.eval(([selector, set]) => {
+          const el = globalThis.document.querySelector(selector);
+          if (set) el.scrollTo(80, 180);
+          return [el.getAttribute('aria-label'), el.scrollLeft, el.scrollTop, el.querySelector('img').naturalWidth,
+            el.querySelector('img').clientWidth];
+        }, [region, set]);
+        const returned = async () => waitFor('viewer focus and page restored', label => {
+          const doc = globalThis.document;
+          return !doc.querySelector('[role=dialog] textarea') && doc.activeElement?.textContent?.trim() === label;
+        }, ask.ask);
+        const askFromPage = async () => {
+          await press(dialog, ask.ask);
+          await waitFor('question focus and shared audience', ([selector, audience]) => {
+            const node = globalThis.document.querySelector(selector);
+            return node?.querySelector('textarea') === globalThis.document.activeElement && node.innerText.includes(audience)
+              && node.scrollWidth <= node.clientWidth;
+          }, [open, ask.audience]);
+        };
+        for (const width of [390, 1280]) {
+          await page.setViewport({ width, height: width === 390 ? 844 : 960, dsf: 1, mobile: width === 390 });
+          await delay(150);
+          const position = await readPosition(true);
+          assert.ok(position[2] > 0 && position[3] === position[4], 'Scroll a real zoomed page.');
+          const started = Date.now();
+          await askFromPage();
+          const opened = Date.now();
+          const example = i ? 'Mfano' : 'Sample';
+          await page.send('Input.insertText', { text: example });
+          await key('ArrowLeft', 37);
+          assert.equal(await page.eval(() => globalThis.document.activeElement?.selectionStart), example.length - 1);
+          await key('ArrowRight', 39);
+          assert.equal(await page.eval(() => globalThis.document.activeElement?.selectionStart), example.length);
+          await capture('question-' + width, dialog);
+          const leaving = Date.now();
+          if (width === 390) await key('Escape', 27);
+          else await press(open, ask.cancel);
+          await returned();
+          assert.deepEqual(await readPosition(false), position);
+          t.diagnostic(locale + ' ' + width + ' open and cancel ms ' + JSON.stringify([opened - started, Date.now() - leaving]));
+          // Time reversible actions only. Use browser frames instead of the
+          // driver poll interval, and wait for focus after server admission.
+          const samples = { open: [], back: [] };
+          let failures = 0;
+          try {
+            for (let n = 0; n < 20; n++) {
+              const [openMs, backMs] = await page.eval(async ([label, cancel, audience, selector]) => {
+                const { document: doc, performance: timer } = globalThis;
+                const frame = () => new Promise(resolve => globalThis.requestAnimationFrame(resolve));
+                async function click(title, done) {
+                  const button = [...doc.querySelectorAll('[role=dialog] button')].find(item =>
+                    !item.disabled && item.textContent.trim() === title && item.checkVisibility());
+                  if (!button) throw new Error('Missing question action');
+                  const start = timer.now();
+                  button.click();
+                  do {
+                    await frame();
+                    if (done()) return Math.round(timer.now() - start);
+                  } while (timer.now() - start < 10000);
+                  throw new Error('Page question control timeout');
+                }
+                const openMs = await click(label, () => doc.activeElement?.matches('textarea:enabled:not([readonly])')
+                  && doc.activeElement.closest('[role=dialog]')?.innerText.includes(audience));
+                const backMs = await click(cancel, () => !doc.querySelector('[role=dialog] textarea')
+                  && doc.activeElement?.textContent?.trim() === label && doc.activeElement?.matches('button:enabled')
+                  && doc.querySelector(selector)?.checkVisibility());
+                return [openMs, backMs];
+              }, [ask.ask, ask.cancel, ask.audience, region]);
+              assert.deepEqual(await readPosition(false), position);
+              samples.open.push(openMs);
+              samples.back.push(backMs);
+            }
+          } catch (error) { failures++; throw error; }
+          finally {
+            for (const [action, ms] of Object.entries(samples)) {
+              const sorted = [...ms].sort((a, b) => a - b);
+              const middle = Math.floor(sorted.length / 2);
+              await note({ locale, width, action, ms, failures, attempts: ms.length + failures,
+                median: sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2,
+                p95: sorted[Math.ceil(sorted.length * .95) - 1], max: sorted.at(-1) });
+            }
+          }
+        }
+        assert.equal(await count(), before + i);
+        const position = await readPosition(false);
+        await askFromPage();
+        const body = i ? 'Je, namba hii ya mfano ina maana gani?' : 'What does this sample amount mean?';
+        await page.send('Input.insertText', { text: body });
+        // Lose only the first successful response. The application must use
+        // the identical request for its retry without creating a second row.
+        const posted = [];
+        const endpoint = origin + '/api/practice-signing';
+        const stop = browser.on(sessionId, 'Network.requestWillBeSent', ({ request }) => {
+          if (request.url === endpoint && request.postData && JSON.parse(request.postData).question) posted.push(request.postData);
+        });
+        if (!i) {
+          await page.send('Fetch.enable', { patterns: [{ urlPattern: endpoint, requestStage: 'Response' }] });
+          const resume = browser.on(sessionId, 'Fetch.requestPaused', ({ requestId, responseStatusCode }) => {
+            void page.send(responseStatusCode === 200 ? 'Fetch.failRequest' : 'Fetch.continueRequest',
+              responseStatusCode === 200 ? { requestId, errorReason: 'Failed' } : { requestId });
+          });
+          await press(open, ask.send);
+          await waitFor('retry retained', ([selector, text]) => {
+            const el = globalThis.document.querySelector(selector);
+            return !!el?.querySelector('[role=alert]') && el.querySelector('textarea').value === text;
+          }, [open, body]);
+          resume();
+          await page.send('Fetch.disable');
+          assert.equal(await count(), before + 1);
+        }
+        const start = Date.now();
+        await press(open, i ? ask.send : retry);
+        await returned();
+        stop();
+        t.diagnostic(locale + (i ? ' save' : ' retry') + ' ms ' + (Date.now() - start));
+        assert.ok(posted.length === (i ? 1 : 2) && posted.every(request => request === posted[0]));
+        assert.deepEqual(await readPosition(false), position);
+        assert.ok(await page.eval(([selector, saved]) => globalThis.document.querySelector(selector).innerText.includes(saved),
+          [dialog, ask.sent]));
+        const request = JSON.parse(posted[0]);
+        const { rows } = await owner.query(`SELECT m.body FROM tax_filing_case_message m JOIN audit_event a
+          ON a.resource_id=m.id AND a.tax_filing_case_id=m.tax_filing_case_id AND a.request_id=m.client_request_id
+          AND a.action='message.created' AND a.actor_user_id=m.author_user_id
+          WHERE m.tax_filing_case_id=$1 AND m.author_user_id=$2 AND m.client_request_id=$3`,
+        [caseId, login.person.userId, request.question.clientRequestId]);
+        assert.ok(rows.length === 1 && rows[0].body === '2026 · ' + (i
+          ? 'Nakala ya ritani namba 1 · Fomu 8879 · Ukurasa wa 1' : 'Return copy 1 · Page 2') + '\n' + body);
+        const replay = extra => page.eval(async data => (await globalThis.fetch('/api/practice-signing', {
+          method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify(data), redirect: 'error',
+        })).status, { ...request, ...extra });
+        assert.equal(await replay({ page: i ? 2 : 1, count: 3 }), 409);
+        assert.equal(await replay({ artifactVersionId: randomUUID() }), 409);
+        assert.equal(await replay({ question: { ...request.question, body: 'Different sample' } }), 409);
+        assert.equal(await replay({ question: { ...request.question, body: 'x'.repeat(501) } }), 400);
+        if (i) {
+          await askFromPage();
+          const who = [caseId, login.person.userId];
+          assert.equal((await owner.query(`UPDATE tax_filing_case_client_access SET revision=revision+1, revoked_at=clock_timestamp(),
+            revoked_by_user_id=granted_by_user_id, revocation_reason='disposable exercise'
+            WHERE tax_filing_case_id=$1 AND user_id=$2 AND revoked_at IS NULL`, who)).rowCount, 1);
+          await press(open, ask.cancel);
+          await waitFor('old page and progress concealed', () => !globalThis.document.querySelector(
+            '[role=dialog], [data-dashboard-signing-step]') && !!globalThis.document.querySelector('[role=alert]'));
+          assert.equal((await owner.query(`UPDATE tax_filing_case_client_access SET revision=revision+1, granted_at=clock_timestamp(),
+            revoked_at=NULL, revoked_by_user_id=NULL, revocation_reason=NULL WHERE tax_filing_case_id=$1 AND user_id=$2`, who)).rowCount, 1);
+          assert.ok([403, 409].includes(await replay({})), 'A new grant cannot adopt an old page.');
+        }
+      });
+    }
+    assert.equal(await count(), before + 2);
+    assert.equal(downloads, 0);
+    for (const table of ['identity_practice_signing_action', 'identity_practice_completed_copy', 'tax_filing_case_filing_practice_event']) {
+      assert.equal((await owner.query('SELECT count(*)::int n FROM ' + table)).rows[0].n, 0);
+    }
+    assert.equal((await owner.query(`SELECT count(*)::int n FROM identity_practice_verification_event
+      WHERE kind IN ('reviewed','attempt-started','passed')`)).rows[0].n, 0);
+    t.diagnostic('Two questions and two matching audits. No review confirmation, quiz, signing, download or filing.');
+  } finally { await browser.close(); }
 }

@@ -8,6 +8,8 @@ export type ClientFilingSummary = {
   taxFilingCaseId: string;
   jurisdictions: ReadonlyArray<{
     jurisdiction: FilingJurisdiction;
+    /** Dashboard only. The most recent attempt for each agency can belong to a different version. */
+    approval?: Readonly<{ returnVersionId: string; reviewRevision: number }>;
     status: FilingAttemptStatus | 'NOT_CREATED';
     attemptNumber: number | null;
     recordedAt: string | null;

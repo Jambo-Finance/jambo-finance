@@ -13,6 +13,7 @@ import { caseEmailDeliveryStates, enqueueCaseReplyNotification, readCaseEmailDel
 import type { CaseReplyNotificationWriter } from './notifications';
 import { caseEmailDelivery, type CaseEmailDelivery } from './notification-state';
 import { recordCaseClientReply } from './staff-notices';
+import type { PracticeAuthorizationExpected } from '../../features/client-identity/practice-authorization-contracts';
 
 function messageDto(message: typeof taxFilingCaseMessage.$inferSelect, emailDelivery: CaseEmailDelivery = 'not-requested') {
   return { id: message.id, number: message.messageNumber.toString(), authorUserId: message.authorUserId,
@@ -44,20 +45,54 @@ export async function replyAsClient(headers: Headers, value: unknown, policy: Ta
   const requestId = uuid(input.clientRequestId);
   const body = boundedText(input.body, 32768);
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true }, async (context) => {
-    const [membership] = await context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
-      .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCaseId),
-        eq(taxFilingCaseClientAccess.userId, context.actor.userId),
-        eq(taxFilingCaseClientAccess.revision, membershipRevision), isNull(taxFilingCaseClientAccess.revokedAt)));
-    if (!membership) accessDenied();
-    // Check the exact generation before any retry lookup. Staff powers cannot
-    // replace client membership, nor can a regrant adopt an old queued send.
-    return appendMessage(context, requestId, body, 'client', notify);
-  });
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true },
+    context => appendClientReply(context, membershipRevision, requestId, body, notify));
+}
+
+async function appendClientReply(context: TaxFilingCaseContext, membershipRevision: number, requestId: string, body: string,
+  notify: CaseReplyNotificationWriter | null) {
+  // Recheck the generation before any retry lookup. A later grant cannot
+  // adopt a queued message from a previous period of access.
+  const [membership] = await context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
+    .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, context.taxFilingCase.id),
+      eq(taxFilingCaseClientAccess.userId, context.actor.userId),
+      eq(taxFilingCaseClientAccess.revision, membershipRevision), isNull(taxFilingCaseClientAccess.revokedAt)));
+  if (!membership) accessDenied();
+  return appendMessage(context, requestId, body, 'client', notify);
+}
+
+type ReviewedPageQuestion = Readonly<{
+  expected: Pick<PracticeAuthorizationExpected, 'taxFilingCaseId' | 'taxYear' | 'returnVersionId' | 'returnRevision'
+    | 'reviewRevision' | 'returnCopy' | 'form8879'>;
+  membershipRevision: number;
+  taxFilingCaseId: string; taxYear: number; returnVersionId: string; reviewRevision: number; artifactVersionId: string;
+  form: 'return' | 'form-8879'; page: number; locale: 'en' | 'sw'; clientRequestId: string; body: string;
+}>;
+
+/** Signing owns the page receipt and current signer checks around this call
+ * under the same Case write lock. Never take expected from a request body.
+ * The return number is unique within this case. The message grants no access. */
+export async function appendReviewedPageQuestion(context: TaxFilingCaseContext, input: ReviewedPageQuestion) {
+  const { expected, form, locale, page } = input;
+  if ((form !== 'return' && form !== 'form-8879') || (locale !== 'en' && locale !== 'sw')
+    || !Number.isSafeInteger(page) || page < 1 || page > 20) invalidInput();
+  if (context.taxFilingCase.id !== expected.taxFilingCaseId || context.taxFilingCase.taxYear !== expected.taxYear
+    || input.taxFilingCaseId !== expected.taxFilingCaseId || input.taxYear !== expected.taxYear) accessDenied();
+  const artifact = form === 'return' ? expected.returnCopy : expected.form8879;
+  if (uuid(input.returnVersionId) !== expected.returnVersionId || revision(input.reviewRevision) !== expected.reviewRevision
+    || uuid(input.artifactVersionId) !== artifact.artifactVersionId) changed('RETURN_CHANGED');
+  const version = revision(expected.returnRevision);
+  const label = locale === 'sw'
+    ? `Nakala ya ritani namba ${version}${form === 'form-8879' ? ' · Fomu 8879' : ''} · Ukurasa wa ${page}`
+    : `Return copy ${version}${form === 'form-8879' ? ' · Form 8879' : ''} · Page ${page}`;
+  const body = boundedText(`${expected.taxYear} · ${label}\n${boundedText(input.body, 32768)}`, 32768);
+  // This practice action is private to the conversation. It never creates
+  // a delivery or Staff alert, even if ordinary reply notifications are on.
+  return appendClientReply(context, revision(input.membershipRevision), uuid(input.clientRequestId), body, null);
 }
 
 async function appendMessage(context: TaxFilingCaseContext, requestId: string, body: string,
-  senderKind: 'support' | 'client', notify: CaseReplyNotificationWriter) {
+  senderKind: 'support' | 'client', notify: CaseReplyNotificationWriter | null) {
   const taxFilingCaseId = context.taxFilingCase.id;
   const [previous] = await context.transaction.select().from(taxFilingCaseMessage).where(and(
     eq(taxFilingCaseMessage.taxFilingCaseId, taxFilingCaseId), eq(taxFilingCaseMessage.authorUserId, context.actor.userId),
@@ -65,6 +100,7 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
   ));
   if (previous) {
     if (previous.body !== body) changed('REQUEST_KEY_REUSED');
+    if (!notify) return messageDto(previous);
     const states = await readCaseEmailDelivery(context.transaction, taxFilingCaseId, [previous.id],
       senderKind === 'client' ? context.actor.userId : undefined);
     return messageDto(previous, states.get(previous.id));
@@ -81,6 +117,7 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
     actorKind: 'user', actorUserId: context.actor.userId, actorSessionId: context.actor.sessionId,
     taxFilingCaseId, resourceId: message.id, action: 'message.created', requestId, messageNumber: counter.number,
   });
+  if (!notify) return messageDto(message);
   const emailDelivery = await notify(context, message, senderKind);
   if (senderKind === 'client') await recordCaseClientReply(context, message);
   return messageDto(message, senderKind === 'client' ? 'not-requested' : emailDelivery);

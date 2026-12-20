@@ -766,12 +766,12 @@ async function dashboardView(controller, initialLocale = 'sw') {
   const dashboardLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
     require(`../../message-catalogs/dashboard/${locale}.json`)]));
   const loadDashboard = await compileSource('features/client-dashboard/dashboard.tsx');
-  let selectedAction = null, navigating = false, locale = initialLocale;
+  let selectedAction = null, navigating = false, locale = initialLocale, search = new URLSearchParams();
   const paths = [];
   const { ClientDashboard: Dashboard } = loadDashboard({
     'react/jsx-runtime': require('react/jsx-runtime'),
     'next/dynamic': { __esModule: true, default: () => 'client-practice-authorization-panel' },
-    'next/navigation': { useSearchParams: () => new URLSearchParams() },
+    'next/navigation': { useSearchParams: () => search },
     react: {
       useLayoutEffect() {}, useRef: () => ({ current: null }), useSyncExternalStore: (_subscribe, read) => read(),
       useState: () => [selectedAction, next => { selectedAction = typeof next === 'function' ? next(selectedAction) : next; }],
@@ -784,7 +784,8 @@ async function dashboardView(controller, initialLocale = 'sw') {
     '../tax-filing-cases/client-conversation-link': { ClientConversationLink: 'filing-conversation-link' },
     '../tax-filing-cases/client-routes': load()('tax-filing-cases/client-routes'),
     './greeting': { useDashboardGreeting: () => null }, './labels': { dashboardLabels }, './dashboard.css': {},
-    './case-view': { ClientCaseView: 'client-case-view', ClientCaseViewSkeleton: 'client-case-view-skeleton' },
+    './case-view': { ClientCaseView: 'client-case-view', ClientCaseViewSkeleton: 'client-case-view-skeleton', PracticeSigningProgress: 'practice-signing-progress' },
+    './case-view-contract': load()('client-dashboard/case-view-contract'),
   });
   function elements(node, match) {
     if (Array.isArray(node)) return node.flatMap(child => elements(child, match));
@@ -796,6 +797,7 @@ async function dashboardView(controller, initialLocale = 'sw') {
     return overview.type(overview.props);
   }
   return { ClientDashboard, elements, paths, dashboardLabels, setLocale: next => { locale = next; },
+    setSearch: value => { search = new URLSearchParams(value); },
     finishNavigation() { navigating = false; } };
 }
 
@@ -827,11 +829,13 @@ describe('Dashboard case views', async () => {
   const loadCaseView = await compileSource('features/client-dashboard/case-view.tsx');
   const projection = fixtures.load()('client-dashboard/case-view-contract');
   const { projectClientReturnReview, projectDashboardRequestedPage, projectDashboardReviewedCase, projectDashboardSentSubmission } = projection;
-  let practiceOpen;
+  let practiceOpen, practiceStep;
   const { ClientCaseView } = loadCaseView({
     'react/jsx-runtime': require('react/jsx-runtime'),
     react: { useState(initial) {
-      return practiceOpen === undefined ? react.useState(initial) : [practiceOpen, next => { practiceOpen = next; }];
+      if (practiceOpen === undefined) return react.useState(initial);
+      if (initial === null) return [practiceStep ?? null, next => { practiceStep = next; }];
+      return [practiceOpen, next => { practiceOpen = next; }];
     } },
     'next/dynamic': { __esModule: true, default: () => 'client-practice-authorization-panel' },
     '@/components/controls/button': { Button }, '@/localization/navigation': { Link },
@@ -990,8 +994,8 @@ describe('Dashboard case views', async () => {
     const viewer = fixtures.confirmed([]).profile.viewer;
     const admission = { viewerUserId: viewer.userId, taxFilingCaseId: caseA };
     const correction = { isCurrent: () => true, refresh: () => assert.fail('Rendering cannot refresh Dashboard') };
-    for (const [status, receivedFileCount, title, action] of [
-      ['awaiting-files', 1, 'awaiting', 'upload'], ['files-received', 2, 'received', 'view'],
+    for (const [status, receivedFileCount, action] of [
+      ['awaiting-files', 0, 'upload'], ['awaiting-files', 1, 'upload'], ['files-received', 2, 'view'],
     ]) {
       const projected = projection.projectDashboardPrivateFileRequest({ ...request, status, receivedFileCount,
         viewerUserId: viewer.userId, instructions: 'Keep private instructions on the request page.' }, admission);
@@ -1000,9 +1004,16 @@ describe('Dashboard case views', async () => {
       assert.equal(projection.isClientCaseViewRecord(record), true);
       for (const locale of ['en', 'sw']) {
         const { html, tree, labels } = render(record, locale, undefined, viewer, correction);
+        const [heading] = elements(tree, node => node.type === 'h1');
         const [nextHeading] = elements(tree, node => node.props.className === 'dashboard-case-next-title');
-        assert.equal(nextHeading.props.children, status === 'awaiting-files' ? labels.fileRequest.awaiting : labels.action.review);
-        assert.ok(html.includes(labels.fileRequest[title]) && html.includes(labels.fileRequest[action]));
+        const remaining = request.requestedFileCount - receivedFileCount;
+        const title = remaining === 1 ? labels.fileRequest.remainingOne
+          : labels.fileRequest.remainingMany.replace('{count}', String(remaining));
+        assert.equal(nextHeading.props.children, remaining ? title : labels.action.review);
+        assert.equal(heading.props.children, remaining ? labels.fileRequest.awaiting : labels.state.ready.title);
+        assert.equal(nextHeading.props['data-remaining-files'], remaining || undefined);
+        assert.ok(html.includes(remaining ? title : labels.fileRequest.received) && html.includes(labels.fileRequest[action]));
+        assert.equal(html.includes(labels.fileRequest.receivedHelp), remaining === 0);
         assert.ok(hrefs(html).includes(`/${locale}${destination}`));
         assert.ok(hrefs(html).includes(`/${locale}${receiptHref}`));
         assert.ok(hrefs(html).includes(copyHref));
@@ -1011,12 +1022,24 @@ describe('Dashboard case views', async () => {
     }
     assert.ok(!hrefs(render(approved).html).some(href => href.includes('/requested-files/')));
     const waiting = { ...request, status: 'awaiting-files', receivedFileCount: 1 };
+    const sent = projectDashboardSentSubmission({ confirmation: { id: submissionId, taxFilingCaseId: caseA, sentAt },
+      receivedFileCount: 1, taxYear: 2026 });
+    for (const locale of ['en', 'sw']) {
+      const { html, labels, tree } = render({ ...sent, privateFileRequest: waiting }, locale);
+      assert.equal(elements(tree, node => node.type === 'h1')[0].props.children, labels.fileRequest.awaiting);
+      assert.equal(html.includes(labels.state.sent.body), false);
+      assert.ok(hrefs(html).includes(`/${locale}${receiptHref}`));
+      const changed = render({ ...sent, returnReview: { state: 'changed' }, privateFileRequest: waiting }, locale);
+      assert.equal(elements(changed.tree, node => node.type === 'h1')[0].props.children, labels.state.changed.title);
+      assert.ok(changed.html.includes(labels.state.changed.body));
+    }
     assert.equal(projection.projectDashboardPrivateFileRequest({ ...waiting, viewerUserId: 'another-viewer' }, admission), undefined);
     assert.equal(projection.projectDashboardPrivateFileRequest({ ...waiting, viewerUserId: viewer.userId,
       taxFilingCaseId: requestId }, admission), undefined);
     for (const privateFileRequest of [
       { ...waiting, requestId: '../wrong' }, { ...waiting, status: 'closed' },
-      { ...waiting, receivedFileCount: 2 }, { ...waiting, instructions: 'Private instructions' },
+      { ...waiting, receivedFileCount: 2 }, { ...waiting, receivedFileCount: -1 },
+      { ...waiting, instructions: 'Private instructions' },
     ]) assert.equal(projection.isClientCaseViewRecord({ ...approved, privateFileRequest }), false);
   });
 
@@ -1294,6 +1317,8 @@ describe('Dashboard case views', async () => {
     for (const locale of ['en', 'sw']) {
       const { tree, html, labels } = render(admitted, locale, undefined, viewer);
       const [disclosure] = elements(tree, node => node.props.binding === admitted.returnReview.practiceAuthorization);
+      const [nextPanel] = elements(tree, node => node.props.className === 'dashboard-case-next');
+      assert.equal(elements(nextPanel, node => node === disclosure).length, 1);
       assert.equal(disclosure.props.viewer, viewer);
       assert.equal(disclosure.props.locale, locale);
       assert.ok(html.includes(`<summary>${labels.practiceAuthorization}</summary>`));
@@ -1310,10 +1335,51 @@ describe('Dashboard case views', async () => {
         assert.equal(panel.props.viewerSessionId, viewer.sessionId);
         assert.deepEqual(panel.props.binding, admitted.returnReview.practiceAuthorization);
         assert.equal(panel.props.locale, locale);
+        const progress = () => elements(disclosure.type(disclosure.props), node => node.type.name === 'PracticeSigningProgress')[0];
+        for (const step of ['review', 'verify', 'sign', 'waiting-spouse', 'waiting-officer', 'complete']) {
+          panel.props.onSigningStepChange({ ...panel.props.binding, step });
+          const current = progress();
+          assert.ok(renderToStaticMarkup(current.type(current.props)).includes(labels.practiceSigningStep[step]));
+        }
+        for (const wrong of [
+          { taxFilingCaseId: fixtures.caseB }, { returnVersionId: submissionId }, { reviewRevision: 1 },
+        ]) {
+          panel.props.onSigningStepChange({ ...panel.props.binding, step: 'waiting-spouse', ...wrong });
+          assert.equal(progress().props.step, null);
+        }
+        panel.props.onSigningStepChange({ ...panel.props.binding, step: 'waiting-officer' });
+        panel.props.onSigningStepChange(null);
+        assert.equal(progress().props.step, null);
         opened.props.onToggle({ currentTarget: { open: false } });
         assert.equal(elements(disclosure.type(disclosure.props), node => node.type === 'client-practice-authorization-panel').length, 0);
-      } finally { practiceOpen = undefined; }
+      } finally { practiceOpen = undefined; practiceStep = undefined; }
     }
+  });
+
+  test('the exact practice invitation shows only the admitted current signing step and clears it on concealment', async t => {
+    const { controller } = fixture(t, { drafts: [] });
+    const { ClientDashboard, elements, setSearch } = await dashboardView(controller, 'en');
+    const binding = { taxFilingCaseId: caseA, returnVersionId, reviewRevision: 3 };
+    setSearch(`practiceReturn=${caseA}&returnVersionId=${returnVersionId}&reviewRevision=3`);
+    const entry = () => elements(ClientDashboard(), node => node.props.binding && node.props.viewer)[0];
+    assert.equal(entry(), undefined);
+    await ready(controller);
+    const admitted = entry();
+    assert.deepEqual(admitted.props.binding, binding);
+    const mount = () => admitted.type(admitted.props);
+    const [panel] = elements(mount(), node => node.type === 'client-practice-authorization-panel');
+    const progress = () => elements(mount(), node => node.type === 'practice-signing-progress')[0].props.step;
+    assert.equal(progress(), null);
+    panel.props.onSigningStepChange({ ...binding, step: 'waiting-spouse' });
+    assert.equal(progress(), 'waiting-spouse');
+    panel.props.onSigningStepChange({ ...binding, returnVersionId: submissionId, step: 'complete' });
+    assert.equal(progress(), null);
+    panel.props.onSigningStepChange({ ...binding, step: 'waiting-officer' });
+    assert.equal(progress(), 'waiting-officer');
+    setSearch(`practiceReturn=${caseA}&returnVersionId=${returnVersionId}&reviewRevision=4`);
+    assert.notEqual(entry().key, admitted.key);
+    controller.session.conceal();
+    assert.equal(entry(), undefined);
   });
 
   test('the current page request is the only replacement link and uses the exact local Intake route', () => {
@@ -1451,7 +1517,8 @@ describe('Dashboard case views', async () => {
       assert.equal(fee.includes(format(90_000)) || fee.includes(format(12_500)), false);
       assert.equal(html.includes(format(77_500)) || html.includes(format(52_500)), false);
       assert.ok(hrefs(html).includes(copyHref));
-      assert.ok(html.includes(labels.noFilingUpdates));
+      assert.equal(elements(tree, node => node.props['data-filing-scope'] === 'current-unavailable').length, 2);
+      assert.ok(html.includes(labels.filingVersion.unavailable));
       assert.equal(elements(tree, node => node.props.className?.includes('dashboard-submission-receipt')).length, 0);
     }
   });
@@ -1553,7 +1620,8 @@ describe('Dashboard case views', async () => {
             .format(agreedPreparationFeeCents / 100);
         assert.ok(fee.includes(amount));
         assert.equal(fee.includes(labels.customer.feeStatusUnavailable), agreedPreparationFeeCents > 0);
-        assert.ok(html.includes(labels.customer.noFilingUpdates) && html.includes(labels.openCopy) && html.includes(labels.even));
+        assert.ok(html.includes(labels.filingVersion.unavailable) && html.includes(labels.openCopy) && html.includes(labels.even));
+        assert.equal(html.includes(labels.feesBody), agreedPreparationFeeCents !== null);
         assert.doesNotMatch(fee, /<(?:a|button|form|input)\b/u);
         assert.deepEqual(hrefs(html).sort(), [`/${locale}${receiptHref}`, '#dashboard-results-heading', copyHref].sort());
       }
@@ -1576,8 +1644,14 @@ describe('Dashboard case views', async () => {
     assert.equal(projection.isClientCaseViewRecord(record), true);
     for (const locale of ['en', 'sw']) {
       const { tree, labels, html } = render(record, locale);
+      assert.equal(elements(tree, node => node.type === 'h1')[0].props.children, labels.filingTitle);
+      assert.equal(html.includes(labels.state.ready.body), false);
       const rows = elements(tree, node => node.props['data-filing-status']);
       assert.deepEqual(rows.map(row => row.props['data-filing-status']), ['accepted', 'pending']);
+      const results = elements(tree, node => node.props.className === 'dashboard-result');
+      assert.deepEqual(results.map(result => elements(result, node => node.props['data-filing-scope'] === 'current')[0].props['data-filing-status']),
+        ['accepted', 'pending']);
+      assert.equal(elements(tree, node => node.props['data-filing-scope'] === 'history').length, 0);
       for (const [row, key] of [[rows[0], 'irsRefund'], [rows[1], 'californiaPayments']]) {
         const [link] = elements(row, node => node.type === 'a');
         assert.equal(link.props.href, official[key]);
@@ -1592,6 +1666,12 @@ describe('Dashboard case views', async () => {
     assert.equal(projection.isClientCaseViewRecord({ ...record, filingMode: 'practice' }), false);
     assert.equal(projection.isClientCaseViewRecord({ ...record, filingUpdates: [{ ...record.filingUpdates[0],
       officialReference: 'https://example.invalid/pay' }] }), false);
+    for (const invalid of [
+      { ...record.filingUpdates[0], resultIndex: 1 },
+      { ...record.filingUpdates[0], earlierVersion: true },
+      { ...record.filingUpdates[0], officialReference: 'irsPayments' },
+    ]) assert.equal(projection.isClientCaseViewRecord({ ...record, filingUpdates: [invalid] }), false);
+    assert.equal(projection.isClientCaseViewRecord({ ...record, filingUpdates: [record.filingUpdates[0], record.filingUpdates[0]] }), false);
     assert.deepEqual(project({ ...evidence, taxFilingCaseId: fixtures.caseB }).filingUpdates, []);
     assert.deepEqual(project({ ...evidence, source: 'practice' }).filingUpdates, []);
 
@@ -1607,6 +1687,14 @@ describe('Dashboard case views', async () => {
     assert.equal(stale.filingUpdates[0].status, 'accepted');
     assert.ok(stale.filingUpdates.every(row => row.officialReference === undefined));
     assert.equal(hrefs(render(stale).html).includes(copyHref), false);
+    const notTransmitted = project({ ...evidence, jurisdictions: [{ ...jurisdictions[0], status: 'VALIDATION_FAILED',
+      nextAction: 'staff-correction', approval: { returnVersionId, reviewRevision: 3 }, transmission: null }] });
+    assert.deepEqual(notTransmitted.filingUpdates, [{ jurisdiction: 'federal', status: 'notFiled', needsCorrection: true,
+      resultIndex: 0, nextAction: 'staff-correction' }]);
+    const conflict = project({ ...evidence, jurisdictions: [{ ...jurisdictions[0],
+      approval: { returnVersionId, reviewRevision: 2 } }] });
+    assert.equal(conflict.filingUpdates[0].resultIndex, undefined);
+    assert.equal(conflict.filingUpdates[0].officialReference, undefined);
 
     const alternate = (results, summary = evidence) => project(summary, { ...review, published: { ...review.published, results } });
     const flipped = alternate([{ jurisdiction: 'federal', outcome: 'due', amountCents: 100 },
@@ -1640,13 +1728,15 @@ describe('Dashboard case views', async () => {
     assert.equal(caseView.returnReview.feePaymentStatus, 'settled');
     assert.equal(caseView.returnReview.agreedPreparationFeeCents, 25_000);
     assert.deepEqual(caseView.filingUpdates, [
-      { jurisdiction: 'federal', status: 'accepted', officialReference: 'irsRefund' },
-      { jurisdiction: 'state', stateName: 'California', status: 'rejected', needsCorrection: true },
+      { jurisdiction: 'federal', status: 'accepted', resultIndex: 0, officialReference: 'irsRefund' },
+      { jurisdiction: 'state', stateName: 'California', status: 'rejected', needsCorrection: true, resultIndex: 1, nextAction: 'staff-correction' },
     ]);
     assert.doesNotMatch(JSON.stringify(caseView), /private-transmission-reference|private-invoice-reference|transmittedAt/u);
     for (const locale of ['en', 'sw']) {
       const { html, labels } = render(caseView, locale);
       assert.ok(html.includes(labels.customer.feeStatus.settled));
+      assert.ok(html.includes(labels.actionBody.followUp));
+      assert.equal(html.includes(labels.correction.followUp), false);
       assert.ok(hrefs(html).includes(copyHref));
       assert.doesNotMatch(html, /dashboard-fee-preview/u);
     }
@@ -1662,10 +1752,15 @@ describe('Dashboard case views', async () => {
     assert.equal(caseView.returnReview.agreedPreparationFeeCents, previous.preparationFee.amountCents);
     assert.equal(caseView.returnReview.feePaymentStatus, undefined);
     assert.equal(caseView.filingUpdates[0].status, 'accepted');
-    assert.ok(caseView.filingUpdates.every(update => !update.officialReference));
+    assert.ok(caseView.filingUpdates.every(update => !update.officialReference && update.earlierVersion && update.resultIndex === undefined));
+    assert.equal(caseView.nextAction, 'review');
     for (const locale of ['en', 'sw']) {
-      const { html, labels } = render(caseView, locale);
+      const { html, labels, tree } = render(caseView, locale);
       assert.ok(html.includes(labels.customer.feeStatusUnavailable));
+      assert.equal(elements(tree, node => node.props['data-filing-scope'] === 'current').length, 0);
+      assert.equal(elements(tree, node => node.props['data-filing-scope'] === 'current-unavailable').length, 2);
+      assert.equal(elements(tree, node => node.props['data-filing-scope'] === 'history').length, 2);
+      assert.ok(html.includes(labels.filingVersion.earlier));
       assert.ok(hrefs(html).some(href => href.includes(`returnVersionId=${fixtures.caseB}&reviewRevision=5`)));
       assert.equal(hrefs(html).includes(copyHref), false);
     }
@@ -2547,26 +2642,54 @@ describe('Dashboard case views', async () => {
       assert.ok(updates[0].includes(labels.federal) && updates[0].includes('data-filing-status="accepted"')
         && updates[0].includes(labels.statuses.accepted));
       assert.equal(updates[0].includes(labels.statuses.rejected), false);
-      assert.equal(updates[0].includes(labels.correctionNeeded), false);
+      assert.equal(updates[0].includes(labels.filingVersion.historyCorrection), false);
       assert.ok(updates[1].includes('California') && updates[1].includes('data-filing-status="rejected"')
         && updates[1].includes(labels.statuses.rejected));
       assert.equal(updates[1].includes(labels.statuses.accepted), false);
-      assert.ok(updates[1].includes(labels.correctionNeeded));
+      assert.ok(updates[1].includes(labels.filingVersion.historyCorrection));
       assert.equal(elements(tree, node => node.props.className === 'dashboard-filing-correction').length, 1);
-      assert.ok(html.includes(labels.action.followUp));
+      assert.ok(html.includes(labels.action.review));
+      assert.ok(html.includes(labels.filingVersion.unconfirmed));
       assert.deepEqual(hrefs(html).filter(href => href === '#dashboard-filing-heading'), ['#dashboard-filing-heading']);
       assert.ok(html.includes(labels.actions.followUp));
       for (const needsCorrection of [false, undefined]) {
         record.filingUpdates[1].needsCorrection = needsCorrection;
         const unflagged = render(record, locale);
-        assert.equal(unflagged.html.includes(labels.correctionNeeded), false,
+        assert.equal(unflagged.html.includes(labels.filingVersion.historyCorrection), false,
           'Rejection alone does not invent a correction request from Case.');
         assert.ok(unflagged.html.includes(labels.statuses.rejected));
       }
       const withoutHistory = projectDashboardReviewedCase({ ...reviewedCase,
         filingSummary: { ...filingSummary, taxFilingCaseId: fixtures.caseB } });
       assert.deepEqual(withoutHistory.filingUpdates, []);
-      assert.ok(render(withoutHistory, locale).html.includes(labels.filingTitle));
+      assert.ok(render(withoutHistory, locale).html.includes(labels.filingVersion.unavailable));
+      const approval = { returnVersionId, reviewRevision: 3 };
+      const matched = projectDashboardReviewedCase({ ...reviewedCase, filingSummary: { ...filingSummary,
+        jurisdictions: filingSummary.jurisdictions.map(row => ({ ...row, approval })) } });
+      assert.equal(projection.isClientCaseViewRecord(matched), true);
+      assert.deepEqual(matched.filingUpdates.map(update => update.resultIndex), [0, 1]);
+      assert.equal(matched.nextAction, 'followUp');
+      const paired = render(matched, locale);
+      assert.equal(elements(paired.tree, node => node.type === 'h1')[0].props.children, labels.practiceFilingTitle);
+      assert.equal(paired.html.includes(labels.state.ready.body), false);
+      const resultRows = elements(paired.tree, node => node.props.className === 'dashboard-result');
+      assert.deepEqual(resultRows.map(result => elements(result, node => node.props['data-filing-scope'] === 'current')[0]
+        .props['data-filing-status']), ['accepted', 'rejected']);
+      assert.ok(paired.html.includes(labels.filingVersion.practiceCurrent));
+      assert.equal(hrefs(paired.html).filter(href => href === '#dashboard-results-heading').length, 1);
+      assert.ok(paired.html.includes(labels.correctionNeeded));
+      assert.equal(elements(paired.tree, node => node.props['data-filing-scope'] === 'history').length, 0);
+      assert.equal(hrefs(paired.html).some(href => href.startsWith('https://')), false);
+      const corrected = projectDashboardReviewedCase({ ...reviewedCase, filingSummary: { ...filingSummary,
+        jurisdictions: [{ ...filingSummary.jurisdictions[0], approval: { ...approval, reviewRevision: 2 } },
+          { ...filingSummary.jurisdictions[1], approval }] } });
+      const mixed = render(corrected, locale);
+      const [federal, california] = elements(mixed.tree, node => node.props.className === 'dashboard-result');
+      assert.equal(elements(federal, node => node.props['data-filing-scope'] === 'current').length, 0);
+      assert.equal(elements(california, node => node.props['data-filing-status'] === 'rejected').length, 1);
+      const [prior] = elements(mixed.tree, node => node.props['data-filing-scope'] === 'history');
+      assert.equal(prior.props['data-filing-status'], 'accepted');
+      assert.ok(renderToStaticMarkup(prior).includes(labels.filingVersion.earlier));
     }
     for (const [status, nextAction, expected] of [
       ['VALIDATION_FAILED', 'staff-correction', { status: 'notFiled', needsCorrection: true }],

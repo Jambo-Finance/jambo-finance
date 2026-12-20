@@ -108,6 +108,17 @@
   font-weight: 600;
 }
 
+.client-dashboard .dashboard-signing-step {
+  margin: 0 0 .75rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  background: var(--dashboard-quiet);
+  font-weight: 550;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .dashboard-return-heading {
   display: flex;
   flex-wrap: wrap;
@@ -155,6 +166,20 @@
   margin-block-start: .25rem;
   font-size: .9375rem;
   line-height: 1.4;
+}
+
+.dashboard-result-filing {
+  display: grid;
+  gap: .25rem;
+  margin-block-start: .25rem;
+  padding-block-start: .625rem;
+  border-block-start: 1px solid var(--border);
+  font-size: .9375rem;
+  line-height: 1.4;
+}
+
+.dashboard-result-filing[data-filing-status] > span:nth-child(2) {
+  font-weight: 550;
 }
 
 .dashboard-preparation-fee {

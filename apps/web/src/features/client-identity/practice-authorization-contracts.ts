@@ -74,7 +74,28 @@ export type ReadPracticeAuthorization = PracticeAuthorizationBinding & Readonly<
   expectedViewer: Readonly<{ userId: string; sessionId: string }>;
 }>;
 
+/** The Dashboard may show the next step for this approval. No person, session,
+ * signature evidence or verification answers leave the panel. */
+export type PracticeSigningStep = PracticeAuthorizationBinding & Readonly<{
+  step: 'review' | 'verify' | 'sign' | 'waiting-spouse' | 'waiting-officer' | 'complete';
+}>;
+
+export function practiceSigningStep(entry: ReadPracticeAuthorization, verification: PracticeVerification['step'] | undefined,
+  current: { role: 'primary' | 'spouse' | 'ero'; signed: boolean; canSign: boolean; copyId: string | null;
+    actions: readonly { role: 'primary' | 'spouse' | 'ero' }[] } | null): PracticeSigningStep | null {
+  if (!current || current.role === 'ero' || !validReadPracticeAuthorization(entry)) return null;
+  // The caller validates the full action sequence. A returning signer may
+  // already have signed in another session, before this session's quiz.
+  const step = current.copyId ? 'complete'
+    : current.signed ? current.actions.length === 1 ? 'waiting-spouse' : 'waiting-officer'
+    : current.canSign ? verification === 'passed' ? 'sign' : null
+    : verification === 'review' ? 'review' : verification === 'question' ? 'verify' : null;
+  const { taxFilingCaseId, returnVersionId, reviewRevision } = entry;
+  return step ? { taxFilingCaseId, returnVersionId, reviewRevision, step } : null;
+}
+
 export type PracticeAnswer = Readonly<{ entry: ReadPracticeAuthorization; attemptId: string; answer: PracticeCity }>;
+export const practicePageQuestionLimit = 500;
 export type PracticeReview = Readonly<{ entry: ReadPracticeAuthorization; reviewId: string; reviewed: true }>;
 
 export type PracticeAuthorizationClient = Readonly<{

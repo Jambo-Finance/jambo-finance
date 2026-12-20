@@ -11,7 +11,7 @@ import { createIdentityClient, createPracticeAuthorizationClient } from './http-
 import { clientIdentityLabels } from './labels';
 import { PracticeFilingForm } from './practice-filing-form';
 import { fictionalSigningEnabled, PracticeSigning } from './practice-signing';
-import type { PracticeAuthorizationBinding, PracticeAuthorizationClient, PracticeAuthorizationExpected } from './practice-authorization-contracts';
+import type { PracticeAuthorizationBinding, PracticeAuthorizationClient, PracticeAuthorizationExpected, PracticeSigningStep } from './practice-authorization-contracts';
 import './identity.css';
 
 /** Host mounts only inside current account access and keys by its native session. */
@@ -82,13 +82,14 @@ function practiceCopyHref({ taxFilingCaseId, returnVersionId, reviewRevision }: 
 /** The Account host owns admission and concealment. This separate practice
  * action consumes only a current approved-return binding and explicit grant. */
 export function ClientPracticeAuthorizationPanel({ viewerUserId, viewerSessionId, binding, locale, approvedReturnCopyLabel, approvedCopyFallback,
-  onAccessDenied, client }: {
+  onAccessDenied, onSigningStepChange, client }: {
   viewerUserId: string;
   viewerSessionId: string;
   binding: PracticeAuthorizationBinding;
   locale: 'en' | 'sw';
   approvedReturnCopyLabel?: string;
   approvedCopyFallback?: ReactNode;
+  onSigningStepChange?: (status: PracticeSigningStep | null) => void;
   onAccessDenied?: () => void;
   client?: PracticeAuthorizationClient;
 }) {
@@ -243,6 +244,8 @@ export function ClientPracticeAuthorizationPanel({ viewerUserId, viewerSessionId
   return <PracticeSigning key={JSON.stringify([admitted, expected.signerGrantId, expected.signerGrantRevision,
     expected.approvalEventId, expected.returnCopy.artifactVersionId, expected.form8879.artifactVersionId, passed])}
     audience='client' entry={admitted} locale={locale} passed={passed}
+    verificationStep={quiz?.step} onSigningStepChange={onSigningStepChange}
+    taxYear={expected.taxYear} returnRevision={expected.returnRevision}
     approvedCopyFallback={approvedCopyFallback}
     originals={{ return: expected.returnCopy.artifactVersionId, form: expected.form8879.artifactVersionId }}
     review={review} onDisplayed={controller.previewDisplayed} onReviewed={controller.acknowledgeReview}

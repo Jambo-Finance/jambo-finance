@@ -2,11 +2,11 @@ import { isUuidV4 } from '../../lib/route-identifiers';
 import type { AccountProfile } from '../authentication/account-contract';
 import type { IntakePageReplacementStatus, IntakeReviewConfirmation } from '../client-account/intake-contracts';
 import { residenceStates } from '../client-account/residence-states';
-import { validPracticeAuthorizationBinding, type PracticeAuthorizationBinding } from '../client-identity/practice-authorization-contracts';
+import { validPracticeAuthorizationBinding, type PracticeAuthorizationBinding, type PracticeSigningStep } from '../client-identity/practice-authorization-contracts';
 import { clientCaseConversationPath, clientIntakeReceiptPath, clientReplacementIntakePath, clientRequestedFilesPath,
   readClientCasePath, readIntakeReceiptSelection, readReplacementSelection } from '../tax-filing-cases/client-routes';
 import type { ClientReviewedReturn, ClientReviewedReturnDashboard, ReturnResult, ReturnReviewCommand } from '../tax-filing-cases/reviewed-return-contract';
-import type { ClientFilingSummary } from '../tax-filing-cases/filing-attempt-contract';
+import type { ClientFilingSummary, FilingNextAction } from '../tax-filing-cases/filing-attempt-contract';
 
 /** Display projection only. Case owns current admission, approval and exact-copy access. */
 export type ClientReturnResult = Pick<ReturnResult, 'outcome' | 'amountCents'> &
@@ -50,6 +50,19 @@ export const officialFilingReferences = {
   californiaPayments: 'https://www.ftb.ca.gov/pay/index.html',
 } as const;
 type OfficialFilingReference = keyof typeof officialFilingReferences;
+type FilingApproval = NonNullable<ClientFilingSummary['jurisdictions'][number]['approval']>;
+
+export type ClientFilingUpdate = {
+  jurisdiction: 'federal' | 'state';
+  stateName?: string;
+  status: 'notFiled' | 'pending' | 'accepted' | 'rejected' | 'unknown';
+  needsCorrection?: boolean;
+  officialReference?: OfficialFilingReference;
+  /** An index is projected only for the unique jurisdiction of the exact approved version. */
+  resultIndex?: number;
+  earlierVersion?: true;
+  nextAction?: Exclude<FilingNextAction, 'none'>;
+};
 
 const feePaymentStatuses = ['issued', 'pending', 'settled', 'failed', 'cancelled', 'refunded', 'returned'] as const;
 export type FeePaymentStatus = typeof feePaymentStatuses[number];
@@ -58,6 +71,12 @@ type VerifiedPreparationFee = Readonly<{ amountCents: number; currency: 'USD'; s
 
 export function isFeePaymentStatus(value: unknown): value is FeePaymentStatus {
   return feePaymentStatuses.some(status => status === value);
+}
+
+export function signingStepForApproval(binding: PracticeAuthorizationBinding, status: PracticeSigningStep | null): PracticeSigningStep['step'] | null {
+  if (!status || status.taxFilingCaseId !== binding.taxFilingCaseId || status.returnVersionId !== binding.returnVersionId
+    || status.reviewRevision !== binding.reviewRevision) return null;
+  return ['review', 'verify', 'sign', 'waiting-spouse', 'waiting-officer', 'complete'].includes(status.step) ? status.step : null;
 }
 
 export type ClientReturnReview = {
@@ -92,13 +111,7 @@ export type ClientCaseViewRecord = {
   returnReview: ClientReturnReview;
   actions: readonly ClientCaseAction[];
   filingMode?: 'practice' | 'customer';
-  filingUpdates: readonly {
-    jurisdiction: 'federal' | 'state';
-    stateName?: string;
-    status: 'notFiled' | 'pending' | 'accepted' | 'rejected' | 'unknown';
-    needsCorrection?: boolean;
-    officialReference?: OfficialFilingReference;
-  }[];
+  filingUpdates: readonly ClientFilingUpdate[];
 };
 
 /** Arrives with the same fresh Dashboard admission, including after concealment. */
@@ -206,31 +219,57 @@ export function projectClientReturnReview(review: ClientReviewedReturn, copy?: A
   };
 }
 
-function filingUpdate({ jurisdiction, status, nextAction }: ClientFilingSummary['jurisdictions'][number]) {
+function filingUpdate({ jurisdiction, status, nextAction }: ClientFilingSummary['jurisdictions'][number]): ClientFilingUpdate {
   return {
     jurisdiction: jurisdiction.kind,
     ...(jurisdiction.kind === 'state' && { stateName: residenceStates.find(([code]) => code === jurisdiction.stateCode)?.[1]
       ?? jurisdiction.stateCode }),
     status: filingStatus[status],
     ...(nextAction === 'staff-correction' && { needsCorrection: true }),
-  } satisfies ClientCaseViewRecord['filingUpdates'][number];
+  };
+}
+
+function validFilingApproval(value: unknown): value is FilingApproval {
+  return isRecord(value) && typeof value.returnVersionId === 'string' && isUuidV4(value.returnVersionId)
+    && nonnegativeInteger(value.reviewRevision) && value.reviewRevision > 0 && value.reviewRevision <= 2_147_483_647;
+}
+
+function sameFilingApproval(first: FilingApproval, second: FilingApproval): boolean {
+  return first.returnVersionId === second.returnVersionId && first.reviewRevision === second.reviewRevision;
+}
+
+function filingUpdateForApproval(row: ClientFilingSummary['jurisdictions'][number], review: ClientReviewedReturn,
+  exactCopy: boolean, approval: FilingApproval | undefined): ClientFilingUpdate {
+  const update = filingUpdate(row);
+  if (!approval || row.status === 'NOT_CREATED' || !review.returnVersionId) return update;
+  if (!sameFilingApproval(approval, { returnVersionId: review.returnVersionId, reviewRevision: review.reviewRevision })) {
+    return { ...update, earlierVersion: true };
+  }
+  if (!exactCopy || !review.published) return update;
+  const results = review.published.results;
+  const matches = results.flatMap((result, index) => result.jurisdiction === row.jurisdiction.kind
+    && (result.jurisdiction === 'federal' || row.jurisdiction.kind === 'state' && result.stateCode === row.jurisdiction.stateCode)
+    ? [index] : []);
+  if (matches.length !== 1) return update;
+  return { ...update, resultIndex: matches[0], ...(row.nextAction !== 'none' && { nextAction: row.nextAction }) };
 }
 
 function projectVerifiedFiling(summary: VerifiedFilingSummary | undefined, review: ClientReviewedReturn,
   exactCopy: boolean): ClientCaseViewRecord['filingUpdates'] {
   if (summary?.source !== 'verified-agency' || summary.taxFilingCaseId !== review.taxFilingCaseId) return [];
   return summary.jurisdictions.map(row => {
-    const update = filingUpdate(row);
     const { transmission, status, jurisdiction } = row;
-    const wasTransmitted = transmission && instant(transmission.transmittedAt) && isUuidV4(transmission.returnVersionId)
-      && nonnegativeInteger(transmission.reviewRevision) && transmission.reviewRevision > 0;
-    if (update.status !== 'notFiled' && !wasTransmitted) return { jurisdiction: update.jurisdiction,
-      ...('stateName' in update && { stateName: update.stateName }), status: 'unknown' };
-    if (!exactCopy || !wasTransmitted || transmission.returnVersionId !== review.returnVersionId
-      || transmission.reviewRevision !== review.reviewRevision || (status !== 'SUBMITTED' && status !== 'ACCEPTED')) return update;
+    const wasTransmitted = transmission && instant(transmission.transmittedAt) && validFilingApproval(transmission);
+    const base = filingUpdate(row);
+    if (base.status !== 'notFiled' && !wasTransmitted) return { jurisdiction: base.jurisdiction,
+      ...(base.stateName && { stateName: base.stateName }), status: 'unknown' };
+    const approval = row.approval === undefined ? wasTransmitted ? transmission : undefined
+      : validFilingApproval(row.approval) && (!wasTransmitted || sameFilingApproval(row.approval, transmission))
+        ? row.approval : undefined;
+    const update = filingUpdateForApproval(row, review, exactCopy, approval);
+    if (update.resultIndex === undefined || !wasTransmitted || (status !== 'SUBMITTED' && status !== 'ACCEPTED')) return update;
 
-    const result = review.published?.results.find(result => result.jurisdiction === jurisdiction.kind
-      && (result.jurisdiction === 'federal' || jurisdiction.kind === 'state' && result.stateCode === jurisdiction.stateCode));
+    const result = review.published?.results[update.resultIndex];
     if (!result || !nonnegativeInteger(result.amountCents) || result.amountCents === 0
       || (result.outcome !== 'refund' && result.outcome !== 'due')) return update;
 
@@ -274,10 +313,12 @@ export function projectDashboardReviewedCase({ review, submission, receivedFileC
     if (validPracticeAuthorizationBinding(binding)) caseReview.practiceAuthorization = binding;
   }
   const filingUpdates = customer ? projectVerifiedFiling(customer.filingSummary, review, exactCopy)
-    : filingSummary?.taxFilingCaseId === review.taxFilingCaseId ? filingSummary.jurisdictions.map(filingUpdate) : [];
+    : filingSummary?.taxFilingCaseId === review.taxFilingCaseId ? filingSummary.jurisdictions.map(row =>
+      filingUpdateForApproval(row, review, exactCopy, validFilingApproval(row.approval) ? row.approval : undefined)) : [];
   const hasFilingUpdates = filingUpdates.length > 0;
+  const hasCurrentFiling = filingUpdates.some(update => update.resultIndex !== undefined);
   const actions: ClientCaseAction[] = [];
-  if (hasFilingUpdates) actions.push({ kind: 'followUp', href: '#dashboard-filing-heading' });
+  if (hasFilingUpdates) actions.push({ kind: 'followUp', href: hasCurrentFiling ? '#dashboard-results-heading' : '#dashboard-filing-heading' });
   if (caseReview.state === 'ready') {
     actions.push({ kind: 'review', href: '#dashboard-results-heading' });
     if (review.filingReleased === true && isUuidV4(review.taxFilingCaseId)) {
@@ -286,7 +327,8 @@ export function projectDashboardReviewedCase({ review, submission, receivedFileC
   }
   return {
     taxYear: review.taxYear,
-    nextAction: hasFilingUpdates ? 'followUp' : caseReview.state === 'ready' ? 'review' : 'wait',
+    nextAction: hasCurrentFiling || hasFilingUpdates && caseReview.state !== 'ready' ? 'followUp'
+      : caseReview.state === 'ready' ? 'review' : 'wait',
     savedSubmission: { sentAt: submission.sentAt, matchesCurrentPackage: true,
       receiptHref: submission.taxFilingCaseId === review.taxFilingCaseId
         ? clientIntakeReceiptPath(submission.taxFilingCaseId, submission.id) : null },
@@ -362,6 +404,35 @@ function validPrivateFileRequest(value: unknown): value is ClientPrivateFileRequ
       || status === 'files-received' && receivedFileCount === requestedFileCount);
 }
 
+function validFilingUpdate(update: unknown, review: Record<string, unknown>, filingMode: unknown,
+  paired: Set<number>): boolean {
+  if (!isRecord(update)
+    || (update.jurisdiction !== 'federal' && (update.jurisdiction !== 'state' || typeof update.stateName !== 'string'))
+    || !['notFiled', 'pending', 'accepted', 'rejected', 'unknown'].includes(update.status as string)
+    || (update.needsCorrection !== undefined && typeof update.needsCorrection !== 'boolean')) return false;
+  if (update.resultIndex === undefined) {
+    return (update.earlierVersion === undefined || update.earlierVersion === true)
+      && update.nextAction === undefined && update.officialReference === undefined;
+  }
+  if (!nonnegativeInteger(update.resultIndex) || paired.has(update.resultIndex) || update.earlierVersion !== undefined
+    || review.state !== 'ready' || typeof review.protectedCopyHref !== 'string' || !isReviewedReturnCopyHref(review.protectedCopyHref)
+    || !Array.isArray(review.results) || (filingMode !== 'practice' && filingMode !== 'customer')) return false;
+  const result = review.results[update.resultIndex];
+  if (!isRecord(result) || result.jurisdiction !== update.jurisdiction
+    || (result.jurisdiction === 'state' && result.stateName !== update.stateName)
+    || (update.nextAction !== undefined && !['await-acknowledgment', 'staff-correction', 'staff-follow-up'].includes(update.nextAction as string))) return false;
+  paired.add(update.resultIndex);
+  if (update.officialReference === undefined) return true;
+  if (filingMode !== 'customer' || (update.status !== 'pending' && update.status !== 'accepted')
+    || !nonnegativeInteger(result.amountCents) || result.amountCents === 0) return false;
+  const reference = result.outcome === 'refund'
+    ? result.jurisdiction === 'federal' ? 'irsRefund' : result.stateName === 'California' ? 'californiaRefund' : undefined
+    : result.outcome === 'due'
+      ? result.jurisdiction === 'federal' ? 'irsPayments' : result.stateName === 'California' ? 'californiaPayments' : undefined
+      : undefined;
+  return update.officialReference === reference;
+}
+
 export function isClientCaseViewRecord(value: unknown): value is ClientCaseViewRecord {
   if (!isRecord(value)) return false;
   const { taxYear, nextAction, savedSubmission, receivedFileCount, privateFileRequest, returnReview, actions, filingMode, filingUpdates } = value;
@@ -374,16 +445,10 @@ export function isClientCaseViewRecord(value: unknown): value is ClientCaseViewR
         || !isSubmissionReceiptHref(savedSubmission.receiptHref)))
     || !isRecord(returnReview) || !Array.isArray(actions) || !Array.isArray(filingUpdates)
     || (filingMode !== undefined && filingMode !== 'customer' && (filingMode !== 'practice' || filingUpdates.length === 0))) return false;
+  const paired = new Set<number>();
   if (!actions.every(action => isRecord(action) && typeof action.href === 'string'
     && ['documents', 'review', 'correct', 'decline', 'sign', 'conversation', 'followUp'].includes(action.kind as string))
-    || !filingUpdates.every(update => isRecord(update)
-      && (update.jurisdiction === 'federal' || update.jurisdiction === 'state' && typeof update.stateName === 'string')
-      && ['notFiled', 'pending', 'accepted', 'rejected', 'unknown'].includes(update.status as string)
-      && (update.needsCorrection === undefined || typeof update.needsCorrection === 'boolean')
-      && (update.officialReference === undefined || filingMode === 'customer' && returnReview.state === 'ready'
-        && typeof returnReview.protectedCopyHref === 'string' && (update.status === 'pending' || update.status === 'accepted')
-        && (update.jurisdiction === 'federal' ? update.officialReference === 'irsRefund' || update.officialReference === 'irsPayments'
-          : update.stateName === 'California' && (update.officialReference === 'californiaRefund' || update.officialReference === 'californiaPayments'))))) return false;
+    || !filingUpdates.every(update => validFilingUpdate(update, returnReview, filingMode, paired))) return false;
   if (returnReview.state !== 'ready'
     && (Object.hasOwn(returnReview, 'practiceAuthorization') || Object.hasOwn(returnReview, 'correctionRequest')
       || Object.hasOwn(returnReview, 'practiceNextSteps') || Object.hasOwn(returnReview, 'feePaymentStatus')

@@ -7,11 +7,11 @@ import { Link } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import type { DashboardLabels } from './labels';
 import type { AccountProfile } from '../authentication/account-contract';
-import type { PracticeAuthorizationBinding } from '../client-identity/practice-authorization-contracts';
+import type { PracticeAuthorizationBinding, PracticeSigningStep } from '../client-identity/practice-authorization-contracts';
 import { clientIdentityLabels } from '../client-identity/labels';
 import { clientRequestedFilesPath } from '../tax-filing-cases/client-routes';
-import { isRequestedPageHref, isReviewedReturnCopyHref, isSubmissionReceiptHref, officialFilingReferences,
-  type ClientCaseAction, type ClientCaseViewRecord, type ClientReturnResult } from './case-view-contract';
+import { isRequestedPageHref, isReviewedReturnCopyHref, isSubmissionReceiptHref, officialFilingReferences, signingStepForApproval,
+  type ClientCaseAction, type ClientCaseViewRecord, type ClientFilingUpdate, type ClientReturnResult } from './case-view-contract';
 import { ReturnCorrectionAction } from './return-correction';
 import { PreparationFeeActions } from './preparation-fee-actions';
 import './case-view.css';
@@ -47,6 +47,23 @@ function resultKnown(result: ClientReturnResult): boolean {
     && (result.outcome === 'even' ? result.amountCents === 0 : result.amountCents > 0);
 }
 
+function filingDetails(update: ClientFilingUpdate, labels: DashboardLabels['caseView'], current: boolean) {
+  return <>
+    <span>{labels.statuses[update.status]}</span>
+    {update.needsCorrection && <span className='dashboard-filing-correction'>
+      {current ? labels.correctionNeeded : labels.filingVersion.historyCorrection}
+    </span>}
+    {current && update.nextAction === 'staff-follow-up'
+      && <span className='dashboard-caption'>{labels.filingNext['staff-follow-up']}</span>}
+    {current && update.officialReference && <div>
+      <a href={officialFilingReferences[update.officialReference]} referrerPolicy='no-referrer'
+        className='inline-grid min-h-11 content-center text-primary underline underline-offset-4'>
+        {labels.customer.official[update.officialReference]}
+      </a>
+    </div>}
+  </>;
+}
+
 function CaseAction({ action, labels, primary = false, replacement = false }: {
   action: ClientCaseAction;
   labels: DashboardLabels['caseView'];
@@ -58,19 +75,35 @@ function CaseAction({ action, labels, primary = false, replacement = false }: {
   </Button>;
 }
 
-function PracticeAuthorizationEntry({ viewer, binding, locale, label, onAccessDenied, approvedCopyFallback }: {
+export function PracticeSigningProgress({ step, labels }: {
+  step: PracticeSigningStep['step'] | null;
+  labels: DashboardLabels['caseView'];
+}) {
+  return step && <p className='dashboard-signing-step' data-dashboard-signing-step={step} role='status'>
+    {labels.practiceSigningStep[step]}
+  </p>;
+}
+
+function PracticeAuthorizationEntry({ viewer, binding, locale, label, onAccessDenied, approvedCopyFallback, labels }: {
   viewer: AccountProfile['viewer'];
   binding: PracticeAuthorizationBinding;
   locale: Locale;
   label: string;
   approvedCopyFallback?: ReactNode;
   onAccessDenied?: () => void;
+  labels: DashboardLabels['caseView'];
 }) {
   const [open, setOpen] = useState(false);
-  return <details className='dashboard-practice-authorization' onToggle={event => setOpen(event.currentTarget.open)}>
+  const [step, setStep] = useState<PracticeSigningStep['step'] | null>(null);
+  return <details className='dashboard-practice-authorization' onToggle={event => {
+    setOpen(event.currentTarget.open);
+    if (!event.currentTarget.open) setStep(null);
+  }}>
     <summary>{label}</summary>
-    {open && <PracticeAuthorizationPanel viewerUserId={viewer.userId} viewerSessionId={viewer.sessionId}
-      binding={binding} locale={locale} onAccessDenied={onAccessDenied} approvedCopyFallback={approvedCopyFallback} />}
+    {open && <><PracticeSigningProgress step={step} labels={labels} />
+      <PracticeAuthorizationPanel viewerUserId={viewer.userId} viewerSessionId={viewer.sessionId}
+        binding={binding} locale={locale} onAccessDenied={onAccessDenied} approvedCopyFallback={approvedCopyFallback}
+        onSigningStepChange={status => setStep(signingStepForApproval(binding, status))} /></>}
   </details>;
 }
 
@@ -107,6 +140,8 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
     && (action.kind !== 'sign' || figuresComplete));
   const requestedAction = actions.find(action => action.kind === record.nextAction);
   const copyHref = approved?.protectedCopyHref;
+  const currentCopy = typeof copyHref === 'string' && isReviewedReturnCopyHref(copyHref);
+  const filingHistory = record.filingUpdates.filter(update => !currentCopy || update.resultIndex === undefined);
   // Only the isolated signing rehearsal has a single review entry for
   // both originals. Ordinary return downloads remain available as before.
   const copy = process.env.NODE_ENV === 'development' && process.env.NEXT_PUBLIC_JAMBO_LOCAL_SIGNING === 'fictional'
@@ -124,26 +159,36 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
   const fileRequest = record.privateFileRequest;
   const fileRequestHref = fileRequest ? clientRequestedFilesPath(fileRequest.taxFilingCaseId, fileRequest.requestId) : null;
   const filesNeeded = fileRequestHref !== null && fileRequest?.status === 'awaiting-files';
+  const remainingFiles = filesNeeded ? fileRequest.requestedFileCount - fileRequest.receivedFileCount : 0;
+  const filesNeededTitle = remainingFiles === 1 ? labels.fileRequest.remainingOne
+    : labels.fileRequest.remainingMany.replace('{count}', String(remainingFiles));
   const fileRequestAction = fileRequestHref && <Button asChild variant={filesNeeded ? 'primary' : 'secondary'}>
     <Link href={fileRequestHref} prefetch={false}>{filesNeeded ? labels.fileRequest.upload : labels.fileRequest.view}</Link>
   </Button>;
+  const requestHeading = filesNeeded && ['documents', 'sent', 'ready'].includes(screenState);
+  const filingHeading = !filesNeeded && screenState === 'ready' && next === 'followUp'
+    && currentCopy && record.filingUpdates.some(update => update.resultIndex !== undefined);
+  const filingTitle = record.filingMode === 'practice' ? labels.practiceFilingTitle : labels.filingTitle;
+  const headerTitle = requestHeading ? labels.fileRequest.awaiting
+    : filingHeading ? filingTitle : labels.state[screenState].title;
+  const nextExplainsState = requestHeading || filingHeading;
 
   return <section className={embedded ? 'client-dashboard dashboard-case-view mb-6' : 'client-dashboard dashboard-case-view'} data-return-state={screenState}>
     <header className='dashboard-case-heading'>
       <p className='dashboard-kicker'>{labels.title.replace('{year}', String(record.taxYear))}</p>
-      <Title className='dashboard-title'>{labels.state[screenState].title}</Title>
+      <Title className='dashboard-title'>{headerTitle}</Title>
       {requestedChangeAt ? <p className='dashboard-hero-description' id='dashboard-correction-confirmation' role='status' tabIndex={-1}>
         {labels.correction.saved.replace('{date}', requestedChangeAt)}
-      </p> : <p className='dashboard-hero-description'>{labels.state[screenState].body}</p>}
+      </p> : !nextExplainsState && <p className='dashboard-hero-description'>{labels.state[screenState].body}</p>}
     </header>
 
     <div className='dashboard-case-layout'>
       <aside className='dashboard-case-next' aria-labelledby='dashboard-next-heading'>
         <Subheading id='dashboard-next-heading'>{labels.nextTitle}</Subheading>
-        {filesNeeded ? <p className='dashboard-case-next-title'>{labels.fileRequest.awaiting}</p>
+        {filesNeeded ? <p className='dashboard-case-next-title' data-remaining-files={remainingFiles}>{filesNeededTitle}</p>
           : screenState !== 'unavailable' && screenState !== 'replacement' && <>
           <p className='dashboard-case-next-title'>{labels.action[next]}</p>
-          <p>{approved && (next === 'review' || next === 'followUp') && actions.some(action => action.kind === 'conversation')
+          <p>{approved && next === 'review' && actions.some(action => action.kind === 'conversation')
             ? labels.correction.followUp : labels.actionBody[next]}</p>
         </>}
         <div className='dashboard-case-actions'>
@@ -155,8 +200,15 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
         </div>
         {!filesNeeded && fileRequestAction && <div className='grid justify-items-start gap-2 border-t border-border pt-3'>
           <p className='dashboard-caption'>{labels.fileRequest.received}</p>
+          <p className='dashboard-caption'>{labels.fileRequest.receivedHelp}</p>
           {fileRequestAction}
         </div>}
+        {viewer && practice && <PracticeAuthorizationEntry
+          key={JSON.stringify([viewer.userId, viewer.sessionId, practice.taxFilingCaseId, practice.returnVersionId, practice.reviewRevision])}
+          viewer={viewer} binding={practice} locale={locale} labels={labels}
+          label={inlineReview ? clientIdentityLabels[locale].practice.reviewSigning : labels.practiceAuthorization}
+          approvedCopyFallback={inlineReview ? ordinaryCopy : undefined}
+          onAccessDenied={onAccessDenied} />}
       </aside>
 
       <div className='dashboard-case-main'>
@@ -193,6 +245,7 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
           <dl className='dashboard-return-results'>
             {approved.results.map((result, index) => {
               const known = resultKnown(result);
+              const filing = currentCopy ? record.filingUpdates.find(update => update.resultIndex === index) : undefined;
               const nextStep = practiceNextSteps && known && result.outcome !== 'even'
                 ? labels.practiceNextSteps[result.outcome === 'refund' ? 'refund'
                   : result.jurisdiction === 'federal' ? 'federalDue' : 'stateDue'] : null;
@@ -204,6 +257,13 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
                   </span>
                   {known && <span className='dashboard-caption'>{labels[result.outcome]}</span>}
                   {nextStep && <span className='dashboard-result-next-step'>{nextStep}</span>}
+                  {filing ? <div className='dashboard-result-filing' data-filing-scope='current' data-filing-status={filing.status}>
+                    <span className='dashboard-caption'>{record.filingMode === 'practice'
+                      ? labels.filingVersion.practiceCurrent : labels.filingVersion.current}</span>
+                    {filingDetails(filing, labels, true)}
+                  </div> : <p className='dashboard-result-filing dashboard-caption' data-filing-scope='current-unavailable'>
+                    {labels.filingVersion.unavailable}
+                  </p>}
                 </dd>
               </div>;
             })}
@@ -213,6 +273,7 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
               {knownCents(approved.agreedPreparationFeeCents)
                 ? currency(approved.agreedPreparationFeeCents, locale) : customer ? labels.customer.noAgreedFee : labels.unknown}
             </dd></dl>
+            {customer && knownCents(approved.agreedPreparationFeeCents) && <p className='dashboard-caption'>{labels.feesBody}</p>}
             {checkout && viewer && correction && knownCents(approved.agreedPreparationFeeCents) ? <PreparationFeeActions
               key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, checkout])}
               viewer={{ ...checkout, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }}
@@ -234,34 +295,21 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
             {correction && viewer && approved.correctionRequest && <ReturnCorrectionAction
               key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, approved.correctionRequest])}
               binding={approved.correctionRequest} viewer={viewer} labels={labels} {...correction} onAccessDenied={onAccessDenied} />}
-            {actions.filter(action => action !== primary && ['review', 'sign'].includes(action.kind))
+            {actions.filter(action => action !== primary && action.href !== primary?.href && ['review', 'sign'].includes(action.kind))
               .map(action => <CaseAction key={action.kind} action={action} labels={labels} />)}
           </div>
         </section>}
 
-        {viewer && practice && <PracticeAuthorizationEntry
-          key={JSON.stringify([viewer.userId, viewer.sessionId, practice.taxFilingCaseId, practice.returnVersionId, practice.reviewRevision])}
-          viewer={viewer} binding={practice} locale={locale}
-          label={inlineReview ? clientIdentityLabels[locale].practice.reviewSigning : labels.practiceAuthorization}
-          approvedCopyFallback={inlineReview ? ordinaryCopy : undefined}
-          onAccessDenied={onAccessDenied} />}
-
-        {screenState !== 'replacement' && <section className='dashboard-filing-updates' aria-labelledby='dashboard-filing-heading'>
+        {screenState !== 'replacement' && (filingHistory.length > 0 || !approved) && <section className='dashboard-filing-updates' aria-labelledby='dashboard-filing-heading'>
           <Subheading id='dashboard-filing-heading' tabIndex={-1}>
-            {record.filingMode === 'practice' ? labels.practiceFilingTitle : labels.filingTitle}
+            {filingTitle}
           </Subheading>
-          {record.filingUpdates.length ? <dl className='dashboard-filing-list'>
-            {record.filingUpdates.map((update, index) => <div key={index}>
+          {filingHistory.length ? <dl className='dashboard-filing-list'>
+            {filingHistory.map((update, index) => <div key={index}>
               <dt>{update.jurisdiction === 'federal' ? labels.federal : update.stateName}</dt>
-              <dd data-filing-status={update.status} className={update.officialReference ? 'text-end' : undefined}>
-                {labels.statuses[update.status]}
-                {update.needsCorrection && <span className='dashboard-filing-correction'>{labels.correctionNeeded}</span>}
-                {update.officialReference && <div>
-                  <a href={officialFilingReferences[update.officialReference]} referrerPolicy='no-referrer'
-                    className='inline-grid min-h-11 content-center text-primary underline underline-offset-4'>
-                    {labels.customer.official[update.officialReference]}
-                  </a>
-                </div>}
+              <dd data-filing-status={update.status} data-filing-scope='history'>
+                <span className='dashboard-caption block'>{update.earlierVersion ? labels.filingVersion.earlier : labels.filingVersion.unconfirmed}</span>
+                {filingDetails(update, labels, false)}
               </dd>
             </div>)}
           </dl> : <p className='dashboard-caption'>{customer ? labels.customer.noFilingUpdates : labels.noFilingUpdates}</p>}

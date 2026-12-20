@@ -63,7 +63,7 @@
   "caseView": {
     "title": "Jalada lako la tax la {year}",
     "nextTitle": "Hatua yako inayofuata",
-    "resultsTitle": "Kiasi kilichoidhinishwa katika ritani",
+    "resultsTitle": "Matokeo ya ritani na hali ya uwasilishaji",
     "federal": "Shirikisho",
     "refund": "Marejesho ya tax",
     "due": "Tax inayodaiwa",
@@ -72,7 +72,7 @@
     "preparationFee": "Ada mliyokubaliana ya kuandaa ritani",
     "feesBody": "Ada mliyokubaliana ya kuandaa ritani imeonyeshwa kando na kiasi cha marejesho au tax ya kulipa kwa kila mamlaka.",
     "approvedOn": "Imeidhinishwa kwa ukaguzi wako {date}",
-    "practiceAuthorization": "Fungua uthibitisho wa mazoezi",
+    "practiceAuthorization": "Angalia hatua yako ya kusaini kwa mazoezi",
     "practiceNextSteps": {
       "refund": "Uliza timu yako kuhusu kupokea marejesho haya moja kwa moja kwenye akaunti yako ya benki.",
       "federalDue": "Fuata maelekezo ya malipo ya IRS.",
@@ -83,7 +83,10 @@
     "openReplacement": "Fungua ombi la kubadilisha ukurasa",
     "fileRequest": {
       "awaiting": "Faili zinahitajika",
+      "remainingOne": "Bado tunahitaji faili 1",
+      "remainingMany": "Bado tunahitaji faili {count}",
       "received": "Faili zilizoombwa zimepokelewa",
+      "receivedHelp": "Huenda bado tukahitaji kukagua faili au kukuomba nakala zinazosomeka vizuri zaidi.",
       "upload": "Pakia faili zilizoombwa",
       "view": "Angalia faili zilizoombwa"
     },
@@ -127,11 +130,30 @@
     "copyUnavailable": "Nakala hii ya ritani iliyoidhinishwa haipatikani. Omba msaada kwa timu ya jalada lako.",
     "filingTitle": "Taarifa za uwasilishaji",
     "practiceFilingTitle": "Taarifa za zoezi la uwasilishaji",
+    "filingVersion": {
+      "current": "Hali ya uwasilishaji wa toleo hili",
+      "practiceCurrent": "Hali ya zoezi la uwasilishaji wa toleo hili",
+      "earlier": "Toleo la awali la ritani",
+      "unconfirmed": "Toleo la ritani la taarifa hii halijathibitishwa",
+      "historyCorrection": "Taarifa hii ya uwasilishaji ilionyesha kuwa marekebisho yalihitajika.",
+      "unavailable": "Hali ya uwasilishaji wa toleo hili haipatikani."
+    },
+    "filingNext": {
+      "staff-follow-up": "Timu yako inahitaji kufuatilia suala hili."
+    },
+    "practiceSigningStep": {
+      "review": "Kagua ritani yako na Fomu 8879 katika zoezi hili",
+      "verify": "Kamilisha zoezi la uhakiki",
+      "sign": "Weka saini yako ya mazoezi",
+      "waiting-spouse": "Tunasubiri saini ya mazoezi ya mwenzi wako",
+      "waiting-officer": "Tunasubiri saini ya mazoezi ya afisa wa uwasilishaji",
+      "complete": "Zoezi la kusaini limekamilika"
+    },
     "correctionNeeded": "Timu yako inahitaji kufanya marekebisho",
     "noFilingUpdates": "Taarifa za uwasilishaji zitaonekana hapa baada ya timu yako kuzirekodi.",
     "statuses": {
       "notFiled": "Bado haijawasilishwa",
-      "pending": "Inasubiri kukubaliwa",
+      "pending": "Inasubiri majibu ya mamlaka ya tax",
       "accepted": "Imekubaliwa",
       "rejected": "Imekataliwa",
       "unknown": "Hali haipatikani"
@@ -184,7 +206,7 @@
       },
       "ready": {
         "title": "Ritani yako iko tayari uikague",
-        "body": "Pitia kiasi kilichoidhinishwa na ufungue nakala ya ritani yote."
+        "body": "Kagua matokeo ya ritani iliyoidhinishwa, kisha ufungue nakala yake kamili."
       },
       "changed": {
         "title": "Ritani yako inahitaji mapitio mapya",

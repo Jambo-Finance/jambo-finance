@@ -42,6 +42,22 @@
     "saving": "Tunahifadhi taarifa za mfano…",
     "saved": "Tumehifadhi taarifa na kitambulisho cha mfano chenye picha."
   },
+  "pageQuestion": {
+    "ask": "Uliza kuhusu ukurasa huu",
+    "return": "Ritani",
+    "form": "Fomu 8879",
+    "context": "{year} · {form} · Nakala ya ritani namba {version} · Ukurasa wa {page}",
+    "question": "Swali lako",
+    "scope": "Tumia taarifa za mfano tu. Kuuliza swali hakumaanishi umeomba marekebisho.",
+    "audience": "Watu wenye ruhusa ya kufikia mazungumzo ya jalada hili wanaweza kusoma swali lako.",
+    "send": "Tuma swali",
+    "sending": "Tunatuma swali…",
+    "sent": "Swali limehifadhiwa kwenye mazungumzo ya jalada lako",
+    "cancel": "Rudi kwenye ukurasa",
+    "checking": "Tunakagua ruhusa yako…",
+    "uncertain": "Hatukuweza kuthibitisha kama swali lako limehifadhiwa. Jaribu kutuma swali lilelile tena.",
+    "unavailable": "Hatukuweza kuthibitisha ruhusa yako. Rudi kwenye ukurasa, kisha ujaribu tena."
+  },
   "practiceSigning": {
     "title": "Zoezi la kusaini Fomu 8879",
     "scope": "Zoezi hili linatumia taarifa za mfano. Halitoi saini halali kisheria wala haliwasilishi ritani.",

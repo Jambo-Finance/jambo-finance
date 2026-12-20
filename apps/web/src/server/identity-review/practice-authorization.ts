@@ -286,15 +286,15 @@ export function createPracticeAuthorizationService(reviewedReturns: PracticeRevi
   /** Read trusted artifact metadata under the signer lock. Custody I/O takes place after this transaction. */
   async function withOwnPracticeAuthorizationArtifact<T>(headers: Headers, selection: PracticeAuthorizationBinding,
     read: (transaction: TaxFilingCaseContext['transaction'], expected: PracticeAuthorizationExpected,
-      viewer: ScopeInput['expectedViewer']) => Promise<T>, recordDelivery = false): Promise<T> {
+      viewer: ScopeInput['expectedViewer'], context: TaxFilingCaseContext) => Promise<T>, write = false): Promise<T> {
     const row = fields(selection, ['taxFilingCaseId', 'returnVersionId', 'reviewRevision']);
     const entry = { taxFilingCaseId: id(row.taxFilingCaseId), returnVersionId: id(row.returnVersionId),
       reviewRevision: revision(row.reviewRevision) };
-    return run(headers, entry.taxFilingCaseId, recordDelivery, async context => {
+    return run(headers, entry.taxFilingCaseId, write, async context => {
       const input = await entryScope(context, entry);
       const selected = await current(context, input, entry.reviewRevision);
       if (!selected.expected) changed('PRACTICE_AUTHORIZATION_CHANGED');
-      const result = await read(context.transaction, selected.expected, input.expectedViewer);
+      const result = await read(context.transaction, selected.expected, input.expectedViewer, context);
       await assertCurrent(context, input, selected, entry.reviewRevision);
       return result;
     });

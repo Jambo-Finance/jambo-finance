@@ -178,8 +178,9 @@ async function latestRevision(tx: Tx, caseId: string) {
   return latest?.revision ?? 0;
 }
 
-async function summary(tx: Tx, caseId: string, scopes: string[]): Promise<ClientFilingSummary | null> {
+async function summary(tx: Tx, caseId: string, scopes: string[], includeApproval = false): Promise<ClientFilingSummary | null> {
   const rows = await tx.selectDistinctOn([filingPracticeEvent.jurisdiction], { jurisdiction: filingPracticeEvent.jurisdiction,
+    returnVersionId: filingPracticeEvent.returnVersionId, reviewRevision: filingPracticeEvent.reviewRevision,
     attemptNumber: filingPracticeEvent.attemptNumber, status: filingPracticeEvent.status,
     action: filingPracticeEvent.action, recordedAt: filingPracticeEvent.recordedAt }).from(filingPracticeEvent)
     .where(and(eq(filingPracticeEvent.caseId, caseId), inArray(filingPracticeEvent.jurisdiction, scopes)))
@@ -188,6 +189,7 @@ async function summary(tx: Tx, caseId: string, scopes: string[]): Promise<Client
   return { taxFilingCaseId: caseId, jurisdictions: scopes.map(scope => {
     const row = rows.find(entry => entry.jurisdiction === scope);
     return { jurisdiction: projectJurisdiction(scope), status: row?.status ?? 'NOT_CREATED', attemptNumber: row?.attemptNumber ?? null,
+      ...(includeApproval && row ? { approval: { returnVersionId: row.returnVersionId, reviewRevision: row.reviewRevision } } : {}),
       recordedAt: row?.recordedAt.toISOString() ?? null, nextAction: row ? nextAction(row) : 'none' };
   }) };
 }
@@ -269,7 +271,7 @@ export async function readClientFilingSummaryInTransaction(tx: Tx, binding: Curr
   const [access] = await tx.select({ revision: taxFilingCaseClientAccess.revision }).from(taxFilingCaseClientAccess)
     .innerJoin(taxFilingCase, caseOwner).where(currentAccess);
   if (!access) return null;
-  const result = await summary(tx, caseId, scopes);
+  const result = await summary(tx, caseId, scopes, true);
   await assertCurrent(sql<boolean>`EXISTS (SELECT 1 FROM ${taxFilingCaseClientAccess} JOIN ${taxFilingCase} ON ${caseOwner} WHERE ${and(currentAccess,
     eq(taxFilingCaseClientAccess.revision, access.revision))})`);
   return result;

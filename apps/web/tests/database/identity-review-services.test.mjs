@@ -1088,7 +1088,44 @@ function practiceSigningPlan(mode) {
 }
 
 const signingMode = process.env.JAMBO_JOINT_BROWSER;
-if (filingDetailsApp && signingMode === 'signing-options') {
+if (filingDetailsApp && signingMode === 'page-question-policy') {
+  test('Fictional three-person signing projects only the current viewer’s next step', async () => {
+    const { practiceSigningStep, practicePageQuestionLimit } = await loadIdentityReviewClientModules();
+    const binding = { taxFilingCaseId: randomUUID(), returnVersionId: randomUUID(), reviewRevision: 3 };
+    const viewer = { ...binding, expectedViewer: { userId: randomUUID(), sessionId: randomUUID() } };
+    for (const role of ['primary', 'spouse']) {
+      const other = role === 'primary' ? 'spouse' : 'primary';
+      const state = { role, signed: false, canSign: false, actions: [], copyId: null };
+      const first = { ...state, signed: true, actions: [{ role, at: 'never forwarded' }] };
+      const both = { ...first, actions: [...first.actions, { role: other }] };
+      const complete = { ...both, actions: [...both.actions, { role: 'ero' }], copyId: randomUUID() };
+      for (const [proof, status, step] of [
+        ['review', state, 'review'], ['review', { ...state, actions: [{ role: other }] }, 'review'],
+        ['question', state, 'verify'], ['passed', { ...state, canSign: true }, 'sign'],
+        ['review', first, 'waiting-spouse'], ['passed', both, 'waiting-officer'], ['review', complete, 'complete'],
+        ['locked', state, null], ['blocked', state, null], ['details', state, null], ['passed', state, null],
+        ['review', null, null], ['passed', { ...state, role: 'ero', canSign: true }, null],
+      ]) assert.deepEqual(practiceSigningStep(viewer, proof, status), step && { ...binding, step });
+      assert.equal(practiceSigningStep({ ...viewer, reviewRevision: 0 }, 'review', first), null);
+      assert.equal(practiceSigningStep({ ...viewer, expectedViewer: null }, 'review', first), null);
+    }
+    const read = async locale => JSON.parse(await readFile(new URL('../../message-catalogs/client-identity/'
+      + locale + '.json', import.meta.url), 'utf8')).pageQuestion;
+    const en = await read('en'), sw = await read('sw');
+    assert.deepEqual(Object.keys(en).sort(), Object.keys(sw).sort());
+    for (const wording of [en, sw]) {
+      assert.deepEqual(wording.context.match(/\{\w+\}/g), ['{year}', '{form}', '{version}', '{page}']);
+      assert.ok(Object.values(wording).every(text => typeof text === 'string' && text.trim()));
+    }
+    const packet = JSON.stringify({ operation: 'form', entry: viewer, bindingHash: 'a'.repeat(64),
+      artifactVersionId: randomUUID(), page: 20, count: 20, receipt: 'b'.repeat(64),
+      question: { locale: 'sw', clientRequestId: randomUUID(), body: '…'.repeat(practicePageQuestionLimit) } });
+    assert.ok(Buffer.byteLength(packet) > 2048 && Buffer.byteLength(packet) <= 3072);
+  });
+} else if (filingDetailsApp && signingMode === 'page-question') {
+  test('Fictional three-person signing asks about the displayed page without signing or filing',
+    { timeout: 10 * 60_000 }, t => walkSignedOutJointApp(t, { ...practiceSigningPlan('multipage-review'), pageQuestion: true }));
+} else if (filingDetailsApp && signingMode === 'signing-options') {
   test('Fictional three-person signing options without starting the app', () => {
     for (const [mode, multipageReview, reviewOnly, previews] of [
       [undefined, false, false, false], ['review-signing', false, true, false],
@@ -1211,6 +1248,10 @@ async function walkSignedOutJointApp(t, signing = null) {
       }
     }
     await startApp();
+    if (signing?.pageQuestion) {
+      const { checkPracticePageQuestions } = await import('./identity-review-fixture.mjs');
+      return await checkPracticePageQuestions(t, setup, fixture.pool, origin);
+    }
     const checks = signing ? practiceSigningChecks(setup, fixture.pool, origin) : null;
     if (reviewOnly) {
       if (multipageReview) {

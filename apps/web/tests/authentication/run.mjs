@@ -254,6 +254,7 @@ const webSuites = {
       'account-route': 'Account route',
       http: 'HTTP transport',
       notifications: 'Case notifications',
+      'page-question': 'reviewed page questions stay in the authorized conversation without mail or alerts',
       'document-request-reader': 'Ordinary document request notice reader',
       'notification-content': 'Case notification content',
       'conversation-requests': 'Client conversation requests',

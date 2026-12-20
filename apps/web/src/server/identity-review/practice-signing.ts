@@ -8,7 +8,8 @@ import { identityPracticeVerificationEvent as event } from '../../database/ident
 import { identityReviewSubject as subject } from '../../database/identity-review';
 import { reviewedReturnArtifact as artifact } from '../../database/tax-filing-case-reviewed-return';
 import { taxFilingCaseClientAccess as access } from '../../database/tax-filing-cases';
-import { practiceAuthorizationExpectedKey, type PracticeAuthorizationExpected } from '../../features/client-identity/practice-authorization-contracts';
+import { practiceAuthorizationExpectedKey, practicePageQuestionLimit,
+  type PracticeAuthorizationExpected } from '../../features/client-identity/practice-authorization-contracts';
 import { readApprovedReturnInTransaction, readPracticeReviewedReturnCopy, withPracticeOfficerReturn,
   type ReviewedReturnPolicy, type ReviewedReturnPracticeArtifactReader } from '../tax-filing-cases/reviewed-return';
 import { getLocalReviewedReturnRuntime } from '../tax-filing-cases/reviewed-return-handler';
@@ -58,6 +59,17 @@ function receiptBytes(value: unknown) {
 function parsePage(request: Record<string, unknown>) {
   const { page, previous, count, displayed } = request;
   if (typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1 || page > 20) return invalid();
+  if (Object.hasOwn(request, 'question')) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < page || count > 20) return invalid();
+    const receipt = receiptBytes(request.receipt);
+    // Returning without sending still checks the current page and access.
+    if (request.question === null) return { kind: 'question', page, count, receipt, question: null } as const;
+    const { locale, clientRequestId, body } = fields(request.question, ['locale', 'clientRequestId', 'body']);
+    if ((locale !== 'en' && locale !== 'sw') || typeof body !== 'string' || body.length > practicePageQuestionLimit) return invalid();
+    return { kind: 'question', page, count, receipt, question: {
+      locale, clientRequestId: id(clientRequestId), body: text(body, practicePageQuestionLimit * 3),
+    } } as const;
+  }
   if (Object.hasOwn(request, 'displayed')) {
     if (count !== page) changed();
     return { kind: 'displayed', page, receipt: receiptBytes(displayed) } as const;
@@ -71,7 +83,8 @@ function parseRequest(input: unknown, profile: Profile, accept: string | null) {
   const original = op === 'return' || op === 'form';
   if (!original && op !== 'read' && op !== 'sign' && op !== 'pdf' && op !== 'audit') return invalid();
   const pages = original && accept === 'application/json';
-  const pageFields = !pages ? [] : Object.hasOwn(input as object, 'displayed')
+  const pageFields = !pages ? [] : Object.hasOwn(input as object, 'question')
+    ? ['page', 'count', 'receipt', 'question'] : Object.hasOwn(input as object, 'displayed')
     ? ['page', 'count', 'displayed'] : ['page', 'previous'];
   const request = fields(input, ['entry', 'operation', ...(op === 'sign' ? ['accepted', 'requestId', 'bindingHash']
     : original ? ['artifactVersionId', 'bindingHash', ...pageFields] : op === 'read' ? [] : ['copyId'])]);
@@ -183,6 +196,29 @@ export async function localPracticeSigning(headers: Headers, input: unknown, sig
     const receipt = (page: number, count: number) => createHmac('sha256', pageReceiptKey).update(JSON.stringify([
       'fictional-page-v1', role, viewer.userId, viewer.sessionId, original.bindingHash, operation, artifactVersionId, page, count,
     ])).digest();
+    if (pageRequest?.kind === 'question') {
+      const { page, count, question } = pageRequest;
+      if (!timingSafeEqual(pageRequest.receipt, receipt(page, count))) changed();
+      // A question never marks a page read or authorizes a correction. Keep
+      // the message, retry lookup and audit in the signer's locked transaction.
+      const { appendReviewedPageQuestion } = await import('../tax-filing-cases/conversations');
+      return guard.withOwnPracticeAuthorizationArtifact(headers, selection, async (tx, expected, native, context) => {
+        if (native.userId !== viewer.userId || native.sessionId !== viewer.sessionId) accessDenied();
+        const { keys, adults } = await currentPackage(tx, profile, policy);
+        const adult = adults[role];
+        if (practiceAuthorizationExpectedKey(expected) !== practiceAuthorizationExpectedKey(adult.expected)) accessDenied();
+        if (keys.bindingHash !== original.bindingHash
+          || artifactVersionId !== (operation === 'return' ? keys.returnCopyVersionId : keys.formVersionId)) changed();
+        signal.throwIfAborted();
+        if (question) {
+          await appendReviewedPageQuestion(context, { ...selection, ...question, expected, membershipRevision: adult.accessRevision,
+            taxYear: expected.taxYear, artifactVersionId, form: operation === 'return' ? 'return' : 'form-8879', page });
+          if ((await currentPackage(tx, profile, policy)).keys.bindingHash !== original.bindingHash) changed();
+          signal.throwIfAborted();
+        }
+        return { data: { questionSaved: question !== null } };
+      }, question !== null);
+    }
     // Run the same signer and packet checks on both sides of private storage
     // and rendering. Downloads and previews alone never record delivery.
     const readOriginal: ReviewedReturnPracticeArtifactReader = (request, binding, read, recordDelivery) =>

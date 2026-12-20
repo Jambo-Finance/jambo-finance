@@ -17,11 +17,12 @@ export async function POST(request: Request) {
     || admitted.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json'
     || (admitted.headers.get('content-encoding') ?? 'identity') !== 'identity') return privateJson({ code: 'INVALID_REQUEST' }, 400);
   let body: unknown;
-  try { body = await readRequestBody(admitted, 2048); } catch { return privateJson({ code: 'INVALID_REQUEST' }, 400); }
+  // Allow the signed page context plus up to 500 multilingual characters.
+  try { body = await readRequestBody(admitted, 3072); } catch { return privateJson({ code: 'INVALID_REQUEST' }, 400); }
   try {
     const { localPracticeSigning } = await import('@/server/identity-review/practice-signing');
     const result = await localPracticeSigning(admitted.headers, body, admitted.signal);
-    if (!result.bytes) return privateJson({ data: result.data });
+    if (!('bytes' in result) || !result.bytes) return privateJson({ data: result.data });
     const name = result.operation === 'return' ? 'reviewed-return' : result.operation === 'form' ? 'unsigned-form-8879'
       : result.operation === 'pdf' ? 'form-8879' : 'audit';
     const bodyBytes = new Uint8Array(result.bytes);

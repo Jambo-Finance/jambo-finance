@@ -433,6 +433,7 @@ export async function readDashboardManualFilingInTransaction(tx: Tx, binding: Cu
     currentProofs.push(retainedEvidence(row, row.evidenceId));
     const status = row.outcome === 'NOT_TRANSMITTED' ? 'VALIDATION_FAILED' : row.outcome;
     result.push({ jurisdiction: row.jurisdiction === 'federal' ? { kind: 'federal' } : { kind: 'state', stateCode: row.jurisdiction },
+      approval: { returnVersionId: row.returnVersionId, reviewRevision: row.reviewRevision },
       status, attemptNumber: row.attemptNumber, recordedAt: row.recordedAt.toISOString(), transmission,
       nextAction: status === 'SUBMITTED' ? 'await-acknowledgment'
         : ['REJECTED_RETRYABLE', 'VALIDATION_FAILED'].includes(status) ? 'staff-correction'

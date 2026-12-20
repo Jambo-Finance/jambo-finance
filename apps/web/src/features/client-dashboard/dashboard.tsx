@@ -6,13 +6,16 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore, useTransition 
 import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
+import type { AccountProfile } from '../authentication/account-contract';
+import type { PracticeAuthorizationBinding, PracticeSigningStep } from '../client-identity/practice-authorization-contracts';
 import { shortCaseReference } from '../tax-filing-cases/case-reference';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 import { clientCaseIntakePath, clientIntakePath, readClientPracticeReturnSelection } from '../tax-filing-cases/client-routes';
 import { FilingArtwork } from './filing-artwork';
 import { useDashboardGreeting } from './greeting';
 import { dashboardLabels } from './labels';
-import { ClientCaseView, ClientCaseViewSkeleton } from './case-view';
+import { ClientCaseView, ClientCaseViewSkeleton, PracticeSigningProgress } from './case-view';
+import { signingStepForApproval } from './case-view-contract';
 import './dashboard.css';
 
 const intakeTaxYear = 2026;
@@ -91,6 +94,22 @@ export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: {
   </div>;
 }
 
+function PracticeReturnPanel({ viewer, binding, locale, onAccessDenied }: {
+  viewer: AccountProfile['viewer'];
+  binding: PracticeAuthorizationBinding;
+  locale: keyof typeof dashboardLabels;
+  onAccessDenied: () => void;
+}) {
+  const labels = dashboardLabels[locale].caseView;
+  const [step, setStep] = useState<PracticeSigningStep['step'] | null>(null);
+  return <>
+    <PracticeSigningProgress step={step} labels={labels} />
+    <PracticeAuthorizationPanel viewerUserId={viewer.userId} viewerSessionId={viewer.sessionId}
+      binding={binding} locale={locale} approvedReturnCopyLabel={labels.openCopy} onAccessDenied={onAccessDenied}
+      onSigningStepChange={status => setStep(signingStepForApproval(binding, status))} />
+  </>;
+}
+
 function PracticeReturnLanding({ selection }: { selection: NonNullable<ReturnType<typeof readClientPracticeReturnSelection>> }) {
   const { controller, locale, state } = useClientAccount();
   const labels = dashboardLabels[locale];
@@ -98,8 +117,9 @@ function PracticeReturnLanding({ selection }: { selection: NonNullable<ReturnTyp
   return <div className='client-dashboard' data-practice-return-landing>
     <h1 className='sr-only'>{labels.title}</h1>
     {!selection.valid ? <p role='alert'>{labels.caseView.copyUnavailable}</p>
-      : viewer ? <PracticeAuthorizationPanel viewerUserId={viewer.userId} viewerSessionId={viewer.sessionId}
-        binding={selection.selection} locale={locale} approvedReturnCopyLabel={labels.caseView.openCopy}
+      : viewer ? <PracticeReturnPanel
+        key={JSON.stringify([viewer.userId, viewer.sessionId, selection.selection])}
+        viewer={viewer} binding={selection.selection} locale={locale}
         onAccessDenied={controller.refreshAccess} />
         : <ClientCaseViewSkeleton title={labels.title} />}
   </div>;
