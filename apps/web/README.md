@@ -191,56 +191,48 @@ the trusted document processor profile.
 **Window · Client Intake.** The Dashboard and guided Intake share one
 Play/Pause button and the client padlock in navigation. The idle warning
 shows Keep working and Lock now. Back and Continue belong to the form.
-On phones, the panel has an 8 px inset at the default font size. Question
-glass uses 76% opacity and 2 px blur. It clears gradually below the heading
-on standalone choices. Grouped questions keep an even tint. Answers, errors,
-actions, Documents and Review have solid backgrounds. Reduced transparency
-and forced colors keep the panel opaque. Short screens, zoom and keyboards
-can use normal page scrolling. Steps returns to the original question when
-the intervening answers still apply.
+On phones, the panel has an 8 px inset at the default font size. Questions
+use a continuous 5 px backdrop blur with 82% tint. Only standalone choices
+let the tint ease to 64% below the heading. Grouped questions keep the
+stronger tint. Answers, errors, actions, Documents and Review stay solid.
+Reduced transparency and forced colors make the panel opaque. Short screens,
+zoom and keyboards can use normal page scrolling. Steps returns to the
+original question when the intervening answers still apply.
 
 The first unanswered Filing screen can advance every ten seconds. Pause
-or answering stops it and the same tab remembers that choice without
-case details. Other steps start still. Reduced motion and data saving
-disable rotation. The records image shows only the lower half of the
-remaster, including during fades.
+or answering stops it. The same tab remembers that choice without case
+details. Other steps start still. Reduced motion and data saving disable
+rotation. The records crop excludes the hand during transitions.
 
-Use the assigned isolated browser with fictional replies for these checks.
+Use the assigned isolated browser with fictional replies.
 
 - `JAMBO_ACCOUNT_WINDOW_LAYOUT=remasters pnpm test account browser-guided-intake`
-  checks responsive delivery, the loading view, controls and photo crops.
-  It shortens the slide wait only in the fixture. Use `remasters-wide` for
-  tablets and desktop only. The [phone glass and crop check](../../docs/output/.tmp/account-browser/run-KBCHiJ/review.json)
-  passed 60 Filing and 20 Household layouts in English and Swahili at
-  390×564, 390×844, 834×1194, 1194×834 and 1440×900. Both themes were
-  checked on Filing. All 30 folder views excluded the hand. No horizontal
-  overflow occurred. Controls were at least 44×44 px. All 18 assets matched
-  the manifest. Entry requested one AVIF, and no image loaded while access
-  was pending. Across 208 phone text and control samples, minimum calculated
-  contrast over black and white was 4.79:1 for the step label and 7.74:1
-  for headings.
-- `JAMBO_ACCOUNT_WINDOW_LAYOUT=motion pnpm test account browser-guided-intake`
-  uses real timers. The [motion and lock check](../../docs/output/.tmp/account-browser/run-wJeJdC/review.json)
-  observed a 10.05-second first change, pause on focus, remembered pause,
-  reduced motion, data saving, session warning, renewal and manual lock.
-  Twenty Play and twenty Pause actions per language at 390 and 1440 px
-  gave 160 warm actions with zero failures. The slowest group p95 was
-  35.15 ms from click to state change. All four Documents and Review
-  checks stayed still.
+  shortens the slide wait in the fixture. Use `remasters-wide` for tablets
+  and desktop only. The [photo and contrast check](../../docs/output/.tmp/account-browser/run-5ZMgV2/review.json)
+  passed 60 Filing and 20 Household layouts across English and Swahili at
+  390×564, 390×844, 834×1194, 1194×834 and 1440×900. Both themes passed
+  on Filing. The minimum calculated contrast across 208 phone samples
+  over black and white was 5.93:1 for step labels and 9.57:1 for headings.
+  All 18 assets matched the manifest. Entry requested one AVIF after access.
+  No horizontal overflow occurred. Controls measured at least 44×44 px.
 - `JAMBO_ACCOUNT_WINDOW_LAYOUT=1 pnpm test account browser-guided-intake`
-  [checked grouped questions](../../docs/output/.tmp/account-browser/run-ANUREP/review.json),
+  [checked grouped questions](../../docs/output/.tmp/account-browser/run-JAL1dn/review.json),
   200% phone text, errors, reduced transparency, forced colors and Review.
-  Across 160 warm Steps actions in both languages at 390 and 1440 px,
-  the slowest group p95 was 23.49 ms to open and 109.88 ms to close and
-  restore focus. No actions failed.
+  The slowest group p95 was 26.44 ms to open Steps and 111.82 ms to close
+  and restore focus.
+- `JAMBO_ACCOUNT_WINDOW_LAYOUT=motion pnpm test account browser-guided-intake`
+  uses real timers. The [motion and lock check](../../docs/output/.tmp/account-browser/run-FzDiEt/review.json)
+  observed a 10.06-second first change, pause on focus, remembered pause,
+  reduced motion, data saving, session warning, renewal and manual lock.
+  Play and Pause took at most 35.12 ms at p95 across groups. Documents
+  and Review stayed still.
 
-All 84 Account Intake tests and scoped lint passed. The three isolated
-runs used fictional replies with no external requests or browser errors.
-Temporary apps and browsers closed. Physical devices, live timing and
-real submissions are outside these checks. The earlier navigation
-[crops](../../docs/output/.tmp/account-browser/run-dGMrw1/review.json) and
-[playback](../../docs/output/.tmp/account-browser/run-mL4Jsc/review.json)
-record the prior glass for comparison.
+All 84 Account Intake tests and scoped lint passed. Steps open and close,
+Play and Pause each ran 20 times per language at 390 and 1440 px, giving
+320 warm actions with zero failures. All three isolated runs closed with
+no browser errors or external requests. These timings exclude physical
+devices and live sessions. The [earlier comparison](../../docs/output/.tmp/account-browser/run-KBCHiJ/review.json)
+shows why the lower glass needed a stronger tint.
 
 For the first W-2, `JAMBO_ACCOUNT_FRESH_CUSTOMER=1 pnpm test account browser-guided-intake`
 uses native signup and Dashboard Start on disposable PostgreSQL, simulated

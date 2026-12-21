@@ -11868,16 +11868,18 @@ export default function Page(){return <SyntheticDestination destination='public-
       const phoneBackdrop = window.matchMedia('(max-width:42rem)').matches;
       const narrowCaption = window.matchMedia('(max-width:760px)').matches;
       const portraitCaption = window.matchMedia('(min-width:761px) and (max-width:960px) and (orientation:portrait)').matches;
+      // Read the rendered gradient stops. A gradient alone leaves backgroundColor transparent.
+      const tintStops = glassStyle?.backgroundImage.match(/(?:rgba?|color)\([^)]+\)/g)?.map(rgba) ?? [];
+      const panel = tintStops[0] ?? (glassStyle && rgba(glassStyle.backgroundColor));
       const phoneText = [];
-      if (phoneBackdrop && !workspace && glassStyle) {
-        const panel = rgba(glassStyle.backgroundColor);
+      if (phoneBackdrop && !workspace && panel) {
         const fadeStart = glass.getBoundingClientRect().top + 13 * parseFloat(getComputedStyle(document.documentElement).fontSize);
         for (const node of scene.querySelectorAll('.guided-intake-heading :is(h2,[aria-current]),.guided-intake-question-body :is(legend,.account-status,.guided-intake-choices label),.guided-intake-card button:enabled')) {
           if (!node.checkVisibility()) continue;
           const style = getComputedStyle(node), fill = rgba(style.backgroundColor);
           const solid = fill[3] === 1;
           phoneText.push({
-            element: node.localName, solid, belowFade: glassStyle.maskImage !== 'none' && node.getBoundingClientRect().bottom > fadeStart,
+            element: node.localName, solid, belowFade: tintStops.length > 0 && node.getBoundingClientRect().bottom > fadeStart,
             contrast: worstContrast(rgba(style.color),solid ? fill : panel),
           });
         }
@@ -11898,7 +11900,8 @@ export default function Page(){return <SyntheticDestination destination='public-
         photoWash: picture && getComputedStyle(picture, '::after').backgroundImage,
         captionVisible, captionContrasts, captionFilter: captionStyle?.backdropFilter,
         glassVisible: Boolean(glassStyle && glassStyle.display !== 'none' && glassStyle.visibility !== 'hidden'),
-        glassFilter: glassStyle?.backdropFilter, glassAlpha: glassStyle ? Math.round(rgba(glassStyle.backgroundColor)[3]*255) : null,
+        glassFilter: glassStyle?.backdropFilter, glassAlpha: panel ? Math.round(panel[3]*255) : null,
+        glassTint: tintStops.map(stop => Math.round(stop[3] * 100)),
         glassOpacity: glassStyle?.getPropertyValue('--support-glass-opacity').trim(),
         navigationLinks: links.length,
         visibleNavigationLinks: visibleLinks.length,
@@ -11915,8 +11918,9 @@ export default function Page(){return <SyntheticDestination destination='public-
     assert.equal(surface.visibleNavigationLinks, surface.phoneBackdrop ? 3 : 5);
     assert.equal(surface.navigationRows, 1, 'The visible navigation stays on one row.');
     assert.ok(surface.photoLayers<=2,'The chapter photo retains at most the current and incoming image.');
+    assert.equal(surface.glassMask, 'none', 'The entire panel keeps the same backdrop blur.');
     if (surface.forcedColors || surface.reducedTransparency) {
-      assert.equal(surface.glassMask, 'none');
+      assert.deepEqual(surface.glassTint, []);
       assert.equal(surface.glassFilter, 'none', 'Accessibility modes remove the glass filter.');
       assert.equal(surface.glassAlpha, 255, 'Accessibility modes use an opaque reading surface.');
       if (surface.forcedColors) assert.equal(surface.photoVisible, false, 'Forced colors hides the decorative photo.');
@@ -11929,14 +11933,15 @@ export default function Page(){return <SyntheticDestination destination='public-
       assert.match(surface.photoWash, /gradient/);
       if (surface.workspace) {
         assert.equal(surface.glassOpacity, '100%');
-        assert.equal(surface.glassMask, 'none');
+        assert.deepEqual(surface.glassTint, []);
         assert.equal(surface.glassFilter, 'none', 'Documents and Review keep an opaque reading surface.');
         assert.equal(surface.glassAlpha, 255);
       } else {
-        const opacity = surface.phoneBackdrop ? 76 : 94;
+        const opacity = surface.phoneBackdrop ? 82 : 94;
         assert.equal(surface.glassOpacity, opacity + '%');
-        assert.equal(surface.glassFilter, surface.phoneBackdrop ? 'blur(2px)' : 'blur(7px)');
+        assert.equal(surface.glassFilter, surface.phoneBackdrop ? 'blur(5px) saturate(1.08)' : 'blur(7px)');
         assert.ok(Math.abs(surface.glassAlpha - 255 * opacity / 100) <= 1);
+        if (surface.glassTint.length) assert.deepEqual(surface.glassTint, [82,64], 'The lower tint stays above 60%.');
         for (const item of surface.phoneText) {
           assert.ok(item.solid || !item.belowFade, 'Only backed controls can sit over the clearer part of the photo.');
           assert.ok(item.contrast >= 4.5, 'Phone text over both black and white: ' + JSON.stringify(item));
@@ -12485,7 +12490,7 @@ export default function Page(){return <SyntheticDestination destination='public-
               assertSource(image,role);
               assertGuidedWorkspaceSurface(surface);
               if (surface.phoneBackdrop) {
-                assert.match(surface.glassMask,/linear-gradient/);
+                assert.equal(surface.glassTint.length,2);
                 assert.ok(surface.phoneText.some(item=>item.element==='h2'));
                 assert.ok(surface.phoneText.some(item=>item.element==='label'&&item.solid));
               }
@@ -19435,7 +19440,7 @@ export default function Page(){return <SyntheticDestination destination='public-
             assert.deepEqual(question, { grouped: true, reading: true, actionReachable: true, horizontalOverflow: false });
             const grouped = await guidedWorkspaceSurface(page);
             assertGuidedWorkspaceSurface(grouped);
-            assert.equal(grouped.glassMask, 'none', 'Grouped questions retain uniform reading contrast.');
+            assert.deepEqual(grouped.glassTint, [], 'Grouped questions retain uniform reading contrast.');
             question.phoneText = grouped.phoneText;
             await captureAccess(page, 'guided-window-grouped-' + locale + '-' + width);
             if (width < 400) {

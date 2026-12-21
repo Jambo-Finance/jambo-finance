@@ -231,13 +231,16 @@
   }
   .guided-intake-glass {
     --support-glass-surface:var(--muted);
-    --support-glass-opacity:76%;
-    --support-glass-filter:blur(2px);
+    --support-glass-opacity:82%;
+    --support-glass-filter:blur(5px) saturate(1.08);
   }
-  /* Only a standalone row of solid choices leaves the lower glass free of reading text. */
-  @supports (backdrop-filter:blur(2px)) or (-webkit-backdrop-filter:blur(2px)) {
+  /* Fade the tint alone so sharp photo detail never cuts through the blur. */
+  @supports (backdrop-filter:blur(5px)) or (-webkit-backdrop-filter:blur(5px)) {
     :where(.guided-intake-card:has(.guided-intake-question-body > fieldset:only-child > .guided-intake-choices:only-child)) .guided-intake-glass {
-      mask-image:linear-gradient(#000 13rem, rgb(0 0 0 / .42) 80%);
+      background:linear-gradient(
+        color-mix(in srgb, var(--support-glass-surface) var(--support-glass-opacity), transparent) 13rem,
+        color-mix(in srgb, var(--support-glass-surface) 64%, transparent) max(80%,24rem)
+      );
     }
   }
   .guided-intake-question-body .account-status[data-tone=error] { background:var(--guided-panel); }
@@ -607,7 +610,7 @@
 }
 @media (prefers-reduced-motion:reduce) { .intake-chapter-photo-layer { transition:none; } }
 @media (prefers-reduced-transparency:reduce), (forced-colors:active) {
-  .guided-intake-glass { --support-glass-opacity:100%; --support-glass-filter:none; background:var(--guided-panel); mask-image:none; -webkit-backdrop-filter:none; backdrop-filter:none; }
+  .guided-intake-glass { --support-glass-opacity:100%; --support-glass-filter:none; background:var(--guided-panel); -webkit-backdrop-filter:none; backdrop-filter:none; }
 }
 @media (forced-colors:active) {
   .intake-chapter-artwork { visibility:hidden; }
