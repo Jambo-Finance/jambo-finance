@@ -229,10 +229,22 @@
     border-color:light-dark(rgb(255 255 255 / .7), rgb(216 187 255 / .3));
     box-shadow:inset 0 1px 0 light-dark(rgb(255 255 255 / .75), rgb(255 255 255 / .1)), 0 .625rem 1.6875rem rgb(50 26 64 / .14);
   }
+  .guided-intake-glass {
+    --support-glass-surface:var(--muted);
+    --support-glass-opacity:76%;
+    --support-glass-filter:blur(2px);
+  }
+  /* Only a standalone row of solid choices leaves the lower glass free of reading text. */
+  @supports (backdrop-filter:blur(2px)) or (-webkit-backdrop-filter:blur(2px)) {
+    :where(.guided-intake-card:has(.guided-intake-question-body > fieldset:only-child > .guided-intake-choices:only-child)) .guided-intake-glass {
+      mask-image:linear-gradient(#000 13rem, rgb(0 0 0 / .42) 80%);
+    }
+  }
+  .guided-intake-question-body .account-status[data-tone=error] { background:var(--guided-panel); }
   .guided-intake-heading h2 { font-size:clamp(1.45rem, 7.2cqi, 1.9rem); }
   .guided-intake-choices { gap:.3125rem; }
   .guided-intake[data-guided-intake-step="filing"] .guided-intake-choices > label:last-child:nth-child(odd) { grid-column:1 / -1; }
-  .guided-intake-choices label { padding-inline:.5rem; font-size:.875rem; }
+  .guided-intake-choices label { padding-inline:.5rem; font-size:.875rem; background:var(--guided-panel); }
 }
 .account-draft-list{display:grid;gap:.75rem;margin:0;padding:0;list-style:none}
 .account-draft-list button{width:100%;text-align:start;justify-content:space-between}
@@ -595,7 +607,7 @@
 }
 @media (prefers-reduced-motion:reduce) { .intake-chapter-photo-layer { transition:none; } }
 @media (prefers-reduced-transparency:reduce), (forced-colors:active) {
-  .guided-intake-glass { --support-glass-opacity:100%; --support-glass-filter:none; background:var(--guided-panel); -webkit-backdrop-filter:none; backdrop-filter:none; }
+  .guided-intake-glass { --support-glass-opacity:100%; --support-glass-filter:none; background:var(--guided-panel); mask-image:none; -webkit-backdrop-filter:none; backdrop-filter:none; }
 }
 @media (forced-colors:active) {
   .intake-chapter-artwork { visibility:hidden; }

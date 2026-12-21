@@ -11849,22 +11849,39 @@ export default function Page(){return <SyntheticDestination destination='public-
       const captionBox = caption?.getBoundingClientRect();
       const background = captionStyle && rgba(captionStyle.backgroundColor);
       const captionVisible = Boolean(caption?.checkVisibility());
+      const worstContrast = (foreground, background) => {
+        const ratio = base => {
+          const ground=background.slice(0,3).map(value=>value*background[3]+base*(1-background[3]));
+          const ink=foreground.slice(0,3).map((value,index)=>value*foreground[3]+ground[index]*(1-foreground[3]));
+          const a=luminance(ink),b=luminance(ground);
+          return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+        };
+        return Math.min(ratio(0),ratio(255));
+      };
       const captionContrasts = captionVisible ? [...caption.querySelectorAll('h2,h3,p,span')].filter(node=>node.textContent.trim())
         .map(node=>{
-          const style=getComputedStyle(node), foreground=rgba(style.color);
-          const ratio = base => {
-            const ground=background.slice(0,3).map(value=>value*background[3]+base*(1-background[3]));
-            const ink=foreground.slice(0,3).map((value,index)=>value*foreground[3]+ground[index]*(1-foreground[3]));
-            const a=luminance(ink),b=luminance(ground);
-            return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
-          };
-          return {text:node.textContent.trim(),opacity:Number(style.opacity),worstContrast:Math.min(ratio(0),ratio(255))};
+          const style=getComputedStyle(node);
+          return {text:node.textContent.trim(),opacity:Number(style.opacity),worstContrast:worstContrast(rgba(style.color),background)};
         }) : [];
       const links = [...document.querySelectorAll('.client-account-navigation a')];
       const visibleLinks = links.filter(link => link.getClientRects().length > 0);
       const phoneBackdrop = window.matchMedia('(max-width:42rem)').matches;
       const narrowCaption = window.matchMedia('(max-width:760px)').matches;
       const portraitCaption = window.matchMedia('(min-width:761px) and (max-width:960px) and (orientation:portrait)').matches;
+      const phoneText = [];
+      if (phoneBackdrop && !workspace && glassStyle) {
+        const panel = rgba(glassStyle.backgroundColor);
+        const fadeStart = glass.getBoundingClientRect().top + 13 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+        for (const node of scene.querySelectorAll('.guided-intake-heading :is(h2,[aria-current]),.guided-intake-question-body :is(legend,.account-status,.guided-intake-choices label),.guided-intake-card button:enabled')) {
+          if (!node.checkVisibility()) continue;
+          const style = getComputedStyle(node), fill = rgba(style.backgroundColor);
+          const solid = fill[3] === 1;
+          phoneText.push({
+            element: node.localName, solid, belowFade: glassStyle.maskImage !== 'none' && node.getBoundingClientRect().bottom > fadeStart,
+            contrast: worstContrast(rgba(style.color),solid ? fill : panel),
+          });
+        }
+      }
       return {
         photoVisible: Boolean(pictureStyle && pictureStyle.display !== 'none' && pictureStyle.visibility !== 'hidden'
           && Number(pictureStyle.opacity) > 0 && photoBox.width > 0 && photoBox.height > 0),
@@ -11872,7 +11889,7 @@ export default function Page(){return <SyntheticDestination destination='public-
         photoSource: image?.currentSrc, photoLayers: picture?.querySelectorAll('img').length,
         photoCoversScene: Boolean(sceneBox && photoBox && photoBox.top <= sceneBox.top + 1
           && photoBox.left <= sceneBox.left + 1 && photoBox.right >= sceneBox.right - 1 && photoBox.bottom >= sceneBox.bottom - 1),
-        phoneBackdrop, narrowCaption, portraitCaption, workspace,
+        phoneBackdrop, narrowCaption, portraitCaption, workspace, phoneText, glassMask: glassStyle?.maskImage,
         cardOnRight: Boolean(sceneBox && cardBox && cardBox.left >= sceneBox.left + sceneBox.width * .25
           && cardBox.right >= sceneBox.right - 32 && cardBox.right <= sceneBox.right + 1),
         captionLeftOfCard: Boolean(captionBox && cardBox && captionBox.right <= cardBox.left + 1),
@@ -11899,6 +11916,7 @@ export default function Page(){return <SyntheticDestination destination='public-
     assert.equal(surface.navigationRows, 1, 'The visible navigation stays on one row.');
     assert.ok(surface.photoLayers<=2,'The chapter photo retains at most the current and incoming image.');
     if (surface.forcedColors || surface.reducedTransparency) {
+      assert.equal(surface.glassMask, 'none');
       assert.equal(surface.glassFilter, 'none', 'Accessibility modes remove the glass filter.');
       assert.equal(surface.glassAlpha, 255, 'Accessibility modes use an opaque reading surface.');
       if (surface.forcedColors) assert.equal(surface.photoVisible, false, 'Forced colors hides the decorative photo.');
@@ -11911,12 +11929,18 @@ export default function Page(){return <SyntheticDestination destination='public-
       assert.match(surface.photoWash, /gradient/);
       if (surface.workspace) {
         assert.equal(surface.glassOpacity, '100%');
+        assert.equal(surface.glassMask, 'none');
         assert.equal(surface.glassFilter, 'none', 'Documents and Review keep an opaque reading surface.');
         assert.equal(surface.glassAlpha, 255);
       } else {
-        assert.equal(surface.glassOpacity, '94%');
-        assert.match(surface.glassFilter, /blur\(7px\)/);
-        assert.ok(Math.abs(surface.glassAlpha - 240) <= 1, 'The question panel uses 94% glass.');
+        const opacity = surface.phoneBackdrop ? 76 : 94;
+        assert.equal(surface.glassOpacity, opacity + '%');
+        assert.equal(surface.glassFilter, surface.phoneBackdrop ? 'blur(2px)' : 'blur(7px)');
+        assert.ok(Math.abs(surface.glassAlpha - 255 * opacity / 100) <= 1);
+        for (const item of surface.phoneText) {
+          assert.ok(item.solid || !item.belowFade, 'Only backed controls can sit over the clearer part of the photo.');
+          assert.ok(item.contrast >= 4.5, 'Phone text over both black and white: ' + JSON.stringify(item));
+        }
       }
       if (surface.narrowCaption) {
         assert.equal(surface.captionVisible,false,'The phone crop has no empty caption panel.');
@@ -12460,6 +12484,11 @@ export default function Page(){return <SyntheticDestination destination='public-
               const surface=await guidedWorkspaceSurface(page);
               assertSource(image,role);
               assertGuidedWorkspaceSurface(surface);
+              if (surface.phoneBackdrop) {
+                assert.match(surface.glassMask,/linear-gradient/);
+                assert.ok(surface.phoneText.some(item=>item.element==='h2'));
+                assert.ok(surface.phoneText.some(item=>item.element==='label'&&item.solid));
+              }
               assert.deepEqual(layout.viewport,[width,height]);
               assertPlacement(layout,role);
               assert.equal(layout.imageTransform,role==='family'&&width>=701?'matrix(1.1, 0, 0, 1.1, 0, 0)':'none');
@@ -12507,7 +12536,9 @@ export default function Page(){return <SyntheticDestination destination='public-
               assertSource(image,role);
               assert.ok(layout.overflow<=1&&layout.bodyOverflow<=1);
               assertPlacement(layout,role);
-              entry.household.push({theme,role,image,geometry:layout});
+              const surface=await guidedWorkspaceSurface(page);
+              assertGuidedWorkspaceSurface(surface);
+              entry.household.push({theme,role,image,geometry:layout,surface});
               await captureAccess(page,`window-remaster-household-${locale}-${width}x${height}-${theme}-${role}`);
               if(wideCorrection||index<householdRoles.length-1) await nextPhoto(householdRoles[(index+1)%householdRoles.length]);
             }
@@ -19402,7 +19433,10 @@ export default function Page(){return <SyntheticDestination destination='public-
                 horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
             });
             assert.deepEqual(question, { grouped: true, reading: true, actionReachable: true, horizontalOverflow: false });
-            assertGuidedWorkspaceSurface(await guidedWorkspaceSurface(page));
+            const grouped = await guidedWorkspaceSurface(page);
+            assertGuidedWorkspaceSurface(grouped);
+            assert.equal(grouped.glassMask, 'none', 'Grouped questions retain uniform reading contrast.');
+            question.phoneText = grouped.phoneText;
             await captureAccess(page, 'guided-window-grouped-' + locale + '-' + width);
             if (width < 400) {
               await page.eval(() => { document.documentElement.style.fontSize = '200%'; });
@@ -19655,47 +19689,37 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(initialLayout.navigationRows, 1);
           assert.equal(initialLayout.continueInView, true);
           assert.equal(initialLayout.pageOverflows, false);
-          const glassLayout = async () => page.eval(async () => {
-            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            const panel = document.querySelector('.guided-intake-card');
-            const picture = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork]');
-            const card = panel.getBoundingClientRect();
-            const photo = picture.getBoundingClientRect();
-            const style = getComputedStyle(panel.querySelector('.guided-intake-glass'));
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 1;
-            const context = canvas.getContext('2d');
-            context.fillStyle = style.backgroundColor;
-            context.fillRect(0, 0, 1, 1);
-            return { photoBehindPanel: getComputedStyle(picture).position === 'absolute'
-                && photo.top <= card.top && photo.left <= card.left && photo.right >= card.right && photo.bottom >= card.bottom,
-              backdropFilter: style.backdropFilter, panelAlpha: context.getImageData(0, 0, 1, 1).data[3],
-              continueInView: document.querySelector('[data-guided-continue]').getBoundingClientRect().bottom <= innerHeight,
-              navigationRows: new Set([...document.querySelectorAll('.client-account-navigation a')].filter(link => link.getClientRects().length > 0)
-                .map(link => Math.round(link.getBoundingClientRect().top))).size };
-          });
+          const glassLayout = async () => {
+            const surface = await guidedWorkspaceSurface(page);
+            assertGuidedWorkspaceSurface(surface);
+            const fit = await page.eval(() => {
+              const card = document.querySelector('.guided-intake-card').getBoundingClientRect();
+              const picture = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork]');
+              const photo = picture.getBoundingClientRect();
+              return { photoBehindPanel: getComputedStyle(picture).position === 'absolute'
+                  && photo.top <= card.top && photo.left <= card.left && photo.right >= card.right && photo.bottom >= card.bottom,
+                continueInView: document.querySelector('[data-guided-continue]').getBoundingClientRect().bottom <= innerHeight };
+            });
+            assert.equal(fit.photoBehindPanel, true);
+            assert.equal(fit.continueInView, true);
+            return { ...fit, backdropFilter: surface.glassFilter, panelAlpha: surface.glassAlpha, navigationRows: surface.navigationRows };
+          };
           const lightGlass = await glassLayout();
-          assert.equal(lightGlass.photoBehindPanel, true);
-          assert.match(lightGlass.backdropFilter, /blur\(7px\)/);
-          assert.ok(Math.abs(lightGlass.panelAlpha - 240) <= 1);
-          assert.equal(lightGlass.continueInView, true);
-          assert.equal(lightGlass.navigationRows, 1);
           await captureAccess(page, `guided-intake-start-${locale}`);
           await click(page, '.account-masthead button.account-theme-button');
           await waitFor(page, () => document.documentElement.dataset.theme === 'dark');
           const darkGlass = await glassLayout();
-          assert.equal(darkGlass.photoBehindPanel, true);
-          assert.match(darkGlass.backdropFilter, /blur\(7px\)/);
-          assert.ok(Math.abs(darkGlass.panelAlpha - 240) <= 1);
-          assert.equal(darkGlass.continueInView, true);
-          assert.equal(darkGlass.navigationRows, 1);
           await captureAccess(page, `guided-intake-start-dark-${locale}`);
           await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
           await waitFor(page, () => getComputedStyle(document.querySelector('.guided-intake-glass')).backdropFilter === 'none');
           const reducedTransparency = await glassLayout();
-          assert.equal(reducedTransparency.backdropFilter, 'none');
-          assert.equal(reducedTransparency.panelAlpha, 255);
           await captureAccess(page, `guided-intake-reduced-transparency-${locale}`);
+          if (windowOnly) {
+            await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+            const forced = await guidedWorkspaceSurface(page);
+            assert.equal(forced.forcedColors, true);
+            assertGuidedWorkspaceSurface(forced);
+          }
           await page.send('Emulation.setEmulatedMedia', { features: [] });
           await click(page, '.account-masthead button.account-theme-button');
           await waitFor(page, () => document.documentElement.dataset.theme === 'light');
@@ -19723,6 +19747,11 @@ export default function Page(){return <SyntheticDestination destination='public-
           await click(page, next);
           await waitFor(page, () => document.querySelector('#guided-intake-error')?.checkVisibility());
           assert.equal(model.saveBodies.length, 0, 'A blank filing status must not be saved.');
+          if (windowOnly) {
+            const invalid = await guidedWorkspaceSurface(page);
+            assertGuidedWorkspaceSurface(invalid);
+            assert.ok(invalid.phoneText.some(item => item.element === 'p' && item.solid), 'The error has an opaque backing.');
+          }
           await click(page, status(filingStatus));
           {
             const boxes = ['.account-main', '.guided-intake-scene', '.guided-intake-card'];

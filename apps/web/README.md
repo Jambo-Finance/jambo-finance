@@ -191,11 +191,13 @@ the trusted document processor profile.
 **Window · Client Intake.** The Dashboard and guided Intake share one
 Play/Pause button and the client padlock in navigation. The idle warning
 shows Keep working and Lock now. Back and Continue belong to the form.
-On phones, the panel has an 8 px inset on all sides at the default font
-size. Removing the photo toolbar freed 50 px for questions. Short screens,
-zoom and keyboards can use normal page scrolling. Documents and Review
-keep opaque reading surfaces. Steps reopens saved questions and returns
-to the original question when the intervening answers still apply.
+On phones, the panel has an 8 px inset at the default font size. Question
+glass uses 76% opacity and 2 px blur. It clears gradually below the heading
+on standalone choices. Grouped questions keep an even tint. Answers, errors,
+actions, Documents and Review have solid backgrounds. Reduced transparency
+and forced colors keep the panel opaque. Short screens, zoom and keyboards
+can use normal page scrolling. Steps returns to the original question when
+the intervening answers still apply.
 
 The first unanswered Filing screen can advance every ten seconds. Pause
 or answering stops it and the same tab remembers that choice without
@@ -208,31 +210,37 @@ Use the assigned isolated browser with fictional replies for these checks.
 - `JAMBO_ACCOUNT_WINDOW_LAYOUT=remasters pnpm test account browser-guided-intake`
   checks responsive delivery, the loading view, controls and photo crops.
   It shortens the slide wait only in the fixture. Use `remasters-wide` for
-  tablets and desktop only. The [December 20 crop check](../../docs/output/.tmp/account-browser/run-dGMrw1/review.json)
+  tablets and desktop only. The [phone glass and crop check](../../docs/output/.tmp/account-browser/run-KBCHiJ/review.json)
   passed 60 Filing and 20 Household layouts in English and Swahili at
   390×564, 390×844, 834×1194, 1194×834 and 1440×900. Both themes were
   checked on Filing. All 30 folder views excluded the hand. No horizontal
   overflow occurred. Controls were at least 44×44 px. All 18 assets matched
   the manifest. Entry requested one AVIF, and no image loaded while access
-  was pending.
+  was pending. Across 208 phone text and control samples, minimum calculated
+  contrast over black and white was 4.79:1 for the step label and 7.74:1
+  for headings.
 - `JAMBO_ACCOUNT_WINDOW_LAYOUT=motion pnpm test account browser-guided-intake`
-  uses real timers. The [December 20 motion and lock check](../../docs/output/.tmp/account-browser/run-mL4Jsc/review.json)
-  observed a 9.99-second first change, pause on focus, remembered pause,
+  uses real timers. The [motion and lock check](../../docs/output/.tmp/account-browser/run-wJeJdC/review.json)
+  observed a 10.05-second first change, pause on focus, remembered pause,
   reduced motion, data saving, session warning, renewal and manual lock.
   Twenty Play and twenty Pause actions per language at 390 and 1440 px
   gave 160 warm actions with zero failures. The slowest group p95 was
-  34.91 ms from click to state change. All four Documents and Review
+  35.15 ms from click to state change. All four Documents and Review
   checks stayed still.
 - `JAMBO_ACCOUNT_WINDOW_LAYOUT=1 pnpm test account browser-guided-intake`
-  covers grouped questions, Steps, zoom and Review. The [earlier layout
-  check](../../docs/output/.tmp/account-browser/run-65qymC/review.json)
-  predates the navigation revision.
+  [checked grouped questions](../../docs/output/.tmp/account-browser/run-ANUREP/review.json),
+  200% phone text, errors, reduced transparency, forced colors and Review.
+  Across 160 warm Steps actions in both languages at 390 and 1440 px,
+  the slowest group p95 was 23.49 ms to open and 109.88 ms to close and
+  restore focus. No actions failed.
 
-All 84 Account Intake tests, strict Web types and scoped lint passed.
-Vale reported no findings on the six English control and playback strings.
-The two December 20 runs made no external requests and logged no browser
-errors. The temporary apps and browsers closed. The checks used simulated
-sessions and exclude physical devices, live timing and real submissions.
+All 84 Account Intake tests and scoped lint passed. The three isolated
+runs used fictional replies with no external requests or browser errors.
+Temporary apps and browsers closed. Physical devices, live timing and
+real submissions are outside these checks. The earlier navigation
+[crops](../../docs/output/.tmp/account-browser/run-dGMrw1/review.json) and
+[playback](../../docs/output/.tmp/account-browser/run-mL4Jsc/review.json)
+record the prior glass for comparison.
 
 For the first W-2, `JAMBO_ACCOUNT_FRESH_CUSTOMER=1 pnpm test account browser-guided-intake`
 uses native signup and Dashboard Start on disposable PostgreSQL, simulated
