@@ -177,12 +177,24 @@ links to open each person's income section. The sent files stay in their
 saved order and show whose file it is and who uploaded it. The same worksheet
 keeps unresolved questions and the saved version in view. Use the authorized
 checked copies and current reviewed values for manual TaxSlayer ProWeb entry.
+When a saved submission includes dependents, select a person from the worksheet
+contents to open their card. Each card retains the actual saved answers and
+distinguishes unanswered fields, uncertainty and zero. These are client-reported
+details. A tax ID number remains unavailable because the saved dependent record
+has no protected identifier or verification data. See the
+[dependent evidence plan](../../../../../docs/JAMBO_MVP_LIVING_GUIDE.md#document-first-dependent-capture).
+Set `JAMBO_STAFF_DEPENDENT_BROWSER=1` on `pnpm test staff workspace-intake`
+to exercise the fictional dependent cards with Chrome at phone and desktop sizes.
 **Attachments** keeps saved files and files received through a private request
 in one list. The Staff reader needs separate permission to open a checked
 copy. **Request files** appears only when Case offers it for the exact saved
 submission. The requested file count tracks receipt of files. The Staff check
 and the saved Send receipt remain separate. Where Case reports an email issue,
 the saved worksheet shows whether sending failed or is unconfirmed.
+On the ordinary worksheet, the **Request a replacement page** action opens
+inside the checked-page viewer when Case offers the exact selected W-2 page.
+It retains the original document and Send. The request uses the saved Review
+token, and an uncertain response retries the same request and instruction.
 The workspace does not calculate tax, deductions or a payout. The
 `pnpm test staff workspace-intake` check covers the
 worksheet and its saved records. `pnpm test account intake` checks the shared
@@ -213,9 +225,26 @@ the current grant for their jurisdiction. If filing opens and the worksheet
 read was denied, the page shows **Filing evidence** and focuses the
 jurisdiction selector. If neither opens, the submission denial stays visible.
 Preparation access is separate.
-The server supplies the evidence each actor can record. The Admin records
-the transmission and a separately authorized Staff member records the
-acknowledgment. The state retry stays linked to its prior attempt.
+The server supplies the evidence each actor can record. An individually
+authorized founder can record a transmission and its verified acknowledgment.
+Other members use the actions their own current grants permit. The state
+retry stays linked to its prior attempt. For an approved office return,
+**View fee invoice** shows the invoice and its current status. **Record issued
+invoice** and **Record verified settlement** appear only for the corresponding
+exact server evidence offer. The confirmed receipt and refreshed invoice
+must agree before the view reports a saved result. An unresolved or missing
+payment evidence offer leaves the action unavailable.
+
+Use `JAMBO_STAFF_FOLIO_BROWSER=1 pnpm test staff workspace-intake` for the
+bilingual Folio and Focus component check. For the connected case, use
+`JAMBO_CASE_STAFF_CONTROLS=1 JAMBO_STAFF_FOLIO_NATIVE=1 pnpm test staff workspace-intake`
+with the existing [Case fixture](../tax-filing-cases/README.md#manual-filing-and-preparation-fee-evidence),
+local PostgreSQL, Poppler and Chrome. The fixture restores the fictional joint
+receipt. The founder records the supplied invoice and settlement evidence,
+then requests the checked W-2 page. The test verifies the original receipt,
+the three recorded actions, denial after Lock now and warm view timings.
+The [Staff result](../../../../../docs/output/.tmp/staff-folio-native-lMbk92/result.json)
+records 20 warm opens per view and their timing. No provider account is needed.
 
 The existing `renders authorized return evidence` Staff browser check uses
 `JAMBO_STAFF_RETURN_EVIDENCE_BROWSER=1`. Set

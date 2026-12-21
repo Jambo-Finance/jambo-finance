@@ -39,6 +39,17 @@ export type PreparationQuoteReference = Readonly<{
   termsSha256: string;
 }>;
 
+export type PreparationStartReceipt = Readonly<{
+  taxFilingCaseId: string;
+  submissionId: string;
+  assignmentId: string;
+  requestId: string;
+  caseRevision: number;
+  workflowState: 'PREP_IN_PROGRESS';
+  admittedAt: string;
+  quoteId: string;
+}>;
+
 type PreparationQuoteProposal = PreparationQuoteReference & Readonly<{
   scope: PreparationQuoteScope;
   termsText: string;
@@ -70,12 +81,13 @@ export function matchesPreparationQuote(expected: PreparationQuoteReference, cur
     && expected.termsId === current.termsId && expected.termsSha256 === current.termsSha256;
 }
 
-/** Run on the latest proposal for the Case, including drafts. The caller
+/** Run on the latest price for the Case, including drafts. The caller
  * resolves current actor authority and governs each read and write. */
 export function readCurrentPreparationQuote(input: Readonly<{
   scope: PreparationQuoteScope;
   currentTerms: Readonly<{ termsId: string; termsSha256: string }>;
   proposal: PreparationQuoteProposal | null;
+  directFounderUserId?: string;
   approval: PreparationQuoteApproval | null;
   acceptance: PreparationQuoteAcceptance | null;
 }>): CurrentPreparationQuote | null {
@@ -88,9 +100,16 @@ export function readCurrentPreparationQuote(input: Readonly<{
     || createHash('sha256').update(proposal.termsText).digest('hex') !== proposal.termsSha256) return null;
   const { quoteId, revision, amountCents, currency, termsId, termsSha256, termsText } = proposal;
   const quote = { reference: { quoteId, revision, amountCents, currency, termsId, termsSha256 }, termsText };
-  if (!approval || approval.quoteId !== quoteId || approval.founderUserId === proposal.proposerUserId
-    || approval.founderUserId === scope.payerUserId) return { ...quote, state: 'proposed' };
-  const accepted = acceptance?.approvalId === approval.id && acceptance.payerUserId === scope.payerUserId
+  let approvalId: string;
+  if (input.directFounderUserId !== undefined) {
+    if (approval || input.directFounderUserId !== proposal.proposerUserId || input.directFounderUserId === scope.payerUserId) return null;
+    approvalId = quoteId;
+  } else {
+    if (!approval || approval.quoteId !== quoteId || approval.founderUserId === proposal.proposerUserId
+      || approval.founderUserId === scope.payerUserId) return { ...quote, state: 'proposed' };
+    approvalId = approval.id;
+  }
+  const accepted = acceptance?.approvalId === approvalId && acceptance.payerUserId === scope.payerUserId
     && acceptance.payerAccessRevision === scope.payerAccessRevision;
-  return { ...quote, state: accepted ? 'accepted' : 'approved', approvalId: approval.id };
+  return { ...quote, state: accepted ? 'accepted' : 'approved', approvalId };
 }

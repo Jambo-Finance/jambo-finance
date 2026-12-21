@@ -1,16 +1,19 @@
 'use client';
 
-import { createContext, Fragment, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/controls/button';
+import type { Locale } from '@/localization/routing';
+import type { AccountProfile } from '../authentication/account-contract';
 import { authenticationContinuationForLocation, spouseIntakeContinuation } from '../authentication/continuation';
+import { dashboardLabels } from '../client-dashboard/labels';
 import { clientCaseIntakePath, readIntakeReceiptSelection, readReplacementSelection, readW2Selection } from '../tax-filing-cases/client-routes';
 import { useClientAccount, useIntakeFilePicker } from './context';
 import { ClientIntakePage } from './intake-page';
 import { IntakePageReplacement } from './intake-page-replacement';
 import { SpouseIntake } from './spouse-intake';
-import { createIntakeReviewClient, IntakeRequestError, readIntakeSubmissionReceipt, type IntakeReviewClient,
-  type IntakeSubmissionReceipt } from './intake-client';
+import { createIntakePreparationOfferController, createIntakePreparationQuoteClient, createIntakeReviewClient,
+  IntakeRequestError, readIntakeSubmissionReceipt, type IntakePreparationOfferState, type IntakeReviewClient, type IntakeSubmissionReceipt } from './intake-client';
 import { cameraPermissionReturn, IntakeDocuments, readOrdinaryReviewFileSelection, type Printed1099File } from './intake-documents';
 import type { IntakeQuestionUpload } from './controller';
 import { isIntakeDocumentSnapshot, type IntakeDocumentSnapshot, type IntakeUploadReceiptResult } from './intake-contracts';
@@ -100,16 +103,23 @@ function SavedIntakeReceipt({ caseId, receiptId }: { caseId: string; receiptId: 
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<IntakeSubmissionReceipt | 'denied' | 'unavailable' | null>(null);
 
+  const isCurrent = useCallback(() => {
+    const account = controller.getSnapshot();
+    const session = controller.session.getSnapshot();
+    return document.visibilityState === 'visible' && account.phase === 'active'
+      && account.reauthenticationKey === null && !account.recoveryFallback && account.profile?.viewer.userId === viewer
+      && account.profile?.viewer.sessionId === sessionId && (session.phase === 'ready' || session.phase === 'warning')
+      && session.status?.reason === null && session.status.signInId === signInId && session.status.policy === policy;
+  }, [controller, policy, sessionId, signInId, viewer]);
+  const isOfferCurrent = useCallback(() => {
+    if (!isCurrent() || window.location.pathname !== `/${locale}${clientCaseIntakePath(caseId)}`) return false;
+    const selection = readIntakeReceiptSelection(new URLSearchParams(window.location.search));
+    return selection?.valid === true && selection.receiptId === receiptId;
+  }, [caseId, isCurrent, locale, receiptId]);
+
   useEffect(() => {
     const request = new AbortController();
-    const current = () => {
-      const account = controller.getSnapshot();
-      const session = controller.session.getSnapshot();
-      return !request.signal.aborted && document.visibilityState === 'visible' && account.phase === 'active'
-        && account.reauthenticationKey === null && !account.recoveryFallback && account.profile?.viewer.userId === viewer
-        && account.profile?.viewer.sessionId === sessionId && (session.phase === 'ready' || session.phase === 'warning')
-        && session.status?.reason === null && session.status.signInId === signInId && session.status.policy === policy;
-    };
+    const current = () => !request.signal.aborted && isCurrent();
     if (!current()) return;
     void readIntakeSubmissionReceipt({ taxFilingCaseId: caseId, submissionId: receiptId }, request.signal).then(receipt => {
       if (current()) setResult(receipt.viewerUserId === viewer ? receipt : 'denied');
@@ -118,7 +128,7 @@ function SavedIntakeReceipt({ caseId, receiptId }: { caseId: string; receiptId: 
         ? 'denied' : 'unavailable');
     });
     return () => request.abort();
-  }, [attempt, caseId, controller, policy, receiptId, sessionId, signInId, viewer]);
+  }, [attempt, caseId, isCurrent, receiptId, viewer]);
 
   if (result === null) return <p className='account-status' role='status'>{labels.Review.loading}</p>;
   if (result === 'denied') return <p className='account-status' role='alert'>{labels.Documents.denied}</p>;
@@ -135,6 +145,48 @@ function SavedIntakeReceipt({ caseId, receiptId }: { caseId: string; receiptId: 
     <p>{result.receivedFileCount === 1 ? labels.Review.oneFile
       : labels.Review.fileCount.replace('{count}', String(result.receivedFileCount))}</p>
     {result.confirmation.mode !== 'ordinary' && <p className='account-status'>{labels.Submission.confirmationNotice}</p>}
+    {result.confirmation.mode === 'ordinary' && state.profile && <SavedPreparationOffer key={locale} receipt={result}
+      viewer={state.profile.viewer} locale={locale} retryLabel={labels.retry} isCurrent={isOfferCurrent} />}
+  </section>;
+}
+
+function SavedPreparationOffer({ receipt, viewer, locale, retryLabel, isCurrent }: {
+  receipt: IntakeSubmissionReceipt; viewer: AccountProfile['viewer']; locale: Locale; retryLabel: string; isCurrent: () => boolean;
+}) {
+  const [controller] = useState(() => createIntakePreparationOfferController(createIntakePreparationQuoteClient(receipt, viewer), isCurrent));
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
+  useEffect(() => {
+    void controller.read();
+    return () => controller.conceal();
+  }, [controller]);
+  return <PreparationOfferView state={state} locale={locale} retryLabel={retryLabel}
+    onRead={controller.read} onAccept={controller.accept} />;
+}
+
+export function PreparationOfferView({ state, locale, retryLabel, onRead, onAccept }: {
+  state: IntakePreparationOfferState; locale: Locale; retryLabel: string; onRead: () => void; onAccept: () => void;
+}) {
+  const heading = useId();
+  const { offer, working, feedback } = state;
+  const copy = dashboardLabels[locale].caseView.customer.feeTerms;
+  if (!offer && !feedback) return null;
+  const canAccept = offer?.state === 'approved';
+  const actionLabel = feedback === 'changed' ? copy.review : feedback ? retryLabel : copy.accept;
+  return <section className='mt-3 grid min-w-0 gap-3 border-t border-border pt-3' aria-labelledby={heading}>
+    <h3 id={heading} className='font-semibold'>{copy.fee}</h3>
+    {offer && <>
+      <p className='text-xl font-semibold tabular-nums'>{new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
+        style: 'currency', currency: offer.reference.currency, minimumFractionDigits: 2,
+      }).format(offer.reference.amountCents / 100)}</p>
+      <p className='whitespace-pre-wrap wrap-break-word'>{offer.termsText}</p>
+      {offer.state === 'accepted' && <p role='status'>{copy.accepted}</p>}
+    </>}
+    {working && <p role='status'>{working === 'read' ? copy.loading : copy.saving}</p>}
+    {feedback && <p role='alert'>{copy[feedback]}</p>}
+    {(canAccept || !offer && feedback) && <div><Button type='button' variant={canAccept ? 'primary' : 'secondary'}
+      disabled={Boolean(working)} onClick={canAccept ? onAccept : onRead}>
+      {actionLabel}
+    </Button></div>}
   </section>;
 }
 

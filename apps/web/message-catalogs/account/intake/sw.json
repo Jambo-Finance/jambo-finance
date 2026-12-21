@@ -41,6 +41,7 @@
   "documentsUnavailable": "Bado huwezi kuwasilisha ushahidi wa utambulisho au kupakia nyaraka za tax hapa.",
   "guided": {
     "practice": "Jalada la mazoezi",
+    "steps": "Hatua",
     "sectionsLabel": "Sehemu za fomu",
     "sections": {
       "filing": "Taarifa za msingi",
@@ -179,6 +180,8 @@
       "unsure": "Sina uhakika"
     },
     "continue": "Endelea",
+    "saveReview": "Hifadhi na pitia",
+    "saveReturn": "Hifadhi na urudi",
     "back": "Rudi",
     "edit": "Badilisha majibu",
     "dependentNumber": "Mtegemezi wa {number}",

@@ -523,6 +523,9 @@
   },
   "preparationWorksheet": {
     "parentHome": "Paid more than half of the cost of the parent’s main home",
+    "dependentReported": "Client-reported details · Unverified",
+    "dependentIdentifier": "Tax ID number",
+    "dependentIdentifierUnavailable": "Unavailable",
     "fields": {
       "filing": "Planned filing status",
       "dependents": "Dependents reported",
@@ -624,6 +627,12 @@
     "fee": "View fee invoice",
     "noInvoice": "No invoice for this approval.",
     "noAction": "No filing action available.",
+    "noFeeAction": "No fee action available.",
+    "feeSettlementCleared": "Verified payment evidence. No hold prevents recording it.",
+    "feeActions": {
+      "record-invoice": "Record issued invoice",
+      "record-settlement": "Record verified settlement"
+    },
     "practice": "Fictional practice records",
     "chooseEvidence": "Evidence to record",
     "choose": "Choose an option",
@@ -807,7 +816,16 @@
     "completenessSaving": "Saving confirmation…",
     "completenessConfirmed": "Intake review complete.",
     "completenessUncertain": "We couldn’t confirm whether your review was saved. Retry to check.",
-    "preparationFeePending": "Before preparation can start, the founder must approve the fee and the client must accept it.",
+    "preparationFeePending": "The client must accept the current fee and all preparation checks must pass before you can start.",
+    "feeAmount": "Preparation fee (USD)",
+    "feeAmountHelp": "Enter a positive amount with up to two decimal places.",
+    "feeTerms": "Current fee terms",
+    "feeOfferChanged": "The fee offer or its terms changed. Reload to review the current terms.",
+    "sendFeeOffer": "Send fee offer",
+    "proposeFeeOffer": "Propose fee",
+    "feeAwaitingFounder": "Waiting for founder approval.",
+    "feeAwaitingClient": "Waiting for the client to accept the fee.",
+    "feeAccepted": "The client accepted this fee.",
     "startPreparing": "Start preparing",
     "startPreparingTitle": "Start preparing this case?",
     "startPreparingHelp": "Starting preparation closes Client Intake editing for this case. It does not authorize signing or file a return.",
@@ -815,6 +833,7 @@
     "preparationReadinessUnavailable": "We couldn’t check preparation access. Try again.",
     "preparationAdmissionChanged": "The selected package or preparation access changed. Check the current case before continuing.",
     "preparationAdmissionUncertain": "We couldn’t confirm whether preparation started. Retry the same request to check its result.",
+    "ordinaryStartUncertain": "We couldn’t confirm whether preparation started. Reload to check its saved status.",
     "preparationStarted": "Preparation has started.",
     "startPreparingSaving": "Starting preparation…"
   }

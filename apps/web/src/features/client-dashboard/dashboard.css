@@ -18,25 +18,110 @@
   text-wrap: balance;
 }
 
-.client-dashboard .dashboard-hero {
+.client-dashboard .dashboard-window {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: center;
-  min-block-size: 21rem;
-  border-radius: 1.125rem;
-  background: light-dark(#e9dcf8, #2c2036);
+  grid-template-columns: minmax(0, 42fr) minmax(0, 58fr);
+  align-items: stretch;
+  gap: clamp(.75rem, 3cqi, 2rem);
+  min-block-size: 20rem;
+  padding: clamp(.75rem, 2.5cqi, 2rem);
+  border-radius: 1.25rem;
+  background: #30203c;
 }
 
-.client-dashboard .dashboard-hero[data-scene='welcome'] {
-  grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+.client-dashboard .dashboard-window-scene {
+  display: grid;
+  align-content: start;
+  gap: 1rem;
+  min-inline-size: 0;
+  padding: clamp(.5rem, 2cqi, 1.5rem);
+  color: #fff;
 }
 
-.client-dashboard .dashboard-hero[data-returning] {
-  background: light-dark(#eee7f6, #261d31);
+.client-dashboard .dashboard-window-greeting {
+  position: relative;
+  z-index: 1;
+  max-inline-size: 14ch;
+  font-size: clamp(1.75rem, 4.3cqi, 3rem);
+  font-weight: 620;
+  line-height: 1.08;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+  text-shadow: 0 1px 6px #24132b80;
 }
 
-.client-dashboard .dashboard-hero[data-scene='saved-answers'] {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+.client-dashboard .dashboard-window .intake-chapter-artwork {
+  position: absolute;
+  grid-area: auto;
+  inset: 0;
+  margin: 0;
+  border-radius: 1.25rem;
+  background: transparent;
+  pointer-events: none;
+}
+
+.client-dashboard .dashboard-window .intake-chapter-photo-layer {
+  --window-photo-position: 24% 28%;
+}
+
+/* The people are on the left of the wide photograph. Keep them in the
+   visible column even when a short case panel spans a desktop. */
+.client-dashboard .dashboard-window:not(.dashboard-hero) .intake-chapter-photo-layer[data-photo-id='family'] {
+  container-type: size;
+  background: #d6c2ad;
+}
+
+.client-dashboard .dashboard-window:not(.dashboard-hero) [data-photo-id='family'] img {
+  position: absolute;
+  inset-block-end: -2rem;
+  inline-size: min(100%, 168cqh);
+  inset-inline-start: max(0px, 24cqw - 47cqh);
+  object-position: 10% top;
+  mask-image: linear-gradient(to right, transparent, black 13% 75%, transparent),
+    linear-gradient(to bottom, transparent, black 16%);
+  mask-composite: intersect;
+}
+
+.client-dashboard .dashboard-window .intake-chapter-artwork::after {
+  z-index: 0;
+  border-radius: 1.25rem;
+  background: linear-gradient(90deg, #27183235, transparent 28%, #30203ce0 75%, #30203c),
+    linear-gradient(180deg, #21142ddd, #21142d97 22%, transparent 52%, #21142d47);
+}
+
+.client-dashboard .dashboard-window-panel {
+  --support-glass-surface: light-dark(#fbf7ff, #261c2e);
+  --support-glass-opacity: 94%;
+  --support-glass-filter: blur(8px) saturate(1.1);
+  display: grid;
+  position: relative;
+  z-index: 1;
+  align-content: start;
+  gap: 1rem;
+  min-inline-size: 0;
+  padding: clamp(1rem, 3cqi, 2rem);
+  border: 1px solid light-dark(#ffffffb3, #ffffff24);
+  border-radius: 1rem;
+  color: var(--foreground);
+}
+
+.client-dashboard :is(.dashboard-hero, .dashboard-drafts):not(.dashboard-window) > .dashboard-window-panel {
+  border-color: var(--border);
+}
+
+.client-dashboard .dashboard-window-panel > * {
+  min-inline-size: 0;
+}
+
+.client-dashboard.dashboard-skeleton .dashboard-window,
+.client-dashboard .dashboard-window:has(> .dashboard-window-scene > .dashboard-skeleton-fill) {
+  background: var(--dashboard-quiet);
+}
+
+.client-dashboard .dashboard-window:has(> .dashboard-window-scene > .dashboard-skeleton-fill) .dashboard-window-panel {
+  background: var(--background);
 }
 
 .client-dashboard .dashboard-hero[data-returning] .dashboard-title {
@@ -45,11 +130,87 @@
 }
 
 .client-dashboard .dashboard-hero-copy {
-  display: grid;
   justify-items: start;
-  gap: .9375rem;
+}
+
+/* Reserve room for the real navigation, Lock, filing summary and Home link.
+   Only the picture grows into the space left by the translated task. */
+.client-account:has(.dashboard-hero.dashboard-window),
+.account-main[data-dashboard]:has(.dashboard-hero.dashboard-window),
+.account-content:has(> .client-dashboard > .dashboard-hero.dashboard-window),
+.client-dashboard:has(> .dashboard-hero.dashboard-window) {
+  display: flex;
+  flex-direction: column;
+}
+
+.account-main[data-dashboard]:has(.dashboard-hero.dashboard-window),
+.account-content:has(> .client-dashboard > .dashboard-hero.dashboard-window),
+.client-dashboard:not(.dashboard-skeleton):has(> .dashboard-hero.dashboard-window) {
+  flex: 1 0 auto;
+  inline-size: 100%;
+}
+
+.client-dashboard .dashboard-hero.dashboard-window {
+  flex: 1 0 auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  min-block-size: min-content;
+  max-block-size: 36rem;
+  padding: 0;
+  gap: 0;
+  background: light-dark(#ebdff8, #2c2036);
+}
+
+.client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-copy {
+  display: grid;
+  align-content: center;
+  gap: 1rem;
+  padding: clamp(1.5rem, 4.5cqi, 3rem);
+  padding-inline-end: 0;
   min-inline-size: 0;
-  padding: clamp(1.375rem, 4.5cqi, 3rem);
+}
+
+.client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-actions :is(.dashboard-action, .client-conversation-link) {
+  min-block-size: 3.125rem;
+}
+
+.client-dashboard .dashboard-hero.dashboard-window .dashboard-action {
+  padding-inline: 1.125rem;
+  font-size: 1rem;
+  text-align: center;
+}
+
+.client-dashboard .dashboard-hero .dashboard-window-scene {
+  container: dashboard-photo / size;
+  position: relative;
+  isolation: isolate;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: stretch;
+  align-items: stretch;
+  padding: 0;
+  min-block-size: 3.75rem;
+}
+
+.client-dashboard .dashboard-hero .intake-chapter-artwork::after {
+  content: none;
+}
+
+.client-dashboard .dashboard-hero.dashboard-window .intake-chapter-photo-layer {
+  --window-photo-position: 12% 44%;
+  border-radius: 0 1.25rem 1.25rem 0;
+  mask-image: linear-gradient(to right, transparent, #000 20%);
+}
+
+.client-dashboard .dashboard-hero.dashboard-window + .dashboard-case-meta {
+  justify-content: space-between;
+  gap: .375rem .75rem;
+  margin-block-start: .75rem;
+  padding: .875rem 1.25rem;
+}
+
+.client-dashboard .dashboard-hero.dashboard-window + .dashboard-case-meta dl {
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
 }
 
 .client-dashboard .dashboard-kicker {
@@ -113,24 +274,6 @@
   line-height: .8;
 }
 
-.client-dashboard .dashboard-art {
-  position: relative;
-  align-self: stretch;
-  min-inline-size: 0;
-}
-
-.client-dashboard .dashboard-art .filing-artwork {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  container-type: size;
-}
-
-.client-dashboard .dashboard-art img {
-  inline-size: min(100%, 32rem, 150cqh);
-}
-
 .client-dashboard.dashboard-skeleton {
   max-block-size: var(--account-content-height, none);
   padding-block-start: var(--dashboard-skeleton-start, 0px);
@@ -185,12 +328,12 @@
 }
 
 .client-dashboard .dashboard-case-meta {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  inline-size: 100%;
   gap: .625rem 1.125rem;
-  margin-block-start: .9375rem;
-  padding: .8125rem 1.0625rem;
+  padding: .6875rem .875rem;
   border: 1px solid var(--border);
   border-radius: .75rem;
   background: var(--dashboard-paper);
@@ -219,6 +362,7 @@
   display: flex;
   align-items: center;
   gap: .5rem;
+  margin-inline-start: auto;
 }
 
 .client-dashboard .dashboard-case-meta-updated .dashboard-arrow {
@@ -257,16 +401,6 @@
 .client-dashboard .dashboard-draft-status[data-in-progress] {
   background: var(--dashboard-tint);
   color: var(--primary);
-}
-
-.client-dashboard .dashboard-drafts {
-  display: grid;
-  grid-template-columns: minmax(0, .84fr) minmax(0, 1.16fr);
-  align-items: start;
-  gap: clamp(1.25rem, 4.2cqi, 2.875rem);
-  padding: clamp(1.25rem, 4.6cqi, 3.0625rem);
-  border-radius: 1.125rem;
-  background: var(--dashboard-quiet);
 }
 
 .client-dashboard .dashboard-draft-heading {
@@ -373,48 +507,202 @@
   color: var(--destructive);
 }
 
-@container client-dashboard (max-width: 42.1875rem) {
-  .client-dashboard .dashboard-drafts {
+@container client-dashboard (max-width: 48rem) {
+  .client-dashboard .dashboard-window {
     grid-template-columns: minmax(0, 1fr);
-    gap: 1.0625rem;
-  }
-}
-
-@container client-dashboard (max-width: 34.6875rem) {
-  .client-dashboard .dashboard-hero[data-scene] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .client-dashboard .dashboard-hero,
-  .client-dashboard .dashboard-loading {
+    gap: .5rem;
+    padding: .5rem;
     min-block-size: 0;
+  }
+
+  .client-dashboard .dashboard-window-scene {
+    grid-template-columns: minmax(0, 1fr);
+    min-block-size: 3.5rem;
+    align-content: center;
+    align-items: center;
+    gap: .5rem;
+    padding: .25rem .25rem .25rem .5rem;
+  }
+
+  .client-dashboard .dashboard-window-greeting {
+    font-size: clamp(1.125rem, 4.5cqi, 1.75rem);
+    text-wrap: wrap;
+  }
+
+  .client-dashboard .dashboard-window .intake-chapter-artwork::after {
+    background: linear-gradient(135deg, #21142dda, transparent 55%),
+      linear-gradient(180deg, #21142d66, transparent 6rem, #30203c99);
+  }
+
+  .client-dashboard .dashboard-window:not(.dashboard-hero) {
+    --scene-height: clamp(7.5rem, 26cqi, 11rem);
+  }
+
+  .client-dashboard .dashboard-window:not(.dashboard-hero) .dashboard-window-scene {
+    align-content: start;
+    min-block-size: var(--scene-height);
+  }
+
+  .client-dashboard .dashboard-window:not(.dashboard-hero) .intake-chapter-photo-layer {
+    block-size: calc(var(--scene-height) + 2rem);
+    mask-image: linear-gradient(to bottom, black calc(100% - 2rem), transparent);
+  }
+
+  .client-dashboard .dashboard-window:not(.dashboard-hero) [data-photo-id='family'] img {
+    inline-size: auto;
+    block-size: calc(100% - 1.25rem);
+    inset-inline-start: 67%;
+    inset-block-end: 0;
+    translate: -32% 0;
+  }
+
+  .client-dashboard .dashboard-window-panel {
+    gap: .75rem;
+    padding: .875rem;
+    --support-glass-opacity: 94%;
+  }
+
+  .client-dashboard .dashboard-hero-actions {
+    display: grid;
+    inline-size: 100%;
+    justify-items: stretch;
+  }
+
+  .client-dashboard .dashboard-hero-actions .dashboard-action-group {
+    justify-items: stretch;
   }
 
   .client-dashboard .dashboard-title,
   .client-dashboard .dashboard-hero[data-returning] .dashboard-title {
-    font-size: clamp(1.75rem, 8.8cqi, 2.25rem);
+    font-size: clamp(1.625rem, 7.6cqi, 2.25rem);
   }
 
-  .client-dashboard .dashboard-art {
-    aspect-ratio: 1.86;
+  .client-dashboard .dashboard-case-meta-updated {
+    margin-inline-start: 0;
+  }
+}
+
+@media (max-width: 42rem) {
+  .account-main[data-dashboard]:has(.dashboard-hero.dashboard-window) {
+    padding-block-end: max(.5rem, env(safe-area-inset-bottom));
   }
 
-  .client-dashboard .dashboard-hero[data-scene='saved-answers'] .dashboard-art {
-    aspect-ratio: 2.05;
+  .account-content:has(.dashboard-hero.dashboard-window) > .client-dashboard-links {
+    margin-block-start: .25rem;
   }
+}
 
-  .client-dashboard .dashboard-art img {
-    inline-size: min(100%, 18rem, 150cqh);
-  }
-
-  .client-dashboard .dashboard-case-meta {
+@container client-dashboard (max-width: 39.5rem) {
+  .client-dashboard .dashboard-hero.dashboard-window {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(min-content, 1fr);
+    max-block-size: none;
   }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-copy {
+    padding: clamp(1rem, 5.5cqi, 1.625rem);
+    padding-block-end: .5rem;
+    gap: .75rem;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-title {
+    font-size: clamp(1.625rem, 9cqi, 2.25rem);
+    line-height: 1.08;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-description {
+    max-inline-size: none;
+    font-size: 1rem;
+    line-height: 1.45;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .intake-chapter-photo-layer {
+    border-radius: 0 0 1.25rem 1.25rem;
+    mask-image: linear-gradient(to bottom, transparent, #000 min(28%, 3.75rem));
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window + .dashboard-case-meta {
+    margin-block-start: .625rem;
+    padding: .625rem .875rem;
+  }
+
+  .client-dashboard .dashboard-hero + .dashboard-case-meta .dashboard-case-meta-updated {
+    justify-content: space-between;
+    inline-size: 100%;
+  }
+}
+
+@media (max-height: 45rem) and (max-width: 42rem) {
+  .account-main[data-dashboard]:has(.dashboard-hero.dashboard-window) {
+    padding-block-start: .5rem;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-copy {
+    gap: .5rem;
+    padding: .875rem 1rem .25rem;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-description {
+    line-height: 1.35;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-hero-actions :is(.dashboard-action, .client-conversation-link) {
+    min-block-size: 2.75rem;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window .dashboard-action {
+    padding-inline: .75rem;
+    font-size: .9375rem;
+  }
+
+  .client-dashboard .dashboard-hero.dashboard-window + .dashboard-case-meta {
+    gap: .25rem .5rem;
+    margin-block-start: .5rem;
+    padding: .5rem .625rem;
+  }
+}
+
+/* On the shortest phones, fit both faces between the top blend and the
+   tax-year row without increasing the height of the page. */
+@container dashboard-photo (min-aspect-ratio: 2 / 1) {
+  .client-dashboard .dashboard-hero.dashboard-window .intake-chapter-photo-layer {
+    mask-image: linear-gradient(to bottom, transparent, black 14%);
+  }
+}
+
+@container dashboard-photo (min-aspect-ratio: 3 / 1) {
+  .client-dashboard .dashboard-hero [data-photo-id='family'] {
+    background: #e1d0bb;
+  }
+
+  .client-dashboard .dashboard-hero .intake-chapter-photo-layer[data-photo-id='family'] img {
+    inline-size: auto;
+    margin-inline: auto;
+    mask-image: linear-gradient(to right, transparent, black 16% 70%, transparent);
+  }
+}
+
+@media (forced-colors: active) {
+  .client-dashboard .dashboard-window,
+  .client-dashboard .dashboard-hero.dashboard-window {
+    background: Canvas;
+    border: 1px solid CanvasText;
+  }
+  .client-dashboard .dashboard-window-greeting { color: CanvasText; text-shadow: none; }
+  .client-dashboard .dashboard-window .intake-chapter-photo-layer,
+  .client-dashboard .dashboard-window .intake-chapter-artwork::after { display: none; }
 }
 
 @container dashboard-drafts (max-width: 24.375rem) {
   .client-dashboard .dashboard-draft-row {
     grid-template-columns: minmax(0, 1fr);
     justify-items: start;
+  }
+
+  .client-dashboard .dashboard-draft-row .dashboard-draft-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: start;
+    inline-size: 100%;
   }
 }

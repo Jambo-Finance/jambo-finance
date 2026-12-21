@@ -6306,7 +6306,7 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
     const resetBridgeSource = await compile('src/server/authentication/password-reset-bridge.ts');
     const accessSource = await compile('src/configuration/authentication-access.ts');
     const releaseSource = await compile('src/configuration/customer-release.ts');
-    function signupPolicy(environment = {}) {
+    function releaseConfiguration(environment = {}) {
       const boundary = evaluate(accessSource, dependency => {
         assert.equal(dependency, 'node:net');
         return require(dependency);
@@ -6317,6 +6317,10 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         assert.equal(dependency, './authentication-access');
         return boundary;
       }, { env: environment });
+      return { boundary, release };
+    }
+    function signupPolicy(environment = {}) {
+      const { boundary, release } = releaseConfiguration(environment);
       return evaluate(policySource, name => {
         if (name === 'server-only') return {};
         if (name === '../../configuration/authentication-access') return boundary;
@@ -6337,10 +6341,13 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
     // are isolated: no pg, AWS sender, Next request context or network is loaded.
     // This proves admission before native account creation/mail callbacks; it is
     // not PostgreSQL, SES or full application-authorization acceptance.
-    async function fixture(authenticationOrigin = origin, environment) {
+    function serverFixture(authenticationOrigin = origin, environment) {
       const rows = { user: [], account: [], session: [], verification: [] };
-      const state = { mailRecipients: [], verificationURLs: [], passwordHashes: 0, userCreations: 0, options: null };
+      const state = { mailRecipients: [], verificationURLs: [], passwordHashes: 0, userCreations: 0, databaseReads: 0, options: null };
       const background = [];
+      const settings = { BETTER_AUTH_SECRET: 'Synthetic-Offline-Signup-Policy-Secret-Only-74!',
+        BETTER_AUTH_URL: authenticationOrigin, ...environment };
+      const { release } = releaseConfiguration(settings);
       const noApplicationTransaction = () => assert.fail('Application transactions are outside this offline policy test.');
       const plugin = id => () => ({ id });
       const dependency = name => {
@@ -6356,7 +6363,8 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         if (name === 'better-auth/next-js') return { nextCookies: plugin('offline-next-cookie-boundary') };
         if (name === 'next/server') return { after(promise) { background.push(promise); } };
         if (name === '../../database/authentication') return {};
-        if (name === '../database') return { getDatabase: () => rows };
+        if (name === '../database') return { getDatabase() { state.databaseReads++; return rows; } };
+        if (name === '../../configuration/customer-release') return release;
         if (name === './authenticator-replacement-plugin') return { authenticatorReplacementPlugin: plugin('offline-replacement-boundary') };
         if (name === './rate-limit-storage') return { createAuthenticationRateLimitStorage: () => ({
           async consume() { assert.fail('The isolated signup policy fixture disables rate limiting'); },
@@ -6405,9 +6413,12 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         if (name === './factor-evidence') return { requireRecordedFactorEvidence: nativeApi.createAuthMiddleware(async () => undefined) };
         assert.fail(`Unexpected server dependency: ${name}`);
       };
-      const server = evaluate(serverSource, dependency, { env: {
-        BETTER_AUTH_SECRET: 'Synthetic-Offline-Signup-Policy-Secret-Only-74!', BETTER_AUTH_URL: authenticationOrigin,
-      } });
+      const server = evaluate(serverSource, dependency, { env: settings });
+      return { server, rows, state, background };
+    }
+
+    async function fixture(authenticationOrigin = origin, environment) {
+      const { server, rows, state, background } = serverFixture(authenticationOrigin, environment);
       const auth = server.getAuthentication();
       assert.equal(server.getAuthentication(), auth);
       const context = await auth.$context;
@@ -6515,6 +6526,7 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
     test('customer registration holds every address when the selected target is ready and the flag is unset or false', async () => {
       for (const enabled of [undefined, 'false']) {
         const held = await fixture(customerOrigin, { ...customerEnvironment, JAMBO_CUSTOMER_REGISTRATION_ENABLED: enabled });
+        assert.equal(held.state.databaseReads, 1, 'An existing account can still initialize Auth with registration held.');
         for (const email of [customer.email, ...permittedEmails, 'codex+staff1@placeq.com']) {
           const { response, data } = await held.call('/sign-up/email', { ...customer, email });
           assert.equal(response.status, 503);
@@ -6579,15 +6591,19 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
           DATABASE_URL: environment.DATABASE_URL.split('?')[0] + '?' + query,
         })),
       ]) {
-        const settings = { ...environment, ...changed };
-        assert.equal(readCustomerReleaseTargetStatus(settings, settings.BETTER_AUTH_URL), 'unavailable');
-        const attempted = await fixture(customerOrigin, settings);
-        const denied = await attempted.call('/sign-up/email', customer);
-        assert.equal(denied.response.status, 503);
-        assert.equal(denied.data.code, 'CUSTOMER_RELEASE_UNAVAILABLE');
-        assert.equal(attempted.state.passwordHashes, 0);
-        assert.deepEqual(attempted.state.mailRecipients, []);
-        assert(Object.values(attempted.rows).every(records => records.length === 0));
+        for (const enabled of [undefined, 'false', 'true']) {
+          const settings = { ...environment, ...changed, JAMBO_CUSTOMER_REGISTRATION_ENABLED: enabled };
+          assert.equal(readCustomerReleaseTargetStatus(settings, settings.BETTER_AUTH_URL), 'unavailable');
+          assert.throws(() => signupPolicy(settings).requireDevelopmentSignupEmail('/sign-up/email', customer),
+            error => error.statusCode === 503 && error.body.code === 'CUSTOMER_RELEASE_UNAVAILABLE');
+          const attempted = serverFixture(customerOrigin, settings);
+          assert.throws(() => attempted.server.getAuthentication(), /Customer authentication target is unavailable/);
+          assert.equal(attempted.state.databaseReads, 0, 'A mismatched release must not initialize Auth against another database.');
+          assert.equal(attempted.state.options, null);
+          assert.equal(attempted.state.passwordHashes, 0);
+          assert.deepEqual(attempted.state.mailRecipients, []);
+          assert(Object.values(attempted.rows).every(records => records.length === 0));
+        }
       }
     });
 

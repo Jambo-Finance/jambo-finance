@@ -49,6 +49,7 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSc
     async query(sql, parameters) {
       const name = sql.startsWith('SELECT current_database') ? 'IDENTITY'
         : sql.includes('WITH price_reads AS') ? 'REVIEWED_RETURN_PRICE'
+        : sql.includes('preparation_quote_price_uq') ? 'FOUNDER_OFFER_SCHEMA'
         : sql.includes("c.relname = 'tax_filing_case_manual_filing_event'") ? 'OFFICE_FILING_GUARD'
         : parameters?.[2] === 'review-ready' ? 'REVIEW_READY_MAIL'
         : sql.includes('WITH web_relations AS') && parameters[0].includes('tax_filing_case_preparation_fee_') ? 'OFFICE_PREPARATION_FEE'
@@ -67,7 +68,7 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSc
         assert.deepEqual(JSON.parse(parameters[0]), [
           { relation: 'tax_filing_preparation_action', columns: ['operation', 'input_id', 'pickup_id', 'actor_user_id'] },
           { relation: 'tax_filing_preparation_quote_event', columns: ['id', 'case_id', 'submission_id', 'assignment_id',
-            'proposer_user_id', 'payer_user_id', 'revision', 'kind', 'previous_id', 'amount_cents'] },
+            'proposer_user_id', 'payer_user_id', 'revision', 'kind', 'previous_id', 'previous_kind', 'amount_cents'] },
           { relation: 'tax_filing_case', columns: ['id', 'created_by_user_id'] },
         ]);
         return { rows: priceReads ? [priceReads] : [] };
@@ -194,6 +195,7 @@ test('Customer release target checks saved Start and price history without enabl
     assert.deepEqual(result.errors, !schema ? ['REVIEWED_RETURN_PRICE_SCHEMA_REQUIRED']
       : !ready ? ['REVIEWED_RETURN_PRICE_PRIVILEGES_REQUIRED'] : []);
     assert.equal(result.checks.preparationQuotePrivileges, undefined);
+    assert.equal(fake.calls.includes('FOUNDER_OFFER_SCHEMA'), false);
     assert.equal(result.checks.customerRegistrationHeld, true);
     assert.deepEqual(fake.calls.slice(-3), ['REVIEWED_RETURN_PRICE', 'ROLLBACK', 'END']);
     assert.doesNotMatch(JSON.stringify(result), /tax_filing_|fixture_runtime|fixture-reviewed-return|123456789012/);
@@ -557,7 +559,18 @@ describe('Guided Intake runtime readiness', () => {
       const profile = { approvalId, approvalRevision: 2 };
       const saved = { revision: 2, profile, profile_sha256: createHash('sha256').update(JSON.stringify(profile)).digest('hex') };
       const reviewedQuotes = { ...quotes, JAMBO_REVIEWED_RETURN_DEPLOYMENT: reviewedReturnRelease };
-      for (const [settings, refusal] of [[selected], [quotes], [quotes, 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED'],
+      const predicate = "kind = ANY (ARRAY['proposal'::text, 'founder-offer'::text])";
+      const rules = {
+        preparation_quote_chain_ck: "WHEN 'founder-offer'::text THEN ... WHEN 'acceptance'::text THEN previous_kind = ANY (ARRAY['approval'::text, 'founder-offer'::text])",
+        preparation_quote_terms_ck: `CASE WHEN ${predicate} THEN ...`,
+      };
+      const missingSchema = 'PREPARATION_QUOTE_SCHEMA_REQUIRED';
+      for (const [settings, refusal, prices = [{ predicate, rules }]] of [
+        [selected], [quotes], [quotes, 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED'],
+        [quotes, missingSchema, []], // 0051 has the same columns and rights, but lacks the new index.
+        [quotes, missingSchema, [{ predicate: "kind = 'proposal'::text", rules }]],
+        [quotes, missingSchema, [{ predicate, rules: { ...rules, preparation_quote_terms_ck: "kind = 'proposal'::text" } }]],
+        [quotes, missingSchema, [{ predicate, rules: { ...rules, preparation_quote_chain_ck: "WHEN 'founder-offer'::text THEN ..." } }]],
         [reviewedQuotes], [reviewedQuotes, 'PREPARATION_QUOTE_PRIVILEGES_REQUIRED'],
         [requested], [requested, 'ORDINARY_INTAKE_PRIVILEGES_REQUIRED'],
         [requested, 'ORDINARY_INTAKE_APPROVAL_REQUIRED'], [requested, 'DOCUMENT_REQUEST_MAIL_SCHEMA_REQUIRED'],
@@ -565,7 +578,15 @@ describe('Guided Intake runtime readiness', () => {
         const fake = fixture({ guidedIntake: [draft, command] });
         const query = fake.client.query;
         let notice = false;
+        let checkedOffers = false;
         fake.client.query = async (sql, parameters) => {
+          if (sql.includes('preparation_quote_price_uq')) {
+            checkedOffers = true;
+            assert.match(sql, /k\.convalidated/);
+            assert.match(sql, /i\.indisunique AND i\.indisvalid AND i\.indisready/);
+            assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|GRANT|FROM public\.)\b/i);
+            return { rows: prices };
+          }
           if (sql.includes('WITH web_relations AS')) {
             const tables = JSON.parse(parameters[0]);
             const intake = tables.some(row => row.table_name === 'tax_filing_case_intake_staff_handoff');
@@ -593,6 +614,7 @@ describe('Guided Intake runtime readiness', () => {
         assert.equal(result.ok, !refusal);
         assert.equal(result.checks.customerRegistrationHeld, true);
         assert.equal(notice, settings === requested);
+        assert.equal(checkedOffers, Boolean(settings.JAMBO_PREPARATION_QUOTE_DEPLOYMENT));
         assert.equal(fake.calls.includes('REVIEWED_RETURN_PRICE'), settings === reviewedQuotes);
         for (const privateValue of [approvalId, termsText, terms.founderUserId]) assert.equal(JSON.stringify(result).includes(privateValue), false);
         assert.deepEqual(fake.calls.slice(-2), ['ROLLBACK', 'END']);
@@ -1192,7 +1214,49 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     // Leaseweb checks the private and public routes before accepting the release.
     const cleanup = workflow.indexOf('      - name: Clean up private delivery files', start);
     assert.ok(cleanup > start);
-    assert.doesNotMatch(workflow.slice(start), /\b(?:curl|wget)\b|jambofinance\.com|codexchristi\.(?:org|shop)|steps\.deploy\.outputs/);
+    const clear = workflow.indexOf('      - name: Clear the two public homepages in Cloudflare');
+    const login = workflow.indexOf('\n  vps:');
+    assert.ok(clear > cleanup && login > clear);
+    const purge = workflow.slice(clear, login);
+    const otherSteps = workflow.slice(0, clear) + workflow.slice(login);
+    assert.doesNotMatch(otherSteps.slice(start), /\b(?:curl|wget|fetch)\b|jambofinance\.com|codexchristi\.(?:org|shop)|steps\.deploy\.outputs/);
+    assert.doesNotMatch(otherSteps, /CLOUDFLARE_PURGE_TOKEN/);
+    assert.match(purge, /if: success\(\) && \(github\.event_name == 'push' \|\| inputs\.deploy\)/);
+    assert.match(purge, /secrets\.CLOUDFLARE_PURGE_TOKEN/);
+    assert.match(purge, /vars\.CLOUDFLARE_ZONE_ID/);
+    assert.doesNotMatch(purge, /purge_everything|VPS_|\b(?:ssh|curl|wget)\b/);
+    const code = purge.split("<<'PURGE'\n")[1].split('\n          PURGE')[0];
+    const simulated = `
+      const fetch = async (url, options) => {
+        console.log(JSON.stringify([url, options.method, options.redirect, JSON.parse(options.body),
+          options.headers.Authorization === 'Bearer ' + process.env.CLOUDFLARE_PURGE_TOKEN]));
+        const mode = process.env.REPLY;
+        if (mode === 'offline') throw Error(process.env.CLOUDFLARE_PURGE_TOKEN);
+        return { ok: mode !== 'denied', json: async () => ({ success: mode !== 'refused' }) };
+      };
+    `;
+    const zone = 'a'.repeat(32);
+    for (const reply of ['accepted', 'offline', 'denied', 'refused', 'bad-zone', 'missing-token', 'missing-zone', 'unconfigured']) {
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', simulated + code], {
+        encoding: 'utf8', timeout: 3000, env: { REPLY: reply,
+          CLOUDFLARE_ZONE_ID: ['missing-zone', 'unconfigured'].includes(reply) ? '' : reply === 'bad-zone' ? '../other' : zone,
+          CLOUDFLARE_PURGE_TOKEN: ['missing-token', 'unconfigured'].includes(reply) ? '' : marker },
+      });
+      if (reply === 'unconfigured') {
+        assert.equal(result.status, 0);
+        assert.match(result.stdout, /^::notice::Skipping homepage purge\.[^\n]+\n$/);
+        assert.equal(result.stderr, '');
+        continue;
+      }
+      assert.equal(result.status, reply === 'accepted' ? 0 : 1, reply);
+      assert.ok(!(result.stdout + result.stderr).includes(marker));
+      if (reply !== 'accepted') assert.match(result.stderr, /Leaseweb accepted the release.*Custom Purge/);
+      if (['bad-zone', 'missing-token', 'missing-zone'].includes(reply)) assert.equal(result.stdout, '');
+      else assert.deepEqual(JSON.parse(result.stdout.split('\n')[0]), [
+        'https://api.cloudflare.com/client/v4/zones/' + zone + '/purge_cache', 'POST', 'error',
+        { files: ['https://jambofinance.com/en', 'https://jambofinance.com/sw'] }, true,
+      ]);
+    }
     const policy = workflow.slice(start, cleanup)
       .replace(/^          /gm, '').replaceAll('ssh "${ssh_options[@]}"', 'fake_receiver');
     assert.doesNotMatch(policy, /\bssh\b|ssh-keygen|\bgh\s|\bdocker\b/);

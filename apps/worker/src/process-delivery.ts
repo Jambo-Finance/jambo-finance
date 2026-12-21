@@ -205,6 +205,12 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     };
     if (record.origin !== origin) return finishSkip('origin-mismatch');
     if (expired()) return finishSkip('expired');
+    // Reject a malformed saved destination before asking the provider to send.
+    // The current recipient check still owns access and verified-contact admission.
+    try {
+      if (canonicalEmail(record.recipientEmail) !== record.recipientEmail
+        || !/^[^@,;<>]+@[^@,;<>]+\.[^@,;<>]+$/u.test(record.recipientEmail)) return finishSkip('recipient-unavailable');
+    } catch { return finishSkip('recipient-unavailable'); }
     const ineligible = await checkEligibility();
     if (ineligible) return finishSkip(ineligible);
     let message: EmailMessage;
@@ -269,7 +275,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       const beforeSend = await checkEligibility();
       if (beforeSend) return finishSkip(beforeSend);
       if (expired()) return finishSkip('expired');
-      if (protectedNotice && !(record.leaseExpiresAt instanceof Date && record.leaseExpiresAt > now())) return interrupt();
+      if (!(record.leaseExpiresAt instanceof Date && record.leaseExpiresAt > now())) return interrupt();
       if (signal?.aborted) return interrupt();
       let providerId: string | undefined;
       try {

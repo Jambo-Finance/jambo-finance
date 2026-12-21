@@ -116,13 +116,25 @@ for exact host steps and the compatible two-queue rollback checkpoint.
 
 ### Proposed shared Leaseweb edge
 
-Before the first homepage push, the owner runs `bash scripts/ci/leaseweb-terminal-handoff.txt home-edge`
-on the Mac. It adds the [language rule](../../infrastructure/leaseweb-home.caddy)
-to Jambo Finance only and approves both Nginx configurations for recovery.
-The host owns Caddy. Actions delivers Web and Nginx. Check two visits to
-`/en` and `/sw` with the matching language cookie. Expect `X-Cache-Status: HIT`
-on a repeat within two seconds. An initial Swahili visit saves a private cookie.
-Other cookies, authorization and query strings bypass this cache.
+The host owns Caddy's [language redirect](../../infrastructure/leaseweb-home.caddy).
+Keep `/` private. Actions delivers Web and Nginx. Use the owner's
+[Cloudflare settings](leaseweb-terminal-handoff.txt#L4320) in order. Cap shared
+homepage copies at 60 seconds. Only ordinary English and matching-language
+visits to `/en` or `/sw` qualify. First Swahili visits and language changes
+must save the preference privately. Other cookies, authorization, partial
+requests and queries bypass both caches. Check `CF-Cache-Status` first.
+On a hit, Cloudflare can replay an older Nginx `X-Cache-Status`.
+
+Before enabling the rule, the owner sets the Actions variable
+`CLOUDFLARE_ZONE_ID` and secret `CLOUDFLARE_PURGE_TOKEN` with only Cache Purge
+for jambofinance.com. With both settings absent, Actions reports a skipped
+purge. Keep homepage caching disabled during that stage. A missing half
+of the pair fails the purge step. After Leaseweb confirms delivery, Actions asks
+Cloudflare to clear both pages. A failed purge leaves the release running.
+After a failure or manual rollback, use Custom Purge by URL for
+`https://jambofinance.com/en` and `https://jambofinance.com/sw`.
+Verify a fresh page then a cache hit for each language. If a private
+response is reused, disable the homepage exception first and clear both URLs.
 
 For the one-draft exercise, the owner uses the private [Terminal handoff](leaseweb-terminal-handoff.txt).
 `scanner-install` checks the running website and the exact saved release before

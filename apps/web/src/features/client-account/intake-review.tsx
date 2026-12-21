@@ -9,7 +9,7 @@ import type {
   GuidedDocumentReceipt, GuidedDocumentSource, IntakeDocumentSnapshot, IntakeRecord, IntakeReview,
   IntakeReviewConfirmation, IntakeReviewRequirement, IntakeReviewSendInput,
 } from './intake-contracts';
-import { answered, getGuidedPersonAnswers, intakeSteps, type Step } from './intake-flow-model';
+import { answered, getGuidedPersonAnswers, intakeSteps, orderDependentDetails, type Step } from './intake-flow-model';
 import { getGuidedDocumentRequirements, getIntakeReviewFileChoices, getStaffReadPrinted1099Choices,
   matchesStaffReadPrinted1099File } from './intake-review-model';
 import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from './intake-disclosures';
@@ -40,7 +40,8 @@ type SavedAnswerPresentation = {
   answerEvidence: (step: string) => { label: string; replacesMissing: boolean } | null;
   answerSteps: Step[]; householdSteps: SavedAnswerStep[]; incomeSteps: Step[];
   householdSummary: string; incomeSummary: string;
-  renderAnswerGroup: (steps: readonly SavedAnswerStep[], presentation?: 'summary' | 'document', fieldLabels?: SavedAnswerFieldLabels) => ReactNode;
+  renderAnswerGroup: (steps: readonly SavedAnswerStep[], presentation?: 'summary' | 'document',
+    fieldLabels?: SavedAnswerFieldLabels, renderDependentGroup?: (index: number, answers: ReactNode) => ReactNode) => ReactNode;
 };
 type SavedAnswerFieldLabels = Readonly<{
   fields: Partial<Record<keyof typeof intakeLabels.en.guided.questions, string>>;
@@ -249,7 +250,8 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
     [guided?.wages, guided?.business, guided?.has1099Forms].includes('unsure') && guidedCopy.choices.unsure,
   ].filter(Boolean).join(' · ') || copy.noneListed;
 
-  function renderAnswerGroup(steps: readonly SavedAnswerStep[], presentation: 'summary' | 'document' = 'summary', fieldLabels?: SavedAnswerFieldLabels) {
+  function renderAnswerGroup(steps: readonly SavedAnswerStep[], presentation: 'summary' | 'document' = 'summary',
+    fieldLabels?: SavedAnswerFieldLabels, renderDependentGroup?: (index: number, answers: ReactNode) => ReactNode) {
     const groups = new Map<string, { title: string | null; steps: SavedAnswerStep[] }>();
     for (const step of steps) {
       const spouseStep = step.startsWith('spouse-');
@@ -288,9 +290,11 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       })}
     </dl>;
     if (presentation === 'document') return <div className='intake-document-groups'>
-      {Array.from(groups, ([id, group]) => group.title
-        ? <section key={id} data-review-answer-group={id}><h3>{group.title}</h3>{list(group.steps)}</section>
-        : <div key={id}>{list(group.steps)}</div>)}
+      {Array.from(groups, ([id, group]) => renderDependentGroup && id.startsWith('dependent:')
+        ? <Fragment key={id}>{renderDependentGroup(Number(id.slice('dependent:'.length)), list(orderDependentDetails(group.steps)))}</Fragment>
+        : group.title
+          ? <section key={id} data-review-answer-group={id}><h3>{group.title}</h3>{list(group.steps)}</section>
+          : <div key={id}>{list(group.steps)}</div>)}
     </div>;
     return <IntakeDisclosureGroup className='intake-review-answer-groups'>{Array.from(groups, ([id, group]) => group.title
       ? <IntakeDisclosure key={id} className='intake-review-person' data-review-answer-group={id}>
@@ -340,7 +344,7 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
   heading?: ReactNode;
   disabled?: boolean;
   collectionAvailable?: boolean;
-  onEdit: (step: Step) => void;
+  onEdit: (step: Step, returnToReview?: boolean) => void;
   onDocuments: () => void;
 }) {
   const labels = intakeLabels[locale];
@@ -348,9 +352,11 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
   const review = labels.Review;
   const { answerSteps, answerSubject, answerValue, householdSteps, incomeSteps,
     householdSummary, incomeSummary, renderAnswerGroup } = savedAnswerPresentation(intake, locale);
-  const missing = answerSteps.filter(step => !answered(step, intake.answers));
+  const missing = intakeSteps(intake.answers, intake.taxYear, intake.householdConfirmationEnabled === true)
+    .filter(step => step !== 'documents' && step !== 'review' && !answered(step, intake.answers));
   const unsure = answerSteps.filter(step => answerValue(step) === labels.guided.choices.unsure);
   const question = (step: Step) => {
+    if (step === 'household-confirmation') return labels.guided.householdConfirmation.heading.replace('{year}', String(intake.taxYear));
     const spouseStep = step.startsWith('spouse-');
     const base = (spouseStep ? step.slice(7) : step).split(':')[0] as keyof typeof labels.guided.questions;
     return (base === 'home-costs' && intake.answers.guided?.qualifyingPerson === 'parent'
@@ -401,7 +407,7 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
         <Button variant='secondary' data-review-documents disabled={disabled} onClick={onDocuments}>
           <FileText aria-hidden='true' size={16} />{review.documentsShort}
         </Button>
-        <Button data-questionnaire-edit disabled={disabled} onClick={() => onEdit(missing[0] ?? 'filing')}>
+        <Button data-questionnaire-edit disabled={disabled} onClick={() => onEdit(missing[0] ?? 'filing', missing.length > 0)}>
           <Pencil aria-hidden='true' size={16} />{missing.length ? copy.continueMissing : review.edit}
         </Button>
       </div>
@@ -409,11 +415,12 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
   </IntakeDisclosureGroup>;
 }
 
-/** The same saved answers and receipt titles are read-only in Staff Workspace. */
-export function IntakeSavedPackageSummary({ review, locale, showClientHint = true,
+/** A saved draft can show its answers before a checked package exists.
+ * File evidence and review questions come only from the protected Review. */
+export function IntakeSavedPackageSummary({ review: source, locale, showClientHint = true,
   presentation = 'summary', sectionIdPrefix = 'intake-document', fieldLabels, separateJointIncome = false, renderFileAction, fileChecks,
-  fileSectionTitle, additionalFileRows, fileStatus }: {
-  review: IntakeReview; locale: 'en' | 'sw'; showClientHint?: boolean;
+  fileSectionTitle, additionalFileRows, fileStatus, renderDependentGroup }: {
+  review: IntakeReview | IntakeRecord; locale: 'en' | 'sw'; showClientHint?: boolean;
   presentation?: 'summary' | 'document'; sectionIdPrefix?: string; fieldLabels?: SavedAnswerFieldLabels;
   separateJointIncome?: boolean;
   renderFileAction?: (file: GuidedDocumentReceipt, title: string) => ReactNode;
@@ -421,14 +428,17 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
   fileSectionTitle?: string;
   additionalFileRows?: readonly ReactNode[];
   fileStatus?: (file: GuidedDocumentReceipt) => string | undefined;
+  renderDependentGroup?: (index: number, answers: ReactNode) => ReactNode;
 }) {
   const { Review: copy, Documents: documents } = intakeLabels[locale];
+  const review = 'reviewToken' in source ? source : undefined;
   const separatePeople = presentation === 'document' && separateJointIncome;
   const { fileTitle, personName, householdSteps, incomeSteps, householdSummary, incomeSummary,
-    renderAnswerGroup } = savedAnswerPresentation(review, locale, review);
-  const fileCount = review.files.length + (additionalFileRows?.length ?? 0);
+    renderAnswerGroup } = savedAnswerPresentation(source, locale, review);
+  const fileCount = (review?.files.length ?? 0) + (additionalFileRows?.length ?? 0);
   const filesSummary = (fileCount === 1 ? copy.oneFile : copy.fileCount).replace('{count}', String(fileCount));
-  const teamSummary = (review.questions.length === 1 ? copy.oneQuestion : copy.questionCount).replace('{count}', String(review.questions.length));
+  const questionCount = review?.questions.length ?? 0;
+  const teamSummary = (questionCount === 1 ? copy.oneQuestion : copy.questionCount).replace('{count}', String(questionCount));
   function section(id: string, title: string, summary: string, icon: ReactNode, children: ReactNode) {
     if (presentation === 'document') return <section className='intake-document-section' data-review-section={id}
       id={`${sectionIdPrefix}-${id}`} aria-labelledby={`${sectionIdPrefix}-${id}-title`} tabIndex={-1}>
@@ -442,7 +452,7 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
   return (
       <div className={presentation === 'document' ? 'intake-document-sections' : 'intake-review-overview'}>
       {section('household', copy.household, householdSummary || copy.notAnswered, <House aria-hidden='true' size={20} />,
-        renderAnswerGroup(householdSteps, presentation, fieldLabels))}
+        renderAnswerGroup(householdSteps, presentation, fieldLabels, renderDependentGroup))}
       {separatePeople ? (['primary', 'spouse'] as const).map(person => {
         const steps = incomeSteps.filter(step => step.startsWith('spouse-') === (person === 'spouse'));
         return <Fragment key={person}>{section(`${person}-income`, documents.people[person], '', null,
@@ -450,7 +460,7 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
         )}</Fragment>;
       }) : section('income', copy.income, incomeSummary, <Wallet aria-hidden='true' size={20} />,
         renderAnswerGroup(incomeSteps, presentation, fieldLabels))}
-      {section('files', fileSectionTitle ?? copy.files, filesSummary, <FileText aria-hidden='true' size={20} />, <>
+      {review && section('files', fileSectionTitle ?? copy.files, filesSummary, <FileText aria-hidden='true' size={20} />, <>
         {fileChecks}
         {fileCount === 0 ? <p className='account-status'>{copy.noFiles}</p> : <ul className='grid min-w-0 gap-2'>
           {review.files.map(file => <li key={file.versionId} data-review-file-version={file.versionId}
@@ -467,7 +477,7 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
           {additionalFileRows}
         </ul>}
       </>)}
-      {review.questions.length > 0 && section('questions', copy.questions, teamSummary, <MessageSquare aria-hidden='true' size={20} />, <>
+      {review && questionCount > 0 && section('questions', copy.questions, teamSummary, <MessageSquare aria-hidden='true' size={20} />, <>
         {showClientHint && <p className='account-status'>{copy.questionsHint}</p>}
         <ul className='grid min-w-0 gap-2'>
           {review.questions.map(question => <li key={question.id} data-review-question={question.id} className='wrap-anywhere'>
@@ -536,7 +546,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   const [review, setReview] = useState<IntakeReview | null>(null);
   const [reviewCurrent, setReviewCurrent] = useState(false);
   const [waitingForSelection, setWaitingForSelection] = useState(false);
-  const [busy, setBusy] = useState<'read' | 'send' | 'practice' | null>('read');
+  const [busy, setBusy] = useState<'read' | 'progress' | 'send' | 'practice' | null>('read');
   const [error, setError] = useState<ReviewError | null>(null);
   const [acknowledgedToken, setAcknowledgedToken] = useState<string | null>(null);
   const [choosing, setChoosing] = useState<readonly string[] | null>(null);
@@ -568,7 +578,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     const epoch = ++generation.current;
     request.current = controller;
     if (progress) progressRequest.current = controller;
-    setBusy(completeChecks ? 'practice' : 'read');
+    setBusy(completeChecks ? 'practice' : progress ? 'progress' : 'read');
     setReviewCurrent(false);
     setError(null);
     try {
@@ -579,8 +589,8 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         const selection = await client.readFileSelection?.(ordinaryDraft, controller.signal);
         controller.signal.throwIfAborted();
         if (generation.current !== epoch || request.current !== controller) return;
-        setWaitingForSelection(selection === 'checking');
         if (!selection || selection === 'checking') {
+          setWaitingForSelection(selection === 'checking');
           setReview(null);
           setAcknowledgedToken(null);
           if (selection !== 'checking') setError('selection');
@@ -592,6 +602,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
       controller.signal.throwIfAborted();
       if (generation.current !== epoch || request.current !== controller) return;
       if (progress && (progressStopped.current || document.visibilityState !== 'visible')) return;
+      setWaitingForSelection(false);
       if (next.viewerUserId !== viewerUserId || next.taxFilingCaseId !== caseId || next.revision !== revision
         || (next.checklistVersion === 'guided-office-v3') !== ordinary
         || answerFingerprint(next.answers) !== answersKey || Boolean(next.draftFilesHash) !== Boolean(selectedVersionIds)
@@ -771,11 +782,18 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   }
 
 
-  return <IntakeDisclosureGroup as='section' data-intake-review data-review-current={reviewCurrent} className='intake-review' aria-busy={busy !== null}>
+  // Leaving Review cancels its read. A status poll must not take focus away
+  // from a person navigating the draft or lock the navigation buttons.
+  const foregroundBusy = busy !== null && busy !== 'progress';
+  const navigationLocked = intent !== null || busy === 'send' || busy === 'practice';
+  // The admitted draft is available even before the first status response
+  // or when a file needs replacing. Never substitute it for a Send token.
+  const summary = review ?? (ordinary && (!error || error === 'selection') ? intake : null);
+  return <IntakeDisclosureGroup as='section' data-intake-review data-review-current={reviewCurrent} className='intake-review' aria-busy={foregroundBusy}>
     <div className='intake-review-heading'>
     {heading}
     <div className='intake-review-toolbar'>
-      <Button data-review-edit variant='secondary' disabled={busy !== null || intent !== null} onClick={onEdit}>
+      <Button data-review-edit variant='secondary' disabled={navigationLocked} onClick={onEdit}>
         <Pencil aria-hidden='true' size={16} />{copy.edit}
       </Button>
       <Button data-review-refresh variant='secondary' size='icon' aria-label={copy.refresh} title={copy.refresh}
@@ -822,10 +840,10 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         <Button type='button' variant='secondary' data-review-all-files onClick={() => applyFileSelection(undefined)}>{labels.Submission.reviewAll}</Button>
       </div>
     </fieldset>}
-    {!review && <div className='intake-review-placeholder' aria-hidden='true'>
+    {!summary && <div className='intake-review-placeholder' aria-hidden='true'>
       {[0, 1, 2, 3].map(row => <div key={row} className='intake-review-placeholder-row' />)}
     </div>}
-    {review && choosing === null && <>
+    {summary && choosing === null && <>
       {missing.length > 0 && <section aria-labelledby='intake-review-missing-files'>
         <h3 id='intake-review-missing-files'>{copy.filesStillNeeded}</h3>
         <ul className='intake-review-missing' aria-labelledby='intake-review-missing-files'>
@@ -836,7 +854,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         </ul>
       </section>}
       <div className='intake-review-layout'>
-      <div className='intake-review-send-panel'>
+      {review && <div className='intake-review-send-panel'>
       {(missing.length > 0 || pendingGates.length > 0) && <section className='intake-review-attention' aria-labelledby='intake-review-before-send'>
         <h3 id='intake-review-before-send'>{copy.beforeSend}</h3>
         <ul className='intake-review-checks'>
@@ -862,8 +880,8 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         <ul className='intake-review-checks'>{completedGates.map(gate => <li key={gate.id}
           data-review-gate={gate.id} data-review-status={gate.status}>{copy.gates[gate.id]} · {copy.gateStatus.ready}</li>)}</ul>
       </IntakeDisclosure>}
-      </div>
-      <IntakeSavedPackageSummary review={review} locale={locale} fileChecks={receivedRequirements.length > 0
+      </div>}
+      <IntakeSavedPackageSummary review={summary} locale={locale} fileChecks={receivedRequirements.length > 0
         && (reviewCurrent || error === null) && <section className='intake-review-attention' aria-labelledby='intake-review-file-checks'>
           <h3 id='intake-review-file-checks'>{copy.gates['file-safety']}</h3>
           <ul className='intake-review-checks divide-y divide-border' aria-labelledby='intake-review-file-checks' aria-live='polite' aria-relevant='text'>
@@ -875,7 +893,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
           </ul>
         </section>} />
       </div>
-      {review.confirmation && <section data-review-confirmation={review.confirmation.id} className='grid gap-2' role='status'>
+      {review?.confirmation && <section data-review-confirmation={review.confirmation.id} className='grid gap-2' role='status'>
         <h3 className='font-semibold'>{currentConfirmation ? sendCopy.confirmationTitle : sendCopy.previousConfirmation}</h3>
         <p>{copy.confirmationDate.replace('{date}', confirmationDate || '')}</p>
         {review.confirmation.mode === 'local-rehearsal' && <p className='account-status'>{sendCopy.confirmationNotice}</p>}
@@ -901,7 +919,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         </label>
         </div>
         <div className='account-action-row'>
-        <Button data-review-documents variant='secondary' disabled={busy !== null || intent !== null} onClick={onDocuments}>
+        <Button data-review-documents variant='secondary' disabled={navigationLocked} onClick={onDocuments}>
           <FileText aria-hidden='true' size={16} />{copy.documents}
         </Button>
         {intent ? <Button data-review-retry disabled={busy !== null || !ready || !retryMatches} onClick={() => void send(true)}>

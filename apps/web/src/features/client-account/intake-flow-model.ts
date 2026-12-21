@@ -21,6 +21,17 @@ export type JointStep = 'joint-spouse-name' | 'joint-agreement' | 'joint-marital
 export type Step = PrimaryStep | JointStep | `spouse-${PrimaryStep}`;
 export type IntakePresentationGroup = Readonly<{ key: string; step: Step; steps: readonly Step[] }>;
 
+export function orderDependentDetails<T extends string>(steps: readonly T[]): T[] {
+  const ordered = [...steps];
+  const birthDate = ordered.findIndex(step => step.startsWith('dependent-birth-date:'));
+  const relationship = ordered.findIndex(step => step.startsWith('dependent-relationship:'));
+  if (birthDate > relationship && relationship >= 0) {
+    const [dateStep] = ordered.splice(birthDate, 1);
+    ordered.splice(relationship, 0, dateStep);
+  }
+  return ordered;
+}
+
 /** Presentation only: raw steps, applicability and saved answers remain unchanged. */
 export function intakePresentationGroups(steps: readonly Step[], grouped: boolean, earlyDocuments = false): readonly IntakePresentationGroup[] {
   const groups = new Map<string, { key: string; step: Step; steps: Step[] }>();
@@ -40,6 +51,9 @@ export function intakePresentationGroups(steps: readonly Step[], grouped: boolea
     else groups.set(key, { key, step, steps: [step] });
   }
   const ordered = [...groups.values()];
+  if (grouped) for (const group of ordered) {
+    if (group.key.startsWith('dependent:')) group.steps = orderDependentDetails(group.steps);
+  }
   if (!grouped || !earlyDocuments) return ordered;
   const incomeOverview = (step: Step) => ['wages', 'employer-count', 'business', 'business-count', 'forms-1099', 'forms-1099-count']
     .includes(step.replace(/^spouse-/, '').split(':')[0]);

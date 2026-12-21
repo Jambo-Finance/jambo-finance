@@ -1,5 +1,6 @@
 import 'server-only';
 
+import { createHash } from 'node:crypto';
 import { APIError, isAPIError } from 'better-auth/api';
 import { sql, type SQL } from 'drizzle-orm';
 import { getLocalAuthenticationOrigin, validateResourceRequest } from '../../configuration/authentication-access';
@@ -14,6 +15,7 @@ import { canonicalGuidedJson, projectIntakeDocumentState } from './intake-guided
 import { hasMockSpouseUploadPermission, mockSpousePersonBinding, readMockSpouseUploadAuthority, readOwnMockSpousePermission } from './intake-spouse-permissions';
 import { readRequestBody } from './request';
 import type { GuidedDocumentReceipt } from '../../features/client-account/intake-contracts';
+import type { DocumentDerivative } from './document-model';
 import type { IntakeMockUploadReference } from './intake-document-storage';
 import type { GetOrdinaryRequestedFileStorage, OrdinaryPrivateFileRequestPolicy } from './private-file-requests';
 
@@ -34,6 +36,30 @@ function checkedPng(bytes: Buffer) {
     'Content-Length': String(bytes.length), 'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
     'Content-Security-Policy': "default-src 'none'; sandbox", Vary: 'Cookie, Origin, Sec-Fetch-Site' } });
+}
+
+type CheckedPreviewSelection = Readonly<{ derivative: DocumentDerivative; selection: string; authority: string }>;
+
+async function readCheckedPreview(signal: AbortSignal, select: () => Promise<CheckedPreviewSelection>,
+  storage: Pick<IntakeCaseDocumentRuntime['storage'], 'readDerivative'>): Promise<Response> {
+  const before = await select();
+  signal.throwIfAborted();
+  const initialDescriptor = canonicalGuidedJson(before.derivative);
+  // Neither admission transaction holds a lock during the private byte read.
+  const loaded = await storage.readDerivative(before.derivative.id);
+  try {
+    signal.throwIfAborted();
+    const after = await select();
+    signal.throwIfAborted();
+    if (before.authority !== after.authority) return fail('FORBIDDEN', 403);
+    const descriptor = canonicalGuidedJson(after.derivative);
+    if (before.selection !== after.selection || initialDescriptor !== descriptor) {
+      return fail('INTAKE_CHANGED', 409);
+    }
+    if (canonicalGuidedJson(loaded.receipt) !== descriptor || loaded.bytes.length !== after.derivative.sizeBytes
+      || createHash('sha256').update(loaded.bytes).digest('hex') !== after.derivative.sha256) return fail('FORBIDDEN', 403);
+    return checkedPng(loaded.bytes);
+  } finally { loaded.bytes.fill(0); }
 }
 
 function unfinishedUpload(file: { uploadRequestId: string; documentReceipt: GuidedDocumentReceipt }) {
@@ -137,20 +163,9 @@ async function handleRequestedDocument(admitted: Request, runtime: IntakeCaseDoc
         if (userId !== binding.userId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         await documentSafety.assertDocumentSubject(transaction, { taxFilingCaseId, userId, document: file, spousePersonBindingHash: null });
         const derivative = await documentSafety.readDocumentDerivative(transaction, taxFilingCaseId, file, safety, input.page as number);
-        return { derivative, key: canonicalGuidedJson({ userId, replacementRequestId, file, safety }) };
+        return { derivative, authority: userId, selection: canonicalGuidedJson({ replacementRequestId, file, safety }) };
       });
-    const before = await select();
-    admitted.signal.throwIfAborted();
-    const loaded = await runtime.storage.readDerivative(before.derivative.id);
-    try {
-      admitted.signal.throwIfAborted();
-      const after = await select();
-      if (after.key !== before.key || canonicalGuidedJson(loaded.receipt) !== canonicalGuidedJson(after.derivative)) {
-        throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
-      }
-      admitted.signal.throwIfAborted();
-      return checkedPng(loaded.bytes);
-    } finally { loaded.bytes.fill(0); }
+    return await readCheckedPreview(admitted.signal, select, runtime.storage);
   }
   if (typeof input.requestId !== 'string' || !isUuidV4(input.requestId)) return fail('INVALID_REQUEST', 400);
   const requestId = input.requestId;
@@ -462,25 +477,10 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
         const derivative = await documentSafety.readDocumentDerivative(transaction, taxFilingCaseId, document, safety, input.page as number);
         completion = sql<boolean>`(${documentSafety.documentSafetyPredicate(taxFilingCaseId, document, safety)}) AND (${spouse?.predicate ?? sql<boolean>`true`})`;
         admitted.signal.throwIfAborted();
-        return { derivative, key: canonicalGuidedJson({ userId, revision: intake.revision, answers: intake.answers,
-          document, safety, spouse: spouse ? [spouse.id, spouse.sequence, spouse.personBindingHash] : null }) };
+        return { derivative, selection: canonicalGuidedJson({ revision: intake.revision, answers: intake.answers, document, safety }),
+          authority: canonicalGuidedJson({ userId, spouse: spouse ? [spouse.id, spouse.sequence, spouse.personBindingHash] : null }) };
       }, () => completion);
-      const before = await select();
-      admitted.signal.throwIfAborted();
-      // No database transaction is held across private byte I/O.
-      const loaded = await runtime.storage.readDerivative(before.derivative.id);
-      try {
-        admitted.signal.throwIfAborted();
-        const after = await select();
-        if (after.key !== before.key || canonicalGuidedJson(loaded.receipt) !== canonicalGuidedJson(after.derivative)) {
-          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
-        }
-        admitted.signal.throwIfAborted();
-        return new Response(new Uint8Array(loaded.bytes), { headers: { 'Content-Type': 'image/png',
-          'Content-Length': String(loaded.bytes.length), 'Cache-Control': 'private, no-store',
-          'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
-          'Content-Security-Policy': "default-src 'none'; sandbox", Vary: 'Cookie, Origin, Sec-Fetch-Site' } });
-      } finally { loaded.bytes.fill(0); }
+      return await readCheckedPreview(admitted.signal, select, runtime.storage);
     }
     if (typeof input.requestId !== 'string' || !isUuidV4(input.requestId)) return fail('INVALID_REQUEST', 400);
     let upload: Record<string, unknown> | undefined;

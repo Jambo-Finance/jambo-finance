@@ -7,12 +7,16 @@ import { NativeSelect } from '@/components/controls/native-select';
 import { Dialog, DialogContent, DialogDescription, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { Timestamp } from '@/components/formatting/timestamp';
+import type { GuidedDocumentReceipt } from '@/features/client-account/intake-contracts';
 import { intakeLabels } from '@/features/client-account/labels';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
 import { useWorkspace } from './context';
+import type { WorkspaceController } from './controller';
+import { WorkspaceRequestError } from './http-client';
 import type { WorkspaceLabels } from './labels';
 import { isPreparationReviewApprovable, preparationPreviewPages, usePreparationFacts, type PreparationFacts, type PreparationFactsPort, type PreparationFactsSelection,
-  type PreparationFactObservation, type PreparationFactReadings } from './preparation-facts-client';
+  type PreparationFactObservation, type PreparationFactReadings, type SubmittedAttachment,
+  type createSubmittedAttachmentsHttpPort } from './preparation-facts-client';
 
 type Copy = WorkspaceLabels['preparationFacts'];
 type Field = keyof PreparationFactReadings;
@@ -34,7 +38,10 @@ function currentReadings(data: PreparationFacts): PreparationFactReadings | null
   return evidence ? evidence.corrected ?? evidence.checked : null;
 }
 
-type PageReplacement = Pick<ReturnType<typeof usePreparationFacts>, 'replacementTarget' | 'requestPageReplacement'>;
+type PageReplacement = {
+  replacementTarget: (page: number) => GuidedDocumentReceipt | boolean | undefined;
+  requestPageReplacement: (page: number, reason: string) => Promise<void>;
+};
 
 function PageReplacementForm({ page, formNumber, copy, request }: {
   page: number; formNumber: number; copy: Copy; request: PageReplacement['requestPageReplacement'];
@@ -69,11 +76,14 @@ function PageReplacementForm({ page, formNumber, copy, request }: {
   </form>;
 }
 
-export function CheckedSourcePages({ documentVersionId, pages, preview, title, unavailable, formReplacement }: {
+type CheckedSourcePagesProps = {
   documentVersionId: string; pages: ReturnType<typeof preparationPreviewPages>;
   preview: ReturnType<typeof usePreparationFacts>['preview']; title: string; unavailable: string;
-  formReplacement?: { formNumber: number; review: PageReplacement };
-}) {
+  formReplacement?: { formNumber: number; pageNumbers: readonly number[] };
+  onRequestPageReplacement?: PageReplacement['requestPageReplacement'];
+};
+
+export function CheckedSourcePages({ documentVersionId, pages, preview, title, unavailable, formReplacement, onRequestPageReplacement }: CheckedSourcePagesProps) {
   const { labels, locale } = useWorkspace();
   const copy = labels.preparationFacts, sizeLabels = intakeLabels[locale].Documents.Safety;
   const regionId = useId();
@@ -138,9 +148,163 @@ export function CheckedSourcePages({ documentVersionId, pages, preview, title, u
         <Button className='justify-self-start' variant='secondary' onClick={() => setAttempt(value => value + 1)}>{labels.common.retry}</Button>
       </div> : <><p className='sr-only' role='status'>{sizeLabels.previewLoading}</p><Skeleton className='h-56 w-full' /></>}
     </div>
-    {imageUrl && formReplacement?.review.replacementTarget(page) && <PageReplacementForm key={key} page={page}
-      formNumber={formReplacement.formNumber} copy={copy} request={formReplacement.review.requestPageReplacement} />}
+    {imageUrl && formReplacement?.pageNumbers.includes(page) && onRequestPageReplacement && <PageReplacementForm key={key} page={page}
+      formNumber={formReplacement.formNumber} copy={copy} request={onRequestPageReplacement} />}
   </div>;
+}
+
+type AttachmentCheckedSourcePagesProps = Omit<CheckedSourcePagesProps, 'formReplacement' | 'onRequestPageReplacement'> & {
+  file: SubmittedAttachment;
+  port: ReturnType<typeof createSubmittedAttachmentsHttpPort>;
+  onAccessChanged?: (status: number) => void;
+};
+type ReplacementCommand = Readonly<{ requestId: string; instruction: string }>;
+type OrdinaryReplacementPhase = 'ready' | 'sending' | 'uncertain' | 'requested' | 'changed' | 'denied';
+type RetainedReplacement = Readonly<{ phase: 'uncertain'; command: ReplacementCommand } | { phase: 'requested' }>;
+const retainedAttachmentReplacements = new WeakMap<WorkspaceController, { scope: string; byOffer: Map<string, RetainedReplacement> }>();
+
+function attachmentViewerScope(snapshot: ReturnType<WorkspaceController['getSnapshot']>) {
+  const admission = snapshot.admission;
+  return snapshot.phase === 'active' && snapshot.reauthenticationKey === null && admission
+    ? JSON.stringify([admission.viewer.userId, admission.viewer.sessionId, admission.membership.revision, admission.sessionPolicy.signInId]) : null;
+}
+
+/** An ordinary replacement is offered only for the exact checked page the server admitted. */
+export function AttachmentCheckedSourcePages(props: AttachmentCheckedSourcePagesProps) {
+  const { state, controller } = useWorkspace();
+  const scope = attachmentViewerScope(state);
+  const session = controller.session.getSnapshot().phase;
+  const { file, documentVersionId, pages } = props;
+  if (!scope || session !== 'ready' && session !== 'warning') return null;
+  const offer = file.replacement;
+  const canReplace = file.canPreview && file.tag === 'w2' && offer?.documentVersionId === documentVersionId
+    && file.versionId === documentVersionId && offer.formNumber === 1 && offer.part === 'whole' && offer.page === 1
+    && file.safety.status === 'safe' && file.safety.current === true && file.safety.preview?.pageCount === 1
+    && pages.length === 1 && pages[0].documentVersionId === documentVersionId && pages[0].page === 1
+    && pages[0].previewId === file.safety.preview.id;
+  const offerKey = canReplace && offer ? JSON.stringify([offer.taxFilingCaseId, offer.submissionId, offer.sourceId,
+    offer.documentVersionId, offer.expectedSourceToken, offer.formNumber, offer.part, offer.page]) : null;
+  const key = JSON.stringify([scope, state.epoch, documentVersionId, pages, offerKey]);
+  return <BoundAttachmentCheckedSourcePages key={key} {...props} scope={scope} epoch={state.epoch} offerKey={offerKey} />;
+}
+
+function BoundAttachmentCheckedSourcePages({ file, port, onAccessChanged, scope, epoch, offerKey, ...viewer }: AttachmentCheckedSourcePagesProps & {
+  scope: string; epoch: number; offerKey: string | null;
+}) {
+  const { controller, labels, locale } = useWorkspace();
+  const copy = labels.preparationFacts;
+  const readRetained = () => {
+    const saved = retainedAttachmentReplacements.get(controller);
+    return offerKey && saved?.scope === scope ? saved.byOffer.get(offerKey) : undefined;
+  };
+  const [phase, setPhase] = useState<OrdinaryReplacementPhase>(() => readRetained()?.phase ?? 'ready');
+  const [concealed, setConcealed] = useState(false);
+  const sending = useRef<AbortController | null>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
+  const visible = () => {
+    const current = controller.getSnapshot(), session = controller.session.getSnapshot().phase;
+    return !document.hidden && (session === 'ready' || session === 'warning') && current.epoch === epoch
+      && attachmentViewerScope(current) === scope;
+  };
+  useEffect(() => {
+    if (retainedAttachmentReplacements.get(controller)?.scope !== scope) retainedAttachmentReplacements.delete(controller);
+    const lifetime = new AbortController();
+    const conceal = () => {
+      if (!document.hidden) return;
+      sending.current?.abort();
+      sending.current = null;
+      setConcealed(true);
+    };
+    document.addEventListener('visibilitychange', conceal);
+    queueMicrotask(() => {
+      if (lifetime.signal.aborted) return;
+      const saved = retainedAttachmentReplacements.get(controller);
+      const retained = offerKey && saved?.scope === scope ? saved.byOffer.get(offerKey) : undefined;
+      setPhase(retained?.phase ?? 'ready');
+      setConcealed(document.hidden);
+    });
+    return () => {
+      lifetime.abort();
+      sending.current?.abort();
+      sending.current = null;
+      document.removeEventListener('visibilitychange', conceal);
+    };
+  }, [controller, epoch, offerKey, port, scope]);
+  useEffect(() => {
+    if (phase !== 'ready' && !document.hidden && document.activeElement === document.body) statusRef.current?.focus();
+  }, [phase]);
+
+  async function send(command: ReplacementCommand, retry: boolean) {
+    if (!offerKey || !file.replacement || concealed || sending.current || !visible()) return;
+    let saved = retainedAttachmentReplacements.get(controller);
+    if (saved?.scope !== scope) {
+      saved = { scope, byOffer: new Map() };
+      retainedAttachmentReplacements.set(controller, saved);
+    }
+    const previous = saved.byOffer.get(offerKey);
+    // A second view may have completed or retained this command already.
+    if (previous?.phase === 'requested' || previous?.phase === 'uncertain' && (!retry || previous.command !== command)) {
+      setPhase(previous.phase);
+      return;
+    }
+    saved.byOffer.set(offerKey, { phase: 'uncertain', command });
+    const abort = new AbortController();
+    sending.current = abort;
+    setPhase('sending');
+    try {
+      await port.requestReplacement(file, command.requestId, command.instruction, abort.signal, locale);
+      const retained = saved.byOffer.get(offerKey);
+      if (retainedAttachmentReplacements.get(controller) === saved && retained?.phase === 'uncertain'
+        && retained.command === command) {
+        // The port checked the exact receipt. Keep only the completed marker
+        // even if this view closed before it could render the acknowledgment.
+        saved.byOffer.set(offerKey, { phase: 'requested' });
+      }
+      if (!abort.signal.aborted && visible()) setPhase('requested');
+    } catch (error) {
+      if (abort.signal.aborted || !visible()) return;
+      if (error instanceof WorkspaceRequestError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+        saved.byOffer.delete(offerKey);
+        const denied = [401, 403, 404].includes(error.status);
+        setPhase(denied ? 'denied' : 'changed');
+        if (error.status === 401) void controller.recheckSession();
+        if (denied || error.status === 409) onAccessChanged?.(error.status === 404 ? 403 : error.status);
+      } else setPhase('uncertain');
+    } finally {
+      if (sending.current === abort) sending.current = null;
+    }
+  }
+
+  async function requestPageReplacement(page: number, reason: string) {
+    const instruction = reason.trim();
+    if (!offerKey || phase !== 'ready' || page !== file.replacement?.page || !instruction
+      || new TextEncoder().encode(instruction).length > 1024) return;
+    await send({ requestId: crypto.randomUUID(), instruction }, false);
+  }
+  if (concealed) return null;
+  const pageLabel = file.replacement && copy.replacementTarget.replace('{form}', String(file.replacement.formNumber))
+    .replace('{page}', String(file.replacement.page));
+  return <>
+    {offerKey && phase !== 'ready' && <div ref={statusRef} tabIndex={-1} className='space-y-2' aria-live='polite'
+      data-staff-ordinary-replacement-status={phase}>
+      {phase === 'requested' && <p role='status' className='font-semibold' data-staff-page-replacement-receipt>
+        {copy.replacementRequested} <span>{pageLabel}</span>
+      </p>}
+      {phase === 'sending' && <p role='status'>{copy.saving}</p>}
+      {phase === 'uncertain' && <><p role='alert'>{copy.replacementUnconfirmed}</p>
+        <Button variant='secondary' onClick={() => {
+          const retained = readRetained();
+          if (retained?.phase === 'uncertain') void send(retained.command, true);
+          else if (retained?.phase === 'requested') setPhase('requested');
+        }}>{copy.retrySameAction}</Button></>}
+      {phase === 'changed' && <p role='alert'>{copy.replacementUnavailable}</p>}
+      {phase === 'denied' && <p role='alert'>{copy.denied}</p>}
+    </div>}
+    {phase !== 'changed' && phase !== 'denied' && <CheckedSourcePages {...viewer}
+      formReplacement={offerKey && phase === 'ready' && file.replacement
+        ? { formNumber: file.replacement.formNumber, pageNumbers: [file.replacement.page] } : undefined}
+      onRequestPageReplacement={requestPageReplacement} />}
+  </>;
 }
 
 function SourcePreview({ data, pages, preview, copy, replacement }: {
@@ -149,7 +313,9 @@ function SourcePreview({ data, pages, preview, copy, replacement }: {
 }) {
   return <CheckedSourcePages documentVersionId={data.source.binding.document.versionId} pages={pages} preview={preview}
     title={copy.sourcePreview} unavailable={copy.previewUnavailable}
-    formReplacement={replacement ? { formNumber: data.source.binding.formNumber, review: replacement } : undefined} />;
+    formReplacement={replacement ? { formNumber: data.source.binding.formNumber,
+      pageNumbers: pages.flatMap((_, index) => replacement.replacementTarget(index + 1) ? [index + 1] : []) } : undefined}
+    onRequestPageReplacement={replacement?.requestPageReplacement} />;
 }
 
 function ObservationField({ field, value, onChange, copy }: {

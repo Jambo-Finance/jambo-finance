@@ -97,7 +97,8 @@ export function readOrdinaryIntakeReleaseProfile(input: unknown): OrdinaryIntake
   if (!uuid(approvalId) || !revision(approvalRevision) || !uuid(ruleSetVersionId) || !sha256(ruleSha256)
     || !policyVersion(identityUsePolicyVersion)) return;
   const engagement = readConsentPolicy(input.engagement), consent = readConsentPolicy(input.consent);
-  if (!engagement || !consent) return;
+  // Joint engagement always requires both adults. Separate consent has its own approved scope.
+  if (engagement?.requiredAssenters.length !== 2 || !consent) return;
   return Object.freeze({ approvalId, approvalRevision, ruleSetVersionId, ruleSha256, identityUsePolicyVersion, engagement, consent });
 }
 
@@ -183,7 +184,10 @@ function reviewCapability(viewerUserId: string, caseId: string,
   guided: GuidedIntakeAdapter,
   profile: OrdinaryIntakeReleaseProfile, readEvidence: OrdinaryIntakeReleaseEvidenceReader) {
   const profileSha256 = digest(profile);
-  const preflight = createOrdinaryIntakeReviewPreflight(profile, bindEvidenceReaders(readEvidence, profile, profileSha256));
+  const readOwnEvidence: OrdinaryIntakeReleaseEvidenceReader = (transaction, scope, expected) =>
+    scope.taxFilingCaseId === caseId && scope.actorUserId === viewerUserId
+      ? readEvidence(transaction, scope, expected) : Promise.resolve(null);
+  const preflight = createOrdinaryIntakeReviewPreflight(profile, bindEvidenceReaders(readOwnEvidence, profile, profileSha256));
   const publishStaffHandoff: OrdinaryStaffHandoffPublisher = async (transaction, input) => {
     if (input.caseId !== caseId) accessDenied();
     const { publishOrdinaryStaffHandoff } = await import('./ordinary-intake-authority');

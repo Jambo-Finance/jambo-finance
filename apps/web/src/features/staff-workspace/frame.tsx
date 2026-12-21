@@ -101,6 +101,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const detailLayout = detailId !== undefined && isUuid(detailId);
   const detailSlot = allowed && detailLayout;
   const intakeDetail = pathname.startsWith('/staff/work/intake/');
+  const folio = pathname === '/staff' || pathname === '/staff/work' || pathname === preparationPath
+    || pathname === '/staff/work/intake' || pathname.startsWith('/staff/administration/');
   const workSurface = pathname === '/staff' || pathname === '/staff/work' || pathname.startsWith('/staff/work/');
   const drawerOpen = allowed && drawerEpoch === state.epoch;
   const invitationsPage = pathname === '/staff/administration/invitations';
@@ -123,12 +125,12 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   }, [openDesktopMenu]);
   useEffect(() => {
     if (!drawerOpen) return;
-    const phone = window.matchMedia('(max-width: 44rem)');
+    const phone = window.matchMedia(intakeDetail ? '(max-width: 64rem)' : '(max-width: 44rem)');
     const closeOnWiderScreen = () => { if (!phone.matches) setDrawerEpoch(null); };
     closeOnWiderScreen();
     phone.addEventListener('change', closeOnWiderScreen);
     return () => phone.removeEventListener('change', closeOnWiderScreen);
-  }, [drawerOpen]);
+  }, [drawerOpen, intakeDetail]);
   useSessionRedirect({ controller: controller.session, continuation, disabled: logoutPending || reauthenticationKey !== null,
     onReauthenticate: () => controller.reauthenticate('dialog') });
   const admission = allowed ? state.admission : null;
@@ -265,6 +267,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   return <Dialog open={drawerOpen}
     onOpenChange={open => setDrawerEpoch(open && allowed ? state.epoch : null)}>
     <div className='staff-workspace' data-admitted={allowed} data-access-pending={accessPending || undefined}
+      data-staff-folio={folio || undefined}
       data-staff-intake-detail={intakeDetail || undefined}
       onFocusCapture={event => { focusedContent.current = !!content.current?.contains(event.target); }}>
     <a className='workspace-skip' href='#staff-content'>{labels.common.skipToContent}</a>

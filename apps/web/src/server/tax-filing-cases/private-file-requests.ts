@@ -22,7 +22,7 @@ import { canonicalGuidedJson, createTaxFilingCaseLockQuery } from './document-mo
 import { privateRequestedFileCaption, type IntakeMockReceiveInput, type IntakeMockUploadReference,
   type createIntakeDocumentStorage } from './intake-document-storage';
 import { assertIntakeReviewGrant, readPreparationIntakeSubmissionInTransaction } from './intake-submissions';
-import { assertPreparationFactAssignment, currentSeniorPreparationQualification, readPreparationFactEnrollment,
+import { assertPreparationFactAssignment, currentOrdinaryDocumentRequester, readPreparationFactEnrollment,
   type OrdinaryPreparationPickupPolicy } from './preparation-pickup';
 import type { getIntakeMockConfiguration } from './intake-mock-runtime';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, lockTaxFilingCase, uuid,
@@ -143,8 +143,7 @@ function requestCurrent(transaction: TaxFilingCaseTransaction, request: RequestA
     ? sql`${taxFilingCase.workflowState} IN ('STAFF_REVIEW', 'READY_FOR_MANUAL_PREP', 'PREP_IN_PROGRESS')`
     : sql`${taxFilingCase.workflowState} = 'PREP_IN_PROGRESS'`;
   const ordinaryAuthority = ordinary ? sql`
-    AND ${workspaceMembership.role} = 'staff'
-    AND ${currentSeniorPreparationQualification(request.staffUserId, request.staffMembershipRevision, sql`${preparationCase.scopeKey}`)}
+    AND ${currentOrdinaryDocumentRequester(sql`${preparationCase.scopeKey}`)}
     AND ${requestReviewGrant(request, true)}
     AND ${ordinary.currentCaseAuthority(transaction, request.taxFilingCaseId, request.submissionId)}` : sql``;
   // These Case and assignment rows are protected by the existing Case lock.
@@ -240,7 +239,6 @@ export async function requestPrivateCaseFiles(headers: Headers, value: unknown, 
     const { transaction, binding } = context;
     const enrollment = await readPreparationFactEnrollment(context);
     await lockTaxFilingCase(transaction, taxFilingCaseId, true);
-    if (ordinary && enrollment.kind !== 'enrolled-senior') accessDenied();
     const { assignmentId } = await assertPreparationFactAssignment(context, taxFilingCaseId, enrollment,
       ordinary ? undefined : 'PREP_IN_PROGRESS');
     if (ordinary) {

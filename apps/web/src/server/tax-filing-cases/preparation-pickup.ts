@@ -7,7 +7,7 @@ import { auditEvent } from '../../database/audit-events';
 import { user } from '../../database/authentication';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { taxFilingCaseIntakeReviewGrant } from '../../database/tax-filing-case-intake-submissions';
-import { ordinaryIntakeStaffHandoff } from '../../database/tax-filing-case-ordinary-intake-authority';
+import { ordinaryIntakeCaseAuthority, ordinaryIntakeReleaseApproval, ordinaryIntakeStaffHandoff } from '../../database/tax-filing-case-ordinary-intake-authority';
 import { preparationAccessReview, preparationAction, preparationCase, preparationContributor, preparationPickup, preparationWorker } from '../../database/tax-filing-case-preparation';
 import { taxFilingCase } from '../../database/tax-filing-cases';
 import { readGeneralSupportCapabilities } from '../general-support/capabilities';
@@ -20,6 +20,7 @@ export const preparationOperations = ['pickup', 'approve', 'decline', 'withdraw'
 export type PreparationOperation = typeof preparationOperations[number];
 export type OrdinaryPreparationPickupPolicy = Readonly<{
   approvalId?: string;
+  developmentCaseId?: string;
   currentCaseAuthority(transaction: WorkspaceTransaction, caseId: string | SQL<unknown>, submissionId?: string): SQL<boolean>;
 }>;
 type AssignmentOperation = Extract<PreparationOperation, 'join' | 'takeOver' | 'reassign'>;
@@ -501,18 +502,43 @@ export function readPreparationQueue(headers: Headers) {
   });
 }
 
-type SeniorPreparationEnrollment = Extract<PreparationFactEnrollment, { kind: 'enrolled-senior' }>;
+/** A founder must be named on the case and its original release. Callers
+ * separately verify current founder evidence, release validity and grants. */
+export function ordinaryFounderCaseScope(workerId: string | SQL<unknown>): SQL<boolean> {
+  const handoff = ordinaryIntakeStaffHandoff, authority = ordinaryIntakeCaseAuthority, approval = ordinaryIntakeReleaseApproval;
+  return sql<boolean>`(${preparationCase.reviewMode} = 'delegated'
+    AND ${workerId} IN (${preparationCase.primaryApproverId}, ${preparationCase.backupApproverId})
+    AND EXISTS (SELECT 1 FROM ${handoff}
+      JOIN ${authority} ON ${authority.id} = ${handoff.caseAuthorityId}
+        AND ${authority.taxFilingCaseId} = ${handoff.taxFilingCaseId}
+      JOIN ${approval} ON ${approval.id} = ${authority.approvalId} AND ${approval.revision} = ${authority.approvalRevision}
+      WHERE ${handoff.taxFilingCaseId} = ${preparationCase.caseId}
+        AND ${approval.scopeKey} = ${preparationCase.scopeKey}
+        AND ${approval.primaryApproverId} = ${preparationCase.primaryApproverId}
+        AND ${approval.backupApproverId} = ${preparationCase.backupApproverId}))`;
+}
 
-async function ordinaryPickupEnrollment(context: WorkspaceContext) {
-  const enrollment = await readGuardedPreparationFactEnrollment(context);
-  if (enrollment.kind !== 'enrolled-senior') accessDenied();
-  return enrollment;
+/** A Client or notice reader has no preparer session. Both request paths
+ * join the recorded assignment and its exact active membership revision. */
+export function currentOrdinaryDocumentRequester(scopeKey: SQL<unknown>): SQL<boolean> {
+  const workerId = sql<string>`${preparationPickup.workerId}`;
+  return sql<boolean>`((${workspaceMembership.role} = 'staff'
+      AND ${currentSeniorPreparationQualification(workerId, sql`${preparationPickup.workerRevision}`, scopeKey)})
+    OR (${workspaceMembership.role} = 'admin'
+      AND EXISTS (SELECT 1 FROM ${preparationCase} WHERE ${preparationCase.caseId} = ${preparationPickup.caseId}
+        AND ${ordinaryFounderCaseScope(workerId)})
+      AND EXISTS (SELECT 1 FROM ${auditEvent} WHERE ${retainedFounderEvidencePredicate(workerId)})))`;
+}
+
+export function ordinaryPreparationCaseScope(enrollment: PreparationFactEnrollment): SQL<boolean> {
+  return enrollment.kind === 'admitted-admin' ? ordinaryFounderCaseScope(enrollment.workerId)
+    : sql<boolean>`(${preparationCase.reviewMode} = 'delegated' AND ${preparationCase.scopeKey} = ${enrollment.scopeKey})`;
 }
 
 function ordinaryPickupCaseScope(transaction: WorkspaceTransaction, policy: OrdinaryPreparationPickupPolicy,
-  enrollment: SeniorPreparationEnrollment) {
+  enrollment: PreparationFactEnrollment) {
   const grant = taxFilingCaseIntakeReviewGrant;
-  return and(eq(preparationCase.scopeKey, enrollment.scopeKey), eq(preparationCase.reviewMode, 'delegated'),
+  return and(ordinaryPreparationCaseScope(enrollment),
     eq(taxFilingCase.taxYear, 2026), eq(taxFilingCase.serviceCode, 'individual_return'),
     policy.currentCaseAuthority(transaction, sql`${taxFilingCase.id}`),
     exists(transaction.select({ id: grant.id }).from(grant).where(and(eq(grant.taxFilingCaseId, taxFilingCase.id),
@@ -538,7 +564,7 @@ export function readOrdinaryPreparationQueue(headers: Headers, policy: OrdinaryP
     return completion;
   } }, async context => {
     const { transaction, binding } = context;
-    const enrollment = await ordinaryPickupEnrollment(context);
+    const enrollment = await readGuardedPreparationFactEnrollment(context);
     const query = () => transaction.select({ caseId: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
       id: preparationPickup.id, requestedAt: preparationPickup.requestedAt, requesterName: user.name,
       intakeSubmissionId: queueHandoff.submissionId })
@@ -569,6 +595,7 @@ export function readOrdinaryPreparationQueue(headers: Headers, policy: OrdinaryP
 export function pickupOrdinaryPreparation(headers: Headers, value: unknown, policy: OrdinaryPreparationPickupPolicy) {
   const input = inputObject(value, ['caseId', 'requestId', 'expectedViewerUserId', 'expectedViewerSessionId']);
   const caseId = uuid(input.caseId), requestId = uuid(input.requestId);
+  if (policy.developmentCaseId !== undefined && caseId !== policy.developmentCaseId) accessDenied();
   const expectedViewer = { userId: accountId(input.expectedViewerUserId), sessionId: accountId(input.expectedViewerSessionId) };
   let completion: SQL<boolean> | undefined;
   return withWorkspaceActor(headers, { expectedViewer, async completionCheck() {
@@ -576,7 +603,7 @@ export function pickupOrdinaryPreparation(headers: Headers, value: unknown, poli
     return completion;
   } }, async context => {
     const { transaction, binding } = context;
-    const enrollment = await ordinaryPickupEnrollment(context);
+    const enrollment = await readGuardedPreparationFactEnrollment(context);
     await lockPreparationChanges(transaction);
     const filing = await lockTaxFilingCase(transaction, caseId, true);
     await context.assertLive();

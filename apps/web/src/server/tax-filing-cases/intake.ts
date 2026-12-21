@@ -1025,7 +1025,8 @@ function applyHouseholdConfirmation(context: IntakeContext, before: IntakeRecord
   if (intent) {
     const scope = namedHouseholdPeople(next);
     const ids = new Set(scope.map(person => person.id));
-    if (ids.size !== intent.scopePersonIds.length || intent.scopePersonIds.some(id => !ids.has(id))
+    if (before.answers.residenceState !== next.residenceState
+      || ids.size !== intent.scopePersonIds.length || intent.scopePersonIds.some(id => !ids.has(id))
       || canonicalGuidedJson(scope) !== canonicalGuidedJson(namedHouseholdPeople(before.answers))) changed();
   }
   const current = new Set(activeHouseholdPeople(next).map(person => person.id));
@@ -1438,8 +1439,9 @@ function ordinaryReplayAccess(userId: string, caseId: string, revision: number):
       AND ${taxFilingCaseClientAccess.revision} = ${revision})`;
 }
 
-async function retainedOrdinaryHandoff(context: Pick<IntakeActor, 'transaction' | 'actor'>, row: HandoffRow) {
-  const { transaction, actor } = context;
+/** Verify an immutable receipt against its own frozen rule, even after its
+ * document was superseded. This check alone gives no access to the receipt. */
+export async function verifyRetainedOrdinaryHandoff(transaction: IntakeActor['transaction'], row: HandoffRow) {
   const snapshot = row.snapshot as GuidedReviewSnapshot & { ordinaryAuthority: unknown };
   const authority = readOrdinaryIntakeAuthority(snapshot);
   const [versions] = await transaction.select().from(taxFilingCaseIntakeSubmissionVersions)
@@ -1455,18 +1457,28 @@ async function retainedOrdinaryHandoff(context: Pick<IntakeActor, 'transaction' 
   if (!ruleVersion?.ruleSetVersion || ruleVersion.taxSlayerMappingVersion !== null
     || createHash('sha256').update(canonicalGuidedJson({ review, ordinaryAuthority, rules: ruleVersion.ruleSetVersion,
       mapping: null })).digest('hex') !== reviewToken) changed();
+  return authority;
+}
+
+async function retainedOrdinaryHandoff(context: Pick<IntakeActor, 'transaction' | 'actor'>, row: HandoffRow) {
+  const authority = await verifyRetainedOrdinaryHandoff(context.transaction, row);
   return { confirmation: projectOrdinaryIntakeHandoffConfirmation(row),
-    proof: ordinaryReplayAccess(actor.userId, row.taxFilingCaseId, authority.clientAccessRevision) };
+    proof: ordinaryReplayAccess(context.actor.userId, row.taxFilingCaseId, authority.clientAccessRevision) };
 }
 
 type GuidedReviewSnapshot = Omit<IntakeReview, 'viewerUserId' | 'confirmation'>;
 
 function checkHouseholdReview(review: GuidedReviewSnapshot, userId: string, enabled: boolean): GuidedReviewSnapshot {
-  if (!enabled || dependentChoice(review.answers) !== 'yes') return review;
+  const { guided } = review.answers;
+  const confirmation = guided?.householdConfirmation;
+  // Hidden rows can stay in a draft, but never in a new receipt. Switching
+  // off the practice setting cannot revive a discarded confirmation.
+  if (dependentChoice(review.answers) !== 'yes' && !guided?.dependents?.length && !confirmation?.people.length) return review;
   const people = namedHouseholdPeople(review.answers);
-  const confirmation = review.answers.guided?.householdConfirmation;
+  const allVisible = people.length > 0 && people.length === guided?.dependents?.length;
+  if (allVisible && !enabled && !confirmation) return review;
   const saved = new Map(confirmation?.people.map(person => [person.personId, person]));
-  if (people.length > 0 && confirmation?.taxYear === review.taxYear && people.every(person =>
+  if (allVisible && people.length === saved.size && confirmation?.taxYear === review.taxYear && people.every(person =>
     householdConfirmationTopics.every(topic => {
       const stamp = saved.get(person.id)?.[topic];
       return stamp && stamp.actorUserId === userId && stamp.scopeRevision <= review.revision && stamp.answer === person[topic];

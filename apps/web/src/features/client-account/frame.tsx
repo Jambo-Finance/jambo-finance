@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { LockKeyhole } from 'lucide-react';
 import { NextIntlClientProvider } from 'next-intl';
 import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/controls/button';
@@ -131,7 +132,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
   const guidedIntake = intakePage && !dedicatedIntakePage && (intakePresentation === 'guided' || intakePresentation === 'questions-only'
     || intake.intake?.questionnaireMode === 'questions-only');
-  const toolbarInNavigation = guidedIntake && showSessionToolbar;
+  const toolbarInNavigation = (dashboardPage || guidedIntake) && showSessionToolbar;
   // Keep structural row counts for skeleton geometry. Concealment removes
   // protected fields and actions from the document during readmission.
   if (dashboardProfile && intake.phase === 'summary' && lastDashboardRows !== intake.drafts.length) {
@@ -150,6 +151,8 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
     : dashboardPage ? withAuthenticationContinuation(signInPath, defaultAuthenticationContinuation)
     : withClientRecovery(signInPath);
   const selectedW2 = selection?.includes('?w2=') ? selection : undefined;
+  const localeDestination = dedicatedIntakePage ? selectedIntakeDestination ?? defaultAuthenticationContinuation
+    : dashboardPage ? selection ?? undefined : selectedW2;
   const rememberRecovery = useCallback(() => {
     if (!dedicatedIntakePage) controller.rememberRecovery(pathname, selectedW2);
   }, [controller, pathname, dedicatedIntakePage, selectedW2]);
@@ -244,8 +247,9 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
         + Number.parseFloat(getComputedStyle(toolbar).marginBlockEnd) : 0;
       const room = height - masthead.getBoundingClientRect().height - toolbarHeight - padding;
       const scene = page.querySelector('.guided-intake-scene');
-      if (scene) frame.style.setProperty('--intake-scene-room', `${Math.max(0,
-        height - (scene.getBoundingClientRect().top + window.scrollY) - Number.parseFloat(pageStyle.paddingBlockEnd))}px`);
+      const sceneRoom = scene ? Math.max(0,
+        height - (scene.getBoundingClientRect().top + window.scrollY) - Number.parseFloat(pageStyle.paddingBlockEnd)) : 0;
+      if (scene) frame.style.setProperty('--intake-scene-room', `${sceneRoom}px`);
       frame.toggleAttribute('data-conversation-in-flow', conversationDetail && (zoomed || room < (keyboard ? 18 : 16) * rem));
       const workspace = frame.querySelector('[data-guided-workspace]');
       const heightOf = (selector: string) => workspace?.querySelector(selector)?.getBoundingClientRect().height ?? 0;
@@ -254,7 +258,17 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       const readingRoom = room - backRoom
         - heightOf('.guided-intake-meta') - heightOf('.intake-review-heading, .guided-intake-card > .guided-intake-heading')
         - heightOf('.intake-review-actions, .guided-intake-actions') - rem;
-      frame.toggleAttribute('data-intake-in-flow', Boolean(workspace) && (zoomed || keyboard || readingRoom < 10 * rem));
+      const question = frame.querySelector('.guided-intake[data-guided-intake-step]:not([data-guided-workspace])');
+      const questionCard = question?.querySelector('.guided-intake-card');
+      const blockPadding = (element: Element) => {
+        const style = getComputedStyle(element);
+        return Number.parseFloat(style.paddingBlockStart) + Number.parseFloat(style.paddingBlockEnd);
+      };
+      const questionRoom = scene && questionCard ? sceneRoom - blockPadding(scene) - blockPadding(questionCard)
+        - (questionCard.querySelector('.guided-intake-heading')?.getBoundingClientRect().height ?? 0)
+        - (questionCard.querySelector('form > .account-action-row')?.getBoundingClientRect().height ?? 0) - rem : 0;
+      frame.toggleAttribute('data-intake-in-flow', Boolean(workspace || question)
+        && (zoomed || keyboard || (workspace ? readingRoom : questionRoom) < 10 * rem));
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -268,7 +282,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       const question = page.querySelector('.guided-intake[data-guided-intake-step]');
       if (question) setLastIntakeWorkspace(question.hasAttribute('data-guided-workspace'));
       for (const element of watched) if (!element.isConnected) { observer.unobserve(element); watched.delete(element); }
-      for (const element of page.querySelectorAll('.guided-intake-heading,.intake-review-heading,.intake-review-actions,.guided-intake-actions')) {
+      for (const element of page.querySelectorAll('.guided-intake-meta,.guided-intake-heading,.guided-intake-card > form > .account-action-row,.intake-review-heading,.intake-review-actions,.guided-intake-actions')) {
         if (!watched.has(element)) { watched.add(element); observer.observe(element); }
       }
       measure();
@@ -363,7 +377,8 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
     <div hidden={Boolean(sessionProblem)}>
       <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticateSession}
         checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight}
-        lockInConversation={conversationPage} />
+        lockInConversation={conversationPage}
+        lockIcon={toolbarInNavigation ? <LockKeyhole aria-hidden='true' size={17} /> : undefined} />
     </div>
   </div> : null;
 
@@ -373,7 +388,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
     <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
       beforeNavigate={confirmLeaving} beforeDashboardNavigate={intakePage ? confirmDashboardNavigation : undefined}
-      localeDestination={dedicatedIntakePage ? selectedIntakeDestination ?? defaultAuthenticationContinuation : selectedW2}
+      localeDestination={localeDestination}
       sessionToolbar={toolbarInNavigation ? sessionPanel : undefined} />
     <main ref={main} id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
       data-dashboard-recovery={recoveringDashboard || undefined}>

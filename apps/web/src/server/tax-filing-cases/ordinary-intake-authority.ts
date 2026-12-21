@@ -18,7 +18,7 @@ import { preparationCase, preparationFactReviewGrant as formGrant, preparationPi
 import { taxFilingCase, taxFilingCaseClientAccess as clientAccess } from '../../database/tax-filing-cases';
 import { canonicalGuidedJson, documentSafetyPolicySha256 } from './document-model';
 import type { OrdinaryIntakeReleaseEvidenceReader } from './ordinary-intake-review-runtime';
-import { currentSeniorPreparationQualification } from './preparation-pickup';
+import { currentOrdinaryDocumentRequester } from './preparation-pickup';
 import { changed, type TaxFilingCaseTransaction as Tx } from './transactions';
 
 const uuid = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u);
@@ -229,8 +229,8 @@ function currentRequester(): SQL<boolean> {
     WHERE ${pickup.id} = ${request.assignmentId} AND ${pickup.caseId} = ${request.taxFilingCaseId}
       AND ${pickup.workerId} = ${request.requestingUserId} AND ${pickup.workerRevision} = ${request.membershipRevision}
       AND ${pickup.state} = 'assigned' AND ${pickup.endedAt} IS NULL
-      AND ${membership.role} = 'staff' AND ${membership.state} = 'active'
-      AND ${currentSeniorPreparationQualification(sql`${pickup.workerId}`, sql`${pickup.workerRevision}`, sql`${releasedPreparation.scopeKey}`)}
+      AND ${membership.state} = 'active'
+      AND ${currentOrdinaryDocumentRequester(sql`${releasedPreparation.scopeKey}`)}
       AND ${formGrant.person} = 'primary' AND ${formGrant.sourceId} = ${request.sourceId} AND ${formGrant.formNumber} = 1
       AND ${formGrant.canRequestReplacement} AND ${formGrant.revokedAt} IS NULL
       AND ${formGrant.grantedAt} <= ${request.requestedAt} AND ${formGrant.expiresAt} > clock_timestamp()

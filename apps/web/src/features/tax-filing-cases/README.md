@@ -59,6 +59,7 @@ for both people. No and Not sure stay saved and continue to block a new Send.
 Case Support and the exact receipt for a previous Send are still available to
 their authorized viewers.
 
+<a id="before-joint-review"></a>
 **Before joint Review.** The server-only `readOwnJointReadiness` check on
 the selected ordinary runtime returns the owner, case, draft revision and
 `ready`. It compares the current protected record with the approved rule,
@@ -67,11 +68,13 @@ separate identity decisions and permissions. Missing or changed evidence
 cannot authorize Review. This check makes no selection or write and changes
 no controls. Editing and checked documents retain their own access checks.
 
-The [joint draft evidence check](../../../tests/database/tax-filing-case-services.test.mjs#L6965)
-in `pnpm test cases guided-intake` passed with simulated rows and session
-on December 15. It covered both adults, missing evidence, changed terms or
-draft, withdrawal and wrong-person records. It did not exercise a live
-identity service, database or browser.
+In `pnpm test cases guided-intake`, the [joint draft evidence check](../../../tests/database/tax-filing-case-services.test.mjs)
+reproduced a setup that let one spouse's agreement satisfy joint Review.
+The December 16 fix requires both spouses in the service agreement, in
+either order. Separate consent keeps its own scope. The focused check
+passed with simulated records and sessions, including missing evidence,
+changed terms or draft, withdrawal and the wrong person. It did not run
+a database, browser or identity service.
 
 For individual clicks, designate who records and withdraws each signed-in
 adult's separate acceptance before upload. The current Case record holds
@@ -82,8 +85,10 @@ invitation, a joint filing answer and a fee acceptance each serve other purposes
 The ordinary Review and Send command binds the approved 2026 Texas joint
 rule, the checked primary W-2 and current Client access to separate
 engagement, disclosure and per-taxpayer identity evidence. Run
-`pnpm test cases review-send-checkout-mail` on disposable PostgreSQL. One
-fictional case refused withdrawn spouse authority before Send, then saved
+`pnpm test cases review-send-checkout-mail` on disposable PostgreSQL. The
+fixture supplies the prior assignment and price decisions. It verifies that
+a missing accepted offer blocks the draft before supplying those decisions.
+The fictional case refused withdrawn spouse authority before Send, then saved
 and reopened the same receipt for the Client and assigned Staff. Staff
 approved its exact return. The real queue and restricted worker captured
 one email, and its link opened the same Client case and approved PDF.
@@ -106,14 +111,14 @@ preparation consent withdrew.
 approval using `JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID`. The approved rule,
 current engagement and disclosure receipts, and separate permitted identity
 evidence for both taxpayers must match the exact Case. Send saves the receipt
-and Staff handoff together and advances the Case to `READY_FOR_STAFF`. A
-qualified senior with the exact current case review grant can pick it up and
+and Staff handoff together and advances the Case to `READY_FOR_STAFF`. An authorized
+founder or qualified senior with a current case review grant can pick it up and
 open the same saved package. That assignment starts Staff review. Starting
 manual preparation still requires the separate human completeness decision.
 The qualified Texas rule and live authority evidence are pending.
 [Rule review packet](../../../../../docs/JAMBO_MVP_LIVING_GUIDE.md#texas-joint-rule-review)
 
-The assigned senior can confirm intake completeness once for the exact
+The assigned preparer can confirm intake completeness once for the exact
 saved Send and its required checked files. Migration 0048 adds the action
 to the existing preparation ledger. In disposable PostgreSQL, the mounted
 handler recorded one confirmation for the reconstructed Texas joint
@@ -137,18 +142,27 @@ The existing bridged regression remains available in `cases preparation-pickup`
 with `JAMBO_CASE_ORDINARY_PREPARATION_NEXT_READ=1`.
 [Actual Next result](../../../../../docs/output/.tmp/ordinary-preparation-actual-next-chAAPh/result.json)
 
-**Start preparing requires an accepted offer.** After confirming completeness, the
-assigned senior proposes a case-specific price. An independent founder must
-approve the offer before the named Client can see and accept its scope,
-total and terms. A change requires fresh approval and acceptance. Invoices
-and payment records are separate.
+Use `JAMBO_JOINT_BROWSER=development-populated pnpm test cases preparation-quoted-return`
+for the saved fictional Texas receipt on disposable PostgreSQL. Add
+`JAMBO_CASE_FOUNDER_PREPARER=1` to exercise a direct founder offer. Both
+checks require the local fictional receipt and the matching W-2. Each check
+refuses a different amount or a later offer without fresh acceptance.
+
+**Start preparing requires an accepted offer.** After confirming completeness,
+an assigned founder sends the price and terms directly to the named payer.
+A Staff preparer's proposal needs a separate founder's approval first.
+The same rule applies to revisions. Each change needs fresh payer acceptance.
+Invoicing, payment, signing and filing remain separate.
 
 The [quote model](../../server/tax-filing-cases/preparation-quote-model.ts)
 and [Case service](../../server/tax-filing-cases/preparation-quote.ts) bind
 the offer to the saved submission, assignment, completeness decision and
 payer. Under the Case lock, the service rechecks current authority, terms
-and the latest offer. [Quote history 0049](../../../migrations/README.md#preparation-quote-history)
-stores each decision. PostgreSQL supplies the time and completeness operation.
+and the latest offer. [Quote history](../../../migrations/README.md#preparation-quote-history)
+keeps the Staff approval chain from 0049. With 0052, acceptance can also
+point directly to the assigned founder's `founder-offer`. The case and
+original release must name the same primary and backup. Only the assigned
+founder needs to act on a direct offer.
 
 Run `JAMBO_CASE_PREPARATION_QUOTE_HISTORY=1 pnpm test cases preparation-pickup`
 with the archived `run-4ivty0` report and disposable PostgreSQL. The fictional
@@ -157,16 +171,59 @@ matched. The checks refused self-approval, a different payer, stale evidence
 and withdrawn access. The service also refused missing policy, a different
 case and changed terms before opening a session.
 
+<a id="preparation-terms-and-start"></a>
+**Terms and saved Start.** Before the first price, `readStaffPreparationQuote`
+returns `currentTerms` with the text, ID and SHA-256. Each proposal must
+include the displayed `expectedTermsId` and `expectedTermsSha256`. Older
+worksheets need to reload. Payer and founder approval reads are unchanged.
+After Start, `readFactsAdmission` returns `preparation-started` and the
+original `startReceipt` with another Start disabled.
+
 `JAMBO_CASE_PREPARATION_QUOTE_START=1 pnpm test cases preparation-quote-start`
-uses the same archived receipt in a private PostgreSQL database. The new
-handler check passed on December 15. The assigned senior confirmed completeness
-and proposed $150. The named payer could see the offer only after a separate
-founder approved it. Changed terms, a different payer and early Start failed.
-Acceptance and Start retries each returned one saved result. The preparation
-action bound the exact acceptance to `PREP_IN_PROGRESS`. A pending request
-blocked another Start readback. The original Send and checked version matched.
-This used native sessions and fictional office terms through the two POST
-handlers. Visible controls, real terms and actual office access remain open.
+passed on December 16 (1/1) with the saved revision 9 Texas receipt. The
+protected Staff and Account routes refused missing or changed terms, even
+when the text changed during a database lock wait. A founder approved the
+Staff proposal before the payer could see and accept $150. Early Start and
+the wrong payer failed. Retry and reload matched the single saved Start.
+A different preparer, wrong W-2 version, changed terms or pending file
+blocked recovery. The Send and checked version stayed intact. The fixture
+used native sessions, fictional terms and a simulated release-ready setting.
+It removed the private PostgreSQL directory. No browser timing or hosted
+access was part of this check.
+
+<a id="quoted-return-check"></a>
+**From pickup to a priced draft.** Run `pnpm test cases preparation-quoted-return`
+with the same archive and disposable PostgreSQL. The [return service](../../server/tax-filing-cases/reviewed-return.ts)
+checks the price at save, submission for review and approval. It follows
+Start to the payer's acceptance and the exact authorized offer. A different
+submission cannot inherit a price by case ID alone.
+
+On December 16 the restored revision 9 check passed through pickup, the
+$150 offer, approval, acceptance, Start and one saved draft. The other spouse
+could not read the price. A one-cent increase succeeded before the fix.
+Afterward, changed and empty prices failed and retry kept the same draft.
+The receipt and W-2 matched. Both shared PDFs omitted the price and kept
+the $1,000 sample refund. The archive lacks printed wages. The fixture
+supplies figures, adult evidence, checked-file metadata and local storage.
+The separate approval and captured-mail check above also passed. Both
+temporary databases were removed. Neither check measures browser speed.
+
+**Price history after a W-2 correction.** With the same archive and a
+private, disposable PostgreSQL instance, run
+`JAMBO_CASE_SAVED_W2_PRICE=1 pnpm test cases preparation-quoted-return`.
+The December 16 check passed (1/1). The [assigned senior's history check](../../server/tax-filing-cases/preparation-quote.ts#L385)
+traced the corrected one-page Texas W-2 to the original Send, completeness
+decision, founder approval, named payer's acceptance and single Start.
+It refused the old or unrelated receipt, a changed review token, file,
+assignment or terms, another senior, a duplicate Start and withdrawn access.
+Both receipts, the assignment and the offer history stayed intact.
+
+The fixture reconstructed the correction and decisions alongside the archived
+revision 9 identifiers. It used fictional checked-file records and native
+sessions. No browser, new upload, Send or preview permission was involved.
+The database was removed. The return price check refused the original $150
+on the corrected receipt. Reuse stays blocked pending a decision on whether
+the original offer covers a same-employer correction with no other changes.
 
 Monorepo owns migration 0047. The frozen declaration is
 [`tax-filing-case-ordinary-intake-authority.ts`](../../database/tax-filing-case-ordinary-intake-authority.ts),
@@ -369,9 +426,35 @@ tells Intake to ask for confirmation again. Review and a new Send still need
 current answers. Earlier Send receipts stay available and year-end facts still
 need Staff review.
 
-Select one authorized fictional case with `JAMBO_LOCAL_HOUSEHOLD_CONFIRMATION_CASE_ID`
-on the local practice app. The existing guided Intake suite covers exact scope,
-changed facts, a partial answer, disabled access, and retry.
+Select one fictional case with `JAMBO_LOCAL_HOUSEHOLD_CONFIRMATION_CASE_ID`.
+The December 18 first-time dependent and joint draft checks in
+`pnpm test cases guided-intake` passed. A blank name saved and reopened.
+Changing residence during confirmation failed. With confirmation switched
+off, copying earlier answers after changing months at home or hiding a
+person still blocked Send. Clearing the last person restored Review with
+either setting. Staff could read the exact practice receipt after a later
+edit only while permission was current. Ordinary Texas joint Send still
+requires zero dependents and no hidden rows or active confirmations.
+
+[Account's phone check](../../../README.md#first-time-household) reopened
+revision 10 with zero dependents and unchanged file receipts. All 84 Intake
+checks passed. [Staff's bilingual check](../../../../../docs/output/.tmp/staff-dependent-browser-M7ZtoT/result.json)
+distinguished missing, uncertain and zero answers at 390 and 1440 pixels.
+Warm p95 was 33.72 ms for 20 unchanged returns to Review and 6.83–10.84 ms
+for four groups of 20 jumps between people, with no failures. These timings
+exclude saving and receipt retrieval. Neither check collected identifiers
+or determined eligibility.
+
+When the Mac had no free shared memory slots, the existing
+[PostgreSQL helper](../../../../../docs/output/.tmp/postgres19-assessment-vvzbpmnh/docker-pg-tools.mjs)
+ran the receipt check on local PostgreSQL 18.7 without networking, host mounts or
+published ports. Use a private `postgres:18.7-bookworm` container with
+`--entrypoint sleep` and `infinity`. Pass its ID, `major: 18`, a new private
+directory, Node and Docker paths and `unix:///var/run/docker.sock` to
+`prepareDockerPostgresTools`. Set `TAX_FILING_CASE_SCHEMA_POSTGRES_BIN` to
+its `bin` for that check alone. Run its `cleanup()` before removing the
+container and volume. All temporary resources were removed.
+
 The December 10 native regression passed, including a refused rename and an
 exact Send replay. Account's phone-size browser saved both named people's
 answers, changed one custody answer to Not sure and reopened the same result
@@ -413,11 +496,25 @@ profile and disposable database, select `JAMBO_ACCOUNT_SHORTER_PHONE=1` and
 <a id="synthetic-document-safety-and-reviewed-facts--november25"></a>
 ### Reviewed preparation facts
 
-A received upload attests to stored bytes. Checked previews require a current
-safety result and exact-version authorization. Staff selects a W-2 from the
-saved submission and reviews its ordered pages. Changed sources or expired
-evidence invalidate review authority. See the [Staff workflow](../staff-workspace/README.md#submitted-intake-review)
+Staff can preview a saved page only while its file check and permissions
+remain current. Before and after reading the image, the server compares
+the same Staff session, qualification, assignment, Intake review grant,
+version-specific preview grant and any required W-2 form grant. A change
+to the source alone returns 409 only if both checks still admit the same
+receipt and page and the image matches its recorded size and hash. A new
+grant, different file or uncertain comparison denies access. Neither
+response includes an image. See the [Staff workflow](../staff-workspace/README.md#submitted-intake-review)
 and [document security policy](../../../../../docs/architecture/ARCHITECTURE.md#5-document-security-and-processing).
+
+The December 16 offline check passed 33 comparisons across the W-2 form,
+ordinary worksheet, business attachment and 1099. The Staff route check
+also passed for incomplete evidence, withdrawal and session loss. These
+checks used fictional records and storage. The W-2 query was compiled
+offline. Database execution and browser p95 were outside this check.
+
+```sh
+pnpm --filter @jambo-finance/web exec node --test --test-name-pattern 'Reviewed preparation facts checked previews distinguish' tests/database/tax-filing-case-services.test.mjs
+```
 
 The selected package and explicit preparation confirmation bind consent,
 assignment, native session, and current checks. Confirming **Start preparing**
@@ -509,10 +606,19 @@ and one authorization record. A withdrawn grant must deny the download.
 
 #### Texas joint W-2 replacement
 
-The assigned senior can request one whole, single-page W-2 from the primary
-filer for the same employer. The original Send stays intact. The correction
+During preparation, the assigned senior or eligible founder can request
+one whole, single-page W-2 from the primary filer for the same employer.
+The original Send stays intact. The correction
 requires current verification and consent for both adults, a clean check and
 an explicit replacement Send. Staff needs a new preview grant for that version.
+
+With disposable PostgreSQL, run
+`JAMBO_CASE_STAFF_CONTROLS=1 JAMBO_CASE_FOUNDER_PREPARER=1 pnpm test cases document-request-reader`.
+Both founders independently used the attachment offer and saved one exact
+request on retry. The protected handler refused a changed page, stale token,
+another worker and preview-only access. Three checks passed. The unrelated
+upload check was skipped. This used the selected local parent receipt only.
+No new upload or Send ran. Release custody and Client routing stay separate.
 
 Run `pnpm test cases joint-w2-replacement` with disposable PostgreSQL, the
 saved Texas example and a fresh, verified `JAMBO_DOCUMENT_PROCESSOR_PROFILE`
@@ -609,6 +715,16 @@ reload. The full replacement through approval in the regular app and on the
 tablet remains open.
 
 #### Private case file requests and worksheet attachments
+
+For ordinary requests, either assigned founder must still match the original
+case approval, active membership and review permission. A W-2 correction also
+requires permission for the exact form and checked version. With the saved
+Texas `run-4ivty0` report, run
+`JAMBO_CASE_FOUNDER_PREPARER=1 pnpm test cases document-request-reader`.
+On December 17 both founders separately requested a file and a correction.
+The original receipt stayed intact. An unassigned worker, wrong page, changed
+founder list and stale membership were refused. Three checks passed. The
+separate upload exercise stayed off. This checked preview permission only.
 
 The assigned preparer can request up to four separately tagged files from the
 primary Client on one configured practice case. Each slot has its own allowed
@@ -721,6 +837,15 @@ The unsent validation case, exact retries, access refusals and Staff option
 lists passed. The browser response-time target remains unmeasured for this flow.
 [Native test log](../../../../../docs/output/.tmp/filing-options-native-53268num/reviewed-facts.log).
 
+The Dashboard matches each jurisdiction to the return version and review
+revision on its own filing record. An unstarted jurisdiction has no match.
+The December 20 check used the reviewed-facts fixture with
+`JAMBO_CASE_MANUAL_FILING_EVIDENCE=dashboard pnpm test cases reviewed-facts`.
+All five test entries passed. A Texas validation failure and a verified
+unsent return retained their approvals. The California retry used the
+corrected copy while federal acceptance stayed with the original, even
+after late evidence arrived for the first state attempt.
+
 The captured filing notice is separately enabled by
 `JAMBO_LOCAL_PRACTICE_FILING_NOTICE_ENABLED` on a disposable practice case.
 One newly recorded federal acceptance can save one notice. The worker checks
@@ -741,11 +866,13 @@ the regular app. [Browser results and cleanup](../../../../../docs/output/.tmp/r
 
 ### Manual filing and preparation fee evidence
 
-Migration 0042 keeps manual filing grants, verified evidence and recorded
-events in their own tables. Two different authorized people check the exact
-approved return before recording transmission. Only matching verified evidence
-can record a transmission or acknowledgment. A separate reconciler records
-the outcome for the original jurisdiction attempt.
+Under the [founder decision](../../../../../docs/architecture/ARCHITECTURE.md#founder-case-authority),
+one authorized founder can check the exact package, record a verified
+transmission and record the agency response. Migration 0042 keeps these
+decisions separate. A Staff check cannot replace the releasing founder's
+check. Recording one's own transmission and response requires both current
+permissions for the same office, case and jurisdiction. An independent
+recorder can still match the response to the original attempt.
 
 The exact saved-submission link can also open a filing-only Staff view.
 `manualFilingStaffEntry` resolves the current approved version from that
@@ -768,8 +895,8 @@ provisions an independent database login using
 `apps/web/scripts/neon-runtime-profile.mjs`. The service requires the named
 registrar's current Staff role and membership revision, a selected case and
 office, and a separately verified custody source that matches the exact
-jurisdiction, approval and evidence hash. It appends evidence only. Staff's
-signer check, two release checks and separate acknowledgment permission still
+jurisdiction, approval and evidence hash. It appends evidence only. Signer
+authorization, the founder's package check and acknowledgment permission still
 apply. The service has no public route or provider operation. An office-owned
 source and its activation are still required for real evidence.
 
@@ -786,18 +913,16 @@ issued invoice and later verified settlement events. A late settlement stays
 with the original invoice after the return changes. Live filing requires the
 verified signer, office and provider records for the selected return.
 
-The existing `pnpm test cases reviewed-facts` selection uses the new one-case
-branch with `JAMBO_CASE_MANUAL_FILING_EVIDENCE=1` and adds fees with
-`JAMBO_CASE_PREPARATION_FEE_EVIDENCE=1`. The fictional California case passed.
-It held uncertain transmission, rejected stale approval and repeat checks,
-kept federal acceptance while California's second attempt succeeded, and
-settled the historical $150 invoice without settling the corrected return.
-Exact retries matched their recorded results and the disposable database was
-removed. The check exercised the services directly, so browser p95 is still
-unmeasured. [Case evidence](../../../../../docs/output/.tmp/intensive-sprint-2026-12-05/household-in-app-tn680_28/run-case-manual-filing-fee-E2F7Fx/check.log)
+On December 17, `JAMBO_CASE_MANUAL_FILING_EVIDENCE=1 JAMBO_CASE_PREPARATION_FEE_EVIDENCE=1 pnpm test cases reviewed-facts`
+passed five checks. One founder recorded the California rejection. The other
+checked the correction and recorded attempt two and its acceptance. Each
+worked alone on that attempt. Federal acceptance stayed intact. Uncertain
+transmission, changed signer authority, withdrawn release access and a Staff
+release were blocked. The historical $150 payment stayed on its original
+invoice. [Earlier Case evidence](../../../../../docs/output/.tmp/intensive-sprint-2026-12-05/household-in-app-tn680_28/run-case-manual-filing-fee-E2F7Fx/check.log)
 
-The existing reviewed-return POST admits manual filing and Staff fee status
-only with explicit server policies and separate current grants. Manual filing
+The reviewed-return POST admits filing and Staff fee operations only with
+explicit server policies and separate current grants. Manual filing
 offers come from the same approval and evidence checks as the write. The fee
 read returns status for the exact approved return and configured merchant.
 The joined native test passed all three operations and refused the unconfigured
@@ -816,6 +941,42 @@ registrar uses the native session and the existing issue and reconcile grants
 to append verification or withdrawal under the Case lock. PostgreSQL requires
 one updateable column per row-lock target. These limited grants cannot change
 access, unlock a session or extend its lifetime.
+
+On December 17, `pnpm test cases manual-filing-registrar` passed both test
+entries. Each founder issued a fictional $150 invoice and recorded its exact
+verified settlement once. The service checked who issued the invoice, even
+when someone else recorded the evidence. Staff could not settle their own
+invoices. Wrong amounts, revoked permission, pending payments and holds
+blocked the issuer. A separate reviewer handled refunds.
+
+Run `JAMBO_CASE_STAFF_CONTROLS=1 pnpm test cases manual-filing-registrar` for
+the Staff fee operations alone. On December 17 both test entries passed.
+The protected handler recorded a verified invoice and its cleared settlement
+once each. A changed request, amount, false payment claim, wrong grant and
+withdrawn authority were refused. The browser supplies an evidence ID.
+The server resolves the merchant, payer, agreement, amount and invoice.
+This records an existing invoice. It cannot issue a charge.
+
+The December 17 [Staff browser check](../../../../../docs/output/.tmp/staff-folio-native-lMbk92/result.json)
+passed with the protected handlers, a fictional founder session and disposable
+PostgreSQL. The assigned founder opened the checked W-2, recorded the verified
+$150 invoice and separately cleared payment, then requested replacement of
+that exact page. Each action saved once. The Texas joint receipt stayed at
+revision 9. Lock hid the worksheet and the preview returned 403 without an image.
+
+In English at 820 CSS pixels, 20 warm opens per view had no failures.
+The 95th percentile was 117 ms for preview and 58 ms for the fee view.
+Single writes took 111 ms for the invoice, 107 ms for settlement and 108 ms
+for replacement. The [Staff test](../../../tests/browser/staff.test.mjs)
+uses `JAMBO_STAFF_FOLIO_NATIVE=1` and `JAMBO_CASE_STAFF_CONTROLS=1`.
+Only the private `withStaffCaseControls` callback supplies fictional evidence.
+
+The private registrar requires a trusted `isRoutineSettlement` check for
+the issuer. Staff controls require it for every settlement. It must confirm
+the issuer, payer, approved terms, merchant, invoice and transaction and rule
+out exceptions. Only the test supplied that check. Missing proof keeps this
+path closed. The temporary app, browser and databases were removed.
+Hosted performance, live filing and payment remain unverified.
 
 Keep checkout closed until the provider supplies the link directly for the
 verified merchant and invoice. The app must reject manually copied links and
@@ -986,6 +1147,21 @@ a separate flag, verifies the recipient and current grant, and rechecks delivery
 eligibility through the worker. See the [migration guide](../../../migrations/README.md#case-assignment-and-client-reply-notices)
 and [worker configuration](../../../../worker/README.md).
 
+### Questions about a practice return page
+
+Signing verifies the open page and signer. Case checks current access, year,
+copy and form in the same transaction. The shared conversation shows the
+year, copy number, form when applicable and page. It contains no private
+link or page receipt. Asking leaves corrections and signing progress alone.
+
+The December 20 `pnpm test cases page-question` check passed. Two adults
+saved one question each in English and Swahili. An exact retry reused its
+message and audit record. Changed copies, changed pages on retry, withdrawn
+access and an old request after renewed access were refused. No email,
+Staff alert or delivery job was created. Both focused Case checks used
+isolated PostgreSQL 18.7 with fictional records. The temporary databases
+and tools were removed. The viewer and browser timings are checked separately.
+
 ## Verification
 
 From the repository root with the workspace installed, use `pnpm test --menu`
@@ -1085,8 +1261,9 @@ and the copied app was removed.
 
 #### Admin preparation handoff
 
-Join keeps the current preparer responsible. A permitted takeover requires
-current senior eligibility and capacity. A junior reassignment reserves the
+Ordinary pickup cannot take an assigned case. Only the pilot can end a prior
+assignment and record the transfer. Join keeps the current preparer responsible.
+A permitted takeover requires current eligibility and capacity. A junior reassignment reserves the
 recipient's slot and awaits the designated Admin. After approval the new
 assignment, former history, and receipt commit together. See the [pilot handoff](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#preparation-pickup-pilot).
 

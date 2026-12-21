@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { sessionChangeChannel, type StaffSessionController } from './controller';
@@ -9,7 +9,7 @@ import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */
 export function StaffSessionPanel({ controller, labels, onReauthenticate, onActivity, enabled = true, checkOnWindowFocus = true,
-  clientToolbar = false, accessPending = false, lockInConversation = false }: {
+  clientToolbar = false, accessPending = false, lockInConversation = false, lockIcon }: {
   controller: StaffSessionController;
   labels: StaffSessionLabels;
   onReauthenticate: () => void;
@@ -19,6 +19,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
   clientToolbar?: boolean;
   accessPending?: boolean;
   lockInConversation?: boolean;
+  lockIcon?: ReactNode;
 }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -128,7 +129,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
             void controller.keepWorking();
           }}>{labels.keepWorking}</Button>
         {!lockInConversation && <ClientSessionLockButton label={labels.lockNow} disabled={pending}
-          reserved={pending} onLock={controller.lockNow} />}
+          icon={warn ? undefined : lockIcon} reserved={pending} onLock={controller.lockNow} />}
       </div>
     </div>;
   }
@@ -161,9 +162,10 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
   </section>;
 }
 
-export function ClientSessionLockButton({ label, disabled, reserved, onLock }: {
-  label: string; disabled?: boolean; reserved?: boolean; onLock?: () => Promise<unknown>;
+export function ClientSessionLockButton({ label, disabled, reserved, onLock, icon }: {
+  label: string; disabled?: boolean; reserved?: boolean; onLock?: () => Promise<unknown>; icon?: ReactNode;
 }) {
   return <Button variant='secondary' data-client-session-lock='' data-reserved={reserved || undefined} disabled={disabled}
-    onClick={() => void onLock?.()}>{label}</Button>;
+    size={icon ? 'icon' : 'default'} aria-label={icon ? label : undefined} title={icon ? label : undefined}
+    onClick={() => void onLock?.()}>{icon ?? label}</Button>;
 }

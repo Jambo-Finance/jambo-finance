@@ -363,13 +363,39 @@ function checkFileRequests(client) {
     name => name === 'tax_filing_case_file_request' || name === 'tax_filing_case_file_request_slot');
 }
 
+// 0052 changes no columns or grants. Check the two new price paths and the
+// one-price-per-revision index without reading the journal or customer data.
+export async function checkFounderOfferSchema(client) {
+  const { rows } = await client.query(`SELECT
+    (SELECT pg_catalog.jsonb_object_agg(k.conname, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true))
+      FROM pg_catalog.pg_constraint k WHERE k.conrelid = i.indrelid
+        AND k.conname IN ('preparation_quote_chain_ck', 'preparation_quote_terms_ck')
+        AND k.contype = 'c' AND k.convalidated
+        AND COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::boolean, true)) AS rules,
+    pg_catalog.pg_get_expr(i.indpred, i.indrelid, true) AS predicate
+    FROM pg_catalog.pg_index i
+    WHERE i.indrelid = pg_catalog.to_regclass('public.tax_filing_preparation_quote_event')
+      AND i.indexrelid = pg_catalog.to_regclass('public.preparation_quote_price_uq')
+      AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+      AND i.indnkeyatts = 2 AND i.indexprs IS NULL
+      AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'case_id'
+      AND pg_catalog.pg_get_indexdef(i.indexrelid, 2, true) = 'revision'`);
+  const row = rows?.length === 1 ? rows[0] : undefined;
+  const price = "kind = ANY (ARRAY['proposal'::text, 'founder-offer'::text])";
+  const chain = row?.rules?.preparation_quote_chain_ck;
+  return (row?.predicate === price || row?.predicate === `(${price})`)
+    && row.rules?.preparation_quote_terms_ck?.includes(price) === true
+    && chain?.includes("WHEN 'founder-offer'::text THEN") === true
+    && chain.includes("previous_kind = ANY (ARRAY['approval'::text, 'founder-offer'::text])");
+}
+
 // Match assertAcceptedPreparationFee. A saved Start still binds the return
 // to the accepted price after new offers are disabled. Check only its reads.
 async function checkReviewedReturnPrice(client) {
   const reads = [
     { relation: 'tax_filing_preparation_action', columns: ['operation', 'input_id', 'pickup_id', 'actor_user_id'] },
     { relation: 'tax_filing_preparation_quote_event', columns: ['id', 'case_id', 'submission_id', 'assignment_id',
-      'proposer_user_id', 'payer_user_id', 'revision', 'kind', 'previous_id', 'amount_cents'] },
+      'proposer_user_id', 'payer_user_id', 'revision', 'kind', 'previous_id', 'previous_kind', 'amount_cents'] },
     { relation: 'tax_filing_case', columns: ['id', 'created_by_user_id'] },
   ];
   const { rows } = await client.query(`WITH price_reads AS (
@@ -613,9 +639,9 @@ export async function checkReadiness(env, { createDatabaseClient = defaultDataba
         // Start still checks pending requests when new requests have been turned off.
         const rights = await checkWebColumns(client, { preparationQuotes: true, fileRequests: !requestMailEnabled },
           name => name === 'tax_filing_preparation_quote_event' || name.startsWith('tax_filing_case_file_request'));
-        result.checks.preparationQuoteSchema = rights.schema;
-        result.checks.preparationQuotePrivileges = rights.privileges;
-        if (!rights.schema) result.errors.push('PREPARATION_QUOTE_SCHEMA_REQUIRED');
+        result.checks.preparationQuoteSchema = rights.schema && await checkFounderOfferSchema(client);
+        result.checks.preparationQuotePrivileges = result.checks.preparationQuoteSchema && rights.privileges;
+        if (!result.checks.preparationQuoteSchema) result.errors.push('PREPARATION_QUOTE_SCHEMA_REQUIRED');
         else if (!rights.privileges) result.errors.push('PREPARATION_QUOTE_PRIVILEGES_REQUIRED');
       }
     }

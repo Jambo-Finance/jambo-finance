@@ -11,7 +11,8 @@ import { isUuidV4 } from '../../lib/route-identifiers';
 import { isLocalPreparationPilotEnabled } from './preparation-pilot';
 import { readRequestBody } from './request';
 import type { ManualFilingPolicy } from './manual-filing';
-import type { OfficeCheckoutDestinationReader, PreparationFeeCheckoutPolicy, PreparationFeeReadPolicy } from './preparation-fee';
+import type { OfficeCheckoutDestinationReader, PreparationFeeCheckoutPolicy, PreparationFeeReadPolicy,
+  StaffPreparationFeePolicy } from './preparation-fee';
 import { readClientReviewedReturn, readClientReviewedReturnCopy, readPracticeReviewedReturnCopy, readStaffReviewedReturn,
   recordStaffReviewedReturn, respondToReviewedReturn, type ReviewedReturnCopyCustody, type ReviewedReturnPolicy,
   type ReviewedReturnPracticeArtifactReader } from './reviewed-return';
@@ -99,7 +100,7 @@ function configuredReviewedReturnCases(raw: string | undefined, caseIds: readonl
 
 type StaffOperations = Readonly<{
   manualFiling?: Omit<ManualFilingPolicy, 'reviewedReturn'>;
-  preparationFee?: Omit<PreparationFeeReadPolicy, 'reviewedReturn'>;
+  preparationFee?: Omit<StaffPreparationFeePolicy, 'reviewedReturn'>;
 }>;
 type ClientOperations = Readonly<{
   preparationFee?: Omit<PreparationFeeCheckoutPolicy, 'reviewedReturn'>;
@@ -401,8 +402,9 @@ export function createReviewedReturnRequestHandler({ origin, policy, custody, re
         if (operation === 'manualFilingStaffEntry') data = await readStaffManualFilingEntry(request.headers, input, manualPolicy);
         else if (operation === 'manualFilingStaffRead') data = await readStaffManualFiling(request.headers, input, manualPolicy);
         else data = await recordManualFilingEvidence(request.headers, input, manualPolicy);
-      } else if (operation === 'preparationFeeStaffRead' || operation === 'preparationFeeClientRead' || operation === 'preparationFeeClientAccept'
-        || operation === 'preparationFeeClientOpen') {
+      } else if (operation === 'preparationFeeStaffRead' || operation === 'preparationFeeStaffOffers'
+        || operation === 'preparationFeeStaffWrite' || operation === 'preparationFeeClientRead'
+        || operation === 'preparationFeeClientAccept' || operation === 'preparationFeeClientOpen') {
         let office: ReturnType<OfficePreparationFeeBinding['forCase']>;
         if (officePreparationFee) {
           const caseId = input && typeof input === 'object' && 'taxFilingCaseId' in input ? input.taxFilingCaseId : undefined;
@@ -411,11 +413,13 @@ export function createReviewedReturnRequestHandler({ origin, policy, custody, re
           if (!office) return failure('FORBIDDEN', 403);
         }
         const reviewedReturn = office?.reviewedReturn ?? policy;
-        if (operation === 'preparationFeeStaffRead') {
+        if (operation === 'preparationFeeStaffRead' || operation === 'preparationFeeStaffOffers' || operation === 'preparationFeeStaffWrite') {
           const fee = office?.policy ?? staffOperations?.preparationFee;
           if (!fee) return failure('FORBIDDEN', 403);
-          const { readStaffPreparationFee } = await import('./preparation-fee');
-          data = await readStaffPreparationFee(request.headers, input, { ...fee, reviewedReturn });
+          const { readStaffPreparationFee, readStaffPreparationFeeOffers, writeStaffPreparationFee } = await import('./preparation-fee');
+          const handleFee = operation === 'preparationFeeStaffRead' ? readStaffPreparationFee
+            : operation === 'preparationFeeStaffOffers' ? readStaffPreparationFeeOffers : writeStaffPreparationFee;
+          data = await handleFee(request.headers, input, { ...fee, reviewedReturn });
         } else {
           const fee = office ? office.checkout : clientOperations?.preparationFee;
           if (!fee) return failure('FORBIDDEN', 403);

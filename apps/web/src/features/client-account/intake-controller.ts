@@ -106,7 +106,14 @@ function matchesSavedAnswers(saved: IntakeRecord, intent: SaveIntent): boolean {
   const after = new Map(saved.answers.guided?.householdConfirmation?.people.map(person => [person.personId, person]));
   const submitted = new Map(intent.householdConfirmation?.answers.map(person => [person.personId, person]));
   if (!before.size && !submitted.size) return after.size === 0 && same(saved.answers, sent);
-  if (!sent.guided || !saved.answers.guided || !sent.guided.dependents || !saved.answers.guided.dependents) return false;
+  if (!sent.guided || !saved.answers.guided) return false;
+  if (!sent.guided.dependents || !saved.answers.guided.dependents) {
+    // An explicit zero removes the current people and all their confirmation
+    // stamps. Require the same saved answers and the server's empty envelope.
+    return sent.dependentCount === 0 && sent.guided.hasDependents === 'no'
+      && !sent.guided.dependents && !saved.answers.guided.dependents && submitted.size === 0 && after.size === 0
+      && saved.answers.guided.householdConfirmation?.people.length === 0 && same(saved.answers, sent);
+  }
   if ([...after.keys()].some(id => !before.has(id) && !submitted.has(id))) return false;
 
   const dependents = sent.guided.dependents.map(person => ({ ...person }));

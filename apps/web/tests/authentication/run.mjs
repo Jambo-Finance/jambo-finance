@@ -31,7 +31,8 @@ const webSuites = {
   mail: {
     label: 'Application mail',
     file: '../../packages/mail/tests/mail.test.mjs',
-    sections: { transport: 'ZeptoMail transport', feedback: 'ZeptoMail feedback', 'post-send': 'Case post-Send rendering',
+    sections: { transport: 'ZeptoMail transport', 'transport-recipient': 'ZeptoMail transport direct recipient validation',
+      feedback: 'ZeptoMail feedback', 'post-send': 'Case post-Send rendering',
       'review-ready': 'Review-ready delivery', 'replacement-needed': 'Replacement-needed delivery',
       'filing-update': 'Filing-update delivery', 'document-request': 'Document-request delivery',
       'practice-signing-request': 'Practice signing request capture',
@@ -260,6 +261,10 @@ const webSuites = {
       'conversation-requests': 'Client conversation requests',
     },
     profileSections: {
+      'preparation-quoted-return': {
+        profile: 'preparation-quoted-return',
+        pattern: 'Preparation pickup rehearsal accepted price follows the saved submission into a joint return',
+      },
       'joint-w2-app': {
         profile: 'joint-w2-app',
         pattern: 'Preparation pickup rehearsal Texas joint W-2 checked replacement in the actual Staff app',

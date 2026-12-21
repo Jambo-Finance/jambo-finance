@@ -217,11 +217,18 @@ button.workspace-directory-back{display:none}
  .workspace-main{padding:1rem}
  .workspace-session{padding:.875rem 1.25rem 0}
 }
+/* A tablet reading a return needs the page width more than a permanent menu. */
+@media(max-width:64rem){
+ .staff-workspace[data-staff-intake-detail]{display:block}
+ .staff-workspace[data-staff-intake-detail] .workspace-sidebar{display:none}
+ .staff-workspace[data-staff-intake-detail] .workspace-mobile-header{display:flex}
+ .workspace-mobile-header{align-items:center;gap:.8rem;padding:.75rem 1rem;background:var(--muted);border-bottom:1px solid var(--border)}
+ .workspace-mobile-header .workspace-brand{margin-inline-start:auto}
+}
 @media(max-width:44rem){
  .staff-workspace{display:block}
  .workspace-sidebar{display:none}
- .workspace-mobile-header{display:flex;align-items:center;gap:.8rem;padding:.75rem 1rem;background:var(--muted);border-bottom:1px solid var(--border)}
- .workspace-mobile-header .workspace-brand{margin-inline-start:auto}
+ .workspace-mobile-header{display:flex}
  .workspace-mobile-header .brand>span{font-size:.875rem}
  .workspace-mobile-header .brand img{height:1.75rem}
  .workspace-main{padding:.625rem .5rem .75rem}
@@ -709,7 +716,7 @@ button.workspace-directory-back{display:none}
  }
 }
 @container staff-work (min-width:49rem){
- .workspace-work-queues:has(>.workspace-work-detail){grid-template-columns:minmax(0,1fr) minmax(0,1.25fr)}
+ .workspace-work-queues:has(>.workspace-work-detail){grid-template-columns:minmax(20rem,35%) minmax(0,1fr);gap:1rem}
  .workspace-work-detail{position:sticky;inset-block-start:calc(var(--staff-chrome-block-size,0px) + .75rem)}
 }
 @container staff-work (width < 49rem){
@@ -813,14 +820,6 @@ button.workspace-directory-back{display:none}
 @container staff-work (width < 44rem){
  .workspace-intake-detail-title{flex:1 1 100%}
  .workspace-intake-detail-title>h1{flex:1}
- .workspace-work .workspace-panel.staff-intake-document-index{
-  padding:.125rem .25rem .375rem;
-  border:0;
-  border-radius:0;
-  background:none;
- }
- .workspace-work .staff-intake-document-index ol{gap:0 .125rem}
- .workspace-work .staff-intake-document-index a{padding-inline:.375rem}
 }
 .workspace-intake-card-heading>.workspace-actions{margin:0;gap:.5rem}
 .workspace-work :is(.workspace-work-rows,.workspace-work-skeleton).workspace-intake-card-list{
@@ -893,6 +892,116 @@ button.workspace-directory-back{display:none}
 }
 @media(prefers-reduced-transparency:reduce),(forced-colors:active){
  .workspace-work .workspace-intake-card-list>.workspace-task{background:var(--background);backdrop-filter:none}
+}
+
+/* Folio uses the existing queue and document choices as its index. Keep the
+   top navigation and the compact list/detail switch at their usual widths. */
+.staff-workspace[data-staff-folio] .workspace-content-column{
+ --workspace-panel-tint:91%;
+ --workspace-chrome-tint:88%;
+ --work-surface-padding:clamp(.75rem,1.5vw,1.375rem);
+ --workspace-panel-padding:var(--work-surface-padding);
+}
+.staff-workspace[data-staff-folio] :is(.workspace-work,.workspace-overview,.workspace-directory){gap:1rem}
+.staff-workspace[data-staff-folio] :is(.workspace-work-panel,.workspace-directory-roster,.workspace-directory-detail,.workspace-preparation){
+ border-radius:1rem;
+}
+.staff-workspace[data-staff-folio] :is(.workspace-work-detail,.workspace-directory-detail,.workspace-preparation .workspace-task){
+ background:var(--muted);
+ backdrop-filter:none;
+ font-variant-numeric:tabular-nums;
+}
+.staff-workspace[data-staff-folio] .workspace-nav-link[aria-current=page]{
+ background:var(--primary);
+ color:var(--primary-foreground);
+ box-shadow:none;
+}
+.staff-workspace[data-staff-folio] .workspace-work-item{
+ gap:.25rem;
+ padding:.75rem;
+ border-radius:.625rem;
+}
+.staff-workspace[data-staff-folio] .workspace-work-item>strong{font-size:1.0625rem;line-height:1.35}
+.staff-workspace[data-staff-folio] .workspace-preparation .workspace-work-rows{gap:.625rem}
+.staff-workspace[data-staff-folio] .workspace-preparation .workspace-work-rows>.workspace-task{
+ padding:clamp(.875rem,1.5vw,1.125rem);
+ border-inline-start:3px solid var(--primary);
+}
+.staff-workspace :is(.staff-intake-document-index,.workspace-work-item[aria-pressed=true],
+ .workspace-directory-member[aria-pressed=true],[data-staff-w2-source][aria-pressed=true]){
+ --foreground:#f8f5fc;
+ --muted-foreground:#e1d5f4;
+ background:#2e1a47;
+ color:var(--foreground);
+ border-color:#cdb8ff;
+ box-shadow:none;
+}
+.staff-workspace .staff-intake-document-index{--ring:#cdb8ff}
+.staff-workspace .staff-intake-document-index summary:focus-visible{outline-offset:-3px}
+.staff-workspace .workspace-work-item[aria-pressed=true] .workspace-work-type{color:#cdb8ff}
+@media(forced-colors:active){
+ .staff-workspace :is(.workspace-work-item,.workspace-directory-member,[data-staff-w2-source])[aria-pressed=true]{
+  outline:2px solid Highlight;
+  outline-offset:-4px;
+ }
+}
+/* Only show a rail when there is actually a worksheet to read beside it.
+   Each button still opens its own checked version through the existing handler. */
+#staff-w2-review [data-staff-w2-source]{
+ block-size:auto;
+ min-block-size:2.75rem;
+ padding:.75rem;
+ white-space:normal;
+}
+@container staff-work (min-width:76rem){
+ #staff-w2-review:has(>[data-staff-native-facts]):has(>ul>li:nth-child(2)){
+  display:grid;
+  grid-template-columns:minmax(13rem,18%) minmax(0,1fr);
+  align-items:start;
+  column-gap:1rem;
+  & > :is(h2,p){grid-column:1 / -1}
+  & > ul{
+   position:sticky;
+   inset-block-start:calc(var(--staff-chrome-block-size,0px) + 1rem);
+   grid-template-columns:minmax(0,1fr);
+   max-block-size:calc(100dvh - var(--staff-chrome-block-size,0px) - 2rem);
+   overflow:auto;
+   padding:.625rem;
+   background:#2e1a47;
+   border-radius:1rem;
+   --ring:#cdb8ff;
+  }
+  & [data-staff-w2-source]{
+   --foreground:#f8f5fc;
+   --muted-foreground:#e1d5f4;
+   color:var(--foreground);
+   background:transparent;
+   border-color:transparent;
+  }
+  & [data-staff-w2-source]:hover{background:#ffffff14}
+  & [data-staff-w2-source][aria-pressed=true]{
+   background:#ffffff21;
+   border-color:#cdb8ff;
+   box-shadow:inset .1875rem 0 #cdb8ff;
+  }
+ }
+}
+/* Focus keeps the checked copy opaque. Zoom scrolls the page inside its
+   own keyboard-accessible viewport without pushing the controls off screen. */
+.workspace-dialog:is([data-staff-submitted-preview],:has([data-preparation-preview])),
+.staff-workspace [data-preparation-facts]{
+ background:var(--background);
+ backdrop-filter:none;
+ font-variant-numeric:tabular-nums;
+}
+[data-preparation-preview] [role=region]>.overflow-auto[tabindex="0"]{
+ max-block-size:clamp(12rem,55dvh,56rem);
+}
+@media(min-width:64rem){
+ .staff-workspace [data-preparation-facts]>.grid:has([data-preparation-preview]){
+  grid-template-columns:minmax(0,1.45fr) minmax(20rem,1fr);
+  align-items:start;
+ }
 }
 
 /* Checked source and manual readings share the existing review dialog. */

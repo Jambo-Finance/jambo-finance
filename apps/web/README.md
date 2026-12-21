@@ -187,6 +187,53 @@ focused Texas receipt walkthrough, run `pnpm test account browser-guided-intake`
 with `JAMBO_ACCOUNT_COMPACT_WORKSHEET_PREVIEW=1` on disposable PostgreSQL and
 the trusted document processor profile.
 
+<a id="window-client-intake"></a>
+**Window · Client Intake.** The Dashboard and guided Intake share one
+Play/Pause button and the client padlock in navigation. The idle warning
+shows Keep working and Lock now. Back and Continue belong to the form.
+On phones, the panel has an 8 px inset on all sides at the default font
+size. Removing the photo toolbar freed 50 px for questions. Short screens,
+zoom and keyboards can use normal page scrolling. Documents and Review
+keep opaque reading surfaces. Steps reopens saved questions and returns
+to the original question when the intervening answers still apply.
+
+The first unanswered Filing screen can advance every ten seconds. Pause
+or answering stops it and the same tab remembers that choice without
+case details. Other steps start still. Reduced motion and data saving
+disable rotation. The records image shows only the lower half of the
+remaster, including during fades.
+
+Use the assigned isolated browser with fictional replies for these checks.
+
+- `JAMBO_ACCOUNT_WINDOW_LAYOUT=remasters pnpm test account browser-guided-intake`
+  checks responsive delivery, the loading view, controls and photo crops.
+  It shortens the slide wait only in the fixture. Use `remasters-wide` for
+  tablets and desktop only. The [December 20 crop check](../../docs/output/.tmp/account-browser/run-dGMrw1/review.json)
+  passed 60 Filing and 20 Household layouts in English and Swahili at
+  390×564, 390×844, 834×1194, 1194×834 and 1440×900. Both themes were
+  checked on Filing. All 30 folder views excluded the hand. No horizontal
+  overflow occurred. Controls were at least 44×44 px. All 18 assets matched
+  the manifest. Entry requested one AVIF, and no image loaded while access
+  was pending.
+- `JAMBO_ACCOUNT_WINDOW_LAYOUT=motion pnpm test account browser-guided-intake`
+  uses real timers. The [December 20 motion and lock check](../../docs/output/.tmp/account-browser/run-mL4Jsc/review.json)
+  observed a 9.99-second first change, pause on focus, remembered pause,
+  reduced motion, data saving, session warning, renewal and manual lock.
+  Twenty Play and twenty Pause actions per language at 390 and 1440 px
+  gave 160 warm actions with zero failures. The slowest group p95 was
+  34.91 ms from click to state change. All four Documents and Review
+  checks stayed still.
+- `JAMBO_ACCOUNT_WINDOW_LAYOUT=1 pnpm test account browser-guided-intake`
+  covers grouped questions, Steps, zoom and Review. The [earlier layout
+  check](../../docs/output/.tmp/account-browser/run-65qymC/review.json)
+  predates the navigation revision.
+
+All 84 Account Intake tests, strict Web types and scoped lint passed.
+Vale reported no findings on the six English control and playback strings.
+The two December 20 runs made no external requests and logged no browser
+errors. The temporary apps and browsers closed. The checks used simulated
+sessions and exclude physical devices, live timing and real submissions.
+
 For the first W-2, `JAMBO_ACCOUNT_FRESH_CUSTOMER=1 pnpm test account browser-guided-intake`
 uses native signup and Dashboard Start on disposable PostgreSQL, simulated
 release storage and the trusted processor profile. Keep the ordinary Staff
@@ -215,6 +262,18 @@ the main website's single-draft upload setting offline. It uses fictional
 storage and access records. It checks the selected owner, rejects a different
 draft or conflicting settings, and keeps development signup restricted.
 See the [hosted test prerequisites](../../docs/architecture/DEVELOPMENT_HANDOFF.md#development-upload-selection).
+
+<a id="payer-offer-receipt"></a>
+For the [case price handoff](src/features/tax-filing-cases/README.md#preparation-terms-and-start),
+the Account client requires the complete ordinary Send receipt and its matching
+signed-in viewer. An assigned founder's direct $150 offer uses its own offer ID
+as price authority. The Staff path retains a separate founder approval. Both use
+the exact returned price, terms and revision for explicit payer acceptance.
+The [Account route check](tests/browser/account.test.mjs#L5692) uses the current
+Case price model, with fictional service calls. It verified direct and separate
+approval, an exact acceptance retry, fresh acceptance after a revised offer and
+refusal for a different viewer, stale session or practice receipt. The saved
+Send stayed intact.
 
 #### Before ordinary joint Review
 
@@ -315,6 +374,36 @@ Use `JAMBO_ACCOUNT_NAMED_HOUSEHOLD=wording` with the same check for the
 [Swahili panel and bilingual renewal result](../../docs/output/.tmp/intensive-sprint-2026-12-05/household-in-app-tn680_28/run-4_97fhpr/native-automatic-receipts-JJXkJw/restart-proof.json).
 When the named people changed, both languages asked for confirmation again
 and left all three choices unselected. The first draft showed no renewal prompt.
+
+<a id="first-time-household"></a>
+Run `JAMBO_ACCOUNT_NAMED_HOUSEHOLD=first-time pnpm test account browser-guided-intake`
+with the same two notice switches off. This uses the existing blank fictional
+draft, actual Case saves and an isolated database. The
+[bilingual phone check](../../docs/output/.tmp/account-browser/run-fbOQms/review.json)
+at 390×699 passed blank name, date of birth and relationship on one screen,
+first-error focus, applicable follow-up questions, one named custody exception,
+and a direct return to Review after a changed name required confirmation again.
+Revision 9 retained the other person's exception. Explicit zero dependents saved
+revision 10 with no hidden names or active confirmation stamps and reopened with
+the document receipt list still empty. The earlier [native attempt](../../docs/output/.tmp/account-browser/run-gGZ1sT/review.json)
+exposed the Client's refusal of an otherwise valid zero-person acknowledgement.
+The corrected controller accepted only the exact cleared answer with an empty
+confirmation envelope. All 84 Account Intake checks passed, including refusal
+of stale people, stale stamps, a missing envelope and changed answers, and
+retention of an existing file receipt in the isolated controller check. Strict
+types, scoped lint and the two new English action labels' Vale check passed.
+
+The final native run used the [Case PostgreSQL setup](src/features/tax-filing-cases/README.md#named-household-confirmation)
+after macOS shared memory was full. Twenty warm unchanged returns to Review
+measured p95 of 33.72 ms from the click to the visible Review, with no failures.
+Actual Save duration, cold entry, live and physical-device timing remain
+unmeasured. No upload or Send ran. The [native receipt](../../docs/output/.tmp/account-browser/native-automatic-receipts-5ojVXq/restart-proof.json)
+records 10 commands, no handoff and closed resources. The temporary
+apps, database, container and tooling were removed. Docker Desktop was returned
+to its initial stopped state. The temporary simulated-response check and its
+three superseded output folders were removed after the stronger native proof.
+Earlier saved-submission immutability is covered by Case's separate check.
+
 The [joined requested-files check](../../docs/output/.tmp/staff-tablet-attachments-EG51Ds/result.json)
 verified the title, chooser and unavailable link in both languages, one saved
 receipt after reload, and the assigned Staff member's checked copy.

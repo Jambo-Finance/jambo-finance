@@ -5,7 +5,6 @@ import { isAPIError } from 'better-auth/api';
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { manualFilingEvidence as evidence, manualFilingEvent as events, manualFilingGrant as grants } from '../../database/tax-filing-case-manual-filing';
-import { workspaceMembership } from '../../database/staff-workspace';
 import { taxFilingCase, taxFilingCaseClientAccess } from '../../database/tax-filing-cases';
 import type { ClientFilingSummary } from '../../features/tax-filing-cases/filing-attempt-contract';
 import type { CurrentSessionBinding } from '../authentication/current-session';
@@ -179,6 +178,9 @@ async function authorizeNewCheckOrAttempt(tx: Tx, packet: Evidence, policy: Manu
   const approval = admitted ?? await readApprovedReturnInTransaction(tx, { taxFilingCaseId: caseId,
     returnVersionId, reviewRevision }, policy.reviewedReturn);
   if (approval.record.version.returnVersionId !== returnVersionId || approval.record.reviewRevision !== reviewRevision) accessDenied();
+  const unsignedForm = approval.record.version.form8879;
+  if (lane === 'office' && unsignedForm
+    && (artifactVersionId === unsignedForm.artifactVersionId || artifactSha256 === unsignedForm.sha256)) accessDenied();
   if (!approval.record.version.results.some(result => (result.jurisdiction === 'federal' ? 'federal' : result.stateCode) === jurisdiction)) {
     accessDenied();
   }
@@ -193,20 +195,16 @@ async function assertPredicate(tx: Tx, predicate: SQL<boolean>) {
   if ((await tx.execute(sql`SELECT ${predicate} AS admitted`)).rows[0]?.admitted !== true) accessDenied();
 }
 
-function twoChecks(scope: JurisdictionScope, packageEvidenceId: string, releaser: string, releaseGrantId: string, occurredAt: Date) {
-  // Both recorded checks must still belong to their exact active grants.
-  const activeCheck = (kind: Grant['scope'], actor: SQL) => sql<boolean>`EXISTS (SELECT 1 FROM ${events}
+// The verified founder must have checked this package before transmission.
+// An earlier Staff check can stay in the history but cannot stand in for it.
+function releaseCheck(release: Grant, packageId: string, occurredAt: Date) {
+  return sql<boolean>`EXISTS (SELECT 1 FROM ${events}
     JOIN ${grants} ON ${grants.id} = ${events.grantId}
-    JOIN ${workspaceMembership} ON ${workspaceMembership.userId} = ${events.actorUserId}
-      AND ${workspaceMembership.revision} = ${grants.membershipRevision}
-    WHERE ${eventScope(scope)} AND ${events.jurisdiction} = ${scope.jurisdiction}
-      AND ${events.packageEvidenceId} = ${packageEvidenceId} AND ${events.action} = 'confirm-check'
-      AND ${events.recordedAt} <= ${occurredAt.toISOString()}::timestamptz
-      AND ${grants.scope} = ${kind} AND ${grants.userId} = ${events.actorUserId}
-      AND ${workspaceMembership.state} = 'active' AND ${grants.revokedAt} IS NULL
-      AND ${grants.grantedAt} <= clock_timestamp() AND ${grants.expiresAt} > clock_timestamp() AND ${actor})`;
-  return sql<boolean>`(${activeCheck('check', sql`${events.actorUserId} <> ${releaser}`)})
-    AND (${activeCheck('release', sql`${events.actorUserId} = ${releaser} AND ${grants.id} = ${releaseGrantId}`)})`;
+    WHERE ${eventScope(release)} AND ${events.jurisdiction} = ${release.jurisdiction}
+      AND ${events.actorUserId} = ${release.userId} AND ${events.packageEvidenceId} = ${packageId}
+      AND ${events.action} = 'confirm-check' AND ${events.recordedAt} <= ${occurredAt.toISOString()}::timestamptz
+      AND ${currentGrant(release, release.userId, release.membershipRevision)}
+      AND (${grants.scope} = 'check' OR (${grants.scope} = 'release' AND ${grants.id} = ${release.id})))`;
 }
 
 async function latestRevision(tx: Tx, scope: JurisdictionScope) {
@@ -456,7 +454,7 @@ function actionFor(kind: Evidence['kind']): Action {
 type EvidenceCommand = Pick<ReturnType<typeof parseCommand>, 'action' | 'attemptId' | 'previousAttemptId'>;
 
 async function stageEvidence(tx: Tx, scope: JurisdictionScope, record: Evidence, grant: Grant, command: EvidenceCommand,
-  policy: ManualFilingPolicy, id: string, admitted?: Approval) {
+  policy: ManualFilingPolicy, id: string, founder: boolean, admitted?: Approval) {
   const packageEvidenceId = record.kind === 'release-package' ? record.id : record.packageEvidenceId;
   if (!packageEvidenceId) accessDenied();
 
@@ -474,16 +472,23 @@ async function stageEvidence(tx: Tx, scope: JurisdictionScope, record: Evidence,
     if (!previous || !start || !start.attemptNumber || start.packageEvidenceId !== packageEvidenceId
       || start.transmissionBindingId !== record.transmissionBindingId || start.returnVersionId !== record.returnVersionId
       || start.reviewRevision !== record.reviewRevision) changed('FILING_EVIDENCE_CHANGED');
-    if (command.action === 'record-acknowledgment'
-      && (start.actorUserId === grant.userId || previous.actorUserId === grant.userId)) accessDenied();
     if (command.action === 'record-acknowledgment' ? previous.outcome !== 'SUBMITTED'
       : previous.outcome !== 'TRANSMISSION_UNCONFIRMED' || record.outcome === 'TRANSMISSION_UNCONFIRMED') {
       changed('FILING_EVIDENCE_CHANGED');
     }
-    const [earlierProof] = await tx.select({ providerReturnId: evidence.providerReturnId,
-      providerTransmissionId: evidence.providerTransmissionId, occurredAt: evidence.occurredAt })
-      .from(evidence).where(eq(evidence.id, previous.evidenceId));
-    if (!earlierProof || !followsFilingEvidence(record, earlierProof)) changed('FILING_EVIDENCE_CHANGED');
+    const earlierProof = await readEvidence(tx, scope, previous.evidenceId);
+    if (!followsFilingEvidence(record, earlierProof)) changed('FILING_EVIDENCE_CHANGED');
+    const proofs = [completion, retainedEvidence(scope, packageEvidenceId), retainedEvidence(scope, previous.evidenceId)];
+    if (start.id !== previous.id) proofs.push(retainedEvidence(scope, start.evidenceId));
+    if (command.action === 'record-acknowledgment') {
+      // An independent recorder needs only reconciliation access. A founder
+      // recording their own transmission must retain both exact permissions.
+      const releases = new Set([start, previous].filter(event => event.actorUserId === grant.userId).map(event => event.grantId));
+      if (releases.size && !founder) accessDenied();
+      for (const id of releases) proofs.push(grantPredicate({ ...grant, id, scope: 'release' }));
+    }
+    completion = sql<boolean>`(${sql.join(proofs, sql`) AND (`)})`;
+    await assertPredicate(tx, completion);
     [attemptId, attemptNumber, previousAttemptId] = [start.id, start.attemptNumber, start.previousAttemptId];
   } else {
     const previous = await latestAttemptEvent(tx, scope);
@@ -495,15 +500,17 @@ async function stageEvidence(tx: Tx, scope: JurisdictionScope, record: Evidence,
     if (record.returnVersionId !== packet.returnVersionId || record.reviewRevision !== packet.reviewRevision
       || record.occurredAt < packet.verifiedAt) changed('FILING_EVIDENCE_CHANGED');
     const authority = await authorizeNewCheckOrAttempt(tx, packet, policy, admitted);
-    const checks = twoChecks(scope, packageEvidenceId, grant.userId, grant.id, record.occurredAt);
-    await assertPredicate(tx, checks);
-    completion = sql<boolean>`(${completion}) AND (${authority}) AND (${checks})`;
+    const check = releaseCheck(grant, packageEvidenceId, record.occurredAt);
+    completion = sql<boolean>`(${completion}) AND (${authority}) AND (${check})`;
+    if (previous) completion = sql<boolean>`(${completion}) AND (${retainedEvidence(scope, previous.evidenceId)})`;
+    await assertPredicate(tx, completion);
     [attemptId, attemptNumber, previousAttemptId] = [id, (previous?.attemptNumber ?? 0) + 1, previous?.attemptId ?? null];
   }
   return { completion, packageEvidenceId, attemptId, attemptNumber, previousAttemptId };
 }
 
-async function readOffers(tx: Tx, scope: JurisdictionScope, policy: ManualFilingPolicy, admitted: Approval, currentGrants: readonly Grant[]) {
+async function readOffers(tx: Tx, scope: JurisdictionScope, policy: ManualFilingPolicy, admitted: Approval,
+  currentGrants: readonly Grant[], founder: boolean) {
   const latest = await latestAttemptEvent(tx, scope);
   const { returnVersionId } = admitted.record.version, { reviewRevision } = admitted.record;
   const allowed = Object.entries(grantScopes).filter(([, scopes]) => currentGrants.some(grant => [...scopes].includes(grant.scope)))
@@ -531,7 +538,7 @@ async function readOffers(tx: Tx, scope: JurisdictionScope, policy: ManualFiling
     if (action === 'record-acknowledgment' && !attemptId) continue;
     const previousAttemptId = action === 'record-transmission' && !attemptId ? latest?.attemptId ?? null : null;
     try {
-      const staged = await stageEvidence(tx, scope, row, grant, { action, attemptId, previousAttemptId }, policy, row.id, admitted);
+      const staged = await stageEvidence(tx, scope, row, grant, { action, attemptId, previousAttemptId }, policy, row.id, founder, admitted);
       offers.set(action, { offer: { action, evidenceId: row.id, expectedGrantId: grant.id, attemptId, previousAttemptId,
         returnVersionId: row.returnVersionId, reviewRevision: row.reviewRevision, outcome: row.outcome }, completion: staged.completion });
     } catch (error) {
@@ -593,7 +600,7 @@ export function readStaffManualFiling(headers: Headers, value: unknown, policy: 
     const approval = await readApprovedReturnInTransaction(tx, { taxFilingCaseId: scope.caseId, returnVersionId, reviewRevision }, policy.reviewedReturn);
     const history = await tx.select().from(events).where(and(eventScope(scope), eq(events.jurisdiction, scope.jurisdiction)))
       .orderBy(desc(events.revision)).limit(50);
-    const offers = await readOffers(tx, scope, policy, approval, grantsForViewer);
+    const offers = await readOffers(tx, scope, policy, approval, grantsForViewer, membership.role === 'admin');
     completion = sql<boolean>`(${sql.join([approval.currentSourcePredicate, ...grantsForViewer.map(grantPredicate),
       ...offers.map(item => item.completion)], sql`) AND (`)})`;
     return { viewer: expectedViewer, taxFilingCaseId: scope.caseId, jurisdiction: scope.jurisdiction, lane: scope.lane,
@@ -633,7 +640,7 @@ export function recordManualFilingEvidence(headers: Headers, value: unknown, pol
     const record = await readEvidence(tx, scope, command.evidenceId);
     if (record.kind !== kinds[command.action]) accessDenied();
     const id = randomUUID();
-    const staged = await stageEvidence(tx, scope, record, grant, command, policy, id);
+    const staged = await stageEvidence(tx, scope, record, grant, command, policy, id, membership.role === 'admin');
     const { packageEvidenceId, attemptId, attemptNumber, previousAttemptId } = staged;
     completion = staged.completion;
     const inserted = await tx.execute(sql`INSERT INTO ${events}

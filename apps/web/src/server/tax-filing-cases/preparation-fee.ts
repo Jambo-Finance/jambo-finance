@@ -36,11 +36,18 @@ type VerifiedEvent = ProviderInvoice & Money & Readonly<{
   providerEvidenceRef: string; status: Event['status']; occurredAt: Date;
 }>;
 type OfficeEvidenceAuthority = Readonly<{ caseId: string }>;
+type SettlementReview = Readonly<{
+  /** Confirm the recorded issuer and rule out exceptions and holds from the
+   * retained provider records under the Case lock. Never contact a provider. */
+  isRoutineSettlement?(transaction: Tx, selection: FeeApproval & CheckoutInvoice & Readonly<{
+    termsId: string; payerUserId: string; issuerUserId: string; providerEvidenceRef: string; occurredAt: Date;
+  }>): Promise<boolean>;
+}>;
 
 /** The two readers examine already verified evidence on this transaction. The
  * caller supplies no status or payment destination. Neither reader contacts a
  * provider while locks are held. Missing evidence closes the operation. */
-export type PreparationFeePolicy = Readonly<{
+export type PreparationFeePolicy = SettlementReview & Readonly<{
   reviewedReturn: ReviewedReturnPolicy;
   termsId: string;
   providerAccountId: string;
@@ -53,6 +60,7 @@ export type PreparationFeePolicy = Readonly<{
  * Those identifiers must be distinct from the rehearsal selections. */
 export type PreparationFeeReadPolicy = Pick<PreparationFeePolicy, 'reviewedReturn' | 'termsId' | 'providerAccountId' | 'officeEvidence'>
   & Readonly<{ caseId: string; lane: 'office' | 'rehearsal' }>;
+export type StaffPreparationFeePolicy = PreparationFeeReadPolicy & SettlementReview;
 
 type CheckoutInvoice = InvoiceEvidenceScope & Money & Readonly<{ invoiceId: string }>;
 type VerifiedCheckout = CheckoutInvoice & Readonly<{ checkoutUrl: string; verifiedAt: Date; expiresAt: Date }>;
@@ -172,6 +180,19 @@ function assertFee(current: Approved, amountCents: number) {
   if (current.record.version.agreedPreparationFeeCents !== amountCents) changed('PREPARATION_FEE_CHANGED');
 }
 
+type AgreedFee = Pick<Agreement, 'termsId' | 'payerUserId' | 'payerAccessRevision' | 'returnVersionId' | 'reviewRevision'
+  | 'amountCents' | 'currency'>;
+
+async function currentAgreement(transaction: Tx, caseId: string, agreement: AgreedFee, policy: PreparationFeePolicy) {
+  if (agreement.termsId !== uuid(policy.termsId)) changed('PREPARATION_FEE_TERMS_CHANGED');
+  const payer = await namedPayer(transaction, caseId, agreement.payerUserId);
+  if (payer.revision !== agreement.payerAccessRevision) changed('PREPARATION_FEE_PAYER_CHANGED');
+  const current = await readApprovedReturnInTransaction(transaction, { taxFilingCaseId: caseId,
+    returnVersionId: agreement.returnVersionId, reviewRevision: agreement.reviewRevision }, policy.reviewedReturn);
+  assertFee(current, agreement.amountCents);
+  return sql<boolean>`(${payer.predicate}) AND (${current.currentSourcePredicate})`;
+}
+
 function actorMatches(userId: string, sessionId: string, actor: Viewer) {
   return userId === actor.userId && sessionId === actor.sessionId;
 }
@@ -217,7 +238,9 @@ function officeEvidenceScope(binding: OfficeEvidenceBinding) {
 function currentOfficeEvidenceQuery(transaction: Tx, scope: SQL | undefined) {
   const successor = alias(preparationFeeEvidence, 'fee_evidence_successor');
   return transaction.select({
-    id: preparationFeeEvidence.id, action: preparationFeeEvidence.action,
+    id: preparationFeeEvidence.id, action: preparationFeeEvidence.action, kind: preparationFeeEvidence.kind,
+    invoiceId: preparationFeeEvidence.invoiceId, providerAccountId: preparationFeeEvidence.providerAccountId,
+    providerInvoiceRef: preparationFeeEvidence.providerInvoiceRef,
     providerEvidenceRef: preparationFeeEvidence.providerEvidenceRef, amountCents: preparationFeeEvidence.amountCents,
     currency: preparationFeeEvidence.currency, status: preparationFeeEvidence.status,
     occurredAt: preparationFeeEvidence.occurredAt, verifiedAt: preparationFeeEvidence.verifiedAt,
@@ -250,6 +273,45 @@ async function hasCurrentOfficeFeeEvidence(transaction: Tx, invoice: OfficeInvoi
     && eventProof.occurredAt.getTime() === event.occurredAt.getTime();
 }
 
+type IssuedInvoice = Pick<Invoice, 'id' | 'agreementId' | 'providerAccountId' | 'providerInvoiceRef' | 'issuedAt' | 'issuedByUserId'>;
+
+async function clearedSettlement(transaction: Tx, policy: SettlementReview, taxFilingCaseId: string,
+  agreement: AgreedFee, invoice: IssuedInvoice, event: Pick<Evidence, 'providerEvidenceRef' | 'occurredAt'>) {
+  return typeof policy.isRoutineSettlement === 'function' && await policy.isRoutineSettlement(transaction, {
+    taxFilingCaseId, returnVersionId: agreement.returnVersionId, reviewRevision: agreement.reviewRevision,
+    termsId: agreement.termsId, payerUserId: agreement.payerUserId, issuerUserId: invoice.issuedByUserId,
+    agreementId: invoice.agreementId, invoiceId: invoice.id, providerAccountId: invoice.providerAccountId,
+    providerInvoiceRef: invoice.providerInvoiceRef, amountCents: agreement.amountCents, currency: agreement.currency,
+    providerEvidenceRef: event.providerEvidenceRef, occurredAt: new Date(event.occurredAt),
+  }) === true;
+}
+
+// Only a first, unambiguous settlement can be recorded by its invoice issuer.
+// Replacements, competing reports and withdrawals need a different reviewer.
+async function issuerSettlement(transaction: Tx, policy: PreparationFeePolicy, taxFilingCaseId: string,
+  agreement: AgreedFee, invoice: IssuedInvoice & Partial<Pick<Invoice, 'grantId'>>,
+  membershipRevision: number, evidenceId: string, event: Pick<Evidence, 'providerEvidenceRef' | 'status' | 'occurredAt'>) {
+  if (event.status !== 'settled' || !policy.isRoutineSettlement || !policy.reviewedReturn.deployment) accessDenied();
+  const { id: invoiceId, agreementId, providerAccountId, providerInvoiceRef, issuedByUserId } = invoice;
+  const source = { agreementId, invoiceId, providerAccountId, providerInvoiceRef,
+    amountCents: agreement.amountCents, currency: agreement.currency };
+  // The registrar sees the issuer and the single active issue permission.
+  // When saving the ledger entry Web also matches the original permission ID.
+  const [issue] = await transaction.select({ id: preparationFeeGrant.id }).from(preparationFeeGrant)
+    .where(and(activeFeeGrant(taxFilingCaseId, issuedByUserId, membershipRevision), eq(preparationFeeGrant.scope, 'issue'),
+      invoice.grantId ? eq(preparationFeeGrant.id, invoice.grantId) : undefined));
+  if (!issue || !await hasCurrentOfficeFeeEvidence(transaction, { ...source, issuedAt: invoice.issuedAt })) accessDenied();
+  const [conflict] = await transaction.select({ id: preparationFeeEvidence.id }).from(preparationFeeEvidence)
+    .where(and(eq(preparationFeeEvidence.agreementId, agreementId), or(
+      and(eq(preparationFeeEvidence.kind, 'invoice'), ne(preparationFeeEvidence.providerInvoiceRef, providerInvoiceRef)),
+      and(eq(preparationFeeEvidence.kind, 'event'), ne(preparationFeeEvidence.id, evidenceId))))).limit(1);
+  if (conflict) accessDenied();
+  const current = await currentAgreement(transaction, taxFilingCaseId, agreement, policy);
+  if (!await clearedSettlement(transaction, policy, taxFilingCaseId, agreement, invoice, event)) accessDenied();
+  return sql<boolean>`(${current}) AND EXISTS (SELECT 1 FROM ${preparationFeeGrant}
+    WHERE ${grantScope(taxFilingCaseId, issue.id, issuedByUserId, membershipRevision, 'issue')})`;
+}
+
 /** The caller holds the Case lock. No provider references enter this view. */
 async function readFeeInvoiceView(tx: Tx, approval: FeeApproval, payer: Awaited<ReturnType<typeof namedPayer>>,
   policy: PreparationFeeReadPolicy): Promise<(Money & { status: FeeStatus; issuedAt: string }) | null> {
@@ -279,29 +341,51 @@ async function readFeeInvoiceView(tx: Tx, approval: FeeApproval, payer: Awaited<
     issuedAt: invoice.issuedAt.toISOString() };
 }
 
-export function readStaffPreparationFee(headers: Headers, value: unknown, policy: PreparationFeeReadPolicy) {
-  const row = inputObject(value, approvalKeys);
-  if (Object.keys(row).length !== approvalKeys.length) invalidInput();
-  const input = approval(row), { taxFilingCaseId, returnVersionId, reviewRevision, expectedViewer } = input;
+type FeeGrant = Pick<Grant, 'id' | 'scope'>;
+type ApprovedStaffFee = {
+  transaction: Tx; payer: Awaited<ReturnType<typeof namedPayer>>; approved: Approved; founder: boolean;
+  grants: FeeGrant[]; requireGrant(grant: FeeGrant): void;
+};
+
+function withApprovedStaffFee<T>(headers: Headers, input: ReturnType<typeof approval>, policy: PreparationFeeReadPolicy,
+  write: boolean, work: (current: ApprovedStaffFee) => Promise<T>) {
+  const { taxFilingCaseId, expectedViewer } = input;
   if (!matchesFeeReadScope(taxFilingCaseId, policy)) accessDenied();
   let completion: SQL<boolean> | undefined;
   return withWorkspaceActor(headers, { expectedViewer, async completionCheck() {
     if (!completion) accessDenied();
     return completion;
-  } }, async ({ transaction, binding, membership }) => {
-    await lockTaxFilingCase(transaction, taxFilingCaseId, false);
+  } }, async ({ transaction, binding, membership, assertLive }) => {
+    await lockTaxFilingCase(transaction, taxFilingCaseId, write);
+    await assertLive();
     if (!membership) accessDenied();
     const scope = and(activeFeeGrant(taxFilingCaseId, binding.userId, membership.revision),
       inArray(preparationFeeGrant.scope, ['issue', 'reconcile']));
-    const [grant] = await transaction.select({ id: preparationFeeGrant.id }).from(preparationFeeGrant).where(scope).limit(1);
-    if (!grant) accessDenied();
+    const grants = await transaction.select({ id: preparationFeeGrant.id, scope: preparationFeeGrant.scope })
+      .from(preparationFeeGrant).where(scope);
+    if (!grants.length) accessDenied();
     const payer = await namedPayer(transaction, taxFilingCaseId);
     const approved = await readApprovedReturnInTransaction(transaction, input, policy.reviewedReturn);
-    const invoice = await readFeeInvoiceView(transaction, input, payer, policy);
-    if (invoice) assertFee(approved, invoice.amountCents);
     completion = sql<boolean>`EXISTS (SELECT 1 FROM ${preparationFeeGrant} WHERE ${scope})
       AND (${payer.predicate}) AND (${approved.currentSourcePredicate})`;
-    return { viewer: expectedViewer, taxFilingCaseId, returnVersionId, reviewRevision, lane: policy.lane, invoice };
+    return work({ transaction, payer, approved, founder: membership.role === 'admin', grants, requireGrant(grant) {
+      const exact = grantScope(taxFilingCaseId, grant.id, binding.userId, membership.revision, grant.scope);
+      completion = sql<boolean>`(${completion}) AND EXISTS (SELECT 1 FROM ${preparationFeeGrant} WHERE ${exact})`;
+    } });
+  });
+}
+
+function staffFeeBinding(input: ReturnType<typeof approval>, policy: PreparationFeeReadPolicy) {
+  const { taxFilingCaseId, returnVersionId, reviewRevision, expectedViewer } = input;
+  return { viewer: expectedViewer, taxFilingCaseId, returnVersionId, reviewRevision, lane: policy.lane };
+}
+
+export function readStaffPreparationFee(headers: Headers, value: unknown, policy: PreparationFeeReadPolicy) {
+  const input = approval(inputObject(value, approvalKeys));
+  return withApprovedStaffFee(headers, input, policy, false, async ({ transaction, payer, approved }) => {
+    const invoice = await readFeeInvoiceView(transaction, input, payer, policy);
+    if (invoice) assertFee(approved, invoice.amountCents);
+    return { ...staffFeeBinding(input, policy), invoice };
   });
 }
 
@@ -543,6 +627,136 @@ export function acceptOwnPreparationFeeCheckout(headers: Headers, value: unknown
   return acceptAgreement(headers, input, admitCheckoutPolicy(input.taxFilingCaseId, suppliedPolicy));
 }
 
+// Call only after checking the grant, proof and prior history under the Case write lock.
+async function appendInvoice(transaction: Tx, actor: Viewer, grantId: string, requestId: string,
+  source: InvoiceEvidenceScope, issuedAt: Date, recordedAt: Date) {
+  const [saved] = await transaction.insert(preparationFeeInvoice).values({ id: requestId, agreementId: source.agreementId,
+    providerAccountId: source.providerAccountId, providerInvoiceRef: source.providerInvoiceRef,
+    issuedByUserId: actor.userId, issuedBySessionId: actor.sessionId, grantId, issuedAt, recordedAt,
+  }).onConflictDoNothing().returning();
+  if (!saved) changed('PREPARATION_FEE_INVOICE_CONFLICT');
+  return saved;
+}
+
+async function appendFeeEvent(transaction: Tx, actor: Viewer, grantId: string, requestId: string,
+  invoice: Invoice, evidence: OfficeResultRecord, sequence: number, recordedAt: Date) {
+  const [saved] = await transaction.insert(preparationFeeEvent).values({ id: requestId, invoiceId: invoice.id,
+    providerAccountId: invoice.providerAccountId, providerEvidenceRef: evidence.providerEvidenceRef, sequence,
+    status: evidence.status, amountCents: evidence.amountCents, currency: evidence.currency, occurredAt: evidence.occurredAt,
+    recordedAt, actorUserId: actor.userId, actorSessionId: actor.sessionId, grantId,
+  }).onConflictDoNothing().returning();
+  if (!saved) changed('PREPARATION_FEE_EVENT_CONFLICT');
+  return saved;
+}
+
+type StaffFeeAction = 'record-invoice' | 'record-settlement';
+type StaffFeeCommand = { action: StaffFeeAction; evidenceId: string; expectedGrantId: string; requestId: string };
+type StaffFeeOffer = Omit<StaffFeeCommand, 'requestId'> & Money;
+
+// A provider reference uniquely identifies one verified proof per merchant
+// and kind. The browser only sees that proof's internal ID. Resolve the offer
+// again on write, including on retries, while the same Case is locked.
+async function routineStaffFee(current: ApprovedStaffFee, input: ReturnType<typeof approval>,
+  policy: StaffPreparationFeePolicy, command?: StaffFeeCommand): Promise<StaffFeeOffer | null> {
+  const { transaction: tx, payer, approved, grants, founder, requireGrant } = current;
+  const { taxFilingCaseId, returnVersionId, reviewRevision, expectedViewer } = input;
+  const issue = grants.find(grant => grant.scope === 'issue');
+  const reconcile = grants.find(grant => grant.scope === 'reconcile');
+  if (payer.userId === expectedViewer.userId || command && command.expectedGrantId !==
+    (command.action === 'record-invoice' ? issue : reconcile)?.id) accessDenied();
+  const [agreement] = await tx.select().from(preparationFeeAgreement).where(and(
+    eq(preparationFeeAgreement.caseId, taxFilingCaseId), eq(preparationFeeAgreement.returnVersionId, returnVersionId),
+    eq(preparationFeeAgreement.reviewRevision, reviewRevision), eq(preparationFeeAgreement.payerUserId, payer.userId),
+    eq(preparationFeeAgreement.payerAccessRevision, payer.revision), eq(preparationFeeAgreement.termsId, uuid(policy.termsId))));
+  if (!agreement) return null;
+  assertFee(approved, agreement.amountCents);
+
+  const proofs = await currentOfficeEvidenceQuery(tx, and(eq(preparationFeeEvidence.agreementId, agreement.id),
+    inArray(preparationFeeEvidence.kind, ['invoice', 'event']))).limit(3);
+  const issued = proofs.find(row => row.kind === 'invoice');
+  const payment = proofs.find(row => row.kind === 'event');
+  if (!issued || proofs.length !== (payment ? 2 : 1) || issued.providerAccountId !== uuid(policy.providerAccountId)
+    || issued.providerEvidenceRef !== issued.providerInvoiceRef || !isCurrentOfficeProof(issued, agreement)) return null;
+  const now = await databaseNow(tx);
+  if (!validTime(issued.occurredAt, agreement.acceptedAt, now) || !issued.verifiedAt
+    || !validTime(issued.verifiedAt, issued.occurredAt, now)) return null;
+  const [invoice, competing] = await tx.select().from(preparationFeeInvoice)
+    .where(eq(preparationFeeInvoice.agreementId, agreement.id)).limit(2);
+  if (competing || invoice && (invoice.providerAccountId !== issued.providerAccountId
+    || invoice.providerInvoiceRef !== issued.providerInvoiceRef || invoice.issuedAt.getTime() !== issued.occurredAt.getTime())
+    || await hasOutstandingFee(tx, taxFilingCaseId, agreement.id, true, invoice?.id)) return null;
+
+  const previous = invoice && await latestEvent(tx, invoice.id);
+  const replay = command && (await tx.execute(sql`SELECT 1 FROM ${preparationFeeInvoice}
+      WHERE ${preparationFeeInvoice.id} = ${command.requestId}
+    UNION ALL SELECT 1 FROM ${preparationFeeEvent} WHERE ${preparationFeeEvent.id} = ${command.requestId}`)).rows.length;
+  if (command && replay) {
+    const matches = command.action === 'record-invoice'
+      ? invoice?.id === command.requestId && invoice.grantId === command.expectedGrantId && issued.id === command.evidenceId
+        && actorMatches(invoice.issuedByUserId, invoice.issuedBySessionId, expectedViewer)
+      : previous?.id === command.requestId && previous.grantId === command.expectedGrantId
+        && payment?.id === command.evidenceId && previous.providerEvidenceRef === payment.providerEvidenceRef
+        && actorMatches(previous.actorUserId, previous.actorSessionId, expectedViewer);
+    if (replay !== 1 || !matches) changed('REQUEST_KEY_REUSED');
+  }
+  const money = { amountCents: agreement.amountCents, currency: agreement.currency };
+  if (!invoice || command?.action === 'record-invoice') {
+    if (!issue || invoice && !replay || !invoice && payment
+      || command && (command.action !== 'record-invoice' || command.evidenceId !== issued.id)) return null;
+    requireGrant(issue);
+    if (command && !replay) await appendInvoice(tx, expectedViewer, issue.id, command.requestId,
+      { ...issued, agreementId: agreement.id }, issued.occurredAt, now);
+    return { action: 'record-invoice', evidenceId: issued.id, expectedGrantId: issue.id, ...money };
+  }
+  if (!reconcile || !payment || payment.status !== 'settled' || !isCurrentOfficeProof(payment, agreement)
+    || payment.providerAccountId !== invoice.providerAccountId || payment.providerInvoiceRef !== invoice.providerInvoiceRef
+    || payment.invoiceId !== invoice.id || !validTime(payment.occurredAt, invoice.issuedAt, now)
+    || !payment.verifiedAt || !validTime(payment.verifiedAt, payment.occurredAt, now)
+    || command && command.evidenceId !== payment.id
+    || previous && (!replay || previous.sequence !== 1 || previous.status !== 'settled'
+      || previous.amountCents !== agreement.amountCents || previous.currency !== agreement.currency
+      || previous.occurredAt.getTime() !== payment.occurredAt.getTime())) return null;
+  if (invoice.issuedByUserId === expectedViewer.userId) {
+    if (!founder || !issue || issue.id !== invoice.grantId) {
+      if (command) accessDenied();
+      return null;
+    }
+    requireGrant(issue);
+  }
+  if (!await clearedSettlement(tx, policy, taxFilingCaseId, agreement, invoice, payment)) {
+    if (command) accessDenied();
+    return null;
+  }
+  requireGrant(reconcile);
+  if (command && !replay) await appendFeeEvent(tx, expectedViewer, reconcile.id, command.requestId, invoice,
+    { ...money, status: 'settled', providerEvidenceRef: payment.providerEvidenceRef, occurredAt: payment.occurredAt }, 1, now);
+  return { action: 'record-settlement', evidenceId: payment.id, expectedGrantId: reconcile.id, ...money };
+}
+
+export function readStaffPreparationFeeOffers(headers: Headers, value: unknown, policy?: StaffPreparationFeePolicy) {
+  const input = approval(inputObject(value, approvalKeys));
+  if (policy?.lane !== 'office') accessDenied();
+  return withApprovedStaffFee(headers, input, policy, false, async current => {
+    const offer = await routineStaffFee(current, input, policy);
+    return { ...staffFeeBinding(input, policy), offers: offer ? [offer] : [] };
+  });
+}
+
+export function writeStaffPreparationFee(headers: Headers, value: unknown, policy?: StaffPreparationFeePolicy) {
+  const row = inputObject(value, [...approvalKeys, 'action', 'evidenceId', 'expectedGrantId', 'requestId']);
+  const input = approval(row), { action } = row;
+  if (action !== 'record-invoice' && action !== 'record-settlement') invalidInput();
+  const command: StaffFeeCommand = { action, requestId: uuid(row.requestId),
+    evidenceId: uuid(row.evidenceId), expectedGrantId: uuid(row.expectedGrantId) };
+  if (policy?.lane !== 'office') accessDenied();
+  return withApprovedStaffFee(headers, input, policy, true, async current => {
+    const offer = await routineStaffFee(current, input, policy, command);
+    if (!offer) changed('PREPARATION_FEE_EVIDENCE_CHANGED');
+    return { ...staffFeeBinding(input, policy), requestId: command.requestId, action, evidenceId: offer.evidenceId,
+      amountCents: offer.amountCents, currency: offer.currency };
+  });
+}
+
 export function createPreparationFeeService(policy: PreparationFeePolicy) {
   const termsId = uuid(policy.termsId);
   const issuingAccountId = uuid(policy.providerAccountId);
@@ -568,13 +782,7 @@ export function createPreparationFeeService(policy: PreparationFeePolicy) {
       const [agreement] = await transaction.select().from(preparationFeeAgreement).where(and(eq(preparationFeeAgreement.id, agreementId),
         eq(preparationFeeAgreement.caseId, caseId)));
       if (!agreement || agreement.payerUserId === binding.userId) accessDenied();
-      if (agreement.termsId !== termsId) changed('PREPARATION_FEE_TERMS_CHANGED');
-      const payer = await namedPayer(transaction, caseId, agreement.payerUserId);
-      if (payer.revision !== agreement.payerAccessRevision) changed('PREPARATION_FEE_PAYER_CHANGED');
-      const current = await readApprovedReturnInTransaction(transaction, { taxFilingCaseId: caseId, returnVersionId: agreement.returnVersionId,
-        reviewRevision: agreement.reviewRevision }, policy.reviewedReturn);
-      assertFee(current, agreement.amountCents);
-      requireCurrent(sql<boolean>`(${payer.predicate}) AND (${current.currentSourcePredicate})`);
+      requireCurrent(await currentAgreement(transaction, caseId, agreement, policy));
 
       const [prior] = await transaction.select().from(preparationFeeInvoice).where(eq(preparationFeeInvoice.id, requestId));
       if (prior) {
@@ -594,10 +802,7 @@ export function createPreparationFeeService(policy: PreparationFeePolicy) {
       if (!evidence || evidence.providerAccountId !== source.providerAccountId || evidence.providerInvoiceRef !== source.providerInvoiceRef
         || evidence.agreementId !== agreementId || evidence.amountCents !== agreement.amountCents || evidence.currency !== agreement.currency
         || !validTime(evidence.issuedAt, agreement.acceptedAt, now)) changed('PREPARATION_FEE_INVOICE_UNVERIFIED');
-      const [saved] = await transaction.insert(preparationFeeInvoice).values({ id: requestId, agreementId, ...source,
-        issuedByUserId: binding.userId, issuedBySessionId: binding.sessionId, grantId: input.grantId,
-        issuedAt: evidence.issuedAt, recordedAt: now }).onConflictDoNothing().returning();
-      if (!saved) changed('PREPARATION_FEE_INVOICE_CONFLICT');
+      const saved = await appendInvoice(transaction, binding, input.grantId, requestId, { ...source, agreementId }, evidence.issuedAt, now);
       return invoiceReceipt(saved, agreement);
     });
   }
@@ -607,20 +812,23 @@ export function createPreparationFeeService(policy: PreparationFeePolicy) {
     const input = { ...viewer(row), grantId: uuid(row.grantId) };
     const invoiceId = uuid(row.invoiceId), requestId = uuid(row.requestId), providerEvidenceRef = providerReference(row.providerEvidenceRef);
     requireScope(input.taxFilingCaseId);
-    return withFeeStaff(headers, input, 'reconcile', async ({ transaction, binding }) => {
+    return withFeeStaff(headers, input, 'reconcile', async ({ transaction, binding, membership }, requireCurrent) => {
       const [found] = await transaction.select({ invoice: preparationFeeInvoice, agreement: preparationFeeAgreement })
         .from(preparationFeeInvoice).innerJoin(preparationFeeAgreement, eq(preparationFeeInvoice.agreementId, preparationFeeAgreement.id))
         .where(and(eq(preparationFeeInvoice.id, invoiceId), eq(preparationFeeAgreement.caseId, input.taxFilingCaseId)));
-      if (!found || found.invoice.issuedByUserId === binding.userId || found.agreement.payerUserId === binding.userId) accessDenied();
+      if (!found || !membership || found.agreement.payerUserId === binding.userId) accessDenied();
       const { invoice, agreement } = found;
+      const issuer = invoice.issuedByUserId === binding.userId;
+      if (issuer && (!office || membership.role !== 'admin' || !policy.isRoutineSettlement)) accessDenied();
       if (office && invoice.providerAccountId !== issuingAccountId) accessDenied();
       const [prior] = await transaction.select().from(preparationFeeEvent).where(eq(preparationFeeEvent.id, requestId));
       if (prior) {
         if (prior.invoiceId !== invoiceId || prior.providerEvidenceRef !== providerEvidenceRef || prior.grantId !== input.grantId
           || !actorMatches(prior.actorUserId, prior.actorSessionId, binding)) changed('REQUEST_KEY_REUSED');
-        return eventReceipt(prior);
+        if (!issuer) return eventReceipt(prior);
       }
       const previous = await latestEvent(transaction, invoiceId);
+      if (issuer && previous && (previous.id !== prior?.id || previous.sequence !== 1)) accessDenied();
       const source = { providerAccountId: invoice.providerAccountId, providerInvoiceRef: invoice.providerInvoiceRef, providerEvidenceRef };
       const officeProof = office ? await currentOfficeEvidence(transaction, { ...source, agreementId: agreement.id, invoiceId,
         kind: 'event' }) : null;
@@ -633,12 +841,16 @@ export function createPreparationFeeService(policy: PreparationFeePolicy) {
       if (!evidence || evidence.providerAccountId !== invoice.providerAccountId || evidence.providerInvoiceRef !== invoice.providerInvoiceRef
         || evidence.providerEvidenceRef !== providerEvidenceRef || evidence.currency !== agreement.currency
         || evidence.amountCents !== agreement.amountCents || !validTime(evidence.occurredAt, earliest, now)
-        || !acceptsTransition(previous?.status, evidence.status)) changed('PREPARATION_FEE_EVENT_UNVERIFIED');
-      const [saved] = await transaction.insert(preparationFeeEvent).values({ id: requestId, invoiceId, providerEvidenceRef,
-        providerAccountId: invoice.providerAccountId, sequence: (previous?.sequence ?? 0) + 1, status: evidence.status,
-        amountCents: agreement.amountCents, currency: agreement.currency, occurredAt: evidence.occurredAt, recordedAt: now,
-        actorUserId: binding.userId, actorSessionId: binding.sessionId, grantId: input.grantId }).onConflictDoNothing().returning();
-      if (!saved) changed('PREPARATION_FEE_EVENT_CONFLICT');
+        || (prior ? prior.status !== evidence.status || prior.occurredAt.getTime() !== evidence.occurredAt.getTime()
+          : !acceptsTransition(previous?.status, evidence.status))) changed('PREPARATION_FEE_EVENT_UNVERIFIED');
+      if (issuer) {
+        if (!officeProof) accessDenied();
+        requireCurrent(await issuerSettlement(transaction, policy, input.taxFilingCaseId, agreement, invoice,
+          membership.revision, officeProof.id, evidence));
+      }
+      if (prior) return eventReceipt(prior);
+      const saved = await appendFeeEvent(transaction, binding, input.grantId, requestId, invoice, evidence,
+        (previous?.sequence ?? 0) + 1, now);
       return eventReceipt(saved);
     });
   }
@@ -673,7 +885,7 @@ type VerifiedOfficeEvidence = OfficeEvidenceSelection & Money & Readonly<{
   occurredAt: Date; verifiedAt: Date; status: Event['status'] | null;
   checkout: Readonly<{ origin: string; locator: string; expiresAt: Date }> | null;
 }>;
-export type OfficePreparationFeeRegistrarPolicy = PreparationFeeReadPolicy & Readonly<{
+export type OfficePreparationFeeRegistrarPolicy = PreparationFeeReadPolicy & SettlementReview & Readonly<{
   lane: 'office';
   checkoutOrigin: string;
   readVerifiedEvidence(transaction: Tx, evidence: OfficeEvidenceSelection): Promise<VerifiedOfficeEvidence | null>;
@@ -722,7 +934,8 @@ export async function registerOfficePreparationFeeEvidenceInTransaction(transact
   const checkoutOrigin = URL.parse(policy.checkoutOrigin);
   if (!checkoutOrigin || checkoutOrigin.protocol !== 'https:' || checkoutOrigin.origin !== policy.checkoutOrigin
     || Buffer.byteLength(policy.checkoutOrigin) > 253) accessDenied();
-  const termsId = uuid(policy.termsId), providerAccountId = uuid(policy.providerAccountId);
+  uuid(policy.termsId);
+  const providerAccountId = uuid(policy.providerAccountId);
   const [actor] = await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
   if (!actor) accessDenied();
   const guard = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
@@ -745,17 +958,14 @@ export async function registerOfficePreparationFeeEvidenceInTransaction(transact
     issuedAt: preparationFeeInvoice.issuedAt }).from(preparationFeeInvoice)
     .where(and(eq(preparationFeeInvoice.id, invoiceId), eq(preparationFeeInvoice.agreementId, agreementId),
       eq(preparationFeeInvoice.providerAccountId, providerAccountId), eq(preparationFeeInvoice.providerInvoiceRef, providerInvoiceRef))).limit(1) : [];
-  if (invoiceId && (!invoice || kind === 'event' && invoice.issuedByUserId === binding.userId)) accessDenied();
+  if (invoiceId && !invoice) accessDenied();
+  const issuer = kind === 'event' && invoice?.issuedByUserId === binding.userId;
+  if (issuer && (membership.role !== 'admin' || action !== 'verify' || !policy.isRoutineSettlement)) accessDenied();
   const selection = { taxFilingCaseId, returnVersionId: agreement.returnVersionId, reviewRevision: agreement.reviewRevision,
     termsId: agreement.termsId, kind, agreementId, invoiceId, providerAccountId, providerInvoiceRef, providerEvidenceRef };
   let completion = grant;
   if (action === 'verify' && kind !== 'event') {
-    if (agreement.termsId !== termsId) changed('PREPARATION_FEE_TERMS_CHANGED');
-    const payer = await namedPayer(transaction, taxFilingCaseId, agreement.payerUserId);
-    if (payer.revision !== agreement.payerAccessRevision) changed('PREPARATION_FEE_PAYER_CHANGED');
-    const current = await readApprovedReturnInTransaction(transaction, selection, policy.reviewedReturn);
-    assertFee(current, agreement.amountCents);
-    completion = sql<boolean>`(${grant}) AND (${payer.predicate}) AND (${current.currentSourcePredicate})`;
+    completion = sql<boolean>`(${grant}) AND (${await currentAgreement(transaction, taxFilingCaseId, agreement, policy)})`;
   }
   const receipt = (row: Pick<Evidence, 'id' | 'kind' | 'action' | 'recordedAt'>) => ({
     evidenceId: row.id, kind: row.kind, action: row.action, recordedAt: row.recordedAt.toISOString(),
@@ -766,6 +976,8 @@ export async function registerOfficePreparationFeeEvidenceInTransaction(transact
       || prior.agreementId !== agreementId || prior.providerAccountId !== providerAccountId || prior.providerInvoiceRef !== providerInvoiceRef
       || prior.providerEvidenceRef !== providerEvidenceRef || prior.grantId !== grantId
       || !actorMatches(prior.actorUserId, prior.actorSessionId, binding)) changed('REQUEST_KEY_REUSED');
+    if (issuer) completion = sql<boolean>`(${grant}) AND (${await issuerSettlement(transaction, policy,
+      taxFilingCaseId, agreement, invoice, membership.revision, requestId, prior)})`;
     await guard.assertCurrent(completion);
     return receipt(prior);
   }
@@ -796,6 +1008,13 @@ export async function registerOfficePreparationFeeEvidenceInTransaction(transact
   const now = await databaseNow(transaction);
   if (action === 'verify' && !matchingOfficeProof(proof, selection, agreement, invoice?.issuedAt ?? agreement.acceptedAt,
     now, policy.checkoutOrigin)) changed('PREPARATION_FEE_EVIDENCE_UNVERIFIED');
+  if (issuer) {
+    const [existing] = await transaction.select({ id: preparationFeeEvent.invoiceId }).from(preparationFeeEvent)
+      .where(eq(preparationFeeEvent.invoiceId, invoice.id)).limit(1);
+    if (existing || !proof) accessDenied();
+    completion = sql<boolean>`(${grant}) AND (${await issuerSettlement(transaction, policy,
+      taxFilingCaseId, agreement, invoice, membership.revision, requestId, proof)})`;
+  }
   const [saved] = await transaction.insert(preparationFeeEvidence).values({ id: requestId, kind, action, previousId, agreementId,
     invoiceId, providerAccountId, providerInvoiceRef, providerEvidenceRef, amountCents: agreement.amountCents, currency: agreement.currency,
     status: proof?.status ?? previous?.status ?? null, occurredAt: proof?.occurredAt ?? now, verifiedAt: proof?.verifiedAt ?? null,

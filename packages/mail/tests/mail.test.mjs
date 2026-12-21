@@ -901,6 +901,57 @@ describe('ZeptoMail transport', () => {
     html: '<p>Asante kwa kujibu.</p>', clientReference: record.id,
   };
 
+  test('ZeptoMail transport direct recipient validation', async () => {
+    const { stripTypeScriptTypes } = await import('node:module');
+    const configSource = await readFile(new URL('../src/config.ts', import.meta.url), 'utf8');
+    const configModule = `data:text/javascript;base64,${Buffer.from(
+      stripTypeScriptTypes(configSource, { mode: 'transform' }),
+    ).toString('base64')}`;
+    const transportSource = await readFile(new URL('../src/transport.ts', import.meta.url), 'utf8');
+    assert.equal(transportSource.split("from './config.js'").length, 2);
+    const transportModule = `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(
+      transportSource.replace("from './config.js'", `from ${JSON.stringify(configModule)}`),
+      { mode: 'transform' },
+    )).toString('base64')}`;
+    const { createZeptoMailSender: createSourceSender, readZeptoMailSettings: readSourceSettings,
+      ZeptoMailAcknowledgmentError: SourceAcknowledgmentError } = await import(transportModule);
+    const payloads = [];
+    const sender = createSourceSender(readSourceSettings(zeptoEnvironment), async (_, request) => {
+      payloads.push(JSON.parse(request.body));
+      return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-direct-recipient' });
+    });
+    const asciiDomain = '@Sub.Example.invalid';
+    const maximumAscii = `${'A'.repeat(320 - Buffer.byteLength(asciiDomain))}${asciiDomain}`;
+    const unicodeDomain = '@example.invalid';
+    const unicodeLocalBytes = 320 - Buffer.byteLength(unicodeDomain);
+    const maximumUnicode = `${'é'.repeat(Math.floor(unicodeLocalBytes / 2))}${'A'.repeat(unicodeLocalBytes % 2)}${unicodeDomain}`;
+    assert.equal(Buffer.byteLength(maximumAscii), 320);
+    assert.equal(Buffer.byteLength(maximumUnicode), 320);
+
+    for (const to of [undefined, null, false, 42, {}, [], ['one@example.invalid'], '', ' ',
+      'synthetic', 'synthetic@example', 'one@@example.invalid',
+      'one@example.invalid,two@example.invalid', 'one@example.invalid;two@example.invalid',
+      'Synthetic <one@example.invalid>', ' one@example.invalid', 'one@example.invalid ',
+      'one@exam ple.invalid', 'one@example.invalid\r\nBcc: other@example.invalid',
+      'one\0@example.invalid', 'one\u0085@example.invalid', `${maximumAscii}A`, `${maximumUnicode}é`]) {
+      await assert.rejects(sender({ ...syntheticMail, to }), failure => {
+        assert.ok(failure instanceof Error);
+        assert.ok(!(failure instanceof SourceAcknowledgmentError));
+        assert.match(failure.message, /^(?:A verified canonical mail recipient is required|Email recipient must contain one mailbox address)\.$/);
+        return true;
+      });
+    }
+    assert.equal(payloads.length, 0, 'malformed recipients never reach the injected provider');
+
+    const admitted = ['Synthetic+Case@Sub.Example.invalid', 'Mteja+JÖrg@Mfano.invalid',
+      'client@Mfáno.Example.invalid', maximumAscii, maximumUnicode];
+    for (const to of admitted) {
+      assert.equal(await sender({ ...syntheticMail, to }), 'zeptomail:req-direct-recipient');
+    }
+    assert.deepEqual(payloads.map(payload => payload.to),
+      admitted.map(address => [{ email_address: { address } }]));
+  });
+
   test('ZeptoMail sends one message with the configured Lark Reply-To and tracking off', async () => {
     const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (url, request) => {
       assert.equal(url, 'https://cpaas.zoho.com/v1.1/email');

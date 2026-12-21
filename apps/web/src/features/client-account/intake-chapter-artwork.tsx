@@ -1,15 +1,18 @@
 'use client';
 
-import { Images, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
+import { Pause, Play } from 'lucide-react';
 import { getImageProps } from 'next/image';
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '@/components/controls/button';
 import { useClientAccount } from './context';
 
 export type IntakeChapterSection = 'filing' | 'household' | 'income' | 'documents' | 'review';
 type Photo = 'family' | 'work' | 'records';
+type PhotoProps = { current: boolean; onLoad?: () => void; onError?: () => void };
 type Connection = EventTarget & { saveData?: boolean };
 type PhotoState = { section: IntakeChapterSection; index: number; previous: Photo | null; ready: boolean };
+type PhotoPlayback = 'opening' | 'manual' | 'stopped';
 
 const photoOrder: Record<IntakeChapterSection, readonly Photo[]> = {
   filing: ['family', 'work', 'records'],
@@ -18,12 +21,31 @@ const photoOrder: Record<IntakeChapterSection, readonly Photo[]> = {
   documents: ['records', 'work', 'family'],
   review: ['records', 'family', 'work'],
 };
+// Open the compact case panel on people. Intake Review still opens on records.
+const dashboardPhotoOrder = { ...photoOrder, review: photoOrder.filing };
 const motionQuery = '(prefers-reduced-motion: reduce)';
 const slideDuration = 10_000;
 const fadeDuration = 650;
+const openingMotionKey = 'jambo-finance-intake-opening-motion';
+let openingMotionStopped = false;
+
+function openingMotionAlreadyStopped() {
+  if (typeof window === 'undefined' || openingMotionStopped) return true;
+  try { return window.sessionStorage.getItem(openingMotionKey) === '1'; }
+  catch { return false; }
+}
+
+function rememberOpeningPause() {
+  openingMotionStopped = true;
+  try { window.sessionStorage.setItem(openingMotionKey, '1'); } catch { /* The mounted page still remembers. */ }
+}
 
 function connection() {
   return (navigator as Navigator & { connection?: Connection }).connection;
+}
+
+function motionRestricted() {
+  return window.matchMedia(motionQuery).matches || Boolean(connection()?.saveData);
 }
 
 function subscribeToPreferences(listener: () => void) {
@@ -42,64 +64,95 @@ function subscribeToVisibility(listener: () => void) {
   return () => document.removeEventListener('visibilitychange', listener);
 }
 
-function ChapterPhoto({ photo, current, onLoad, onError }: {
-  photo: Photo; current: boolean; onLoad?: () => void; onError?: () => void;
-}) {
+// Remove only the sides outside the portrait frame, in the same 28:72
+// proportion as object-position. Every source retains all 992 rows.
+const portraitCrops = [
+  { width: 886, media: '(max-aspect-ratio: 3/5) and (min-height: 35rem)' },
+  { width: 1186, media: '(max-aspect-ratio: 4/5) and (min-height: 35rem)' },
+];
+
+// Dashboard uses a landscape strip even on a portrait phone.
+const dashboardCrops = [
+  { width: 1186, media: '(max-width: 51.5rem) and (min-height: 46rem)' },
+];
+
+function ChapterPhoto({ photo, current, onLoad, onError, compact }: PhotoProps & { photo: Photo; compact: boolean }) {
   const source = `/images/intake-chapters/${photo}`;
   const { props } = getImageProps({
-    src: `${source}-desktop.webp`, alt: '', width: 640, height: photo === 'family' ? 855 : 854,
-    unoptimized: true, loading: 'eager', fetchPriority: 'low', decoding: 'async',
+    src: `${source}-window-1586.webp`, width: 1586, height: 992,
+    alt: '', unoptimized: true, loading: 'eager', fetchPriority: current ? 'high' : 'low', decoding: 'async',
   });
+  const crops = compact ? dashboardCrops : portraitCrops;
+  const imageReady = useCallback((element: HTMLImageElement | null) => {
+    if (element?.complete && element.naturalWidth > 0) onLoad?.();
+  }, [onLoad]);
   return <picture className='intake-chapter-photo-layer' data-current={current}
     data-photo-current={current} data-photo-id={photo} aria-hidden='true'>
-    <source media='(max-width: 42rem)' srcSet={`${source}-phone.webp`} width={480}
-      height={photo === 'family' ? 759 : photo === 'work' ? 761 : 760} />
-    <img {...props} onLoad={onLoad} onError={onError} />
+    {crops.flatMap(({ media, width }) => ['avif', 'webp'].map(format =>
+      <source key={`${width}-${format}`} media={media} type={`image/${format}`}
+        srcSet={`${source}-window-${width}.${format}`} width={width} height={992} />))}
+    <source type='image/avif' srcSet={`${source}-window-1586.avif`} width={1586} height={992} />
+    <img {...props} ref={imageReady} onLoad={onLoad} onError={onError} />
   </picture>;
 }
 
-function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
+export function WindowArtwork({ section, compact = false, openingAutoPlay = false }: {
+  section: IntakeChapterSection; compact?: boolean; openingAutoPlay?: boolean;
+}) {
   const { intakeLabels: labels } = useClientAccount();
   const copy = labels.Chapters;
   const figure = useRef<HTMLElement>(null);
+  const [controlSlot, setControlSlot] = useState<HTMLElement | null>(null);
+  const attachFigure = useCallback((node: HTMLElement | null) => {
+    figure.current = node;
+    if (node) setControlSlot(node.closest('.client-account')?.querySelector<HTMLElement>('[data-dashboard-photo-control]') ?? null);
+  }, []);
   const noteId = useId();
-  const controlsId = useId();
-  const [controlsOpen, setControlsOpen] = useState(false);
-  const [playing, setPlaying] = useState(false);
+  const [playback, setPlayback] = useState<PhotoPlayback>(() => openingAutoPlay && !openingMotionAlreadyStopped()
+    && !motionRestricted() ? 'opening' : 'stopped');
+  const [intersecting, setIntersecting] = useState(() => typeof IntersectionObserver === 'undefined');
   const [photo, setPhoto] = useState<PhotoState>({ section, index: 0, previous: null, ready: false });
-  const photos = photoOrder[section];
-  const currentPhoto = photoOrder[photo.section][photo.index];
-  if (photo.section !== section) {
-    // Reset this chapter's controls without discarding the last loaded picture.
+  const order = compact ? dashboardPhotoOrder : photoOrder;
+  const photos = order[section];
+  const currentPhoto = order[photo.section][photo.index];
+  const chapterChanged = photo.section !== section;
+  if (chapterChanged) {
+    // Stop playback for the new chapter while keeping the last loaded picture.
     const displayed = photo.ready ? currentPhoto : photo.previous;
-    const first = photos[0];
-    setPhoto({ section, index: 0, previous: displayed === first ? null : displayed, ready: displayed === first });
-    if (playing) setPlaying(false);
-    if (controlsOpen) setControlsOpen(false);
+    const ready = displayed === photos[0];
+    setPhoto({ section, index: 0, previous: ready ? null : displayed, ready });
   }
+  if (playback !== 'stopped' && (chapterChanged || playback === 'opening' && !openingAutoPlay)) setPlayback('stopped');
+  const stopPlayback = useCallback(() => {
+    // A generic tab preference survives same-tab reloads and contains no case or account details.
+    if (openingAutoPlay) rememberOpeningPause();
+    setPlayback('stopped');
+  }, [openingAutoPlay]);
+  useEffect(() => {
+    if (openingAutoPlay && motionRestricted()) rememberOpeningPause();
+  }, [openingAutoPlay]);
   const subscribePreferences = useCallback((listener: () => void) => subscribeToPreferences(() => {
-    setPlaying(false);
+    if (motionRestricted()) stopPlayback();
     listener();
-  }), []);
+  }), [stopPlayback]);
   const subscribeVisibility = useCallback((listener: () => void) => subscribeToVisibility(() => {
-    if (document.hidden) setPlaying(false);
+    if (document.hidden) stopPlayback();
     listener();
-  }), []);
-  const restricted = useSyncExternalStore(subscribePreferences,
-    () => window.matchMedia(motionQuery).matches || Boolean(connection()?.saveData), () => true);
+  }), [stopPlayback]);
+  const restricted = useSyncExternalStore(subscribePreferences, motionRestricted, () => true);
   const visible = useSyncExternalStore(subscribeVisibility, () => document.visibilityState === 'visible', () => false);
-  const rotating = playing && visible && !restricted;
+  const rotating = (playback === 'manual' || playback === 'opening' && openingAutoPlay) && visible && intersecting && !restricted;
 
-  const advance = useCallback((direction: number) => setPhoto(value => {
+  const advance = useCallback(() => setPhoto(value => {
     if (value.section !== section) return value;
-    const next = (value.index + direction + photos.length) % photos.length;
+    const next = (value.index + 1) % photos.length;
     const displayed = value.ready ? photos[value.index] : value.previous;
     return { section, index: next, previous: displayed === photos[next] ? null : displayed, ready: displayed === photos[next] };
   }), [photos, section]);
 
   useEffect(() => {
     if (!rotating || !photo.ready) return;
-    const timer = window.setTimeout(() => advance(1), slideDuration);
+    const timer = window.setTimeout(advance, slideDuration);
     return () => window.clearTimeout(timer);
   }, [advance, photo, rotating]);
 
@@ -112,89 +165,86 @@ function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
 
   useEffect(() => {
     const element = figure.current;
-    const intake = element?.closest('.guided-intake');
-    if (!element || !intake) return;
-    const stopForForm = (event: Event) => {
+    const windowSurface = element?.closest('.guided-intake, .dashboard-window');
+    if (!element || !windowSurface) return;
+    const stopForInteraction = (event: Event) => {
       if (event.target instanceof Node && !element.contains(event.target)) {
-        setPlaying(false);
-        setControlsOpen(false);
+        // The question heading receives programmatic focus on admission; answering or moving focus to controls still pauses.
+        if (event.type === 'focusin' && event.target instanceof HTMLElement && event.target.id === 'guided-intake-question') return;
+        stopPlayback();
       }
     };
-    intake.addEventListener('focusin', stopForForm);
-    intake.addEventListener('input', stopForForm);
+    windowSurface.addEventListener('focusin', stopForInteraction);
+    windowSurface.addEventListener('input', stopForInteraction);
+    windowSurface.addEventListener('pointerdown', stopForInteraction);
+    let seen = false;
     const observer = 'IntersectionObserver' in window ? new IntersectionObserver(entries => {
-      if (!entries[0]?.isIntersecting) setPlaying(false);
+      const inView = entries[0]?.isIntersecting === true;
+      setIntersecting(inView);
+      if (inView) seen = true;
+      else if (seen) stopPlayback();
     }) : null;
     observer?.observe(element);
     return () => {
-      intake.removeEventListener('focusin', stopForForm);
-      intake.removeEventListener('input', stopForForm);
+      windowSurface.removeEventListener('focusin', stopForInteraction);
+      windowSurface.removeEventListener('input', stopForInteraction);
+      windowSurface.removeEventListener('pointerdown', stopForInteraction);
       observer?.disconnect();
     };
-  }, []);
+  }, [stopPlayback]);
 
   useEffect(() => {
     if (!rotating) return;
-    // Observe only while the owner has chosen Play; dialogs may use a body portal.
+    // Dialogs may use a body portal. Never advance while one is open.
     const observer = new MutationObserver(() => {
       if (document.querySelector('dialog[open], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) {
-        setPlaying(false);
+        stopPlayback();
       }
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'data-state'] });
     return () => observer.disconnect();
-  }, [rotating]);
-
-  function move(direction: number) {
-    setPlaying(false);
-    advance(direction);
-  }
+  }, [rotating, stopPlayback]);
 
   function showPhoto(loaded: Photo) {
-    setPhoto(value => value.section === section && photos[value.index] === loaded && !value.ready ? { ...value, ready: true } : value);
+    setPhoto(value => value.section === section && photos[value.index] === loaded && !value.ready
+      ? { ...value, ready: true } : value);
   }
 
   function keepPhoto(failed: Photo) {
-    setPlaying(false);
-    setPhoto(value => value.section === section && photos[value.index] === failed && value.previous
-      ? { section, index: photos.indexOf(value.previous), previous: null, ready: true } : value);
+    stopPlayback();
+    setPhoto(value => {
+      if (value.section !== section || photos[value.index] !== failed || !value.previous) return value;
+      const index = photos.indexOf(value.previous);
+      return index >= 0 ? { section, index, previous: null, ready: true } : value;
+    });
   }
 
-  return <figure ref={figure} className='intake-chapter-artwork' data-intake-chapter-artwork
-    data-photo-section={section} data-photo-playing={rotating} aria-label={copy.title}
-    onPointerEnter={event => { if (event.pointerType === 'mouse') setPlaying(false); }}
-    onFocusCapture={() => setPlaying(false)}>
-    {photo.previous && <ChapterPhoto key={photo.previous} photo={photo.previous} current={!photo.ready} />}
-    <ChapterPhoto key={currentPhoto} photo={currentPhoto} current={photo.ready || !photo.previous}
+  const toggle = <Button type='button' variant='secondary' size='icon' data-photo-toggle disabled={restricted}
+    aria-pressed={rotating} aria-label={rotating ? copy.pause : copy.play}
+    title={rotating ? copy.pause : copy.play} aria-describedby={restricted || !compact ? noteId : undefined}
+    onClick={() => { if (rotating) stopPlayback(); else setPlayback('manual'); }}>
+    {rotating ? <Pause aria-hidden='true' size={16} /> : <Play aria-hidden='true' size={16} />}
+  </Button>;
+
+  return <figure ref={attachFigure} className='intake-chapter-artwork' data-intake-chapter-artwork
+    data-photo-section={section} data-photo-playing={rotating} aria-label={copy.title}>
+    {photo.previous && <ChapterPhoto key={photo.previous} compact={compact} photo={photo.previous} current={!photo.ready} />}
+    <ChapterPhoto key={currentPhoto} compact={compact} photo={currentPhoto} current={photo.ready || !photo.previous}
       onLoad={() => showPhoto(currentPhoto)} onError={() => keepPhoto(currentPhoto)} />
-    <figcaption className='intake-chapter-photo-foot'>
+    {controlSlot && createPortal(<>
+      {toggle}
+      {(restricted || !compact) && <span id={noteId} className='sr-only'>{restricted ? copy.reduced : copy.still}</span>}
+    </>, controlSlot)}
+    {!compact && <figcaption className='intake-chapter-photo-foot'>
       <div className='intake-chapter-photo-caption'>
         <p className='intake-chapter-photo-kicker'>{labels.guided.sections[section]}</p>
         <p className='intake-chapter-photo-title'>{copy.titles[section]}</p>
         <p className='intake-chapter-photo-copy'>{copy.descriptions[section]}</p>
       </div>
-      <div className='intake-chapter-photo-controls'>
-        <Button variant='secondary' data-photo-options aria-expanded={controlsOpen} aria-controls={controlsId}
-          onClick={() => { setPlaying(false); setControlsOpen(!controlsOpen); }}>
-          <Images aria-hidden='true' size={16} />{copy.controls}
-        </Button>
-        <div id={controlsId} role='group' aria-label={copy.controls} hidden={!controlsOpen}>
-          <Button variant='secondary' size='icon' data-photo-previous aria-label={copy.previous}
-            title={copy.previous} onClick={() => move(-1)}><SkipBack aria-hidden='true' size={16} /></Button>
-          <Button variant='secondary' size='icon' data-photo-toggle disabled={restricted} aria-pressed={rotating}
-            aria-label={rotating ? copy.pause : copy.play} title={rotating ? copy.pause : copy.play}
-            aria-describedby={noteId} onClick={() => setPlaying(value => !value)}>
-            {rotating ? <Pause aria-hidden='true' size={16} /> : <Play aria-hidden='true' size={16} />}
-          </Button>
-          <Button variant='secondary' size='icon' data-photo-next aria-label={copy.next}
-            title={copy.next} onClick={() => move(1)}><SkipForward aria-hidden='true' size={16} /></Button>
-        </div>
-      </div>
-      <p className='intake-chapter-photo-note' id={noteId}>{restricted ? copy.reduced : copy.still}</p>
-    </figcaption>
+    </figcaption>}
   </figure>;
 }
 
-export function IntakeChapterArtwork({ section }: { section: IntakeChapterSection }) {
-  return <IntakeChapterPhotos section={section} />;
+export function IntakeChapterArtwork({ section, openingAutoPlay }: { section: IntakeChapterSection; openingAutoPlay?: boolean }) {
+  return <WindowArtwork section={section} openingAutoPlay={openingAutoPlay} />;
 }

@@ -8,7 +8,7 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
 import { buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 import { buildGeneralSupportMailGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
-import { checkOfficePreparationFee } from '../../scripts/check-runtime.mjs';
+import { checkFounderOfferSchema, checkOfficePreparationFee } from '../../scripts/check-runtime.mjs';
 import { inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
 import { createFixture, currentSchemaSnapshot, taxFilingCaseTables } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
@@ -129,12 +129,22 @@ test('Preparation quote history restricts Web to reading and appending linked de
 
   const journal = JSON.parse(await readMigration('meta/_journal.json'));
   assert.equal(journal.entries[49].tag, '0049_tax_filing_preparation_quote_history');
+  assert.equal(journal.entries[52].tag, '0052_tax_filing_founder_offer');
   const previous = await readSnapshot(48), next = await readSnapshot(49);
+  const prior = await readSnapshot(51), latest = await readSnapshot(52);
   const source = await trustedSchemaSnapshot(['authentication', 'staff-access', 'tax-filing-cases',
     'tax-filing-case-intake', 'tax-filing-case-guided-intake', 'tax-filing-case-preparation',
     'tax-filing-case-preparation-quote']);
   const key = `public.${table}`;
-  assert.deepEqual(next.tables[key], source.tables[key]);
+  assert.deepEqual(next.tables[key], prior.tables[key]);
+  assert.deepEqual(latest.tables[key], source.tables[key]);
+  assert.equal(latest.prevId, prior.id);
+  const restored = globalThis.structuredClone(latest.tables[key]);
+  delete restored.indexes.preparation_quote_price_uq;
+  for (const name of ['preparation_quote_chain_ck', 'preparation_quote_terms_ck']) {
+    restored.checkConstraints[name] = prior.tables[key].checkConstraints[name];
+  }
+  assert.deepEqual({ ...latest, id: prior.id, prevId: prior.prevId, tables: { ...latest.tables, [key]: restored } }, prior);
   const projected = globalThis.structuredClone(next);
   delete projected.tables[key];
   for (const [relation, index] of [
@@ -268,6 +278,72 @@ test('Preparation quote history restricts Web to reading and appending linked de
   assert.deepEqual(await decisions(), saved);
   assert.deepEqual(await history(), acceptedHistory);
   assert.deepEqual(await retained(), original);
+
+  // The Staff offer is already accepted when we upgrade. Keep that history
+  // intact and use another case for the founder's direct offer.
+  await migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 52) });
+  assert.equal(await checkFounderOfferSchema(web), false);
+  const beforeOffer = await history();
+  await assert.rejects(migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 53, true) }),
+    error => error.cause?.code === '22012');
+  assert.deepEqual(await history(), beforeOffer);
+  assert.equal(await checkFounderOfferSchema(web), false);
+  assert.deepEqual(await decisions(), saved);
+  const upgrade = await copyStage(fixture.directory, journal, 53);
+  await migrate(database, { migrationsFolder: upgrade });
+  assert.equal(await checkFounderOfferSchema(web), true);
+  assert.deepEqual(await decisions(), saved);
+  assert.deepEqual(await retained(), original);
+  const assigned = randomUUID(), confirmed = randomUUID();
+  await owner.query(`INSERT INTO tax_filing_preparation_case
+    (case_id,scope_key,primary_approver_id,backup_approver_id,operations_user_id,consent_current,readiness_current)
+    VALUES($1,'fixture-quote',$2,$3,$2,true,true)`, [otherCase, founder, senior]);
+  await owner.query(`INSERT INTO tax_filing_preparation_pickup
+    (id,case_id,worker_id,worker_revision,state,requested_at,decided_at)
+    VALUES($1,$2,$3,1,'assigned',now(),now())`, [assigned, otherCase, founder]);
+  await owner.query(`INSERT INTO tax_filing_preparation_action
+    (actor_user_id,actor_session_id,request_id,operation,input_id,pickup_id,payload_hash)
+    VALUES($1,'founder-session',$2,'confirmCompleteness',$3,$4,repeat('e',64))`,
+  [founder, confirmed, otherSubmission, assigned]);
+  const direct = { case_id: otherCase, submission_id: otherSubmission, assignment_id: assigned,
+    completeness_request_id: confirmed, proposer_user_id: founder };
+  const offer = { ...event('founder-offer', founder), ...direct, currency: 'USD',
+    amount_cents: '15000', terms_id: randomUUID(), terms_text: terms, terms_sha256: hash(terms) };
+  const accepted = { ...event('acceptance', payer, offer), ...direct };
+  const chainError = { code: '23514', constraint: 'preparation_quote_chain_ck' };
+  for (const change of [{ actor_user_id: senior }, { previous_kind: 'proposal', previous_id: proposal.id }]) {
+    await assert.rejects(append({ ...offer, ...change }), chainError);
+  }
+  await assert.rejects(append({ ...offer, terms_text: terms + ' changed' }),
+    { code: '23514', constraint: 'preparation_quote_terms_ck' });
+  await append(offer);
+  await assert.rejects(append({ ...offer, kind: 'proposal', request_id: randomUUID(), id: randomUUID() }),
+    { code: '23505', constraint: 'preparation_quote_price_uq' });
+  await assert.rejects(append({ ...event('approval', senior, offer), ...direct }), chainError);
+  for (const change of [{ previous_kind: null }, { previous_kind: 'proposal' }, { actor_user_id: founder }]) {
+    await assert.rejects(append({ ...accepted, ...change }), chainError);
+  }
+  await assert.rejects(append({ ...accepted, previous_id: approval.id }),
+    { code: '23503', constraint: 'preparation_quote_previous_fk' });
+  await append(accepted);
+  await assert.rejects(append({ ...accepted, id: randomUUID(), request_id: randomUUID() }), { code: '23505' });
+  const revised = { ...offer, id: randomUUID(), request_id: randomUUID(), revision: 2, amount_cents: '16500' };
+  await append(revised);
+  const revisedAcceptance = { ...event('acceptance', payer, revised), ...direct, revision: 2 };
+  await assert.rejects(append({ ...revisedAcceptance, previous_id: offer.id }),
+    { code: '23503', constraint: 'preparation_quote_previous_fk' });
+  await append(revisedAcceptance);
+  const both = await decisions();
+  assert.deepEqual(both.filter(row => row.case_id === caseId), saved);
+  assert.deepEqual(both.filter(row => row.case_id === otherCase).map(row => row.id),
+    [accepted.id, offer.id, revisedAcceptance.id, revised.id]);
+  await migrate(database, { migrationsFolder: upgrade });
+  assert.deepEqual(await decisions(), both);
+  assert.deepEqual(await history(), readMigrationFiles({ migrationsFolder: upgrade })
+    .map(({ hash, folderMillis }) => ({ hash, created_at: String(folderMillis) })));
+  for (const sql of [`UPDATE ${key} SET amount_cents=1`, `DELETE FROM ${key}`, `TRUNCATE ${key}`]) {
+    await assert.rejects(web.query(sql), { code: '42501' });
+  }
 });
 
 describe('Practice flow migrations', () => {

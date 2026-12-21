@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
+import { TextField } from '@/components/controls/text-field';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { Timestamp } from '@/components/formatting/timestamp';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
@@ -151,11 +152,18 @@ function PreparationFactsAdmission({ selection, port }: {
 }
 
 function OrdinaryCompletenessReview({ selection }: { selection: PreparationFactsSelection }) {
-  const { labels } = useWorkspace();
-  const { state, confirm, reload } = useOrdinaryPreparationCompleteness(selection);
+  const { labels, locale } = useWorkspace();
+  const { state, confirm, reload, propose, start, retryPricing } = useOrdinaryPreparationCompleteness(selection);
   const copy = labels.preparationFacts;
+  const [amount, setAmount] = useState('');
+  const decimal = /^([0-9]{1,14})(?:\.([0-9]{1,2}))?$/.exec(amount.trim());
+  const amountCents = decimal ? Number(decimal[1]) * 100 + Number((decimal[2] ?? '').padEnd(2, '0')) : 0;
+  const pending = 'pending' in state && state.pending === true;
+  const pricing = state.phase === 'ready' ? state.pricing : undefined;
+  const quote = pricing?.quote;
+  const money = new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD' });
   return <section id='staff-w2-review' className='workspace-work-section staff-intake-action-target grid gap-3'
-    tabIndex={-1} aria-labelledby='staff-w2-review-title' aria-busy={state.phase === 'loading' || state.phase === 'ready' && state.pending}>
+    tabIndex={-1} aria-labelledby='staff-w2-review-title' aria-busy={state.phase === 'loading' || pending}>
     <h2 id='staff-w2-review-title'>{copy.completenessTitle}</h2>
     {state.phase === 'loading' && <p role='status'>{copy.preparationReadinessLoading}</p>}
     {state.phase === 'denied' && <p role='alert'>{copy.denied}</p>}
@@ -163,9 +171,49 @@ function OrdinaryCompletenessReview({ selection }: { selection: PreparationFacts
       <p role='alert'>{copy.preparationReadinessUnavailable}</p>
       <Button variant='secondary' className='justify-self-start' onClick={reload}>{copy.reload}</Button>
     </>}
+    {state.phase === 'pricing-changed' && <>
+      <p role='alert'>{copy.feeOfferChanged}</p>
+      <Button className='justify-self-start' onClick={reload}>{copy.reload}</Button>
+    </>}
+    {state.phase === 'started' && <p role='status'>{copy.preparationStarted}</p>}
+    {state.phase === 'pricing-retry' && <>
+      <p role={pending ? 'status' : 'alert'}>{state.operation === 'startPreparing'
+        ? pending ? copy.startPreparingSaving : copy.ordinaryStartUncertain
+        : pending ? copy.saving : copy.actionUncertain}</p>
+      {!pending && (state.operation === 'startPreparing' ? <div className='workspace-actions'>
+        <Button onClick={reload}>{copy.reload}</Button>
+        <Button variant='secondary' onClick={() => void retryPricing()}>{copy.retrySameAction}</Button>
+      </div> : <Button className='justify-self-start' onClick={() => void retryPricing()}>{copy.retrySameAction}</Button>)}
+    </>}
     {state.phase === 'ready' && (state.review.status === 'human-review-complete' ? <>
       <p role='status'>{copy.completenessConfirmed}</p>
-      <p className='workspace-muted'>{copy.preparationFeePending}</p>
+      {pricing ? <>
+        {quote && <div className='grid min-w-0 gap-1'>
+          <p className='font-semibold tabular-nums'>{money.format(quote.reference.amountCents / 100)}</p>
+          <p role='status'>{quote.state === 'accepted' ? copy.feeAccepted
+            : quote.state === 'approved' ? copy.feeAwaitingClient : copy.feeAwaitingFounder}</p>
+        </div>}
+        <form className='grid min-w-0 gap-2' onSubmit={event => {
+          event.preventDefault();
+          if (Number.isSafeInteger(amountCents) && amountCents > 0) void propose(amountCents);
+        }}>
+          <TextField label={copy.feeAmount} type='text' inputMode='decimal' value={amount}
+            hint={copy.feeAmountHelp} onChange={event => setAmount(event.currentTarget.value)} />
+          <div className='min-w-0'>
+            <p className='font-semibold'>{copy.feeTerms}</p>
+            <p className='whitespace-pre-wrap wrap-anywhere text-sm'>{pricing.currentTerms.termsText}</p>
+          </div>
+          <Button type='submit' className='justify-self-start' disabled={!Number.isSafeInteger(amountCents) || amountCents < 1
+            || quote?.reference.amountCents === amountCents}>
+            {pricing.directOffer ? copy.sendFeeOffer : copy.proposeFeeOffer}
+          </Button>
+        </form>
+        {pricing.canStart ? <>
+          <p className='workspace-muted'>{copy.startPreparingHelp}</p>
+          <Button className='justify-self-start' data-start-preparing onClick={() => void start()}>{copy.startPreparing}</Button>
+        </> : <p className='workspace-muted'>{copy.preparationFeePending}</p>}
+        <Button variant='secondary' className='justify-self-start' onClick={reload}>{copy.reload}</Button>
+      </> : <p className='workspace-muted'>{copy.preparationFeePending}</p>}
     </> : <>
       <p>{copy.completenessHelp}</p>
       {state.uncertain && <p role='alert'>{copy.completenessUncertain}</p>}

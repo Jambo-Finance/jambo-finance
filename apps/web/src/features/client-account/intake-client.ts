@@ -630,17 +630,19 @@ export type IntakePreparationAcceptance = Readonly<{
 }>;
 
 export function createIntakePreparationQuoteClient(
-  { taxFilingCaseId, id: submissionId }: Pick<IntakeSubmissionReceipt['confirmation'], 'taxFilingCaseId' | 'id'>,
+  { confirmation: { taxFilingCaseId, id: submissionId, mode }, viewerUserId }: IntakeSubmissionReceipt,
   { userId, sessionId }: AccountProfile['viewer'],
 ) {
   requireInput(identifier(taxFilingCaseId) && identifier(submissionId)
     && viewerId(userId) && userId.trim() === userId && viewerId(sessionId) && sessionId.trim() === sessionId);
+  if (mode !== 'ordinary' || viewerUserId !== userId) throw new IntakeRequestError('FORBIDDEN', 403);
   const scope = { taxFilingCaseId, submissionId, expectedViewerUserId: userId, expectedViewerSessionId: sessionId };
   const { request } = createIntakeTransport('/api/account/intake', { allowGuidedAnswers: true });
   return {
     async read(signal: AbortSignal): Promise<IntakePreparationOffer | null> {
       const data = await request('read-preparation-quote', scope, signal);
       if (data === null) return null;
+      // An assigned founder's direct offer is its own price authority.
       if (!exact(data, ['reference', 'state', 'termsText', 'approvalId']) || !identifier(data.approvalId)
         || (data.state !== 'approved' && data.state !== 'accepted') || !isPreparationQuoteReference(data.reference)
         || typeof data.termsText !== 'string' || !data.termsText.trim() || !data.termsText.isWellFormed()
@@ -657,6 +659,87 @@ export function createIntakePreparationQuoteClient(
         || data.kind !== 'acceptance' || data.quoteRevision !== quoteRevision
         || typeof data.recordedAt !== 'string' || !instant(data.recordedAt)) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
       return { eventId: data.eventId, kind: data.kind, quoteRevision, recordedAt: data.recordedAt };
+    },
+  };
+}
+
+export type IntakePreparationOfferState = Readonly<{
+  offer: IntakePreparationOffer | null;
+  working: 'read' | 'accept' | null;
+  feedback: 'changed' | 'unavailable' | 'uncertain' | null;
+}>;
+const hiddenPreparationOffer: IntakePreparationOfferState = Object.freeze({ offer: null, working: null, feedback: null });
+
+/** The saved receipt owns the lifetime of this private offer and its acceptance retry. */
+export function createIntakePreparationOfferController(
+  client: ReturnType<typeof createIntakePreparationQuoteClient>, isCurrent: () => boolean,
+) {
+  let state = hiddenPreparationOffer;
+  let pending: AbortController | null = null;
+  let intent: Parameters<typeof client.accept>[0] | null = null;
+  const listeners = new Set<() => void>();
+  function update(changes: Partial<IntakePreparationOfferState>) {
+    state = { ...state, ...changes };
+    for (const listener of listeners) listener();
+  }
+
+  async function run(work: 'read' | 'accept', action: (signal: AbortSignal, current: () => boolean) => Promise<void>) {
+    if (pending || !isCurrent()) return;
+    const previouslyVisible = Boolean(state.offer || state.feedback);
+    const request = new AbortController();
+    pending = request;
+    const current = () => pending === request && !request.signal.aborted && isCurrent();
+    update({ working: work, ...(work === 'accept' ? { feedback: null } : {}) });
+    try { await action(request.signal, current); }
+    catch (error) {
+      if (!current()) return;
+      const statusCode = error instanceof IntakeRequestError ? error.statusCode : undefined;
+      if (statusCode === 401 || statusCode === 403 || statusCode === 404) {
+        intent = null;
+        update({ offer: null, feedback: null });
+      } else if (statusCode === 409 || work === 'read') {
+        intent = null;
+        update({ offer: null, feedback: previouslyVisible ? statusCode === 409 ? 'changed' : 'unavailable' : null });
+      } else {
+        update({ feedback: 'uncertain' });
+      }
+    } finally {
+      if (current()) update({ working: null });
+      if (pending === request) pending = null;
+    }
+  }
+
+  const read = () => run('read', async (signal, current) => {
+    const offer = await client.read(signal);
+    if (!current()) return;
+    intent = null;
+    update({ offer, feedback: null });
+  });
+
+  function accept() {
+    const offer = state.offer;
+    if (!offer || offer.state !== 'approved') return;
+    return run('accept', async (signal, current) => {
+      const command = intent ?? Object.freeze({ quote: Object.freeze({ ...offer.reference }), requestId: crypto.randomUUID(), confirmed: true as const });
+      intent = command;
+      await client.accept(command, signal);
+      if (!current()) return;
+      intent = null;
+      update({ offer: { ...offer, state: 'accepted' }, feedback: null });
+    });
+  }
+
+  return {
+    read, accept,
+    getSnapshot: () => state,
+    getServerSnapshot: () => hiddenPreparationOffer,
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    conceal() {
+      const request = pending;
+      pending = null;
+      request?.abort();
+      intent = null;
+      update(hiddenPreparationOffer);
     },
   };
 }

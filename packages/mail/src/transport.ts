@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { requireUuid } from './config.js';
+import { canonicalEmail, requireUuid } from './config.js';
 
 export type EmailMessage = Readonly<{
   to: string;
@@ -95,6 +95,9 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
   return async ({
     to, subject, text, html, clientReference, fromAddress, omitReplyTo, replyToAddress, caseDeliveryId,
   }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+    // Match the queued recipient policy without rewriting the caller's address.
+    canonicalEmail(to);
+    if (!singleAddress.test(to)) throw new Error('Email recipient must contain one mailbox address.');
     if (caseDeliveryId !== undefined) {
       requireUuid(caseDeliveryId);
       if (clientReference !== caseDeliveryId) throw new Error('Case delivery reference must match the mail correlation identifier.');

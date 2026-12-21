@@ -41,13 +41,24 @@ const filingResponse = z.strictObject({ ...approvalBinding, viewer, taxFilingCas
 const feeResponse = z.strictObject({ ...approvalBinding, viewer, taxFilingCaseId: uuid, lane,
   invoice: z.strictObject({ amountCents: z.number().int().nonnegative(), currency: z.literal('USD'),
     status: z.enum(['issued', 'pending', 'settled', 'failed', 'cancelled', 'refunded', 'returned']), issuedAt: z.iso.datetime() }).nullable() });
+const feeAction = z.enum(['record-invoice', 'record-settlement']);
+const feeMoney = { amountCents: z.number().int().positive(), currency: z.literal('USD') };
+const feeBinding = { ...approvalBinding, viewer, taxFilingCaseId: uuid, lane: z.literal('office') };
+const feeOffer = z.strictObject({ action: feeAction, evidenceId: uuid, expectedGrantId: uuid, ...feeMoney });
+const feeOffersResponse = z.strictObject({ ...feeBinding, offers: z.array(feeOffer).max(1) });
+const feeReceipt = z.strictObject({ ...feeBinding, requestId: uuid, action: feeAction, evidenceId: uuid, ...feeMoney });
 type Filing = z.output<typeof filingResponse>;
 type Fee = z.output<typeof feeResponse>;
 type Offer = z.output<typeof offer>;
+type FeeOffer = z.output<typeof feeOffer>;
+type FeeOffers = z.output<typeof feeOffersResponse>;
 type FiledEvidence = z.output<typeof filingReceipt>;
 type Target = { kind: 'filing'; jurisdiction: string } | { kind: 'fee' };
-type Result = { kind: 'filing'; data: Filing } | { kind: 'fee'; data: Fee };
+type FeeResult = { kind: 'fee'; data: Fee; offers?: FeeOffers };
+type Result = { kind: 'filing'; data: Filing } | FeeResult;
 type Pending = Readonly<{ filing: Filing; offer: Offer; requestId: string }>;
+type FeePending = Readonly<{ feeOffers: FeeOffers; offer: FeeOffer; requestId: string }>;
+type PendingWrite = Pending | FeePending;
 
 const scopes = {
   'confirm-check': ['check', 'release'], 'record-transmission': ['release'], 'record-acknowledgment': ['reconcile'],
@@ -82,6 +93,16 @@ function admittedOffer(item: Offer, filing: Filing) {
     && (item.outcome === 'NOT_TRANSMITTED' || item.outcome === 'TRANSMISSION_UNCONFIRMED' || item.outcome === 'SUBMITTED');
 }
 
+function feeOfferMatchesView(fee: Fee, offers: FeeOffers) {
+  if (fee.lane !== offers.lane || fee.taxFilingCaseId !== offers.taxFilingCaseId
+    || fee.returnVersionId !== offers.returnVersionId || fee.reviewRevision !== offers.reviewRevision
+    || fee.viewer.userId !== offers.viewer.userId || fee.viewer.sessionId !== offers.viewer.sessionId) return false;
+  const item = offers.offers[0];
+  if (!item) return true;
+  if (item.action === 'record-invoice') return fee.invoice === null;
+  return fee.invoice?.status === 'issued' && fee.invoice.amountCents === item.amountCents && fee.invoice.currency === item.currency;
+}
+
 export function createStaffReturnEvidenceClient() {
   const client = createWorkspaceClient('/api/tax-filing-cases/reviewed-return');
   return {
@@ -105,6 +126,24 @@ export function createStaffReturnEvidenceClient() {
     async readFee(approval: Approval, signal: AbortSignal, locale: Locale) {
       const parsed = feeResponse.safeParse(await client.request<unknown>('preparationFeeStaffRead', approval, signal, locale));
       if (!parsed.success || !matchesApproval(parsed.data, approval) || !matchesViewer(parsed.data, approval)) return unavailable();
+      return parsed.data;
+    },
+    async readFeeOffers(approval: Approval, signal: AbortSignal, locale: Locale) {
+      const parsed = feeOffersResponse.safeParse(await client.request<unknown>('preparationFeeStaffOffers', approval, signal, locale));
+      if (!parsed.success || !matchesApproval(parsed.data, approval) || !matchesViewer(parsed.data, approval)) return unavailable();
+      return parsed.data;
+    },
+    async recordFee(approval: Approval, pending: FeePending, signal: AbortSignal, locale: Locale) {
+      const { feeOffers, offer: selected, requestId } = pending;
+      if (!feeOffersResponse.safeParse(feeOffers).success || !matchesApproval(feeOffers, approval) || !matchesViewer(feeOffers, approval)
+        || !feeOffers.offers.includes(selected) || !uuid.safeParse(requestId).success) return unavailable();
+      const { action, evidenceId, expectedGrantId } = selected;
+      const parsed = feeReceipt.safeParse(await client.request<unknown>('preparationFeeStaffWrite', {
+        ...approval, requestId, action, evidenceId, expectedGrantId,
+      }, signal, locale));
+      if (!parsed.success || !matchesApproval(parsed.data, approval) || !matchesViewer(parsed.data, approval)
+        || parsed.data.requestId !== requestId || parsed.data.action !== action || parsed.data.evidenceId !== evidenceId
+        || parsed.data.amountCents !== selected.amountCents || parsed.data.currency !== selected.currency) return unavailable();
       return parsed.data;
     },
     async record(approval: Approval, pending: Pending, signal: AbortSignal, locale: Locale) {
@@ -225,7 +264,7 @@ export function StaffReturnEvidence({ approval, jurisdictions, feeAvailable, isC
   const [excluded, setExcluded] = useState<string[]>([]);
   const [feedback, setFeedback] = useState<'loading' | 'saving' | 'saved' | 'uncertain' | 'changed' | 'unavailable' | null>(null);
   const active = useRef<AbortController | null>(null);
-  const queued = useRef<Pending | null>(null);
+  const queued = useRef<PendingWrite | null>(null);
   const filingAllowed = jurisdictions.includes(jurisdiction) && !excluded.includes(jurisdiction);
   const feeAllowed = feeAvailable && !excluded.includes('fee');
   const busy = feedback === 'loading' || feedback === 'saving';
@@ -262,6 +301,16 @@ export function StaffReturnEvidence({ approval, jurisdictions, feeAvailable, isC
     } else setFeedback(writing ? 'uncertain' : 'unavailable');
   }
 
+  async function loadFee(signal: AbortSignal): Promise<FeeResult> {
+    const data = await client.readFee(approval, signal, locale);
+    if (data.lane !== 'office') return { kind: 'fee', data };
+    signal.throwIfAborted();
+    if (!admitted()) return unavailable();
+    const offers = await client.readFeeOffers(approval, signal, locale);
+    if (!feeOfferMatchesView(data, offers)) return unavailable();
+    return { kind: 'fee', data, offers };
+  }
+
   async function read(target: Target) {
     if (active.current || queued.current || !admitted()) return;
     const run = new AbortController();
@@ -270,7 +319,7 @@ export function StaffReturnEvidence({ approval, jurisdictions, feeAvailable, isC
     setFeedback('loading');
     try {
       const loaded = target.kind === 'fee'
-        ? { kind: 'fee' as const, data: await client.readFee(approval, run.signal, locale) }
+        ? await loadFee(run.signal)
         : { kind: 'filing' as const, data: await client.readFiling({ ...approval, jurisdiction: target.jurisdiction }, run.signal, locale) };
       if (!run.signal.aborted && admitted()) { setResult(loaded); setFeedback(null); }
     } catch (error) {
@@ -278,26 +327,40 @@ export function StaffReturnEvidence({ approval, jurisdictions, feeAvailable, isC
     } finally { if (active.current === run) active.current = null; }
   }
 
-  async function record(pending: Pending) {
+  async function record(pending: PendingWrite) {
     if (active.current || !admitted() || queued.current && queued.current !== pending) return;
     queued.current = pending;
     const run = new AbortController();
     active.current = run;
     setFeedback('saving');
-    const target = { kind: 'filing' as const, jurisdiction: pending.filing.jurisdiction };
+    const target: Target = 'filing' in pending ? { kind: 'filing', jurisdiction: pending.filing.jurisdiction } : { kind: 'fee' };
     try {
-      const receipt = await client.record(approval, pending, run.signal, locale);
+      let fresh: Result;
+      if ('filing' in pending) {
+        const receipt = await client.record(approval, pending, run.signal, locale);
+        if (run.signal.aborted || !admitted()) return;
+        const updated = await client.readFiling({ ...approval, jurisdiction: pending.filing.jurisdiction }, run.signal, locale);
+        if (run.signal.aborted || !admitted()) return;
+        if (updated.lane !== receipt.lane || !updated.history.some(row => row.eventId === receipt.eventId
+          && row.revision === receipt.revision && row.requestId === receipt.requestId && row.evidenceId === receipt.evidenceId
+          && row.returnVersionId === receipt.returnVersionId && row.reviewRevision === receipt.reviewRevision
+          && row.action === receipt.action && row.outcome === receipt.outcome && row.attemptId === receipt.attemptId
+          && row.attemptNumber === receipt.attemptNumber && row.previousAttemptId === receipt.previousAttemptId
+          && row.packageEvidenceId === receipt.packageEvidenceId && row.recordedAt === receipt.recordedAt)) unavailable();
+        fresh = { kind: 'filing', data: updated };
+      } else {
+        const receipt = await client.recordFee(approval, pending, run.signal, locale);
+        if (run.signal.aborted || !admitted()) return;
+        fresh = await loadFee(run.signal);
+        if (run.signal.aborted || !admitted()) return;
+        const { invoice } = fresh.data;
+        if (fresh.data.lane !== receipt.lane || !invoice || invoice.amountCents !== receipt.amountCents
+          || invoice.currency !== receipt.currency || receipt.action === 'record-settlement'
+            && !['settled', 'refunded', 'returned'].includes(invoice.status)) unavailable();
+      }
       if (run.signal.aborted || !admitted()) return;
-      const updated = await client.readFiling({ ...approval, jurisdiction: target.jurisdiction }, run.signal, locale);
-      if (run.signal.aborted || !admitted()) return;
-      if (updated.lane !== receipt.lane || !updated.history.some(row => row.eventId === receipt.eventId
-        && row.revision === receipt.revision && row.requestId === receipt.requestId && row.evidenceId === receipt.evidenceId
-        && row.returnVersionId === receipt.returnVersionId && row.reviewRevision === receipt.reviewRevision
-        && row.action === receipt.action && row.outcome === receipt.outcome && row.attemptId === receipt.attemptId
-        && row.attemptNumber === receipt.attemptNumber && row.previousAttemptId === receipt.previousAttemptId
-        && row.packageEvidenceId === receipt.packageEvidenceId && row.recordedAt === receipt.recordedAt)) unavailable();
       queued.current = null;
-      setResult({ kind: 'filing', data: updated });
+      setResult(fresh);
       setFeedback('saved');
     } catch (error) {
       if (!run.signal.aborted && admitted()) handleFailure(target, error, true);
@@ -334,17 +397,26 @@ export function StaffReturnEvidence({ approval, jurisdictions, feeAvailable, isC
       {labels.preparedReturn.retry}</Button></div>}
     {result && <StaffReturnEvidenceView key={result.kind === 'fee' ? 'fee' : `${result.data.jurisdiction}:${result.data.revision}`}
       result={result} locale={locale} copy={copy} disabled={busy || uncertain}
-      onRecord={selected => { if (result.kind === 'filing') void record({ filing: result.data, offer: selected, requestId: crypto.randomUUID() }); }} />}
+      onRecord={selected => { if (result.kind === 'filing') void record({ filing: result.data, offer: selected, requestId: crypto.randomUUID() }); }}
+      onRecordFee={selected => {
+        if (result.kind === 'fee' && result.offers) void record({ feeOffers: result.offers, offer: selected, requestId: crypto.randomUUID() });
+      }} />}
   </section>;
 }
 
-export function StaffReturnEvidenceView({ result, locale, copy, disabled, onRecord }: {
+export function StaffReturnEvidenceView({ result, locale, copy, disabled, onRecord, onRecordFee }: {
   result: Result; locale: Locale; copy: Copy; disabled: boolean; onRecord: (offer: Offer) => void;
+  onRecordFee?: (offer: FeeOffer) => void;
 }) {
   const id = useId();
   const [selection, setSelection] = useState('');
   const rehearsal = result.data.lane === 'rehearsal';
   const filingOutcomes = rehearsal ? copy.practiceOutcomes : copy.filingOutcomes;
+  const offeredFee = result.kind === 'fee' && result.offers && feeOfferMatchesView(result.data, result.offers)
+    && onRecordFee ? result.offers.offers[0] : undefined;
+  function formatFee(amountCents: number) {
+    return new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', { style: 'currency', currency: 'USD' }).format(amountCents / 100);
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (disabled || result.kind !== 'filing' || selection === '') return;
@@ -353,12 +425,18 @@ export function StaffReturnEvidenceView({ result, locale, copy, disabled, onReco
   }
   return <div className='grid min-w-0 gap-2' data-staff-return-evidence-view={result.kind}>
     {rehearsal && <p className='text-sm font-semibold'>{copy.practice}</p>}
-    {result.kind === 'fee' ? result.data.invoice ? <div className='grid gap-1'>
-      <p>{(rehearsal ? copy.practiceInvoiceStatuses : copy.invoiceStatuses)[result.data.invoice.status]}</p>
-      <p>{new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', { style: 'currency', currency: 'USD' })
-        .format(result.data.invoice.amountCents / 100)}</p>
-      <Timestamp value={result.data.invoice.issuedAt} locale={locale} />
-    </div> : <p>{copy.noInvoice}</p> : <>
+    {result.kind === 'fee' ? <>
+      {result.data.invoice ? <div className='grid gap-1'>
+        <p>{(rehearsal ? copy.practiceInvoiceStatuses : copy.invoiceStatuses)[result.data.invoice.status]}</p>
+        <p>{formatFee(result.data.invoice.amountCents)}</p>
+        <Timestamp value={result.data.invoice.issuedAt} locale={locale} />
+      </div> : offeredFee ? <p>{formatFee(offeredFee.amountCents)}</p> : <p>{copy.noInvoice}</p>}
+      {offeredFee && onRecordFee ? <>
+        {offeredFee.action === 'record-settlement' && <p className='text-sm'>{copy.feeSettlementCleared}</p>}
+        <div><Button type='button' data-staff-fee-action={offeredFee.action} disabled={disabled} onClick={() => onRecordFee(offeredFee)}>
+          {copy.feeActions[offeredFee.action]}</Button></div>
+      </> : result.offers && <p>{copy.noFeeAction}</p>}
+    </> : <>
       {result.data.history.length > 0 && <ol className='grid gap-2'>
         {result.data.history.map(row => <li key={row.eventId} className='border-b border-[var(--workspace-divider)] pb-2'>
           <p>{row.outcome ? filingOutcomes[row.outcome] : copy.checkRecorded}{' · '}

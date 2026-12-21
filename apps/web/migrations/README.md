@@ -74,27 +74,34 @@ preparation actions.
 
 ### Preparation quote history
 
-The owner approved `0049` for disposable local testing only. The
+`0049` is included in the development upgrade above. The
 [quote events](0049_tax_filing_preparation_quote_history.sql) retain the
 proposal, independent approval and named payer's acceptance. Two supporting
 indexes bind the proposal to the same case, Send and completeness decision.
 The optional [Web permission](../scripts/neon-runtime-profile.md#preparation-quote-history)
 allows new records without edits or deletion. Other profiles are unchanged.
 
-With local PostgreSQL server tools, run `pnpm test migrations preparation-quote-history`.
-On December 15 the [focused check](../tests/database/migration-chain.test.mjs#L118)
-passed on PostgreSQL 17.12 with fictional rows and a separate Web login.
-It refused mixed cases and revisions, self-approval, the wrong payer, duplicate
-decisions, invalid terms and attempts to change history or set the clock.
-An injected failure rolled back the table and both indexes. A successful
-upgrade followed by a retry preserved the records and migration history.
-The disposable cluster was removed. Hosted rollout and application access
-checks remain separate.
+[0052](0052_tax_filing_founder_offer.sql) adds a direct founder offer.
+The assigned founder sets the price once. The payer accepts that exact
+record. Staff proposals still require a separate founder decision. A unique
+index allows one price per case revision across both paths. The Case service
+checks the actor's current authority. No new columns or permissions are needed.
+
+Run `pnpm test migrations preparation-quote-history` with local PostgreSQL
+tools. The [December 16 check](../tests/database/migration-chain.test.mjs#L120)
+passed on disposable PostgreSQL 17.12. It preserved a Staff proposal,
+approval and acceptance through a failed upgrade, rollback and successful
+retry. A separate Web login recorded the $150 founder offer and its
+acceptance. A new $165 price needed a new acceptance. Wrong payers, missing
+or crossed references, Staff self-approval, duplicate prices and changes to
+history were refused. The readiness check rejected 0051 for new founder
+offers and accepted 0052. The two offline runtime checks also covered
+reading saved prices with creation off. The temporary database was removed.
 
 ### Practice Form 8879 history
 
-`0051` adds the practice action and completed-copy records to disposable
-PostgreSQL only. Use `pnpm test migrations practice-flow` or, from `apps/web`,
+`0051` adds practice actions and completed-copy records. Use
+`pnpm test migrations practice-flow` or, from `apps/web`,
 `node --test --test-name-pattern='completed practice copy upgrade' tests/database/migration-chain.test.mjs`
 for this upgrade alone. The December 15 check interrupted the upgrade
 after the last statement. Both tables and the new history entry rolled
@@ -102,7 +109,7 @@ back. The successful upgrade and retry preserved the earlier account,
 verification and original document tables, and exact migration history.
 A role without explicit grants had no table or column access. The temporary
 database was removed. The [Identity record](../../../docs/output/form-8879-requirements-preparation-2026-11-07/review.json)
-covers the separate practice flow. No hosted change is authorized.
+covers the separate practice flow. The development upgrade does not enable live signing.
 
 ### Other practice permissions
 

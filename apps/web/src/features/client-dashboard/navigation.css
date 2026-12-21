@@ -37,6 +37,35 @@
 
 .client-account-navigation-session .account-session { margin: 0; }
 
+/* Keep the actions quiet and reserve their touch targets while photos load. */
+.client-account-navigation-row[data-dashboard-tools] {
+  flex-grow: 1;
+  gap: 0;
+}
+
+[data-dashboard-photo-control] {
+  display: grid;
+  place-items: center;
+  flex: 0 0 2.75rem;
+  margin-inline-start: auto;
+}
+
+.client-account-navigation-row[data-dashboard-tools] :is([data-photo-toggle], [data-client-session-lock][aria-label]) {
+  inline-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  block-size: 2.75rem;
+  color: var(--muted-foreground);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.client-account-navigation-row[data-dashboard-tools] :is([data-photo-toggle], [data-client-session-lock][aria-label]):enabled:is(:hover, :focus-visible) {
+  color: var(--primary);
+  background: var(--muted);
+  outline-offset: -3px;
+}
+
 .client-account-navigation-session:has([data-client-session-warning], .staff-session-panel) {
   flex-basis: 100%;
   min-inline-size: 0;
@@ -50,6 +79,13 @@
 .client-account-navigation-session [data-client-session-toolbar]:not([data-client-session-warning]) .client-session-warning-copy,
 .client-account-navigation-session [data-client-session-toolbar]:not([data-client-session-warning]) button[data-reserved]:not([data-client-session-lock]) {
   display: none;
+}
+
+@media (max-width: 63rem) {
+  .client-account-navigation-row[data-dashboard-tools] {
+    order: 1;
+    flex-basis: 100%;
+  }
 }
 
 @media (max-width: 54rem) {
@@ -95,10 +131,13 @@
 
 @media (max-width: 42rem) {
   .client-account-navigation {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(min-content, 1fr));
     flex-basis: calc(100% + 1.5rem);
     max-inline-size: calc(100% + 1.5rem);
     margin-inline: -.75rem;
     gap: .25rem;
+    overflow: visible;
   }
 
   .client-account-navigation-row {
@@ -108,8 +147,29 @@
     padding-inline-end: .25rem;
   }
 
+  .client-account-navigation-row .client-account-navigation {
+    min-inline-size: min-content;
+  }
+
+  .client-account-navigation-row[data-dashboard-tools] {
+    flex-basis: calc(100% + 1rem);
+    margin-inline: -.5rem;
+    padding-inline-end: 0;
+  }
+
+  [data-dashboard-tools] .client-account-navigation {
+    display: flex;
+    justify-content: space-around;
+    gap: .375rem;
+    padding-inline: 0;
+  }
+
+  [data-dashboard-tools] .client-account-navigation a {
+    flex-shrink: 1;
+    min-inline-size: min-content;
+  }
+
   .client-account-navigation a {
-    flex: 0 1 auto;
     white-space: normal;
     text-align: center;
   }

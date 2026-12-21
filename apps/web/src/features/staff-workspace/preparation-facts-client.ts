@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Locale } from '@/localization/routing';
 import type { PreparationFactObservation, PreparationFactReadings, PreparationFactReceipt,
   PreparationFactsResult, PreparationFactsAdmissionResult, PreparationFactsAdmissionReceipt,
-  Submitted1099Result } from '@/server/tax-filing-cases/preparation-facts';
+  PreparationFactReplacementRequestReceipt, Submitted1099Result } from '@/server/tax-filing-cases/preparation-facts';
+import type { CurrentPreparationQuote, PreparationQuoteReference } from '@/server/tax-filing-cases/preparation-quote-model';
 import { isSessionPolicyReason } from '../staff-session/http-client';
 import { isGuidedDocumentReceipts, isIntakeDocumentSafety, isGuidedW2FormNumber, orderedGuidedW2FormFiles, guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts,
   type GuidedDocumentReceipt, type IntakeDocumentSafety } from '../client-account/intake-contracts';
@@ -291,7 +292,23 @@ export type SubmittedAttachment = Readonly<{
   tag: AttachmentTag | 'w2';
   safety: IntakeDocumentSafety;
   canPreview: boolean;
+  replacement?: Readonly<{ taxFilingCaseId: string; submissionId: string; sourceId: string; documentVersionId: string;
+    expectedSourceToken: string; formNumber: 1; part: 'whole'; page: 1 }>;
 }>;
+
+function readAttachmentReplacement(value: unknown, scope: Pick<AttachmentInput, 'taxFilingCaseId' | 'submissionId'>,
+  file: GuidedDocumentReceipt | undefined, safety: IntakeDocumentSafety, canPreview: boolean): NonNullable<SubmittedAttachment['replacement']> {
+  if (!record(value) || !exactKeys(value, ['taxFilingCaseId', 'submissionId', 'sourceId', 'documentVersionId',
+    'expectedSourceToken', 'formNumber', 'part', 'page']) || value.taxFilingCaseId !== scope.taxFilingCaseId
+    || value.submissionId !== scope.submissionId || !file || file.kind !== 'w2' || file.owner !== 'primary'
+    || file.uploadedBy !== 'primary' || file.source?.type !== 'employer' || file.source.record !== 'w2'
+    || file.source.personId !== undefined || file.formNumber !== 1 || file.part !== 'whole'
+    || value.sourceId !== file.source.id || value.documentVersionId !== file.versionId || value.formNumber !== 1
+    || value.part !== 'whole' || value.page !== 1 || !hash(value.expectedSourceToken)
+    || !canPreview || safety.current !== true || safety.status !== 'safe' || safety.preview?.pageCount !== 1) return invalid();
+  return Object.freeze({ taxFilingCaseId: scope.taxFilingCaseId, submissionId: scope.submissionId, sourceId: file.source.id,
+    documentVersionId: file.versionId, expectedSourceToken: value.expectedSourceToken, formNumber: 1, part: 'whole', page: 1 });
+}
 
 export type StaffNoticeIssue = Readonly<{
   kind: 'review-ready' | 'replacement-needed' | 'filing-update';
@@ -340,6 +357,10 @@ export function createSubmittedAttachmentsHttpPort(selection: Pick<AttachmentInp
   let currentRead: symbol | undefined;
   let offered: readonly SubmittedAttachment[] = [];
   let canRequestFiles = false;
+  const completedReplacements = new Set<string>();
+  const blockedReplacements = new Set<string>();
+  const replacementCommands = new Map<string, ReplacementInput>();
+  let writingReplacement = false;
   const superseded = () => new DOMException('The operation was aborted.', 'AbortError');
   function reply(value: unknown, keys: string[]) {
     if (!record(value) || !exactKeys(value, ['viewer', 'taxFilingCaseId', 'submissionId', ...keys])
@@ -357,6 +378,7 @@ export function createSubmittedAttachmentsHttpPort(selection: Pick<AttachmentInp
       currentRead = read;
       offered = [];
       canRequestFiles = false;
+      blockedReplacements.clear();
       const response = await client.request<unknown>('listAttachments', bound, signal, locale);
       signal.throwIfAborted();
       if (read !== currentRead) throw superseded();
@@ -367,7 +389,8 @@ export function createSubmittedAttachmentsHttpPort(selection: Pick<AttachmentInp
 
       const seen = new Set<string>();
       const attachments = value.attachments.map((item: unknown): SubmittedAttachment => {
-        if (!record(item) || !exactKeys(item, ['versionId', 'tag', 'safety', 'canPreview'])
+        if (!record(item) || !exactKeys(item, ['versionId', 'tag', 'safety', 'canPreview',
+          ...(Object.hasOwn(item, 'replacement') ? ['replacement'] : [])])
           || !admissionUuid(item.versionId) || seen.has(item.versionId.toLowerCase())
           || (item.tag !== 'w2' && item.tag !== 'business-income' && item.tag !== 'business-expenses' && item.tag !== 'supporting-document')
           || typeof item.canPreview !== 'boolean' || !record(item.safety)
@@ -386,9 +409,13 @@ export function createSubmittedAttachmentsHttpPort(selection: Pick<AttachmentInp
         if (!isIntakeDocumentSafety(safety, [{ versionId: item.versionId, receipt }])
           || item.canPreview && (safety[0].current !== true || safety[0].status !== 'safe'
             || !admissionUuid(safety[0].preview?.id))) return invalid();
+        const replacement = Object.hasOwn(item, 'replacement')
+          ? readAttachmentReplacement(item.replacement, selection, file, safety[0], item.canPreview) : undefined;
+        if (replacement && item.tag !== 'w2') return invalid();
         seen.add(item.versionId.toLowerCase());
         return Object.freeze({ versionId: item.versionId, tag: item.tag, canPreview: item.canPreview,
-          safety: Object.freeze({ ...safety[0], preview: safety[0].preview && Object.freeze({ ...safety[0].preview }) }) });
+          safety: Object.freeze({ ...safety[0], preview: safety[0].preview && Object.freeze({ ...safety[0].preview }) }),
+          ...(replacement ? { replacement } : {}) });
       });
       const request = optional.includes('request') ? readAttachmentRequest(value.request) : null;
       canRequestFiles = value.canRequestFiles === true;
@@ -410,6 +437,37 @@ export function createSubmittedAttachmentsHttpPort(selection: Pick<AttachmentInp
       if (receipt.requestId !== requestId || receipt.requestedFileCount !== slots.length || receipt.instruction !== instruction) return invalid();
       canRequestFiles = false;
       return receipt;
+    },
+    async requestReplacement(file: SubmittedAttachment, requestId: string, instruction: string, signal: AbortSignal, locale: Locale) {
+      signal.throwIfAborted();
+      const read = currentRead, replacement = file.replacement;
+      if (!read || !offered.includes(file) || file.tag !== 'w2' || !file.canPreview || !replacement
+        || writingReplacement || completedReplacements.has(file.versionId) || blockedReplacements.has(file.versionId)
+        || !admissionUuid(requestId) || !validReplacementInstruction(instruction) || !instruction.isWellFormed() || instruction.includes('\0')
+        || instruction !== instruction.trim() || (locale !== 'en' && locale !== 'sw')) return inputFailure();
+      const input: ReplacementInput = { ...bound, sourceId: replacement.sourceId,
+        documentVersionId: replacement.documentVersionId, pageDocumentVersionId: file.versionId,
+        expectedSourceToken: replacement.expectedSourceToken, requestId, instruction };
+      const previous = replacementCommands.get(file.versionId);
+      if (previous && (previous.requestId !== requestId || previous.instruction !== instruction
+        || previous.sourceId !== input.sourceId || previous.expectedSourceToken !== input.expectedSourceToken)) return inputFailure();
+      replacementCommands.set(file.versionId, previous ?? input);
+      writingReplacement = true;
+      try {
+        const response = await client.request<unknown>('requestReplacement', previous ?? input, signal, locale);
+        signal.throwIfAborted();
+        if (currentRead !== read) throw superseded();
+        const receipt = assertReplacementReceipt(response, { input, part: replacement.part });
+        replacementCommands.delete(file.versionId);
+        completedReplacements.add(file.versionId);
+        return receipt;
+      } catch (error) {
+        if (error instanceof WorkspaceRequestError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+          replacementCommands.delete(file.versionId);
+          if (currentRead === read) blockedReplacements.add(file.versionId);
+        }
+        throw error;
+      } finally { writingReplacement = false; }
     },
     async readNoticeIssues(signal: AbortSignal, locale: Locale): Promise<readonly StaffNoticeIssue[]> {
       signal.throwIfAborted();
@@ -730,7 +788,7 @@ function readReceipt(value: unknown, input: RecordInput): PreparationFactReceipt
     || value.revision !== input.expectedReviewRevision + 1 || typeof value.reviewId !== 'string' || !instant(value.recordedAt)) return invalid();
   return value as PreparationFactReceipt;
 }
-function assertReplacementReceipt(value: unknown, { input, part }: ReplacementAttempt) {
+function assertReplacementReceipt(value: unknown, { input, part }: Pick<ReplacementAttempt, 'input' | 'part'>): PreparationFactReplacementRequestReceipt {
   if (!record(value) || !exactKeys(value, ['replacementRequestId', 'taxFilingCaseId', 'submissionId', 'sourceId',
     'formNumber', 'part', 'pageDocumentVersionId', 'requestedAt', 'status', 'workflowState'])
     || !admissionUuid(value.replacementRequestId) || value.taxFilingCaseId !== input.taxFilingCaseId
@@ -738,6 +796,9 @@ function assertReplacementReceipt(value: unknown, { input, part }: ReplacementAt
     || value.formNumber !== (input.formNumber ?? 1) || value.part !== part || value.pageDocumentVersionId !== input.pageDocumentVersionId
     || !instant(value.requestedAt) || new Date(value.requestedAt).toISOString() !== value.requestedAt
     || value.status !== 'requested' || value.workflowState !== 'CLIENT_ACTION_REQUIRED') return invalid();
+  return { replacementRequestId: value.replacementRequestId, taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId,
+    sourceId: input.sourceId, formNumber: input.formNumber ?? 1, part, pageDocumentVersionId: input.pageDocumentVersionId,
+    requestedAt: value.requestedAt, status: 'requested', workflowState: 'CLIENT_ACTION_REQUIRED' };
 }
 function admissionScope(snapshot: ReturnType<WorkspaceController['getSnapshot']>) {
   const admission = snapshot.admission;
@@ -761,15 +822,75 @@ function admissionFailure(controller: WorkspaceController, error: unknown) {
 
 type CompletenessReview = Readonly<{ assignmentId: string; caseRevision: number; reviewToken: string;
   status: 'human-review-required' | 'human-review-complete' }>;
-type CompletenessState = Readonly<{ phase: 'ready'; review: CompletenessReview; pending?: boolean; uncertain?: boolean }
-  | { phase: 'loading' | 'denied' | 'error' }>;
+type QuoteTerms = Pick<PreparationQuoteReference, 'termsId' | 'termsSha256'> & Readonly<{ termsText: string }>;
+type Pricing = Readonly<{ latestQuoteId: string | null; quote: CurrentPreparationQuote | null;
+  currentTerms: QuoteTerms; canStart: boolean; directOffer: boolean }>;
+type PricingOperation = 'proposePreparationQuote' | 'startPreparing';
+type PricingCommand = Readonly<{ operation: 'proposePreparationQuote'; input: AttachmentInput & {
+  requestId: string; expectedLatestQuoteId: string | null; amountCents: number;
+  expectedTermsId: string; expectedTermsSha256: string };
+  expectedKind: 'proposal' | 'founder-offer'; expectedRevision: number | null }
+  | { operation: 'startPreparing'; input: ViewerInput & { requestId: string; assignmentId: string;
+    expectedCaseRevision: number; expectedReviewToken: string; confirmed: true; quote: PreparationQuoteReference } }>;
+type CompletenessState = Readonly<{ phase: 'ready'; review: CompletenessReview; pending?: boolean; uncertain?: boolean;
+    pricing?: Pricing; pricingConfigured?: true }
+  | { phase: 'pricing-retry'; operation: PricingOperation; pending?: boolean }
+  | { phase: 'loading' | 'denied' | 'error' | 'pricing-changed' | 'started' }>;
 const completenessClient = createWorkspaceClient(preparationEndpoint);
+const pricingAttempts = new WeakMap<WorkspaceController, { scope: string; commands: Map<string, PricingCommand> }>();
+
+function isQuoteReference(value: unknown): value is PreparationQuoteReference {
+  return record(value) && exactKeys(value, ['quoteId', 'revision', 'amountCents', 'currency', 'termsId', 'termsSha256'])
+    && admissionUuid(value.quoteId) && admissionUuid(value.termsId) && hash(value.termsSha256)
+    && typeof value.revision === 'number' && Number.isSafeInteger(value.revision) && value.revision > 0
+    && typeof value.amountCents === 'number' && Number.isSafeInteger(value.amountCents) && value.amountCents > 0
+    && value.currency === 'USD';
+}
+
+function sameQuoteReference(expected: PreparationQuoteReference, actual: PreparationQuoteReference) {
+  return (Object.keys(expected) as (keyof PreparationQuoteReference)[]).every(key => actual[key] === expected[key]);
+}
+
+function isQuoteTerms(value: unknown): value is QuoteTerms {
+  return record(value) && exactKeys(value, ['termsId', 'termsText', 'termsSha256'])
+    && admissionUuid(value.termsId) && hash(value.termsSha256) && typeof value.termsText === 'string'
+    && Boolean(value.termsText.trim()) && value.termsText.isWellFormed() && !value.termsText.includes('\0');
+}
+
+function readPricing(value: unknown, readiness: unknown, directOffer: boolean): Pricing {
+  if (!record(value) || !exactKeys(value, ['latestQuoteId', 'quote', 'currentTerms']) || !isQuoteTerms(value.currentTerms)
+    || !(value.latestQuoteId === null || admissionUuid(value.latestQuoteId))) return invalid();
+  const { quote, latestQuoteId, currentTerms } = value;
+  if (quote !== null && (!record(quote) || !isQuoteReference(quote.reference) || quote.reference.quoteId !== latestQuoteId
+    || quote.reference.termsId !== currentTerms.termsId || quote.reference.termsSha256 !== currentTerms.termsSha256
+    || quote.termsText !== currentTerms.termsText
+    || !(quote.state === 'proposed' && !directOffer && exactKeys(quote, ['reference', 'termsText', 'state'])
+      || (quote.state === 'approved' || quote.state === 'accepted') && admissionUuid(quote.approvalId)
+        && (directOffer ? quote.approvalId === quote.reference.quoteId : quote.approvalId !== quote.reference.quoteId)
+        && exactKeys(quote, ['reference', 'termsText', 'state', 'approvalId'])))) return invalid();
+  const currentQuote = quote as CurrentPreparationQuote | null;
+  const reference = record(readiness) && readiness.canStart === true && isQuoteReference(readiness.quote) ? readiness.quote : null;
+  const canStart = reference !== null && currentQuote?.state === 'accepted'
+    && sameQuoteReference(reference, currentQuote.reference);
+  return { latestQuoteId, quote: currentQuote, currentTerms, canStart: Boolean(canStart), directOffer };
+}
+
+function readSavedStart(value: unknown, input: Pick<SourceInput, 'taxFilingCaseId' | 'submissionId'>, assignmentId: string) {
+  if (!record(value) || !exactKeys(value, ['taxFilingCaseId', 'submissionId', 'assignmentId', 'requestId',
+    'caseRevision', 'workflowState', 'admittedAt', 'quoteId']) || value.taxFilingCaseId !== input.taxFilingCaseId
+    || value.submissionId !== input.submissionId || value.assignmentId !== assignmentId
+    || !admissionUuid(value.requestId) || !admissionUuid(value.quoteId) || value.workflowState !== 'PREP_IN_PROGRESS'
+    || typeof value.caseRevision !== 'number' || !Number.isSafeInteger(value.caseRevision) || value.caseRevision < 1
+    || !instant(value.admittedAt)) return invalid();
+  return { assignmentId, requestId: value.requestId, quoteId: value.quoteId, caseRevision: value.caseRevision };
+}
 
 export function useOrdinaryPreparationCompleteness(selection: PreparationFactsSelection) {
   const { controller, state: workspace, locale } = useWorkspace();
   const scope = admissionScope(workspace), epoch = workspace.epoch;
   const viewer = workspace.admission?.viewer;
   const key = JSON.stringify([scope, epoch, locale, selection]);
+  const selectionKey = preparationSelectionKey(selection);
   const [generation, setGeneration] = useState(0);
   const [result, setResult] = useState<{ key: string; state: CompletenessState }>();
   const active = useRef<AbortController | null>(null);
@@ -777,6 +898,9 @@ export function useOrdinaryPreparationCompleteness(selection: PreparationFactsSe
   const writing = useRef(false);
   const state: CompletenessState = result?.key === key ? result.state : { phase: 'loading' };
   function reload() {
+    const retained = pricingAttempts.get(controller);
+    if (retained?.scope === scope && retained.commands.get(selectionKey)?.operation === 'proposePreparationQuote') return;
+    active.current?.abort();
     command.current = null;
     setResult({ key, state: { phase: 'loading' } });
     setGeneration(value => value + 1);
@@ -785,8 +909,15 @@ export function useOrdinaryPreparationCompleteness(selection: PreparationFactsSe
     if (!scope || !viewer) return;
     const abort = new AbortController();
     active.current = abort;
+    if (pricingAttempts.get(controller)?.scope !== scope) pricingAttempts.delete(controller);
     async function read() {
       if (!current(controller, scope!, epoch, abort.signal)) return;
+      const commands = pricingAttempts.get(controller)?.commands;
+      const retained = commands?.get(selectionKey);
+      if (retained?.operation === 'proposePreparationQuote') {
+        setResult({ key, state: { phase: 'pricing-retry', operation: retained.operation } });
+        return;
+      }
       try {
         const input = { ...sourceInput(selection), expectedViewerUserId: viewer!.userId, expectedViewerSessionId: viewer!.sessionId };
         const reply = await completenessClient.request<unknown>('readFactsAdmission', input, abort.signal, locale);
@@ -796,18 +927,57 @@ export function useOrdinaryPreparationCompleteness(selection: PreparationFactsSe
           || reply.taxFilingCaseId !== input.taxFilingCaseId || reply.submissionId !== input.submissionId
           || reply.sourceId !== input.sourceId || reply.documentVersionId !== input.documentVersionId
           || !admissionUuid(reply.assignmentId) || typeof reply.caseRevision !== 'number' || !Number.isSafeInteger(reply.caseRevision)
-          || reply.caseRevision < 1 || !hash(reply.reviewToken)
-          || (reply.status !== 'human-review-required' && reply.status !== 'human-review-complete')) return invalid();
-        setResult({ key, state: { phase: 'ready', review: { assignmentId: reply.assignmentId, caseRevision: reply.caseRevision,
-          reviewToken: reply.reviewToken, status: reply.status } } });
+          || reply.caseRevision < 1 || !hash(reply.reviewToken)) return invalid();
+        const readiness = reply.startReadiness;
+        if (reply.status === 'preparation-started') {
+          if (!record(readiness) || readiness.canStart !== false || !exactKeys(readiness, ['canStart'])) return invalid();
+          const receipt = readSavedStart(reply.startReceipt, input, reply.assignmentId);
+          if (receipt.caseRevision !== reply.caseRevision) return invalid();
+          if (retained?.operation === 'startPreparing' && receipt.requestId === retained.input.requestId
+            && (receipt.assignmentId !== retained.input.assignmentId || receipt.caseRevision !== retained.input.expectedCaseRevision + 1
+              || receipt.quoteId !== retained.input.quote.quoteId)) return invalid();
+          // The current saved state closes Start, including if another authorized tab completed it first.
+          commands?.delete(selectionKey);
+          setResult({ key, state: { phase: 'started' } });
+          return;
+        }
+        if (reply.startReceipt !== undefined || (reply.status !== 'human-review-required' && reply.status !== 'human-review-complete')) return invalid();
+        const review: CompletenessReview = { assignmentId: reply.assignmentId, caseRevision: reply.caseRevision,
+          reviewToken: reply.reviewToken, status: reply.status };
+        if (readiness !== undefined && (!record(readiness)
+          || !(readiness.canStart === false && exactKeys(readiness, ['canStart'])
+            || readiness.canStart === true && exactKeys(readiness, ['canStart', 'quote'])
+              && isQuoteReference(readiness.quote) && review.status === 'human-review-complete'))) return invalid();
+        let pricing: Pricing | undefined;
+        if (readiness !== undefined && review.status === 'human-review-complete') {
+          const quoteInput = { taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId,
+            expectedViewerUserId: input.expectedViewerUserId, expectedViewerSessionId: input.expectedViewerSessionId };
+          const value = await completenessClient.request<unknown>('readStaffPreparationQuote', quoteInput, abort.signal, locale);
+          if (!current(controller, scope!, epoch, abort.signal)) return;
+          pricing = readPricing(value, readiness, workspace.admission?.membership.role === 'admin');
+        }
+        if (retained?.operation === 'startPreparing') {
+          const previous = retained.input;
+          if (pricing?.canStart && pricing.quote?.state === 'accepted' && sameQuoteReference(previous.quote, pricing.quote.reference)
+            && previous.assignmentId === review.assignmentId && previous.expectedCaseRevision === review.caseRevision
+            && previous.expectedReviewToken === review.reviewToken) {
+            setResult({ key, state: { phase: 'pricing-retry', operation: retained.operation } });
+            return;
+          }
+          commands?.delete(selectionKey);
+        }
+        setResult({ key, state: { phase: 'ready', review, ...(readiness !== undefined ? { pricingConfigured: true } : {}),
+          ...(pricing ? { pricing } : {}) } });
       } catch (error) {
-        if (!current(controller, scope!, epoch, abort.signal) || admissionFailure(controller, error)) return;
+        if (!current(controller, scope!, epoch, abort.signal)) return;
+        if (error instanceof WorkspaceRequestError && error.status === 403) commands?.delete(selectionKey);
+        if (admissionFailure(controller, error)) return;
         setResult({ key, state: { phase: error instanceof WorkspaceRequestError && error.status === 403 ? 'denied' : 'error' } });
       }
     }
     void read();
     return () => abort.abort();
-  }, [controller, epoch, generation, key, locale, scope, selection, viewer]);
+  }, [controller, epoch, generation, key, locale, scope, selection, selectionKey, viewer, workspace.admission?.membership.role]);
 
   async function confirm() {
     const signal = active.current?.signal;
@@ -829,17 +999,89 @@ export function useOrdinaryPreparationCompleteness(selection: PreparationFactsSe
         || saved.assignmentId !== review.assignmentId || !instant(saved.confirmedAt) || !record(saved.viewer)
         || saved.viewer.userId !== viewer.userId || saved.viewer.sessionId !== viewer.sessionId) return invalid();
       command.current = null;
-      setResult({ key, state: { phase: 'ready', review: { ...review, caseRevision: input.expectedCaseRevision + 1,
+      if (state.pricingConfigured) reload();
+      else setResult({ key, state: { phase: 'ready', review: { ...review, caseRevision: input.expectedCaseRevision + 1,
         status: 'human-review-complete' } } });
     } catch (error) {
       if (!current(controller, scope, epoch, signal) || admissionFailure(controller, error)) return;
       if (error instanceof WorkspaceRequestError && error.status === 409) reload();
       else if (error instanceof WorkspaceRequestError && error.status >= 400 && error.status < 500) {
         setResult({ key, state: { phase: error.status === 403 ? 'denied' : 'error' } });
-      } else setResult({ key, state: { phase: 'ready', review, uncertain: true } });
+      } else setResult({ key, state: { ...state, pending: false, uncertain: true } });
     } finally { writing.current = false; }
   }
-  return { state, confirm, reload };
+
+  async function submitPricing(attempt: PricingCommand) {
+    const signal = active.current?.signal;
+    if (!scope || !signal || writing.current || !current(controller, scope, epoch, signal)) return;
+    let retained = pricingAttempts.get(controller);
+    if (retained?.scope !== scope) {
+      retained = { scope, commands: new Map() };
+      pricingAttempts.set(controller, retained);
+    }
+    const previous = retained.commands.get(selectionKey);
+    if (previous && previous !== attempt) return;
+    retained.commands.set(selectionKey, attempt);
+    writing.current = true;
+    setResult({ key, state: { phase: 'pricing-retry', operation: attempt.operation, pending: true } });
+    try {
+      const saved = await completenessClient.request<unknown>(attempt.operation, attempt.input, signal, locale);
+      if (!current(controller, scope, epoch, signal)) return;
+      if (attempt.operation === 'proposePreparationQuote') {
+        if (!record(saved) || !exactKeys(saved, ['eventId', 'kind', 'quoteRevision', 'recordedAt'])
+          || !admissionUuid(saved.eventId) || saved.eventId === attempt.input.expectedLatestQuoteId
+          || saved.kind !== attempt.expectedKind || !instant(saved.recordedAt)
+          || typeof saved.quoteRevision !== 'number' || !Number.isSafeInteger(saved.quoteRevision) || saved.quoteRevision < 1
+          || attempt.expectedRevision !== null && saved.quoteRevision !== attempt.expectedRevision) return invalid();
+        retained.commands.delete(selectionKey);
+        reload();
+      } else {
+        const { input } = attempt;
+        const receipt = readSavedStart(saved, input, input.assignmentId);
+        if (receipt.requestId !== input.requestId || receipt.caseRevision !== input.expectedCaseRevision + 1
+          || receipt.quoteId !== input.quote.quoteId) return invalid();
+        retained.commands.delete(selectionKey);
+        setResult({ key, state: { phase: 'started' } });
+      }
+    } catch (error) {
+      if (!current(controller, scope, epoch, signal)) return;
+      if (error instanceof WorkspaceRequestError && error.status >= 400 && error.status < 500) {
+        retained.commands.delete(selectionKey);
+        if (admissionFailure(controller, error)) return;
+        if (error.status === 409 && attempt.operation === 'proposePreparationQuote') {
+          setResult({ key, state: { phase: 'pricing-changed' } });
+        } else if (error.status === 409) reload();
+        else setResult({ key, state: { phase: error.status === 403 ? 'denied' : 'error' } });
+      } else setResult({ key, state: { phase: 'pricing-retry', operation: attempt.operation } });
+    } finally { writing.current = false; }
+  }
+
+  const pricing = state.phase === 'ready' && state.review.status === 'human-review-complete' ? state.pricing : undefined;
+  async function propose(amountCents: number) {
+    if (!viewer || !pricing || !Number.isSafeInteger(amountCents) || amountCents < 1
+      || pricing.quote?.reference.amountCents === amountCents) return;
+    return submitPricing({ operation: 'proposePreparationQuote', expectedKind: pricing.directOffer ? 'founder-offer' : 'proposal',
+      expectedRevision: pricing.quote ? pricing.quote.reference.revision + 1 : pricing.latestQuoteId === null ? 1 : null,
+      input: { taxFilingCaseId: selection.taxFilingCaseId, submissionId: selection.submissionId,
+        expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId, requestId: crypto.randomUUID(),
+        expectedLatestQuoteId: pricing.latestQuoteId, amountCents, expectedTermsId: pricing.currentTerms.termsId,
+        expectedTermsSha256: pricing.currentTerms.termsSha256 } });
+  }
+  async function start() {
+    if (!viewer || state.phase !== 'ready' || !pricing?.canStart || pricing.quote?.state !== 'accepted') return;
+    const { review } = state;
+    return submitPricing({ operation: 'startPreparing', input: { ...sourceInput(selection),
+      expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId, requestId: crypto.randomUUID(),
+      assignmentId: review.assignmentId, expectedCaseRevision: review.caseRevision, expectedReviewToken: review.reviewToken,
+      confirmed: true, quote: pricing.quote.reference } });
+  }
+  function retryPricing() {
+    if (state.phase !== 'pricing-retry' || state.pending) return;
+    const retained = pricingAttempts.get(controller);
+    const attempt = retained?.scope === scope ? retained?.commands.get(selectionKey) : undefined;
+    if (attempt) return submitPricing(attempt);
+  }
+  return { state, confirm, reload, propose, start, retryPricing };
 }
 
 export function usePreparationFacts(selection: PreparationFactsSelection, port: PreparationFactsPort) {

@@ -9,7 +9,7 @@ import test, { describe } from 'node:test';
 import { clearTimeout, setImmediate, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL, URL, URLSearchParams } from 'node:url';
-import { buildFinanceRegistrarGrantStatements, buildManualFilingRegistrarGrantStatements, buildNeonDocumentGrantStatements,
+import { buildManualFilingRegistrarGrantStatements, buildNeonDocumentGrantStatements,
   buildNeonRuntimeGrantStatements, getNeonDocumentProfile } from '../../scripts/neon-runtime-profile.mjs';
 import {
   clientConversationPreferenceStatements,
@@ -20,6 +20,7 @@ import {
 } from './client-case-conversation-runtime.mjs';
 import { createFixture } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
+import { seedRouteAssurance } from './tax-filing-case-intake-fixture.mjs';
 import { applyIdentityReviewFixtureDraft, applyPracticeAuthorizationFixtureDraft } from './identity-review-fixture.mjs';
 import { Buffer } from 'node:buffer';
 import { buildGeneralSupportMailGrantStatements, buildPgBossQueueGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
@@ -40,6 +41,18 @@ if (mode) {
 }
 
 const { Headers, AbortController, AbortSignal } = globalThis;
+
+async function seedLocalIntakeVersions(owner, runtime, { ruleSetVersionId: ruleId, taxSlayerMappingVersionId: mappingId }, filingStatus) {
+  await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+    (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+    VALUES($1,'mock:reviewed-w2',1,2026,3,'guided-local-v3','["TX","CA"]',$3::jsonb,$2,'local-rehearsal','mock:w2-facts')`,
+  [ruleId, JSON.stringify(runtime.createLocalIntakeRuleDefinition(3)),
+    JSON.stringify([filingStatus])]);
+  await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+    (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+    VALUES($1,'mock:reviewed-w2-proweb',1,$2,'proweb',NULL,'mock:office',$3,'local-rehearsal','mock:mapping')`,
+  [mappingId, ruleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: 'mock.status' }] })]);
+}
 
 async function denied(work, status = 403, code) {
   await assert.rejects(work, error => {
@@ -1582,6 +1595,7 @@ describe('Preparation pickup rehearsal', () => {
     const terms = preparationQuoteFixtureTerms();
     const actors = { saved, senior, founder, payer, otherStaff, owner };
     if (routes) return { ...actors, intakeRoute, staffRequest: ordinaryProof.ordinaryStaffRequest, origin: runtime.caseRequestOrigin,
+      locks: lockChecks(owner, runtime),
       settings: { approvalId: ordinaryProof.approvalId, founderUserId: founder.userId, ...terms },
       setQuoteDeployment(settings) { quoteDeployment = JSON.stringify(settings); } };
     const { sql } = createRequire(import.meta.url)('drizzle-orm');
@@ -1622,7 +1636,10 @@ describe('Preparation pickup rehearsal', () => {
     const propose = (fields, actor = senior) => call('proposePreparationQuote', actor, fields);
     const decide = (name, actor, quote, requestId = randomUUID()) => call(name, actor, { quote, requestId, confirmed: true });
     await denied(() => call('readOwnPreparationQuote', payer, {}, { ...policy, caseId: randomUUID() }), 403);
-    const firstInput = { requestId: randomUUID(), expectedLatestQuoteId: null, amountCents: 15000 };
+    const { currentTerms } = await call('readStaffPreparationQuote', senior);
+    assert.deepEqual(currentTerms, policy.terms);
+    const firstInput = { requestId: randomUUID(), expectedLatestQuoteId: null, amountCents: 15000,
+      expectedTermsId: currentTerms.termsId, expectedTermsSha256: currentTerms.termsSha256 };
     await denied(() => propose(firstInput, otherStaff), 403);
     const first = await propose(firstInput);
     assert.deepEqual(await propose(firstInput), first);
@@ -1642,7 +1659,7 @@ describe('Preparation pickup rehearsal', () => {
     const accepted = await decide('acceptOwnPreparationQuote', payer, offered.reference, acceptanceRequest);
     assert.deepEqual(await decide('acceptOwnPreparationQuote', payer, offered.reference, acceptanceRequest), accepted);
     assert.equal((await client()).state, 'accepted');
-    const revised = await propose({ requestId: randomUUID(), expectedLatestQuoteId: draft.reference.quoteId, amountCents: 17500 });
+    const revised = await propose({ ...firstInput, requestId: randomUUID(), expectedLatestQuoteId: draft.reference.quoteId, amountCents: 17500 });
     assert.equal(revised.quoteRevision, 2);
     assert.equal(await client(), null);
     await denied(() => decide('acceptOwnPreparationQuote', payer, offered.reference), 409);
@@ -1668,10 +1685,222 @@ describe('Preparation pickup rehearsal', () => {
     await denied(() => decide('acceptOwnPreparationQuote', payer, replacement.reference), 403);
   });
 
+  // Restore only the records of a completed one-page correction. No new
+  // upload, Send, preview grant, scanner or price decision runs in this check.
+  async function restorePricedCorrection(owner, saved, terms) {
+    const { taxFilingCaseId: caseId, assignmentId, submissionId, versionId, sourceId } = saved;
+    const { load, worker, client, administrator, fileReceipt, intake, rule, scope, evidence } = saved.correction;
+    const { drizzle } = createRequire(import.meta.url)('drizzle-orm/node-postgres');
+    const { digest } = load('server/tax-filing-cases/document-model');
+    const versions = load('server/tax-filing-cases/intake-versions');
+    const { taxFilingCaseIntakePageRequest: requests, taxFilingCaseIntakePageResponse: responses,
+      taxFilingCaseIntakeSubmissionVersions: companions } = load('database/tax-filing-case-intake-submissions');
+    const { taxFilingCaseGuidedIntakeHandoff: submissions } = load('database/tax-filing-case-guided-intake');
+    return withLock(holdCaseLock(owner, caseId), async db => {
+      const tx = drizzle({ client: db });
+      const offer = await seedStartedOffer(tx, load, { caseId, assignmentId, submissionId, worker, client, administrator,
+        feeCents: 15000, terms });
+      const { rows: [parent] } = await db.query(`SELECT h.review_token, g.id AS grant_id
+        FROM tax_filing_case_guided_intake_handoff h JOIN tax_filing_preparation_fact_review_grant g
+          ON g.case_id=h.tax_filing_case_id AND g.reviewer_user_id=$2 AND g.source_id=$3
+        WHERE h.id=$1 AND g.can_request_replacement`, [submissionId, worker.userId, sourceId]);
+      const requestId = randomUUID(), childId = randomUUID(), correctedId = randomUUID();
+      const { documentId } = fileReceipt.receipt;
+      await tx.insert(requests).values({ id: requestId, taxFilingCaseId: caseId, submissionId, clientUserId: client.userId,
+        person: 'primary', formNumber: 1, part: 'whole', sourceId, documentId, predecessorVersionId: versionId,
+        expectedSourceToken: parent.review_token, requestingUserId: worker.userId, requestingSessionId: worker.sessionId,
+        membershipRevision: 1, assignmentId, grantId: parent.grant_id, instruction: 'Correct the same W-2.',
+        commandId: randomUUID(), payloadHash: digest(requestId), interruptedWorkflowState: 'PREP_IN_PROGRESS' });
+      const actor = { actorUserId: client.userId, actorSessionId: client.sessionId };
+      const response = { ...actor, taxFilingCaseId: caseId, replacementRequestId: requestId, replacementVersionId: correctedId };
+      const uploadId = randomUUID(), sendId = randomUUID();
+      const file = { ...fileReceipt, versionId: correctedId,
+        receipt: { ...fileReceipt.receipt, versionId: correctedId, sha256: digest('fictional corrected W-2') } };
+      await load('server/tax-filing-cases/document-safety').registerDocumentVersion(tx, {
+        taxFilingCaseId: caseId, uploaderUserId: client.userId, uploadRequestId: uploadId, documentReceipt: file, replacesVersionId: versionId });
+      await seedDocumentCheck(db, file, { processorId: 'restored-correction', evidence: fictionalProcessingEvidence });
+      await tx.insert(responses).values({ ...response, id: randomUUID(), kind: 'upload', commandId: uploadId, payloadHash: digest(uploadId) });
+      const draft = { ...intake, documentReceipts: [fileReceipt, file] };
+      await db.query('UPDATE tax_filing_case_guided_intake SET document_receipts=$2 WHERE tax_filing_case_id=$1',
+        [caseId, JSON.stringify(draft.documentReceipts)]);
+      const previous = await versions.readLatestIntakeRuleSelection(tx, caseId);
+      const selected = await versions.adoptApprovedIntakeRuleSelection(tx, { ...actor, intake: draft, rule, previous, requestId: randomUUID() });
+      const { resolveGuidedIntakeReview } = load('features/client-account/intake-review-model');
+      const facts = resolveGuidedIntakeReview({ intake: draft, files: [file], checks: { identityApproved: true,
+        consentAccepted: true, currentVersionIds: [correctedId], failedUpload: false, fileChecks: { [correctedId]: 'safe' } } });
+      const review = { taxFilingCaseId: caseId, taxYear: 2026, revision: draft.revision, answers: draft.answers,
+        files: [file], draftFilesHash: digest(draft.documentReceipts), ...facts, checklistVersion: 'guided-office-v3',
+        versionSelection: load('server/tax-filing-cases/intake-guided').projectIntakeReviewVersions(
+          versions.projectApprovedIntakeRuleSelection(selected)) };
+      const ordinaryAuthority = { sha256: digest({ scope, evidence, file }), clientAccessRevision: 1, staffHandoff: true };
+      const reviewToken = digest({ review, ordinaryAuthority, rules: selected.snapshot.ruleSetVersion, mapping: null });
+      await tx.insert(submissions).values({ ...actor, id: childId, requestId: sendId, taxFilingCaseId: caseId,
+        revision: draft.revision, reviewToken, snapshot: { ...review, reviewToken, ordinaryAuthority } });
+      await tx.insert(companions).values({ handoffId: childId, taxFilingCaseId: caseId, ruleSelectionId: selected.id,
+        ruleSetVersionId: rule.id, versionSnapshot: selected.snapshot });
+      await tx.insert(responses).values({ ...response, id: randomUUID(), kind: 'send', commandId: sendId,
+        payloadHash: digest(sendId), handoffId: childId });
+      return { offer, source: { sourceSubmissionId: childId, sourceReviewToken: reviewToken, sourceDocumentVersionIds: [correctedId] } };
+    });
+  }
+
+  async function verifyCorrectedOffer(t, fixture, ordinaryProof, saved) {
+    const { installPreparationQuoteFixture, preparationQuoteFixtureTerms } = await import('./tax-filing-case-intake-fixture.mjs');
+    const { pool: owner, runtimePool } = fixture;
+    const { taxFilingCaseId: caseId, submissionId, assignmentId, correction: { worker, administrator, other, load } } = saved;
+    await installPreparationQuoteFixture(owner, runtimePool.options.user, { routes: false });
+    const terms = preparationQuoteFixtureTerms();
+    const { source, offer } = await restorePricedCorrection(owner, saved, terms);
+    const history = async () => (await owner.query(`SELECT
+      (SELECT jsonb_agg(h ORDER BY id) FROM tax_filing_case_guided_intake_handoff h WHERE h.tax_filing_case_id=$1) AS receipts,
+      (SELECT jsonb_agg(v ORDER BY handoff_id) FROM tax_filing_case_intake_submission_versions v WHERE v.tax_filing_case_id=$1) AS versions,
+      (SELECT jsonb_agg(q ORDER BY id) FROM tax_filing_preparation_quote_event q WHERE q.case_id=$1) AS offers,
+      (SELECT jsonb_agg(a ORDER BY request_id) FROM tax_filing_preparation_action a WHERE a.pickup_id=$2) AS actions,
+      (SELECT to_jsonb(p) FROM tax_filing_preparation_pickup p WHERE p.id=$2) AS assignment`, [caseId, assignmentId])).rows[0];
+    const before = await history();
+    assert.deepEqual(before.receipts.map(row => row.id).sort(), [submissionId, source.sourceSubmissionId].sort());
+    const quote = { caseId, terms, founderUserId: administrator.userId, ordinary: { approvalId: ordinaryProof.approvalId } };
+    const returns = { practiceCases: [], deployment: { scopes: [{ scopeKey: ordinaryProof.scopeKey, taxYear: 2026,
+      requiredStateCodes: [] }], admitsArtifact: () => false } };
+    const { readCorrectedPreparationHistory } = load('server/tax-filing-cases/preparation-quote');
+    const read = (patch = {}, actor = worker, policy = quote) => readCorrectedPreparationHistory(actor.headers,
+      { caseId, assignmentId, viewer: { userId: actor.userId, sessionId: actor.sessionId }, source, ...patch }, policy, returns);
+    const expected = { originalSubmissionId: submissionId, correctedSubmissionId: source.sourceSubmissionId, ...offer };
+    assert.deepEqual(await read(), expected);
+    for (const change of [{ sourceSubmissionId: submissionId }, { sourceSubmissionId: randomUUID() },
+      { sourceReviewToken: 'f'.repeat(64) }, { sourceDocumentVersionIds: [saved.versionId] }]) {
+      await denied(() => read({ source: { ...source, ...change } }), 409, 'RETURN_SOURCE_CHANGED');
+    }
+    await denied(() => read({ assignmentId: randomUUID() }));
+    await denied(() => read({}, other));
+    await denied(() => read({}, worker, { ...quote, terms: preparationQuoteFixtureTerms() }));
+    const { drizzle } = createRequire(import.meta.url)('drizzle-orm/node-postgres');
+    const { assertAcceptedPreparationFee } = load('server/tax-filing-cases/reviewed-return');
+    await drizzle({ client: runtimePool }).transaction(async tx => {
+      await load('server/tax-filing-cases/transactions').lockTaxFilingCase(tx, caseId, false);
+      await assertAcceptedPreparationFee(tx, caseId, submissionId, 15000);
+      await denied(() => assertAcceptedPreparationFee(tx, caseId, source.sourceSubmissionId, 15000), 409, 'RETURN_CHANGED');
+    });
+    assert.deepEqual(await read(), expected);
+    assert.deepEqual(await history(), before);
+    // Supply a conflicting history only after checking the unaltered case.
+    // The private fixture owns these rows. There is no second Start command.
+    const conflict = randomUUID();
+    await withLock(holdCaseLock(owner, caseId), async db => {
+      assert.equal((await db.query(`INSERT INTO tax_filing_preparation_action
+        (actor_user_id,actor_session_id,request_id,operation,input_id,pickup_id,payload_hash,occurred_at)
+        SELECT actor_user_id,actor_session_id,$1,operation,input_id,pickup_id,payload_hash,occurred_at
+        FROM tax_filing_preparation_action WHERE pickup_id=$2 AND request_id=$3`,
+      [conflict, assignmentId, offer.startRequestId])).rowCount, 1);
+    });
+    await denied(() => read());
+    await withLock(holdCaseLock(owner, caseId), async db => {
+      assert.equal((await db.query('DELETE FROM tax_filing_preparation_action WHERE request_id=$1 AND pickup_id=$2',
+        [conflict, assignmentId])).rowCount, 1);
+    });
+    assert.deepEqual(await read(), expected);
+    await saved.withdrawAuthority();
+    await denied(() => read());
+    assert.deepEqual(await history(), before);
+    t.diagnostic('Texas correction traced to the original offer and Start. Ambiguous Start and price reuse denied. Both receipts unchanged.');
+  }
+
+  async function verifyStartedPrice({ fixture, taxFilingCaseId: caseId, submissionId, primaryUserId,
+    preparerUserId, assertAcceptedPreparationFee }, assignedFounder) {
+    const { drizzle } = createRequire(import.meta.url)('drizzle-orm/node-postgres');
+    const gate = await holdCaseLock(fixture.runtimePool, caseId);
+    try {
+      const db = gate.connection, tx = drizzle({ client: db });
+      const { rows } = await db.query(`SELECT id, kind, actor_user_id, previous_id, revision, amount_cents::int
+        FROM tax_filing_preparation_quote_event WHERE case_id=$1 ORDER BY revision, previous_id NULLS FIRST`, [caseId]);
+      if (assignedFounder) {
+        assert.deepEqual(rows.map(row => [row.kind, row.actor_user_id, row.previous_id, row.amount_cents]), [
+          ['founder-offer', preparerUserId, null, 15500], ['acceptance', primaryUserId, rows[0].id, null],
+          ['founder-offer', preparerUserId, null, 15000], ['acceptance', primaryUserId, rows[2].id, null],
+        ]);
+      } else {
+        assert.equal(rows.length, 3);
+        assert.equal(rows.find(row => row.kind === 'proposal').actor_user_id, preparerUserId);
+        assert.notEqual(rows.find(row => row.kind === 'approval').actor_user_id, preparerUserId);
+      }
+      const price = amount => assertAcceptedPreparationFee(tx, caseId, submissionId, amount);
+      await price(15000);
+      await denied(() => price(15001), 409, 'RETURN_CHANGED');
+      // A later price invalidates the old Start even if the amount stayed the same.
+      const inserted = await db.query(`INSERT INTO tax_filing_preparation_quote_event
+        (id,case_id,submission_id,assignment_id,completeness_request_id,proposer_user_id,payer_user_id,
+          payer_access_revision,actor_user_id,actor_session_id,authority_revision,request_id,command_sha256,
+          kind,revision,amount_cents,currency,terms_id,terms_text,terms_sha256)
+        SELECT $2,case_id,submission_id,assignment_id,completeness_request_id,proposer_user_id,payer_user_id,
+          payer_access_revision,actor_user_id,actor_session_id,authority_revision,$3,repeat('e',64),
+          kind,revision+1,amount_cents,currency,terms_id,terms_text,terms_sha256
+        FROM tax_filing_preparation_quote_event WHERE case_id=$1 AND kind IN ('proposal','founder-offer')
+        ORDER BY revision DESC LIMIT 1`, [caseId, randomUUID(), randomUUID()]);
+      assert.equal(inserted.rowCount, 1);
+      await denied(() => price(15000), 409, 'RETURN_CHANGED');
+    } finally { await gate.release(false); }
+  }
+
+  test('accepted price follows the saved submission into a joint return', {
+    skip: process.env.JAMBO_TEST_SECTION !== 'preparation-quoted-return', timeout: 90_000,
+  }, async t => {
+    const { createSubmissionIntakeFixture, createIntakeRuntime, withSavedPriceApproval } =
+      await import('./tax-filing-case-intake-fixture.mjs');
+    if (process.env.JAMBO_JOINT_BROWSER === 'development-populated') {
+      const assignedFounder = process.env.JAMBO_CASE_FOUNDER_PREPARER === '1';
+      await withSavedPriceApproval(async context => {
+        assert.equal(context.record.reviewRevision, 3);
+        assert.equal(context.submissionId, 'd57a67d2-b3dd-4c72-ab91-e375e10edbae');
+        await verifyStartedPrice(context, assignedFounder);
+      }, { assignedFounder });
+      t.diagnostic(assignedFounder ? 'The assigned founder sent the revised price directly. Only the new acceptance allowed Start.'
+        : 'An independent founder approved the Staff price before acceptance and Start.');
+      t.diagnostic('The wrong amount and a later offer both invalidated the saved price.');
+      return;
+    }
+    const fixture = await createSubmissionIntakeFixture({ documentSafety: true });
+    const owner = fixture.pool;
+    let runtime, quoteDeployment;
+    t.after(() => closeCaseFixture(fixture, { runtime }));
+    runtime = await createRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, nativeBrowserOrigin: 'http://localhost:43891' });
+    const correction = process.env.JAMBO_CASE_SAVED_W2_PRICE === '1';
+    const { ordinaryProof } = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, currentRuntime: runtime,
+      questions: true, realDocumentConfiguration: { freshCustomer: true, ordinaryStaffHandoff: true,
+        preassignedEligibility: correction, jointW2Replacement: correction,
+        savedStaffReceipt: true, caseIds: [], readPreparationQuoteDeployment: () => quoteDeployment,
+        configureQuoteDeployment(value) { quoteDeployment = value; } } });
+    const saved = await ordinaryProof.restoreSavedStaffReceipt(await readTexasReceipt());
+    if (correction) return verifyCorrectedOffer(t, fixture, ordinaryProof, saved);
+    const { taxFilingCaseId, submissionId, versionId, payer, spouseUserId } = saved;
+    await seedRouteAssurance(owner, payer);
+    const input = { taxFilingCaseId, submissionId, selectedVersionIds: [versionId] };
+    const pickup = await ordinaryProof.pickupOrdinarySubmission(input);
+    await saved.verify(pickup);
+    await assert.rejects(ordinaryProof.continueOrdinaryPreparationFromQuote(
+      { ...input, selectedVersionIds: [randomUUID()] }, payer.headers), { code: 'ERR_ASSERTION' });
+    const result = await ordinaryProof.continueOrdinaryPreparationFromQuote(input, payer.headers);
+    assert.equal(result.primaryUserId, payer.userId);
+    assert.equal(result.spouseUserId, spouseUserId);
+    assert.notEqual(spouseUserId, payer.userId);
+    assert.equal(result.spouseQuoteWithheld, true);
+    assert.equal(result.started.assignmentId, pickup.assignmentId);
+    assert.equal(result.agreedPreparationFeeCents, 15000);
+    assert.deepEqual(result.prepared, { sourceSubmissionId: submissionId, agreedPreparationFeeCents: 15000,
+      federalRefundCents: 100000, returnPages: 3, formPages: 1 });
+    const { rows } = await owner.query(`SELECT h.id, h.revision, v.snapshot->'version' AS version
+      FROM tax_filing_case_guided_intake_handoff h LEFT JOIN tax_filing_case_reviewed_return_event v
+      ON v.case_id=h.tax_filing_case_id WHERE h.tax_filing_case_id=$1`, [taxFilingCaseId]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, submissionId);
+    assert.equal(rows[0].revision, 9);
+    assert.equal(rows[0].version.agreedPreparationFeeCents, result.quote.amountCents);
+    assert.deepEqual(rows[0].version.source.sourceDocumentVersionIds, [versionId]);
+  });
+
   test('saved preparation quote opens assigned Start through protected routes', {
     skip: process.env.JAMBO_CASE_PREPARATION_QUOTE_START !== '1', timeout: 90_000,
   }, async t => {
-    const { saved, senior, founder, payer, otherStaff, owner, intakeRoute, staffRequest, origin, settings, setQuoteDeployment } =
+    const { saved, senior, founder, payer, otherStaff, owner, intakeRoute, staffRequest, origin, settings, setQuoteDeployment, locks } =
       await savedPreparationQuoteFixture(t, { routes: true });
     const { taxFilingCaseId, submissionId, assignmentId, sourceId, versionId: documentVersionId } = saved;
     const sent = async () => (await owner.query(`SELECT to_jsonb(h) AS receipt, to_jsonb(v) AS versions, to_jsonb(s) AS handoff
@@ -1713,13 +1942,29 @@ describe('Preparation pickup rehearsal', () => {
     await post(staff, senior, 'readStaffPreparationQuote', {}, 403);
     await post(client, payer, 'read-preparation-quote', {}, 403);
     setQuoteDeployment(settings);
-    const { latestQuoteId } = await post(staff, senior, 'readStaffPreparationQuote');
-    assert.equal(latestQuoteId, null);
-    const proposal = { requestId: randomUUID(), expectedLatestQuoteId: latestQuoteId, amountCents: 15000 };
+    const first = await post(staff, senior, 'readStaffPreparationQuote');
+    const { termsId, termsText, termsSha256 } = settings;
+    assert.deepEqual(first, { latestQuoteId: null, quote: null, currentTerms: { termsId, termsText, termsSha256 } });
+    const oldClient = { requestId: randomUUID(), expectedLatestQuoteId: first.latestQuoteId, amountCents: 15000 };
+    await post(staff, senior, 'proposePreparationQuote', oldClient, 400);
+    const proposal = { ...oldClient, expectedTermsId: first.currentTerms.termsId, expectedTermsSha256: first.currentTerms.termsSha256 };
+    const revisedText = termsText + ' Revised.';
+    const revisedTerms = { ...settings, termsText: revisedText, termsSha256: createHash('sha256').update(revisedText).digest('hex') };
+    await post(staff, senior, 'proposePreparationQuote', { ...proposal, expectedTermsId: randomUUID() }, 409);
+    // Change just the content after PostgreSQL confirms the real route is waiting for the case.
+    const waiting = await locks.whileBlocked(holdCaseLock(owner, taxFilingCaseId),
+      () => post(staff, senior, 'proposePreparationQuote', proposal, 409), () => setQuoteDeployment(revisedTerms));
+    await outcome(waiting, true);
+    await post(staff, senior, 'proposePreparationQuote', proposal, 409);
+    assert.deepEqual(await post(staff, senior, 'readStaffPreparationQuote'), { latestQuoteId: null, quote: null,
+      currentTerms: { termsId, termsText: revisedText, termsSha256: revisedTerms.termsSha256 } });
+    setQuoteDeployment(settings);
     await post(staff, otherStaff, 'proposePreparationQuote', proposal, 403);
     const proposed = await post(staff, senior, 'proposePreparationQuote', proposal);
     assert.equal(await post(client, payer, 'read-preparation-quote'), null);
-    const { quote: draft } = await post(staff, founder, 'readFounderPreparationQuote');
+    const founderRead = await post(staff, founder, 'readFounderPreparationQuote');
+    const { quote: draft } = founderRead;
+    assert.deepEqual(founderRead, { latestQuoteId: proposed.eventId, quote: draft });
     assert.equal(draft.reference.quoteId, proposed.eventId);
     const approve = { requestId: randomUUID(), confirmed: true, quote: draft.reference };
     await post(staff, senior, 'approvePreparationQuote', approve, 403);
@@ -1732,9 +1977,7 @@ describe('Preparation pickup rehearsal', () => {
     const start = { ...review, expectedCaseRevision: ready.caseRevision, requestId: randomUUID(), quote: offer.reference };
     await post(staff, senior, 'startPreparing', start, 403);
     await post(client, otherStaff, 'accept-preparation-quote', accept, 403);
-    const revisedText = settings.termsText + ' Revised.';
-    setQuoteDeployment({ ...settings, termsId: randomUUID(), termsText: revisedText,
-      termsSha256: createHash('sha256').update(revisedText).digest('hex') });
+    setQuoteDeployment({ ...revisedTerms, termsId: randomUUID() });
     await post(client, payer, 'accept-preparation-quote', accept, 409);
     setQuoteDeployment(settings);
     const accepted = await post(client, payer, 'accept-preparation-quote', accept);
@@ -1752,6 +1995,15 @@ describe('Preparation pickup rehearsal', () => {
     assert.deepEqual(await post(staff, senior, 'startPreparing', start), receipt);
     await post(staff, senior, 'startPreparing', { ...start, requestId: randomUUID() }, 409);
 
+    const reload = await post(staff, senior, 'readFactsAdmission', file);
+    assert.deepEqual(reload, { ...ready, status: 'preparation-started', caseRevision: receipt.caseRevision,
+      startReadiness: { canStart: false }, startReceipt: receipt });
+    await post(staff, otherStaff, 'readFactsAdmission', file, 403);
+    await post(staff, senior, 'readFactsAdmission', { ...file, documentVersionId: randomUUID() }, 403);
+    setQuoteDeployment(revisedTerms);
+    await post(staff, senior, 'readFactsAdmission', file, 403);
+    setQuoteDeployment(settings);
+
     // A later open request must also stop an exact replay. Leave the request pending in the disposable database.
     const request = await owner.query(`WITH pending AS (
       INSERT INTO tax_filing_case_file_request (id,tax_filing_case_id,submission_id,assignment_id,
@@ -1764,6 +2016,7 @@ describe('Preparation pickup rehearsal', () => {
     [randomUUID(), taxFilingCaseId, submissionId, senior.sessionId, assignmentId, senior.userId, payer.userId, randomUUID()]);
     assert.equal(request.rowCount, 1);
     await post(staff, senior, 'startPreparing', start, 403);
+    await post(staff, senior, 'readFactsAdmission', file, 403);
     const { rows } = await owner.query(`SELECT c.workflow_state,c.revision,a.actor_user_id,a.actor_session_id,a.request_id,
         a.payload_hash,a.occurred_at,e.id AS acceptance,e.previous_id AS approval,q.previous_id AS proposal
       FROM tax_filing_case c JOIN tax_filing_preparation_action a ON a.pickup_id=$2 AND a.operation='admitFacts'
@@ -1779,8 +2032,8 @@ describe('Preparation pickup rehearsal', () => {
       actor_user_id: senior.userId, actor_session_id: senior.sessionId, request_id: start.requestId,
       acceptance: accepted.eventId, approval: approved.eventId, proposal: proposed.eventId });
     assert.deepEqual(await sent(), before);
-    t.diagnostic('Both actual POST route exports used the private fixture release status and native Case authority. ' +
-      'The assigned preparer started once on the accepted offer. The saved Send and checked version stayed unchanged.');
+    t.diagnostic('Both POST routes used native Case authority. Changed terms failed during the lock wait. ' +
+      'The assigned preparer recovered the single Start. Wrong Staff, wrong W-2, changed terms and pending files stayed closed.');
   });
 
   test('running Next forwards eligibility and refuses Start on the exact saved ordinary submission', {
@@ -2725,6 +2978,49 @@ describe('Preparation pickup rehearsal', () => {
   });
 });
 
+async function seedStartedOffer(tx, load, { caseId, submissionId, assignmentId, worker, administrator, client, feeCents, terms }) {
+  const { preparationAction } = load('database/tax-filing-case-preparation');
+  const { preparationQuoteEvent } = load('database/tax-filing-case-preparation-quote');
+  const completenessRequestId = randomUUID();
+  const staffAction = { actorUserId: worker.userId, actorSessionId: worker.sessionId,
+    pickupId: assignmentId, payloadHash: 'a'.repeat(64) };
+  await tx.insert(preparationAction).values({ ...staffAction, requestId: completenessRequestId,
+    operation: 'confirmCompleteness', inputId: submissionId });
+  const decision = (actor, kind) => ({ id: randomUUID(), caseId, submissionId, assignmentId,
+    completenessRequestId, proposerUserId: worker.userId, payerUserId: client.userId, payerAccessRevision: 1,
+    revision: 1, kind, actorUserId: actor.userId, actorSessionId: actor.sessionId, authorityRevision: 1,
+    requestId: randomUUID(), commandSha256: 'b'.repeat(64) });
+  const proposal = decision(worker, 'proposal'), approval = decision(administrator, 'approval');
+  const acceptance = decision(client, 'acceptance');
+  await tx.insert(preparationQuoteEvent).values([
+    { ...proposal, ...terms, amountCents: feeCents, currency: 'USD' },
+    { ...approval, previousId: proposal.id, previousKind: proposal.kind },
+    { ...acceptance, previousId: approval.id, previousKind: approval.kind },
+  ]);
+  const startRequestId = randomUUID();
+  await tx.insert(preparationAction).values({ ...staffAction, requestId: startRequestId,
+    operation: 'admitFacts', inputId: acceptance.id });
+  return { quoteId: proposal.id, founderApprovalId: approval.id, acceptanceId: acceptance.id, startRequestId };
+}
+
+function fictionalProcessingEvidence(source, receipt, attemptId, now) {
+  const pageBytes = Buffer.from('FICTIONAL PAGE METADATA; no renderer acceptance');
+  const page = { id: createHash('sha256').update(JSON.stringify([attemptId, 1])).digest('hex'), page: 1,
+    sha256: createHash('sha256').update(pageBytes).digest('hex'), sizeBytes: pageBytes.length, contentType: 'image/png' };
+  const originalCustody = source.source_metadata.custody;
+  if (originalCustody) page.custody = { provider: originalCustody.provider, storeId: originalCustody.storeId,
+    key: 'synthetic/quarantine/derivative/' + page.id, versionId: 'fictional-checked-' + attemptId,
+    sha256: page.sha256, sizeBytes: page.sizeBytes, contentType: page.contentType };
+  const provenance = { schema: 1, inputSha256: source.sha256, inputSizeBytes: Number(source.size_bytes),
+    sourceContentType: receipt.contentType, content: { verdict: 'valid', encrypted: false },
+    scanner: { engine: 'clamav', version: 'synthetic-fixture-not-engine-proof', executableSha256: '1'.repeat(64),
+      signatureSha256: '2'.repeat(64), signatureReceiptSha256: '3'.repeat(64),
+      signatureVerifiedAt: now.toISOString(), signaturePublishedAt: new Date(now.getTime() - 1000).toISOString(), verdict: 'clean' },
+    renderer: { name: 'synthetic-fixture-not-renderer', version: '1', executableSha256: '4'.repeat(64) },
+    pages: [{ id: page.id, sha256: page.sha256, verdict: 'clean', parsed: true }] };
+  return { page, provenance };
+}
+
 // Both fixtures store synthetic check results. Each supplies its own page and custody metadata.
 async function seedDocumentCheck(owner, receipt, { processorId, evidence, state = 'safe' }) {
   if (state === 'pending') return null;
@@ -2747,7 +3043,139 @@ async function seedDocumentCheck(owner, receipt, { processorId, evidence, state 
   return { attemptId, leaseToken, page };
 }
 
+function singlePixelPng() {
+  return Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==', 'base64');
+}
+
 describe('Reviewed preparation facts', () => {
+  test('checked previews distinguish a source change from reissued access', async t => {
+    const require = createRequire(import.meta.url);
+    const { sql } = require('drizzle-orm');
+    const { PgDialect } = require('drizzle-orm/pg-core');
+    const { drizzle } = require('drizzle-orm/node-postgres');
+    const dialect = new PgDialect(), transaction = drizzle.mock();
+    const origin = 'https://staff.example.invalid', taxFilingCaseId = randomUUID(), submissionId = randomUUID();
+    const binding = { userId: randomUUID(), sessionId: randomUUID() }, membership = { role: 'staff', state: 'active', revision: 1 };
+    const enrollment = { workerId: binding.userId, kind: 'enrolled-senior', scopeKey: 'fictional', membershipRevision: 1 };
+    const assignmentId = randomUUID(), previewId = randomUUID(), sourceId = randomUUID(), versionId = randomUUID();
+    const access = { assignmentId, formGrantId: randomUUID(), reviewGrantId: randomUUID(), previewGrantId: randomUUID(), qualificationId: randomUUID() };
+    const png = singlePixelPng(), page = { id: randomUUID(), page: 1, sizeBytes: png.length, contentType: 'image/png',
+      sha256: createHash('sha256').update(png).digest('hex') };
+    const receipt = { versionId, documentId: randomUUID(), state: 'received', sizeBytes: 120, sha256: '1'.repeat(64) };
+    const answers = { residenceState: 'TX', filingStatus: 'single' }, selection = { id: randomUUID(), snapshot: {} };
+    const context = { transaction, binding, membership, assertLive() {} };
+    let saved, requirement, safety, grants, loaded, checks, attempts = 0;
+    // Compile the actual completion predicates. Each must pin the review grant read in that admission.
+    function assertCurrent(predicate) {
+      const { params } = dialect.sqlToQuery(predicate);
+      assert.ok(params.includes(grants.reviewGrantId));
+      checks++;
+    }
+    const service = name => 'server/tax-filing-cases/' + name;
+    const current = () => ({ taxYear: 2026, revision: 1, answers, documentReceipts: saved.files });
+    const submission = () => ({ submission: { confirmation: { id: submissionId }, review: saved }, selection });
+    const enrollmentForViewer = () => ({ ...enrollment, qualificationId: grants.qualificationId }), allowed = () => sql`true`;
+    const replacements = preparationDependencies({ resolveCurrentSession: () => binding }, [
+      ['server/staff-workspace/access', {
+        lockPreviewMembershipAndAdminCaseForRead: () => membership,
+        withBoundWorkspaceSessionRead: (_, work) => work({ transaction, session: { assertCurrent, initialStatus: { reason: null, state: 'active' } } }),
+        async withWorkspaceActor(_, options, work) {
+          const result = await work(context);
+          assertCurrent(await options.completionCheck(context));
+          return result;
+        },
+      }],
+      ['features/client-account/intake-review-model', { getGuidedDocumentRequirements: () => [requirement] }],
+      [service('preparation-pickup'), { preparationOperations: [], readPreparationFactEnrollment: enrollmentForViewer,
+        readGuardedPreparationFactEnrollment: enrollmentForViewer, preparationFactEligibilityPredicate: allowed,
+        preparationFactAssignmentId: () => sql`${grants.assignmentId}`, assertPreparationFactAssignment: () => grants }],
+      [service('intake-submissions'), {
+        readPreparationPreviewSource: () => ({ ...submission(), ...grants, current: current(), latestSelection: selection }),
+        readPreparationIntakeSubmissionInTransaction: () => ({ ...submission(), reviewGrantId: grants.reviewGrantId }),
+        assertIntakeReviewGrant: () => [{ id: grants.reviewGrantId }],
+      }],
+      [service('intake'), { readPreparationIntakeInTransaction: current }],
+      [service('intake-versions'), { readLatestIntakeRuleSelection: () => selection, projectIntakeRuleSelection: value => value }],
+      [service('intake-mock-runtime'), {}],
+      [service('document-safety'), { documentSafetyPredicate: allowed, documentPreviewGrantPredicate: allowed,
+        readDocumentSafety: () => [safety], readDocumentPreviewGrant: () => ({ id: grants.previewGrantId }),
+        readDocumentDerivative: () => page, readPreparationDocumentPreviewEvidence: () => ({ safety: [safety],
+          readPreview: () => ({ derivative: page, previewGrantId: grants.previewGrantId }) }) }],
+    ]);
+    const load = await loadSources([...preparationSchema, 'database/tax-filing-case-file-requests', 'features/client-account/intake-contracts',
+      ...['transactions', 'document-model', 'request', 'preparation-facts', 'preparation-handler', 'intake-submissions',
+        'intake-versions'].map(service)], replacements);
+    const model = load(service('document-model'));
+    replacements.set(sourcePath(service('intake-guided')), model);
+    replacements.set(sourcePath(service('transactions')), { ...load(service('transactions')), lockTaxFilingCase() {} });
+    const { createPreparationRequestHandler } = load(service('preparation-handler'));
+    const base = { taxFilingCaseId, submissionId, expectedViewerUserId: binding.userId, expectedViewerSessionId: binding.sessionId, previewId, page: 1 };
+    const ordinaryPickup = { approvalId: randomUUID(), currentCaseAuthority: allowed };
+    for (const [operation, kind, type, record, ordinary] of [
+      ['previewDocument', 'w2', 'employer', 'w2'],
+      ['previewAttachment', 'w2', 'employer', 'w2', true],
+      ['previewAttachment', 'business-income', 'business', 'income'],
+      ['previewSubmitted1099', 'form1099', 'form1099', '1099'],
+    ]) {
+      const input = operation === 'previewAttachment' ? { ...base, versionId } : { ...base, sourceId, documentVersionId: versionId };
+      const source = { id: sourceId, type, record };
+      requirement = { id: randomUUID(), kind, sourceId, source, versionIds: [versionId], status: 'complete' };
+      const files = [{ versionId, receipt, source, kind: kind === 'w2' ? 'w2' : 'support', owner: 'primary', uploadedBy: 'primary',
+        formNumber: 1, part: 'whole', caption: null, contentType: 'application/pdf' }];
+      const changes = ['none', 'source', 'reviewGrantId', 'previewGrantId', 'assignmentId', 'qualificationId', 'document', 'bytes'];
+      if (operation === 'previewDocument') changes.push('formGrantId');
+      for (const change of changes) {
+        saved = { revision: 1, answers, files, reviewToken: 'review', gates: [], requirements: [requirement], draftFilesHash: model.digest(files) };
+        grants = { ...access };
+        safety = { ...receipt, current: true, status: 'safe', reason: null, checkedAt: '2026-12-15T12:00:00Z', preview: { id: previewId, pageCount: 1 } };
+        checks = 0;
+        const storage = { readDerivative() {
+          assert.equal(checks, 1);
+          loaded = Buffer.from(png);
+          if (change !== 'none' && change !== 'reviewGrantId') safety = { ...safety, checkedAt: '2026-12-15T12:01:00Z' };
+          if (Object.hasOwn(access, change)) grants[change] = randomUUID();
+          if (change === 'document') {
+            const altered = { ...receipt, documentId: randomUUID() };
+            safety = { ...safety, documentId: altered.documentId };
+            saved.files = [{ ...files[0], receipt: altered }];
+            saved.draftFilesHash = model.digest(saved.files);
+          }
+          if (change === 'bytes') loaded[0] ^= 1;
+          return { receipt: page, bytes: loaded };
+        } };
+        const handler = createPreparationRequestHandler(ordinary
+          ? { origin, ordinaryPickup, getOrdinaryPreviewStorage: () => storage }
+          : { origin, getIntakeRuntime: () => ({ configuration: { caseIds: [taxFilingCaseId] }, documentSafety: true, storage }) });
+        const result = await handler(new globalThis.Request(origin + '/api/staff-workspace/preparation', { method: 'POST',
+          headers: { origin, host: new URL(origin).host, 'content-type': 'application/json' }, body: JSON.stringify({ operation, input }) }));
+        const status = change === 'none' ? 200 : change === 'source' ? 409 : 403;
+        assert.equal(result.status, status, [operation, kind, change].join(' / '));
+        assert.equal(result.headers.get('cache-control'), 'private, no-store');
+        assert.equal(checks, 2);
+        assert.ok(loaded.every(byte => byte === 0));
+        attempts++;
+        if (status === 200) assert.deepEqual(Buffer.from(await result.arrayBuffer()), png);
+        else {
+          assert.equal(result.headers.has('x-jambo-finance-preview-length'), false);
+          assert.deepEqual(await result.json(), { code: status === 409 ? 'PREPARATION_SOURCE_CHANGED' : 'FORBIDDEN' });
+        }
+      }
+    }
+
+    t.diagnostic(`${attempts} preview comparisons across the W-2, ordinary worksheet, business attachment and 1099 readers.`);
+    // Compile the W-2 grant lookup too, without a connection or any persisted rows.
+    replacements.delete(sourcePath(service('intake-versions')));
+    replacements.delete(sourcePath(service('intake-submissions')));
+    replacements.set(sourcePath('server/staff-workspace/validation'), {});
+    const { readPreparationPreviewSource } = load(service('intake-submissions'));
+    const queries = [];
+    const offline = drizzle({ client: { async query({ text }) { queries.push(text); return { rows: [] }; } } });
+    await denied(() => readPreparationPreviewSource({ ...context, transaction: offline }, taxFilingCaseId, submissionId,
+      { assignmentId: sql`null`, formGrantId: sql`null` }));
+    assert.equal(queries.length, 1);
+    assert.match(queries[0], /SELECT min\(id::text\) FROM [^;]+preview_intake_grants[^;]+HAVING count\(\*\) = 1/i);
+  });
+
   test('reviewed returns preserve exact versions, scoped results and immutable review decisions', async () => {
     const modelName = 'server/tax-filing-cases/reviewed-return-model';
     const load = await loadSources([modelName, 'features/tax-filing-cases/reviewed-return-contract',
@@ -2956,6 +3384,7 @@ describe('Reviewed preparation facts', () => {
     const manualFilingOnly = process.env.JAMBO_CASE_MANUAL_FILING_EVIDENCE === '1';
     const filingSummaryOnly = process.env.JAMBO_CASE_MANUAL_FILING_EVIDENCE === 'dashboard';
     const manualFilingRegistrarOnly = process.env.JAMBO_TEST_SECTION === 'manual-filing-registrar';
+    const staffFeeControls = manualFilingRegistrarOnly && process.env.JAMBO_CASE_STAFF_CONTROLS === '1';
     const preparationFeeEvidence = manualFilingOnly && process.env.JAMBO_CASE_PREPARATION_FEE_EVIDENCE === '1';
     const joinedOrdinarySend = process.env.JAMBO_TEST_SECTION === 'review-send-checkout-mail';
     const officeFeeWithdrawalOnly = joinedOrdinarySend && process.env.JAMBO_CASE_OFFICE_FEE_WITHDRAWAL === '1';
@@ -2965,7 +3394,9 @@ describe('Reviewed preparation facts', () => {
     assert.ok(!ordinaryReviewOnly || !(manualFilingOnly || manualFilingRegistrarOnly));
     assert.notEqual(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
     assert.notEqual(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
-    const { createSubmissionIntakeFixture, createIntakeRuntime, fictionalFixturePdf, fixturePdfFromStream } =
+    const { createSubmissionIntakeFixture, createIntakeRuntime, fictionalFixturePdf, fixturePdfFromStream,
+      grantFixtureFeeAccess, installFixtureFeeTables, openFixtureFeeRegistrar,
+      installPreparationQuoteFixture, preparationQuoteFixtureTerms } =
       await import('./tax-filing-case-intake-fixture.mjs');
     const reviewedFactsRequire = createRequire(new URL('../../package.json', import.meta.url));
     const { sql } = reviewedFactsRequire('drizzle-orm');
@@ -3041,8 +3472,9 @@ describe('Reviewed preparation facts', () => {
       'database/tax-filing-case-document-original-export',
       'server/tax-filing-cases/filing-attempts', 'database/tax-filing-case-filing', 'server/tax-filing-cases/replacement-notices',
       'server/tax-filing-cases/manual-filing', 'database/tax-filing-case-manual-filing',
-      ...(preparationFeeEvidence || joinedOrdinarySend
+      ...(preparationFeeEvidence || joinedOrdinarySend || manualFilingRegistrarOnly
         ? ['server/tax-filing-cases/preparation-fee', 'database/tax-filing-case-preparation-fee'] : []),
+      ...(joinedOrdinarySend ? ['database/tax-filing-case-preparation-quote'] : []),
       ...(ordinaryReviewOnly ? ['server/tax-filing-cases/ordinary-intake-review', 'server/tax-filing-cases/intake-handler',
         'server/tax-filing-cases/intake-admission', 'server/authentication/session-policy-handler', 'server/authentication/own-account'] : []),
       'features/tax-filing-cases/client-routes',
@@ -3143,15 +3575,7 @@ describe('Reviewed preparation facts', () => {
     const effective = (await pool.query(`SELECT current_user AS role,session_user AS login,
       inet_server_addr() AS address,(SELECT rolsuper FROM pg_roles WHERE rolname=current_user) AS superuser`)).rows[0];
     assert.deepEqual(effective, { role, login: role, address: null, superuser: false });
-    await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
-      (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
-      VALUES($1,'mock:reviewed-w2',1,2026,3,'guided-local-v3','["TX","CA"]',$3::jsonb,$2,'local-rehearsal','mock:w2-facts')`,
-    [ruleId, JSON.stringify(runtime.createLocalIntakeRuleDefinition(3)),
-      JSON.stringify(ordinaryReviewOnly ? ['marriedFilingJointly'] : ['single'])]);
-    await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
-      (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
-      VALUES($1,'mock:reviewed-w2-proweb',1,$2,'proweb',NULL,'mock:office',$3,'local-rehearsal','mock:mapping')`,
-    [mappingId, ruleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: 'mock.status' }] })]);
+    await seedLocalIntakeVersions(owner, runtime, normalMock.initialVersions, ordinaryReviewOnly ? 'marriedFilingJointly' : 'single');
 
     async function person(role, { founderEvidence = true } = {}) {
       const actor = await runtime.seed();
@@ -3169,7 +3593,6 @@ describe('Reviewed preparation facts', () => {
     // This helper is an OWNER-SEEDED METADATA AUTHORITY FIXTURE. It exercises
     // exact catalogue/policy/source relationships, never claims these fictional
     // PDF labels or PNG descriptors passed a real parser, renderer or scanner.
-    const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
     async function registerMetadata(prepared, receipt, requestId, replacesVersionId, custody) {
       const input = { taxFilingCaseId: prepared.caseId, uploaderUserId: prepared.client.userId,
         uploadRequestId: requestId, documentReceipt: receipt,
@@ -3179,23 +3602,6 @@ describe('Reviewed preparation facts', () => {
         await safetyService.registerDocumentVersion(transaction, input);
       });
       return input;
-    }
-    function fictionalProcessingEvidence(source, receipt, attemptId, now) {
-      const pageBytes = Buffer.from('FICTIONAL PAGE METADATA; no renderer acceptance');
-      const page = { id: digest([attemptId, 1]), page: 1,
-        sha256: createHash('sha256').update(pageBytes).digest('hex'), sizeBytes: pageBytes.length, contentType: 'image/png' };
-      const originalCustody = source.source_metadata.custody;
-      if (originalCustody) page.custody = { provider: originalCustody.provider, storeId: originalCustody.storeId,
-        key: 'synthetic/quarantine/derivative/' + page.id, versionId: 'fictional-checked-' + attemptId,
-        sha256: page.sha256, sizeBytes: page.sizeBytes, contentType: page.contentType };
-      const provenance = { schema: 1, inputSha256: source.sha256, inputSizeBytes: Number(source.size_bytes),
-        sourceContentType: receipt.contentType, content: { verdict: 'valid', encrypted: false },
-        scanner: { engine: 'clamav', version: 'synthetic-fixture-not-engine-proof', executableSha256: '1'.repeat(64),
-          signatureSha256: '2'.repeat(64), signatureReceiptSha256: '3'.repeat(64),
-          signatureVerifiedAt: now.toISOString(), signaturePublishedAt: new Date(now.getTime() - 1000).toISOString(), verdict: 'clean' },
-        renderer: { name: 'synthetic-fixture-not-renderer', version: '1', executableSha256: '4'.repeat(64) },
-        pages: [{ id: page.id, sha256: page.sha256, verdict: 'clean', parsed: true }] };
-      return { page, provenance };
     }
     async function grantPreview(prepared, connection = owner) {
       const id = randomUUID();
@@ -3209,7 +3615,7 @@ describe('Reviewed preparation facts', () => {
     async function addUpload(prepared, label = 'original', options = {}) {
       const requestId = randomUUID(), versionId = randomUUID();
       const bytes = prepared.actualSourceBytes ? Buffer.from(prepared.actualSourceBytes)
-        : options.part ? Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==', 'base64')
+        : options.part ? singlePixelPng()
         : Buffer.from(`%PDF-1.4\nSYNTHETIC W-2 ${label}; ${prepared.sourceLegend}; simulated safety, no taxpayer data\n%%EOF`);
       const receipt = { versionId, receipt: { documentId: options.documentId ?? randomUUID(), versionId, sizeBytes: bytes.length,
         sha256: createHash('sha256').update(bytes).digest('hex'), state: 'received' }, kind: 'w2', owner: 'primary',
@@ -3358,7 +3764,8 @@ describe('Reviewed preparation facts', () => {
       return;
     }
     if (manualFilingRegistrarOnly) {
-      await t.test('restricted ProWeb registrar binds verified office evidence and exact native filing actions', verifyDeployedReviewedReturn);
+      await t.test(staffFeeControls ? 'Staff records only the offered invoice and cleared settlement'
+        : 'restricted ProWeb registrar binds verified office evidence and exact native filing actions', verifyDeployedReviewedReturn);
       return;
     }
     if (manualFilingOnly) {
@@ -3744,9 +4151,16 @@ describe('Reviewed preparation facts', () => {
       const selectArtifact = ({ artifactId, artifactVersionId }) => ({ artifactId, artifactVersionId });
       const first = await readStaff();
       assert.equal(first.sourceSubmissionId, submission.id);
-      await post(worker, 'staffWrite', action(first, 'record', { ...recordValues, sourceSubmissionId: submission.id,
+      const record = action(first, 'record', { ...recordValues, sourceSubmissionId: submission.id,
         returnCopy: selectArtifact(artifacts['return-copy']), form8879: selectArtifact(artifacts['form-8879']),
-        agreedPreparationFeeCents: feeCents }));
+        agreedPreparationFeeCents: feeCents });
+      // This older notice fixture supplies the assignment and in-progress case.
+      // Supply its prior decisions too. The quoted-return test exercises the actual actors.
+      await installPreparationQuoteFixture(owner, role, { routes: false });
+      await post(worker, 'staffWrite', record, 409, 'RETURN_CHANGED');
+      await operator(tx => seedStartedOffer(tx, load, { caseId, submissionId: submission.id,
+        assignmentId: prepared.assignmentId, worker, administrator, client, feeCents, terms: preparationQuoteFixtureTerms() }));
+      await post(worker, 'staffWrite', record);
       await post(worker, 'staffWrite', action(await readStaff(), 'submit-review'));
       const approve = action(await readStaff(), 'approve');
       const { receipt: original } = await post(worker, 'staffWrite', approve);
@@ -3896,13 +4310,16 @@ describe('Reviewed preparation facts', () => {
       const command = (snapshot, action, extra) => returnCommand(viewer, snapshot, action, extra);
       const results = [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 22700 }];
       const record = command(initial, 'record', { sourceSubmissionId: submission.id,
-        returnCopy: copy.selection, form8879: form.selection, results, agreedPreparationFeeCents: null });
+        returnCopy: copy.selection, form8879: form.selection, results, agreedPreparationFeeCents: manualFilingRegistrarOnly ? 15000 : null });
       await post('staffWrite', { ...record, requestId: randomUUID(), returnCopy: incompatible.selection, form8879: null },
         409, 'RETURN_ARTIFACT_UNAVAILABLE');
       await post('staffWrite', record);
       await post('staffWrite', command(await post('staffRead', viewer), 'submit-review'));
       const { receipt: approved } = await post('staffWrite', command(await post('staffRead', viewer), 'approve'));
       if (manualFilingRegistrarOnly) {
+        await verifyFounderOfficeFee({ caseId, client, policy, viewer: forActor, operator, original: approved,
+          origin, custody, post: submitAs });
+        if (staffFeeControls) return;
         await verifyOfficeManualFilingRegistrar({ caseId, worker, copy, approved, policy, operator, getReads: () => reads });
         return;
       }
@@ -4114,6 +4531,24 @@ describe('Reviewed preparation facts', () => {
         const firstCheck = commandFor(worker, 0, 'confirm-check', packet);
         await denied(() => record(worker, firstCheck));
         assert.deepEqual(await eventRows(), [], 'A registered package is not signer authority.');
+        const unsignedForm = approvedRows.find(row => row.id === approved.returnVersionId)?.snapshot.form8879;
+        assert.ok(unsignedForm);
+        const unsignedVariants = [
+          { artifactVersionId: unsignedForm.artifactVersionId, artifactSha256: copy.sha256 },
+          { artifactVersionId: randomUUID(), artifactSha256: unsignedForm.sha256 },
+        ];
+        const permissiveSigner = { ...filingPolicy, async readSignerAuthority() { return sql`true`; } };
+        for (const artifact of unsignedVariants) {
+          const unsigned = await evidenceInput('release-package', { ...artifact, authorizationReference: randomUUID() });
+          await register(unsigned);
+          await denied(() => recordManualFilingEvidence(worker.headers,
+            commandFor(worker, 0, 'confirm-check', unsigned), permissiveSigner));
+        }
+        const { offers } = await readStaffManualFiling(worker.headers, { taxFilingCaseId: caseId,
+          expectedViewerUserId: worker.userId, expectedViewerSessionId: worker.sessionId, jurisdiction: 'federal',
+          returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision }, permissiveSigner);
+        assert.deepEqual(offers.map(offer => offer.evidenceId), [packet.evidenceId]);
+        assert.deepEqual(await eventRows(), []);
         signerAuthorities.add(verified.get(packet.evidenceId).authorizationReference);
         const checked = await record(worker, firstCheck);
         assert.deepEqual(await record(worker, firstCheck), checked);
@@ -4141,7 +4576,7 @@ describe('Reviewed preparation facts', () => {
         assert.equal(accepted.attemptId, sent.attemptId);
         assert.deepEqual(await record(reconciler, acceptedCommand), accepted);
         const finalEvidence = await evidenceRows(), finalEvents = await eventRows();
-        assert.equal(finalEvidence.length, 3);
+        assert.equal(finalEvidence.length, 3 + unsignedVariants.length);
         assert.deepEqual(finalEvents.map(row => [row.revision, row.action, row.outcome]),
           [[1, 'confirm-check', null], [2, 'confirm-check', null], [3, 'record-transmission', 'SUBMITTED'],
             [4, 'record-acknowledgment', 'ACCEPTED']]);
@@ -5008,12 +5443,14 @@ describe('Reviewed preparation facts', () => {
       const closedRoute = createReviewedReturnRequestHandler({ origin, policy, custody });
       await operator(async tx => {
         for (const jurisdiction of manualPolicy.jurisdictions) {
-          for (const [actor, scope] of [[worker, 'check'], [administrator, 'release'], [administrator, 'reconcile'], [reconciler, 'reconcile']]) {
+          for (const [actor, scope] of [[worker, 'check'], [worker, 'release'], [reconciler, 'reconcile'],
+            [administrator, 'release'], [administrator, 'reconcile'], [backup, 'check'], [backup, 'release'], [backup, 'reconcile']]) {
             const id = randomUUID();
+            const issuer = actor === backup ? administrator : backup;
             grantIds.set(`${jurisdiction}:${actor.userId}:${scope}`, id);
             await tx.execute(sql`INSERT INTO tax_filing_case_manual_filing_grant
               (id,case_id,office_id,lane,jurisdiction,user_id,membership_revision,scope,granted_by_user_id,expires_at)
-              VALUES(${id},${caseId},${officeId},${lane},${jurisdiction},${actor.userId},1,${scope},${backup.userId},clock_timestamp()+interval '1 hour')`);
+              VALUES(${id},${caseId},${officeId},${lane},${jurisdiction},${actor.userId},1,${scope},${issuer.userId},clock_timestamp()+interval '1 hour')`);
           }
         }
       });
@@ -5049,7 +5486,7 @@ describe('Reviewed preparation facts', () => {
         assert.equal(receipt.evidenceId, input.evidenceId);
         return receipt;
       }
-      async function check(jurisdiction, packet) {
+      async function checkWithStaff(jurisdiction, packet) {
         const first = command(worker, jurisdiction, 'check', 'confirm-check', packet);
         const checked = await save(worker, first);
         assert.deepEqual(await record(worker, first), checked);
@@ -5077,10 +5514,12 @@ describe('Reviewed preparation facts', () => {
         returnVersionId: original.returnVersionId, reviewRevision: original.reviewRevision, attemptId: null, previousAttemptId: null, outcome: null }]);
       assert.deepEqual((await read(administrator, 'federal', original)).offers.map(entry => entry.action), ['confirm-check']);
       await denied(() => record(administrator, command(administrator, 'federal', 'release', 'record-transmission', early)));
-      await check('federal', federal);
+      await checkWithStaff('federal', federal);
       assert.deepEqual((await read(worker, 'federal', original)).offers, []);
       await denied(() => record(administrator, command(administrator, 'federal', 'release', 'record-transmission', early)));
       const uncertain = await register(original, 'federal', 'transmission', federal.id, 'TRANSMISSION_UNCONFIRMED', federalBinding);
+      await denied(() => record(worker, command(worker, 'federal', 'release', 'record-transmission', uncertain)));
+      await denied(() => record(backup, command(backup, 'federal', 'release', 'record-transmission', uncertain)));
       assert.deepEqual((await read(administrator, 'federal', original)).offers.map(entry => [entry.action, entry.evidenceId]),
         [['record-transmission', uncertain.id]]);
       const pending = await save(administrator, command(administrator, 'federal', 'release', 'record-transmission', uncertain));
@@ -5092,26 +5531,50 @@ describe('Reviewed preparation facts', () => {
       const sentReceipt = await save(administrator, command(administrator, 'federal', 'release', 'record-transmission', sent, options));
       assert.equal(sentReceipt.attemptId, pending.attemptId);
       const accepted = await register(original, 'federal', 'acknowledgment', federal.id, 'ACCEPTED', federalBinding);
+      const selfAck = command(administrator, 'federal', 'reconcile', 'record-acknowledgment', accepted, options);
+      const releaseId = grantIds.get(`federal:${administrator.userId}:release`);
+      assert.deepEqual((await read(administrator, 'federal', original)).offers.map(entry => entry.expectedGrantId),
+        [selfAck.expectedGrantId]);
+      await denied(() => record(administrator, { ...selfAck, expectedGrantId: releaseId }));
+      await operator(tx => tx.execute(sql`UPDATE tax_filing_case_manual_filing_grant
+        SET revoked_at=clock_timestamp() WHERE id=${releaseId}`));
       assert.deepEqual((await read(administrator, 'federal', original)).offers, []);
       assert.deepEqual((await read(reconciler, 'federal', original)).offers.map(entry => [entry.action, entry.evidenceId, entry.attemptId]),
         [['record-acknowledgment', accepted.id, pending.attemptId]]);
-      await denied(() => record(administrator, command(administrator, 'federal', 'reconcile', 'record-acknowledgment', accepted, options)));
+      await denied(() => record(administrator, selfAck));
       const acceptedCommand = command(reconciler, 'federal', 'reconcile', 'record-acknowledgment', accepted, options);
       const federalAccepted = await save(reconciler, acceptedCommand);
 
-      async function submitState(approval, previousAttemptId = null) {
+      async function submitState(actor, approval, previousAttemptId = null) {
         const packet = await register(approval, 'CA', 'release-package');
         authorizations.add(packet.authorizationReference);
-        await check('CA', packet);
+        const confirm = command(actor, 'CA', 'release', 'confirm-check', packet);
+        const offered = async action => (await read(actor, 'CA', approval)).offers.find(entry => entry.action === action);
+        assert.equal((await offered(confirm.action)).expectedGrantId, confirm.expectedGrantId);
+        await save(actor, confirm);
         const binding = randomUUID();
         const transmitted = await register(approval, 'CA', 'transmission', packet.id, 'SUBMITTED', binding);
-        const attempt = await save(administrator, command(administrator, 'CA', 'release', 'record-transmission', transmitted, { previousAttemptId }));
-        return { packet, binding, attempt };
+        const release = command(actor, 'CA', 'release', 'record-transmission', transmitted, { previousAttemptId });
+        authorizations.delete(packet.authorizationReference);
+        assert.equal(await offered(release.action), undefined);
+        await denied(() => record(actor, release));
+        authorizations.add(packet.authorizationReference);
+        assert.equal((await offered(release.action)).expectedGrantId, release.expectedGrantId);
+        const attempt = await save(actor, release);
+        const acknowledge = async outcome => {
+          const evidence = await register(approval, 'CA', 'acknowledgment', packet.id, outcome, binding);
+          const ack = command(actor, 'CA', 'reconcile', 'record-acknowledgment', evidence, { attemptId: attempt.attemptId });
+          const offer = await offered(ack.action);
+          assert.equal(offer.expectedGrantId, ack.expectedGrantId);
+          assert.equal(offer.attemptId, attempt.attemptId);
+          const receipt = await save(actor, ack);
+          assert.deepEqual(await record(actor, ack), receipt);
+          return receipt;
+        };
+        return { packet, attempt, acknowledge };
       }
-      const state = await submitState(original);
-      const rejection = await register(original, 'CA', 'acknowledgment', state.packet.id, 'REJECTED_RETRYABLE', state.binding);
-      const rejected = await save(reconciler, command(reconciler, 'CA', 'reconcile', 'record-acknowledgment',
-        rejection, { attemptId: state.attempt.attemptId }));
+      const state = await submitState(backup, original);
+      const rejected = await state.acknowledge('REJECTED_RETRYABLE');
       assert.equal(rejected.outcome, 'REJECTED_RETRYABLE');
       const olderRetry = await register(original, 'CA', 'transmission', state.packet.id, 'SUBMITTED', randomUUID());
       await denied(() => record(administrator, command(administrator, 'CA', 'release', 'record-transmission', olderRetry,
@@ -5121,11 +5584,9 @@ describe('Reviewed preparation facts', () => {
       const corrected = await approve('manual corrected California', { outcome: 'even', amountCents: 0 }, feeCents);
       if (reconcileOldFee) await reconcileOldFee(corrected);
       await denied(() => record(worker, command(worker, 'CA', 'check', 'confirm-check', stalePacket)), 409, 'RETURN_CHANGED');
-      const retry = await submitState(corrected, state.attempt.attemptId);
+      const retry = await submitState(administrator, corrected, state.attempt.attemptId);
       assert.equal(retry.attempt.attemptNumber, 2);
-      const stateAck = await register(corrected, 'CA', 'acknowledgment', retry.packet.id, 'ACCEPTED', retry.binding);
-      const stateAccepted = await save(reconciler, command(reconciler, 'CA', 'reconcile', 'record-acknowledgment', stateAck,
-        { attemptId: retry.attempt.attemptId }));
+      const stateAccepted = await retry.acknowledge('ACCEPTED');
       assert.equal(stateAccepted.previousAttemptId, state.attempt.attemptId);
       assert.equal(stateAccepted.returnVersionId, corrected.returnVersionId);
       assert.deepEqual(await record(reconciler, acceptedCommand), federalAccepted);
@@ -5141,16 +5602,8 @@ describe('Reviewed preparation facts', () => {
       assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_filing_practice_event WHERE case_id=$1', [caseId])).rows[0].count, 0);
     }
 
-    async function prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original,
-      feeCents, post, origin, custody, settleWhileCurrent = false, withdrawOfficeEvidence = false, checkOfficeClosure = false }) {
-      const { createPreparationFeeService, readDashboardPreparationFeeInTransaction, registerOfficePreparationFeeEvidenceInTransaction } =
-        load('server/tax-filing-cases/preparation-fee');
-      const office = Boolean(policy.deployment);
-      const usesFinanceRegistrar = withdrawOfficeEvidence || checkOfficeClosure;
-      assert.ok(!usesFinanceRegistrar || (office && settleWhileCurrent));
-      await owner.query(await readFile(new URL('../../migrations/0043_tax_filing_case_preparation_fees.sql', import.meta.url), 'utf8'));
-      if (office) await owner.query(await readFile(new URL('../../migrations/0046_tax_filing_case_preparation_fee_evidence.sql', import.meta.url), 'utf8'));
-      await grantAdditionalWebAccess({ preparationFees: true, ...(office ? { preparationFeeEvidence: true } : {}) });
+    async function installFeeLedger({ office, usesFinanceRegistrar }) {
+      await installFixtureFeeTables(owner, role, office);
       for (const statement of ['INSERT INTO tax_filing_case_preparation_fee_grant DEFAULT VALUES',
         'UPDATE tax_filing_case_preparation_fee_invoice SET provider_invoice_ref=provider_invoice_ref WHERE false',
         'DELETE FROM tax_filing_case_preparation_fee_event WHERE false']) await assert.rejects(pool.query(statement), { code: '42501' });
@@ -5161,11 +5614,7 @@ describe('Reviewed preparation facts', () => {
       let registrarDatabase = ownerDatabase;
       if (usesFinanceRegistrar) {
         const registrarRole = 'fixture_preparation_fee_registrar';
-        const { Pool } = reviewedFactsRequire('pg');
-        await owner.query(`CREATE ROLE ${registrarRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-        for (const statement of buildFinanceRegistrarGrantStatements(registrarRole)) await owner.query(statement);
-        financeRegistrarPool = new Pool({ ...owner.options, user: registrarRole, max: 1,
-          application_name: 'preparation_fee_registrar_fixture' });
+        financeRegistrarPool = await openFixtureFeeRegistrar(owner);
         registrarDatabase = drizzle({ client: financeRegistrarPool });
         const { rows: [identity] } = await financeRegistrarPool.query(`SELECT
           current_user AS role, session_user AS login, current_database() AS database, inet_server_addr() AS address,
@@ -5205,15 +5654,179 @@ describe('Reviewed preparation facts', () => {
         assert.deepEqual(webEvidence, { role, read_id: true, read_locator: true, read_session: false,
           insert: false, update: false, delete: false });
       }
-      const issueGrant = randomUUID(), reconcileGrant = randomUUID(), issuerReconcileGrant = randomUUID();
+      return registrarDatabase;
+    }
+
+    async function grantFeeAccess(operator, caseId, grants) {
       await operator(async tx => {
-        for (const [id, actor, scope] of [[issueGrant, worker, 'issue'], [reconcileGrant, reconciler, 'reconcile'],
-          [issuerReconcileGrant, worker, 'reconcile']]) {
-          await tx.execute(sql`INSERT INTO tax_filing_case_preparation_fee_grant
-            (id,case_id,user_id,membership_revision,scope,granted_by_user_id,granted_at,expires_at)
-            VALUES(${id},${caseId},${actor.userId},1,${scope},${backup.userId},clock_timestamp(),clock_timestamp()+interval '1 hour')`);
+        for (const [id, actor, scope] of grants) {
+          const grantor = actor.userId === backup.userId ? administrator : backup;
+          await grantFixtureFeeAccess(tx, caseId, id, actor.userId, scope, grantor.userId);
         }
       });
+    }
+
+    async function verifyFounderOfficeFee({ caseId, client, policy, viewer, operator, original, origin, custody, post }) {
+      const { createPreparationFeeService, registerOfficePreparationFeeEvidenceInTransaction } =
+        load('server/tax-filing-cases/preparation-fee');
+      const db = await installFeeLedger({ office: true, usesFinanceRegistrar: true });
+      const reviewer = await person('staff'), staff = await person('staff');
+      const reviewGrant = randomUUID(), proofGrant = randomUUID(), providerAccountId = randomUUID();
+      await grantFeeAccess(operator, caseId, [[reviewGrant, reviewer, 'reconcile'], [proofGrant, reviewer, 'issue']]);
+      const amount = { amountCents: 15000, currency: 'USD' };
+      const approval = { returnVersionId: original.returnVersionId, reviewRevision: original.reviewRevision };
+      for (const issuer of [administrator, backup, staff]) {
+        const issueGrant = randomUUID(), reconcileGrant = randomUUID(), termsId = randomUUID();
+        await grantFeeAccess(operator, caseId, [[issueGrant, issuer, 'issue'], [reconcileGrant, issuer, 'reconcile']]);
+        const policyBase = { caseId, lane: 'office', reviewedReturn: policy, termsId, providerAccountId,
+          officeEvidence: { caseId }, checkoutOrigin: 'https://checkout.fixture.invalid' };
+        const fees = createPreparationFeeService(policyBase);
+        const { agreementId } = await fees.acceptOwnAgreement(client.headers, { ...viewer(client), ...approval, ...amount,
+          termsId, requestId: randomUUID(), accepted: true });
+        const providerInvoiceRef = randomUUID(), providerEvidenceRef = randomUUID(), invoiceId = randomUUID();
+        const scope = { taxFilingCaseId: caseId, agreementId, providerInvoiceRef };
+        const invoiceProof = { ...scope, requestId: randomUUID(), grantId: issueGrant, kind: 'invoice', action: 'verify',
+          previousId: null, invoiceId: null, providerEvidenceRef: providerInvoiceRef };
+        const settlement = { ...invoiceProof, requestId: randomUUID(), grantId: reconcileGrant, kind: 'event',
+          invoiceId, providerEvidenceRef };
+        const record = { ...viewer(issuer), invoiceId, requestId: randomUUID(), grantId: reconcileGrant, providerEvidenceRef };
+        let clear = true;
+        const trusted = { ...policyBase, async isRoutineSettlement(_tx, selected) {
+          assert.ok(selected.occurredAt instanceof Date);
+          assert.deepEqual(selected, { ...scope, ...approval, ...amount, termsId, payerUserId: client.userId, providerAccountId,
+            issuerUserId: issuer.userId, invoiceId, providerEvidenceRef, occurredAt: selected.occurredAt });
+          return clear;
+        } };
+        const checked = createPreparationFeeService(trusted);
+        async function register(actor, command, proof, source = trusted) {
+          const binding = await runtime.resolveCurrentSession(actor.headers);
+          return db.transaction(tx => registerOfficePreparationFeeEvidenceInTransaction(tx, binding, command, {
+            ...source, async readVerifiedEvidence(transaction, selection) {
+              const { rows: [row] } = await transaction.execute(sql`SELECT clock_timestamp() AS verified_at`);
+              const verifiedAt = new Date(row.verified_at);
+              return { ...selection, ...amount, verifiedAt, occurredAt: verifiedAt, status: null, checkout: null, ...proof };
+            },
+          }));
+        }
+        if (staffFeeControls) {
+          const mount = preparationFee => createReviewedReturnRequestHandler({ origin, policy, custody, staffOperations: { preparationFee } });
+          const route = mount(trusted);
+          const input = { ...viewer(issuer), ...approval };
+          const binding = { viewer: { userId: issuer.userId, sessionId: issuer.sessionId }, taxFilingCaseId: caseId,
+            ...approval, lane: 'office' };
+          const offers = async (offered, handler = route) => assert.deepEqual(
+            await post(issuer, 'preparationFeeStaffOffers', input, 200, undefined, handler), { ...binding, offers: offered });
+          const write = (command, status = 200, code, handler = route) =>
+            post(issuer, 'preparationFeeStaffWrite', { ...input, ...command }, status, code, handler);
+          const expectReceipt = async ({ requestId, action, evidenceId, expectedGrantId }) => {
+            const command = { requestId, action, evidenceId, expectedGrantId };
+            const receipt = { ...binding, requestId, action, evidenceId, ...amount };
+            assert.deepEqual(await write(command), receipt);
+            assert.deepEqual(await write(command), receipt);
+            await write({ ...command, evidenceId: randomUUID() }, 409, 'REQUEST_KEY_REUSED');
+            await write({ ...command, requestId: randomUUID() }, 409, 'PREPARATION_FEE_EVIDENCE_CHANGED');
+            await offers([]);
+          };
+          await post(issuer, 'preparationFeeStaffOffers', input, 403);
+          await post(staff, 'preparationFeeStaffOffers', { ...viewer(staff), ...approval }, 403, undefined, route);
+          await offers([]);
+          const invoice = await register(issuer, invoiceProof);
+          const issue = { action: 'record-invoice', evidenceId: invoice.evidenceId, expectedGrantId: issueGrant };
+          await offers([{ ...issue, ...amount }]);
+          await write({ ...issue, requestId: invoiceId, amountCents: 1 }, 400);
+          await write({ ...issue, requestId: invoiceId, expectedGrantId: reconcileGrant }, 403);
+          await write({ ...issue, requestId: invoiceId, evidenceId: randomUUID() }, 409);
+          await expectReceipt({ ...issue, requestId: invoiceId });
+          const status = async () => (await post(issuer, 'preparationFeeStaffRead', input, 200, undefined, route)).invoice.status;
+          assert.equal(await status(), 'issued');
+          const verified = await register(issuer, settlement, { status: 'settled' });
+          const reconcile = { action: 'record-settlement', evidenceId: verified.evidenceId, expectedGrantId: reconcileGrant };
+          const command = { ...reconcile, requestId: record.requestId };
+          await offers([], mount(policyBase));
+          await offers([{ ...reconcile, ...amount }]);
+          clear = false;
+          await offers([]);
+          await write(command, 403);
+          assert.equal(await status(), 'issued');
+          clear = true;
+          await write({ ...command, status: 'settled' }, 400);
+          await write({ ...command, expectedGrantId: reviewGrant }, 403);
+          await expectReceipt(command);
+          assert.equal(await status(), 'settled');
+          assert.equal((await owner.query(`SELECT id FROM tax_filing_case_preparation_fee_event
+            WHERE invoice_id=$1`, [invoiceId])).rowCount, 1);
+          await operator(tx => tx.execute(sql`UPDATE tax_filing_case_preparation_fee_grant
+            SET revoked_at=clock_timestamp() WHERE id=${issueGrant}`));
+          await write(command, 403);
+          return;
+        }
+        // A different evidence recorder cannot make a Staff issuer eligible for self-reconciliation.
+        if (issuer === staff) await register(reviewer, { ...invoiceProof, grantId: proofGrant });
+        else await register(issuer, invoiceProof);
+        const issued = await fees.recordIssuedInvoice(issuer.headers, { ...viewer(issuer), requestId: invoiceId,
+          grantId: issueGrant, agreementId, providerAccountId, providerInvoiceRef });
+        assert.equal(issued.status, 'issued');
+        const settled = { status: 'settled' };
+        const reconcile = () => checked.reconcileInvoice(issuer.headers, record);
+        const verify = () => register(issuer, settlement, settled);
+        if (issuer === staff) {
+          await denied(verify);
+          await register(reviewer, { ...settlement, grantId: reviewGrant }, settled);
+          await denied(reconcile);
+          assert.equal((await fees.readOwnInvoice(client.headers, { ...viewer(client), ...approval })).status, 'issued');
+          continue;
+        }
+        await denied(() => register(issuer, settlement, settled, policyBase));
+        await denied(() => register(issuer, settlement, { ...settled, amountCents: 15001 }), 409, 'PREPARATION_FEE_EVIDENCE_UNVERIFIED');
+        for (const status of ['pending', 'failed', 'cancelled', 'refunded', 'returned']) {
+          await denied(() => register(issuer, settlement, { status }));
+        }
+        clear = false;
+        await denied(verify);
+        clear = true;
+        const proof = await verify();
+        assert.deepEqual(await verify(), proof);
+        await denied(() => fees.reconcileInvoice(issuer.headers, record));
+        await denied(() => checked.reconcileInvoice(issuer.headers, { ...record, grantId: issueGrant }));
+        clear = false;
+        await denied(reconcile);
+        clear = true;
+        const saved = await reconcile();
+        assert.equal(saved.status, 'settled');
+        assert.deepEqual(await reconcile(), saved);
+        assert.deepEqual((await owner.query(`SELECT i.issued_by_user_id, e.actor_user_id, e.status
+          FROM tax_filing_case_preparation_fee_invoice i JOIN tax_filing_case_preparation_fee_event e ON i.id=e.invoice_id
+          WHERE i.id=$1`, [invoiceId])).rows, [{ issued_by_user_id: issuer.userId, actor_user_id: issuer.userId, status: 'settled' }]);
+        const withdrawal = { ...settlement, requestId: randomUUID(), action: 'withdraw', previousId: proof.evidenceId };
+        await denied(() => register(issuer, withdrawal));
+        if (issuer === administrator) {
+          await operator(tx => tx.execute(sql`UPDATE tax_filing_case_preparation_fee_grant
+            SET revoked_at=clock_timestamp() WHERE id=${issueGrant}`));
+          await denied(verify);
+          await denied(reconcile);
+        }
+        // A different reviewer must handle the refund before a new agreement can have an invoice.
+        const refund = { ...settlement, requestId: randomUUID(), providerEvidenceRef: randomUUID(), grantId: reviewGrant };
+        await register(reviewer, refund, { status: 'refunded' });
+        await denied(verify);
+        await denied(reconcile);
+        const returned = await fees.reconcileInvoice(reviewer.headers, { ...viewer(reviewer), requestId: randomUUID(),
+          grantId: reviewGrant, invoiceId, providerEvidenceRef: refund.providerEvidenceRef });
+        assert.equal(returned.status, 'refunded');
+      }
+    }
+
+    async function prepareVerifiedFeeFixture({ caseId, client, worker, reconciler, policy, viewer, operator, original,
+      feeCents, post, origin, custody, settleWhileCurrent = false, withdrawOfficeEvidence = false, checkOfficeClosure = false }) {
+      const { createPreparationFeeService, readDashboardPreparationFeeInTransaction, registerOfficePreparationFeeEvidenceInTransaction } =
+        load('server/tax-filing-cases/preparation-fee');
+      const office = Boolean(policy.deployment);
+      const usesFinanceRegistrar = withdrawOfficeEvidence || checkOfficeClosure;
+      assert.ok(!usesFinanceRegistrar || (office && settleWhileCurrent));
+      const registrarDatabase = await installFeeLedger({ office, usesFinanceRegistrar });
+      const issueGrant = randomUUID(), reconcileGrant = randomUUID(), issuerReconcileGrant = randomUUID();
+      await grantFeeAccess(operator, caseId, [[issueGrant, worker, 'issue'], [reconcileGrant, reconciler, 'reconcile'],
+        [issuerReconcileGrant, worker, 'reconcile']]);
       const termsId = randomUUID(), providerAccountId = randomUUID(), invoiceRef = 'fixture-invoice-' + randomUUID();
       const feeScope = { caseId, lane: office ? 'office' : 'rehearsal', termsId, providerAccountId,
         ...(office ? { officeEvidence: { caseId } } : {}) };
@@ -6981,6 +7594,24 @@ describe('Reviewed preparation facts', () => {
 });
 
 describe('Guided intake persistence', () => {
+  function documentReceipt(fields = {}) {
+    const versionId = randomUUID();
+    return { versionId, receipt: { documentId: 'a'.repeat(64), versionId, sha256: 'b'.repeat(64), sizeBytes: 1024,
+      state: 'received' }, kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
+      caption: null, contentType: 'application/pdf', ...fields };
+  }
+
+  async function householdReviewModel() {
+    const load = await loadSources(['features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
+      'features/client-account/intake-contracts', 'features/client-account/residence-states'], new Map());
+    const { resolveGuidedIntakeReview } = load('features/client-account/intake-review-model');
+    return ({ intake, files }) => {
+      assert.deepEqual(files, []);
+      return resolveGuidedIntakeReview({ intake, files,
+        checks: { identityApproved: true, consentAccepted: true, fileChecks: {}, failedUpload: false } });
+    };
+  }
+
   test('joint draft evidence is read-only and belongs to both current adults', async t => {
     const { initialTexasReviewSendProof2026: example, texasJointIntakeRuleReview2026: packet } = await import('../tax-practice.test.mjs');
     const origin = 'https://intake.example.invalid', taxFilingCaseId = randomUUID(), approvalId = randomUUID();
@@ -7057,12 +7688,38 @@ describe('Guided intake persistence', () => {
     assert.equal(process.env[env], undefined);
     process.env[env] = approvalId;
     t.after(() => { delete process.env[env]; });
-    const runtime = await load(service('ordinary-intake-review-runtime')).getOrdinaryIntakeReviewRuntime(origin);
+    const { getOrdinaryIntakeReviewRuntime, readOrdinaryIntakeReleaseProfile } = load(service('ordinary-intake-review-runtime'));
+    const runtime = await getOrdinaryIntakeReviewRuntime(origin);
     const read = () => runtime.readOwnJointReadiness(new Headers(), taxFilingCaseId, new AbortController().signal);
     const expect = async ready => assert.deepEqual(await read(), { viewerUserId: users.primary, taxFilingCaseId, revision: intake.revision, ready });
     await expect(false);
     stored = { id: randomUUID(), evidence };
     await expect(true);
+    // Never authorize a zero-dependent package with earlier people still in its saved answers.
+    const preflight = load(service('ordinary-intake-review')).createOrdinaryIntakeReviewPreflight(profile, {});
+    const { sql } = createRequire(import.meta.url)('drizzle-orm');
+    const dependents = [{ id: randomUUID(), name: 'Fictional Child' }];
+    const selectedFiles = [documentReceipt({ source: { type: 'employer', id: example.answers.guided.employers[0].id, record: 'w2' } })];
+    for (const [hasDependents, dependentCount] of [['no', 0], ['yes', 1], ['unsure', null]]) {
+      intake.answers = { ...example.answers, dependentCount, guided: { ...example.answers.guided, hasDependents, dependents } };
+      await expect(false);
+      await denied(() => preflight({ transaction, intake: { ...intake, documentReceipts: selectedFiles },
+        actorUserId: users.primary, clientAccessRevision: 1, selectedFiles, checkedFileProof: sql`true` }), 409, 'INTAKE_CHANGED');
+    }
+    intake.answers = example.answers;
+    // Even matching receipts cannot make a one-person engagement valid for a joint return.
+    const { engagement } = profile;
+    for (const role of engagement.requiredAssenters) {
+      profile.engagement = { ...engagement, requiredAssenters: [role] };
+      stored.evidence = { ...evidence, engagement: accepted('engagement') };
+      await expect(false);
+    }
+    profile.engagement = engagement;
+    assert.deepEqual(readOrdinaryIntakeReleaseProfile({ ...profile, engagement: {
+      ...engagement, requiredAssenters: ['spouse', 'primary'],
+    } }), profile);
+    const consent = { ...profile.consent, requiredAssenters: ['primary'] };
+    assert.deepEqual(readOrdinaryIntakeReleaseProfile({ ...profile, consent })?.consent, consent);
     for (const change of [
       data => data.engagement.receipts.pop(),
       data => { data.consent.contentSha256 = digest('different'); },
@@ -7095,6 +7752,112 @@ describe('Guided intake persistence', () => {
       factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
     return actor;
   }
+  test('first-time dependent answers reach only the authorized Staff receipt', { timeout: 90_000 }, async t => {
+    const { createIntakeRuntime, createSubmissionIntakeFixture } = await import('./tax-filing-case-intake-fixture.mjs');
+    const fixture = await createSubmissionIntakeFixture(), owner = fixture.pool;
+    let runtime, client, taxFilingCaseId;
+    t.after(() => closeCaseFixture(fixture, { runtime }));
+    const initialVersions = { ruleSetVersionId: randomUUID(), taxSlayerMappingVersionId: randomUUID() };
+    const resolveReview = await householdReviewModel();
+    runtime = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, normalMock: {
+      initialVersions, resolveReview,
+      assertCase(scope) {
+        assert.equal(scope.taxFilingCaseId, taxFilingCaseId);
+        assert.equal(scope.userId, client.userId);
+      },
+      resolveCompletedUpload() { assert.fail('This practice household has no files.'); },
+    } });
+    await seedLocalIntakeVersions(owner, runtime, initialVersions, 'single');
+    client = await seedIntakePerson(runtime, owner);
+    const filing = await runtime.createTaxFilingCase(client.headers, {
+      taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID() });
+    taxFilingCaseId = filing.taxFilingCase.id;
+    const policy = { householdConfirmationCaseIds: [taxFilingCaseId] };
+    const key = { taxFilingCaseId };
+    let { intake } = await runtime.createOrResumeOwnIntake(client.headers, { taxYear: 2026, requestId: randomUUID() });
+    assert.equal(intake.taxFilingCaseId, taxFilingCaseId);
+    assert.equal(intake.answers.dependentCount, null);
+    assert.equal(intake.answers.guided?.hasDependents, undefined);
+    assert.equal(intake.answers.guided?.dependents, undefined);
+    const save = async (answers, householdConfirmation) => {
+      const result = await runtime.saveOwnIntake(client.headers, { ...key, requestId: randomUUID(),
+        expectedRevision: intake.revision, answers, ...(householdConfirmation ? { householdConfirmation } : {}) }, policy);
+      intake = result.intake;
+    };
+    const review = (scope = policy) => runtime.reviewOwnGuidedIntake(client.headers, key, scope);
+    const send = (snapshot, scope = policy) => runtime.sendOwnGuidedIntake(client.headers, { ...key, expectedRevision: snapshot.revision,
+      reviewToken: snapshot.reviewToken, requestId: randomUUID(), confirmed: true }, scope);
+    const blocked = async scope => {
+      const snapshot = await review(scope);
+      assert.ok(snapshot.questions.some(question => question.code === 'missing-answers'));
+      await denied(() => send(snapshot, scope), 409, 'INTAKE_CHANGED');
+    };
+
+    const profile = { filingStatus: 'single', residenceState: 'CA', dependentCount: null };
+    await save(profile);
+    ({ intake } = await runtime.upgradeOwnConfiguredIntakeVersions(client.headers, { ...key, requestId: randomUUID(),
+      expectedRevision: intake.revision, expectedSelectionId: null }));
+    const person = { id: randomUUID(), name: '' };
+    const household = row => ({ ...profile, dependentCount: 1, guided: { questionnaireVersion: 3, hasDependents: 'yes',
+      dependents: [row], wages: 'no', business: 'no', has1099Forms: 'no' } });
+    await save(household(person));
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, key)).intake.answers.guided.dependents, [person]);
+    await blocked();
+    await denied(() => save(household({ ...person, taxIdentifier: 'unsupported' })), 400, 'INVALID_REQUEST');
+    const child = { ...person, name: 'Fictional Child', relationship: 'child', birthDate: '2014-06-15',
+      monthsAtHome: 12, disabled: 'no', selfSupport: 'no' };
+    const confirmation = { scopePersonIds: [child.id], answers: [
+      { personId: child.id, otherClaimant: 'no', custodyOrRelease: 'unsure', jointReturn: 'no' },
+    ] };
+    await save(household(child));
+    await denied(() => save({ ...intake.answers, residenceState: 'TX' }, confirmation), 409, 'INTAKE_CHANGED');
+    await save(intake.answers, confirmation);
+    const earlier = await review();
+    assert.ok(earlier.gates.every(gate => gate.status === 'ready'));
+    const changedHousehold = household({ ...intake.answers.guided.dependents[0], monthsAtHome: 9 });
+    await save(changedHousehold);
+    await denied(() => send(earlier), 409, 'INTAKE_CHANGED');
+    // Repeating all the old answers satisfies the questionnaire. Turning off
+    // confirmation must still leave the invalidated topics blocked.
+    await save(changedHousehold);
+    assert.ok(resolveReview({ intake, files: [] }).gates.every(gate => gate.status === 'ready'));
+    await blocked({});
+    await save({ ...intake.answers, dependentCount: 0, guided: { ...intake.answers.guided, hasDependents: 'no' } });
+    assert.equal(intake.answers.guided.dependents[0].id, child.id);
+    await blocked();
+    await blocked({});
+    const cleared = { ...intake.answers.guided };
+    delete cleared.dependents;
+    await save({ ...intake.answers, guided: cleared });
+    assert.ok((await review()).gates.every(gate => gate.status === 'ready'));
+    assert.ok((await review({})).gates.every(gate => gate.status === 'ready'));
+    await save(household({ ...child, monthsAtHome: 9 }));
+    await blocked();
+    await save(intake.answers, confirmation);
+    const sent = await send(await review());
+    const frozen = intake.answers;
+    await save(household({ ...child, name: 'Edited after Send' }));
+
+    const staff = await seedIntakePerson(runtime, owner), administrator = await runtime.seed();
+    await owner.query("INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')", [staff.userId]);
+    const read = () => runtime.readStaffIntakeSubmission(staff.headers,
+      { ...key, submissionId: sent.confirmation.id }, { mockCaseIds: [taxFilingCaseId] });
+    await denied(read);
+    const grantId = randomUUID();
+    await owner.query(`INSERT INTO tax_filing_case_intake_review_grant(id,tax_filing_case_id,reviewer_user_id,
+      membership_revision,granted_by_user_id,grant_reason) VALUES($1,$2,$3,1,$4,'Fictional household review')`,
+    [grantId, taxFilingCaseId, staff.userId, administrator.userId]);
+    const { submission } = await read();
+    assert.deepEqual(submission.confirmation, sent.confirmation);
+    assert.deepEqual(submission.review.answers, frozen);
+    assert.equal(submission.review.answers.guided.dependents[0].monthsAtHome, 9);
+    assert.equal(submission.review.answers.guided.dependents[0].custodyOrRelease, 'unsure');
+    assert.equal(submission.review.answers.guided.householdConfirmation.people[0].otherClaimant.actorUserId, client.userId);
+    await owner.query(`UPDATE tax_filing_case_intake_review_grant SET revoked_at=clock_timestamp(),
+      revoked_by_user_id=$2,revocation_reason='Fictional permission removal' WHERE id=$1`, [grantId, administrator.userId]);
+    await denied(read);
+  });
+
   test('a joint draft admits only its invited spouse and keeps the exact Send receipt', { timeout: 120_000 }, async t => {
     const { createIntakeRuntime, createSubmissionIntakeFixture } = await import('./tax-filing-case-intake-fixture.mjs');
     const fixture = await createSubmissionIntakeFixture();
@@ -7343,12 +8106,6 @@ describe('Guided intake persistence', () => {
     const review = (actor, id) => api(actor, 'review', { taxFilingCaseId: id });
     const sendInput = (review, requestId = randomUUID()) => ({ taxFilingCaseId: review.taxFilingCaseId,
       expectedRevision: review.revision, reviewToken: review.reviewToken, requestId, confirmed: true });
-    function documentReceipt(fields = {}) {
-      const versionId = randomUUID();
-      return { versionId, receipt: { documentId: 'a'.repeat(64), versionId, sha256: 'b'.repeat(64), sizeBytes: 1024,
-        state: 'received' }, kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
-        caption: null, contentType: 'application/pdf', ...fields };
-    }
     async function persisted(id) {
       return (await owner.query(`SELECT
         (SELECT to_jsonb(i) FROM tax_filing_case_intake i WHERE tax_filing_case_id=$1) AS intake,
@@ -7492,10 +8249,8 @@ describe('Guided intake persistence', () => {
       const newSend = sendInput(ready), newReceipt = await sendHousehold(newSend);
       assert.notEqual(newReceipt.confirmation.id, originalReceipt.confirmation.id);
       assert.deepEqual(await sendHousehold(newSend), newReceipt);
-      const loadReview = await loadSources(['features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
-        'features/client-account/intake-contracts', 'features/client-account/residence-states'], new Map());
-      const facts = loadReview('features/client-account/intake-review-model').resolveGuidedIntakeReview({ intake: confirmed.intake,
-        files: [], checks: { identityApproved: true, consentAccepted: true, fileChecks: {}, failedUpload: false } });
+      const resolveReview = await householdReviewModel();
+      const facts = resolveReview({ intake: confirmed.intake, files: [] });
       assert.deepEqual(facts.questions.filter(question => question.code === 'uncertain-answer' && question.sourceId === first.id), [
         { id: `uncertain:dependent:${first.id}:custodyOrRelease`, code: 'uncertain-answer', sourceId: first.id },
       ]);
@@ -8861,18 +9616,6 @@ function privateResponse(response) {
 }
 
 // Seed assurance for the mounted-route tests. Auth owns the actual MFA ceremony.
-async function seedRouteAssurance(owner, person) {
-  const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
-  await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,
-    recovery_codes_version=$3,recovery_codes_acknowledged_version=$3 WHERE id=$1`,
-  [person.userId, authenticatorVersion, recoveryVersion]);
-  await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-    VALUES($1,$2,'synthetic-unused-secret','synthetic-unused-encrypted-codes',true)`, [randomUUID(), person.userId]);
-  await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-    factor_authenticator_version=$2,factor_recovery_codes_version=NULL,factor_passkey_id=NULL WHERE id=$1`,
-  [person.sessionId, authenticatorVersion]);
-}
-
 // Route fixtures have a separate login. Only the Client route needs preferences.
 async function createConversationFixture(t, role, applicationName, { client = false } = {}) {
   const fixture = await createFixture({ workspace: true });
@@ -14009,20 +14752,32 @@ test('Ordinary document request notice reader binds the saved request and the cu
 
 test('Ordinary document request notice reader and assigned Staff share one saved request and attachment', {
   skip: process.env.JAMBO_CASE_ORDINARY_FILE_REQUEST !== '1', timeout: 180_000,
-}, async t => {
+}, t => verifyOrdinaryDocumentRequest(t));
+
+if (process.env.JAMBO_CASE_FOUNDER_PREPARER === '1') {
+  for (const position of ['primary', 'backup']) {
+    test(`Ordinary document request notice reader and W-2 correction require the assigned ${position} founder`,
+      { timeout: 90_000 }, t => verifyOrdinaryDocumentRequest(t, position));
+  }
+}
+
+async function verifyOrdinaryDocumentRequest(t, requestFounder) {
   const { startSavedOrdinaryStaffIntakeBackend, fictionalFixturePdf } = await import('./tax-filing-case-intake-fixture.mjs');
   const archive = new URL('../../../../docs/output/.tmp/account-browser/run-4ivty0/review.json', import.meta.url);
   const publicOrigin = 'http://localhost:43891';
-  const processorProfilePath = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
-  const processorProfileSha256 = process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE_SHA256;
+  const processorProfilePath = requestFounder ? undefined : process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE;
+  const processorProfileSha256 = requestFounder ? undefined : process.env.JAMBO_DOCUMENT_PROCESSOR_PROFILE_SHA256;
   assert.ok(!processorProfilePath || /^[0-9a-f]{64}$/.test(processorProfileSha256 ?? ''));
   const saved = await startSavedOrdinaryStaffIntakeBackend({ publicOrigin, report: JSON.parse(await readFile(archive, 'utf8')),
-    preassignedEligibility: true, ordinaryFileRequest: true, processorProfilePath, processorProfileSha256 });
+    preassignedEligibility: true, ordinaryFileRequest: true, processorProfilePath, processorProfileSha256, requestFounder });
   t.after(async () => {
     await saved.close();
     await assert.rejects(access(saved.fixtureDirectory), { code: 'ENOENT' });
   });
   const { taxFilingCaseId, submissionId } = saved;
+  if (requestFounder && process.env.JAMBO_CASE_STAFF_CONTROLS === '1') {
+    return verifyFounderCorrectionRequest(saved, undefined, undefined, publicOrigin);
+  }
   const staff = (operation, fields = {}, actor = saved) => saved.request({
     pathname: '/api/staff-workspace/preparation', method: 'POST', headers: { cookie: actor.browserCookie },
     body: { operation, input: { taxFilingCaseId, submissionId, expectedViewerUserId: actor.viewer.userId,
@@ -14059,6 +14814,14 @@ test('Ordinary document request notice reader and assigned Staff share one saved
   assert.equal(opened.value.instruction, instruction);
   const [slot] = opened.value.slots;
   assert.equal(slot.receipt, null);
+  if (requestFounder) {
+    assert.equal(before.attachments[0].canPreview, true);
+    assert.equal((await readList()).request.requestId, requestId);
+    await saved.verify();
+    await verifyFounderCorrectionRequest(saved, requestId, attempt);
+    t.diagnostic('The assigned founder requested a file and a W-2 correction. Changed authority denied access. No upload or Send.');
+    return;
+  }
   const bytes = fictionalFixturePdf(['Fictional equipment receipt', 'For the requested attachment only.']);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const input = { operation: 'upload-requested-file', slotId: slot.slotId, contentType: 'application/pdf',
@@ -14115,7 +14878,103 @@ test('Ordinary document request notice reader and assigned Staff share one saved
   await saved.verify();
   t.diagnostic('The protected Mail reader followed one current restricted lease. One new attachment receipt and one check job survived retry. ' +
     'The saved revision-9 W-2, original submission and Staff Review stayed intact. Both previews refused the pending file.');
-});
+}
+
+async function verifyFounderCorrectionRequest(saved, requestId, attempt, origin) {
+  const { owner, load, pickupPolicy, approvalId, staff, unassigned } = saved.requestProof;
+  const { taxFilingCaseId, submissionId, sourceId, versionId: documentVersionId } = saved;
+  const { requestOrdinaryPreparationReplacement } = load('server/tax-filing-cases/preparation-facts');
+  const { ordinaryReplacementAuthority } = load('server/tax-filing-cases/ordinary-intake-authority');
+  const scope = { taxFilingCaseId, submissionId, sourceId, documentVersionId };
+  // Only the request service runs. No storage or upload service is supplied.
+  const policy = { approvalId, scope, authority: (phase, id) => ordinaryReplacementAuthority(approvalId, scope, phase, id) };
+  const original = async () => (await owner.query(`SELECT id,review_token,snapshot FROM tax_filing_case_guided_intake_handoff
+    WHERE tax_filing_case_id=$1`, [taxFilingCaseId])).rows;
+  const before = await original();
+  assert.deepEqual(before.map(row => row.id), [submissionId]);
+  if (origin) {
+    const { createPreparationRequestHandler } = load('server/tax-filing-cases/preparation-handler');
+    const { getOrdinaryIntakePreviewStorage } = load('server/tax-filing-cases/intake-document-runtime');
+    const handler = createPreparationRequestHandler({ origin, ordinaryPickup: pickupPolicy, jointReplacement: policy,
+      getOrdinaryPreviewStorage: () => getOrdinaryIntakePreviewStorage(origin) });
+    async function post(actor, operation, fields = {}, expected = 200) {
+      const headers = new globalThis.Headers(actor.headers);
+      headers.set('host', new URL(origin).host);
+      headers.set('origin', origin);
+      headers.set('sec-fetch-site', 'same-origin');
+      headers.set('content-type', 'application/json');
+      const input = { taxFilingCaseId, submissionId, expectedViewerUserId: actor.userId,
+        expectedViewerSessionId: actor.sessionId, ...fields };
+      const response = await handler(new globalThis.Request(origin + '/api/staff-workspace/preparation',
+        { method: 'POST', headers, body: JSON.stringify({ operation, input }) }));
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      const result = await response.json();
+      assert.equal(response.status, expected, operation + ' ' + (result.code ?? ''));
+      if (expected !== 200) assert.deepEqual(Object.keys(result), ['code']);
+      return result.data;
+    }
+    const readOffer = async () => (await post(staff, 'listAttachments')).attachments[0].replacement;
+    await post(unassigned, 'listAttachments', {}, 403);
+    const offer = await readOffer();
+    assert.deepEqual(offer, { ...scope, formNumber: 1, part: 'whole', page: 1, expectedSourceToken: before[0].review_token });
+    const command = { sourceId: offer.sourceId, documentVersionId: offer.documentVersionId,
+      pageDocumentVersionId: offer.documentVersionId, expectedSourceToken: offer.expectedSourceToken,
+      requestId: randomUUID(), instruction: 'Replace the primary filer’s W-2.' };
+    const send = (change = {}, status = 200) => post(staff, 'requestReplacement', { ...command, ...change }, status);
+    await post(unassigned, 'requestReplacement', command, 403);
+    await send({ pageDocumentVersionId: randomUUID() }, 403);
+    await send({ expectedSourceToken: '0'.repeat(64) }, 409);
+    // A preview grant alone must neither offer nor save the action.
+    const replacementAccess = allowed => owner.query(`UPDATE tax_filing_preparation_fact_review_grant
+      SET can_request_replacement=$3 WHERE case_id=$1 AND reviewer_user_id=$2`, [taxFilingCaseId, staff.userId, allowed]);
+    assert.equal((await replacementAccess(false)).rowCount, 1);
+    assert.equal(await readOffer(), undefined);
+    await send({}, 403);
+    await replacementAccess(true);
+    const issued = await send();
+    assert.equal(issued.status, 'requested');
+    assert.equal(issued.pageDocumentVersionId, documentVersionId);
+    assert.equal(issued.workflowState, 'CLIENT_ACTION_REQUIRED');
+    assert.deepEqual(await send(), issued);
+    await send({ instruction: 'Changed request.' }, 409);
+    assert.equal((await owner.query(`SELECT id FROM tax_filing_case_intake_page_request
+      WHERE tax_filing_case_id=$1`, [taxFilingCaseId])).rowCount, 1);
+    assert.deepEqual(await original(), before);
+    return;
+  }
+  const command = { ...scope, expectedSourceToken: before[0].review_token, pageDocumentVersionId: documentVersionId,
+    requestId: randomUUID(), instruction: 'Replace the primary filer’s W-2.' };
+  const request = async (actor, changes) => requestOrdinaryPreparationReplacement(actor.headers, { ...command,
+    expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId, ...changes }, pickupPolicy, policy);
+  await denied(() => request(unassigned));
+  await denied(() => request(staff, { pageDocumentVersionId: randomUUID() }));
+
+  // Even an assigned founder cannot use a changed roster that no longer matches the release.
+  const swap = async () => {
+    const result = await owner.query(`WITH locked AS (SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE)
+      UPDATE tax_filing_preparation_case SET primary_approver_id=backup_approver_id, backup_approver_id=primary_approver_id
+      FROM locked WHERE case_id=locked.id`, [taxFilingCaseId]);
+    assert.equal(result.rowCount, 1);
+  };
+  await swap();
+  assert.equal((await saved.clientRequest(requestId)).status, 403);
+  assert.equal(await saved.readNotice(attempt), null);
+  await denied(() => request(staff));
+  await swap();
+  assert.equal((await saved.clientRequest(requestId)).status, 200);
+  const issued = await request(staff);
+  assert.equal(issued.pageDocumentVersionId, documentVersionId);
+  assert.deepEqual(await request(staff), issued);
+  const { sql } = createRequire(import.meta.url)('drizzle-orm');
+  const database = load('server/database').getDatabase();
+  const current = async () => (await database.execute(sql`SELECT ${policy.authority('requested', issued.replacementRequestId)} AS active`)).rows[0].active;
+  assert.equal(await current(), true);
+  const changed = await owner.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [staff.userId]);
+  assert.equal(changed.rowCount, 1);
+  assert.equal(await current(), false);
+  await denied(() => request(staff));
+  assert.deepEqual(await original(), before);
+}
 
 describe('Case notification content', () => {
   const app = fileURLToPath(new URL('../..', import.meta.url));
@@ -15003,10 +15862,6 @@ describe('Document safety and preview', () => {
     const employerAdded = await request('save', addEmployer);
     const source = { type: 'employer', id: sourceId, record: 'w2' };
     return { ...draft, sourceId, source, answers, addEmployer, employerAdded };
-  }
-
-  function singlePixelPng() {
-    return Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==', 'base64');
   }
 
   function pngFields(bytes) {

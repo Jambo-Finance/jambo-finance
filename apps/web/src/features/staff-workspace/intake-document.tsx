@@ -1,14 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
-import { Eye } from 'lucide-react';
+import { ChevronDown, Eye, PanelLeft } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/controls/dialog';
 import { NativeSelect } from '@/components/controls/native-select';
 import { TextField } from '@/components/controls/text-field';
 import { Timestamp } from '@/components/formatting/timestamp';
 import { IntakeSavedPackageSummary } from '@/features/client-account/intake-review';
-import { isJointIntake } from '@/features/client-account/intake-flow-model';
+import { dependentChoice, isJointIntake } from '@/features/client-account/intake-flow-model';
 import { intakeLabels } from '@/features/client-account/labels';
 import type { GuidedDocumentReceipt, StaffIntakeSubmissionDetail } from '@/features/client-account/intake-contracts';
 import { CaseReference } from '@/features/tax-filing-cases/case-reference';
@@ -17,7 +17,7 @@ import { useWorkspace, workspaceError } from './context';
 import type { WorkspaceController } from './controller';
 import { WorkspaceRequestError } from './http-client';
 import type { WorkspaceLabels } from './labels';
-import { CheckedSourcePages } from './preparation-facts';
+import { AttachmentCheckedSourcePages, CheckedSourcePages } from './preparation-facts';
 import { createOriginalDocumentExportHttpPort, createSubmitted1099PreviewHttpPort, createSubmittedAttachmentsHttpPort,
   isFileRequestInstruction, submittedAttachmentTags, type OriginalDocumentExportOptions, type Submitted1099Preview,
   type SubmittedAttachment, type StaffNoticeIssue } from './preparation-facts-client';
@@ -43,14 +43,16 @@ function SubmittedPreviewDialog({ versionId, title, opener, onClose, children }:
   const copy = intakeLabels[locale].Documents.Safety;
   const fallback = useRef<HTMLHeadingElement>(null);
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-    <DialogContent className='workspace-dialog w-[min(56rem,calc(100%_-_1rem))]! max-h-[calc(100dvh_-_1rem)]! overflow-y-auto p-3!'
+    <DialogContent className='workspace-dialog flex w-[min(72rem,calc(100%_-_1rem))]! max-h-[calc(100dvh_-_1rem)]! flex-col overflow-y-auto p-3!'
       lang={locale} returnFocus={{ opener, fallbackRef: fallback }} data-staff-submitted-preview={versionId}>
-      <div className='mb-3 flex flex-wrap items-center justify-between gap-2'>
+      <div className='flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-2'>
         <DialogTitle tabIndex={-1} ref={fallback}>{copy.preview}</DialogTitle>
         <Button variant='secondary' onClick={onClose}>{labels.preparationFacts.close}</Button>
       </div>
-      <DialogDescription className='workspace-muted mb-2 break-words text-sm'>{title}</DialogDescription>
-      {children}
+      <div className='min-h-24 overflow-y-auto p-2'>
+        <DialogDescription className='workspace-muted mb-2 break-words text-sm'>{title}</DialogDescription>
+        {children}
+      </div>
     </DialogContent>
   </Dialog>;
 }
@@ -152,7 +154,8 @@ function AttachmentPreviewAction({ file, title, port }: { file: SubmittedAttachm
       <Eye aria-hidden='true' />{label}
     </Button>
     {opener && <SubmittedPreviewDialog versionId={file.versionId} title={title} opener={opener} onClose={close}>
-      {accessChange === null ? <CheckedSourcePages documentVersionId={file.versionId} title={title}
+      {accessChange === null ? <AttachmentCheckedSourcePages file={file} port={port} onAccessChanged={setAccessChange}
+        documentVersionId={file.versionId} title={title}
         pages={Array.from({ length: source.pageCount }, (_, index) => ({
           documentVersionId: file.versionId, previewId: source.id, page: index + 1,
         }))} unavailable={labels.errors.WORKSPACE_UNAVAILABLE} preview={async (page, signal) => {
@@ -403,9 +406,28 @@ export function StaffIntakeDocument({ submission, locale, labels }: {
   const copy = labels.intakeSubmissions;
   const { Review: summary, Documents: documents } = intakeLabels[locale];
   const joint = isJointIntake(review.answers);
+  const dependents = dependentChoice(review.answers) === 'yes'
+    ? review.answers.guided?.dependents?.slice(0, review.answers.dependentCount ?? 0) ?? [] : [];
+  const dependentLabel = (index: number) => {
+    const label = intakeLabels[locale].guided.dependentNumber.replace('{number}', String(index + 1));
+    const name = dependents[index]?.name.trim();
+    return name ? `${label} · ${name}` : label;
+  };
   const versions = review.versionSelection;
   const { state, controller } = useWorkspace();
   const documentRef = useRef<HTMLElement | null>(null);
+  const contentsRef = useRef<HTMLDetailsElement>(null);
+  // Start with the document in view on smaller screens. Keep manual changes
+  // until the reader actually crosses the two-column breakpoint.
+  useLayoutEffect(() => {
+    const contents = contentsRef.current;
+    if (!contents) return;
+    const wide = window.matchMedia('(width > 64rem)');
+    const fit = () => { contents.open = wide.matches; };
+    fit();
+    wide.addEventListener('change', fit);
+    return () => wide.removeEventListener('change', fit);
+  }, []);
   const scope = originalExportScope(state);
   const { userId, sessionId } = state.admission?.viewer ?? {};
   const caseId = confirmation.taxFilingCaseId;
@@ -524,6 +546,7 @@ export function StaffIntakeDocument({ submission, locale, labels }: {
   }, [caseId, confirmation.id, controller, exportFiles, exportKey, scope]);
   const sections = [
     { id: 'household', label: summary.household },
+    ...dependents.map((_dependent, index) => ({ id: `dependent-${index}`, label: dependentLabel(index) })),
     ...(joint ? [
       { id: 'primary-income', label: documents.people.primary },
       { id: 'spouse-income', label: documents.people.spouse },
@@ -533,10 +556,18 @@ export function StaffIntakeDocument({ submission, locale, labels }: {
     ...(versions ? [{ id: 'versions', label: copy.versions }] : []),
   ];
   return <div className='staff-intake-reader'>
-    <nav className='workspace-panel staff-intake-document-index' aria-label={copy.contents}>
-      <h2>{copy.contents}</h2><ol>{sections.map(section => <li key={section.id}>
-        <a href={`#${id}-${section.id}`}>{section.label}</a>
-      </li>)}</ol>
+    <nav className='staff-intake-document-index' aria-label={copy.contents}>
+      <details ref={contentsRef}>
+        <summary title={copy.contents}>
+          <PanelLeft size={18} aria-hidden='true' /><span>{copy.contents}</span><ChevronDown size={16} aria-hidden='true' />
+        </summary>
+        <ol>{sections.map(section => <li key={section.id}>
+          <a href={`#${id}-${section.id}`} onClick={event => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            if (contentsRef.current && window.matchMedia('(width <= 64rem)').matches) contentsRef.current.open = false;
+          }}>{section.label}</a>
+        </li>)}</ol>
+      </details>
     </nav>
     <article ref={documentRef} tabIndex={-1} className='staff-intake-document' aria-label={copy.detailTitle} data-staff-intake-snapshot>
       <header className='staff-intake-document-header' data-staff-intake-confirmation={confirmation.id}>
@@ -558,6 +589,19 @@ export function StaffIntakeDocument({ submission, locale, labels }: {
       </header>
       <IntakeSavedPackageSummary review={review} locale={locale} showClientHint={false}
         presentation='document' sectionIdPrefix={id} fieldLabels={labels.preparationWorksheet} separateJointIncome={joint}
+        renderDependentGroup={(index, answers) => <section className='staff-intake-dependent'
+          data-review-answer-group={`dependent:${index}`} id={`${id}-dependent-${index}`}
+          aria-labelledby={`${id}-dependent-${index}-title`} tabIndex={-1}>
+          <header className='staff-intake-dependent-heading'>
+            <h3 id={`${id}-dependent-${index}-title`}>{dependentLabel(index)}</h3>
+            <p>{labels.preparationWorksheet.dependentReported}</p>
+          </header>
+          {answers}
+          <dl className='intake-review-answers staff-intake-dependent-identifier'>
+            <div><dt>{labels.preparationWorksheet.dependentIdentifier}</dt>
+              <dd data-staff-dependent-number='unavailable'>{labels.preparationWorksheet.dependentIdentifierUnavailable}</dd></div>
+          </dl>
+        </section>}
         fileSectionTitle={copy.attachments} fileStatus={file => {
           const safety = attachmentByVersion.get(file.versionId)?.safety;
           return safety && copy.attachmentStatus[safety.status];

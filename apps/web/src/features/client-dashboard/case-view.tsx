@@ -7,6 +7,7 @@ import { Link } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import type { DashboardLabels } from './labels';
 import type { AccountProfile } from '../authentication/account-contract';
+import { WindowArtwork } from '../client-account/intake-chapter-artwork';
 import type { PracticeAuthorizationBinding, PracticeSigningStep } from '../client-identity/practice-authorization-contracts';
 import { clientIdentityLabels } from '../client-identity/labels';
 import { clientRequestedFilesPath } from '../tax-filing-cases/client-routes';
@@ -107,12 +108,13 @@ function PracticeAuthorizationEntry({ viewer, binding, locale, label, onAccessDe
   </details>;
 }
 
-export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAccessDenied, correction, embedded = false }: {
+export function ClientCaseView({ record, viewer, locale, labels, greeting, onRetry, onAccessDenied, correction, embedded = false }: {
   record: ClientCaseViewRecord;
   viewer?: AccountProfile['viewer'];
   onAccessDenied?: () => void;
   locale: Locale;
   labels: DashboardLabels['caseView'];
+  greeting?: string;
   onRetry?: () => void;
   correction?: { isCurrent: () => boolean; refresh: (recordedAt?: string) => void; admissionKey?: string };
   embedded?: boolean;
@@ -171,149 +173,162 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
   const filingTitle = record.filingMode === 'practice' ? labels.practiceFilingTitle : labels.filingTitle;
   const headerTitle = requestHeading ? labels.fileRequest.awaiting
     : filingHeading ? filingTitle : labels.state[screenState].title;
-  const nextExplainsState = requestHeading || filingHeading;
+  const nextExplainsState = requestHeading || filingHeading || (!filesNeeded && ((screenState === 'ready' && next === 'review')
+    || (screenState === 'sent' && next === 'wait')));
 
   return <section className={embedded ? 'client-dashboard dashboard-case-view mb-6' : 'client-dashboard dashboard-case-view'} data-return-state={screenState}>
-    <header className='dashboard-case-heading'>
-      <p className='dashboard-kicker'>{labels.title.replace('{year}', String(record.taxYear))}</p>
-      <Title className='dashboard-title'>{headerTitle}</Title>
-      {requestedChangeAt ? <p className='dashboard-hero-description' id='dashboard-correction-confirmation' role='status' tabIndex={-1}>
-        {labels.correction.saved.replace('{date}', requestedChangeAt)}
-      </p> : !nextExplainsState && <p className='dashboard-hero-description'>{labels.state[screenState].body}</p>}
-    </header>
+    <div className='dashboard-window dashboard-case-window'>
+      <div className='dashboard-window-scene'>
+        {greeting && <p className='dashboard-window-greeting'>{greeting}</p>}
+        <WindowArtwork section='review' compact />
+      </div>
+      <div className='dashboard-window-panel support-glass support-glass-reading'>
+        <header className='dashboard-case-heading'>
+          <p className='dashboard-kicker'>{labels.title.replace('{year}', String(record.taxYear))}</p>
+          <Title className='dashboard-title'>{headerTitle}</Title>
+          {requestedChangeAt ? <p className='dashboard-hero-description' id='dashboard-correction-confirmation' role='status' tabIndex={-1}>
+            {labels.correction.saved.replace('{date}', requestedChangeAt)}
+          </p> : !nextExplainsState && <p className='dashboard-hero-description'>{labels.state[screenState].body}</p>}
+        </header>
+        <aside className='dashboard-case-next' aria-labelledby='dashboard-next-heading'>
+          <Subheading id='dashboard-next-heading'>{labels.nextTitle}</Subheading>
+          {filesNeeded ? <p className='dashboard-case-next-title' data-remaining-files={remainingFiles}>{filesNeededTitle}</p>
+            : screenState !== 'unavailable' && screenState !== 'replacement' && <>
+            <p className='dashboard-case-next-title'>{labels.action[next]}</p>
+            <p>{approved && next === 'review' && actions.some(action => action.kind === 'conversation')
+              ? labels.correction.followUp : labels.actionBody[next]}</p>
+          </>}
+          <div className='dashboard-case-actions'>
+            {filesNeeded && fileRequestAction}
+            {primary && <CaseAction action={primary} labels={labels} primary={!filesNeeded} replacement={screenState === 'replacement'} />}
+            {screenState === 'unavailable' && onRetry && <Button onClick={onRetry}>{labels.actions.retry}</Button>}
+            {actions.filter(action => action !== primary && ['documents', 'conversation', 'correct', 'decline', 'followUp'].includes(action.kind)).map(action =>
+              <CaseAction key={action.kind} action={action} labels={labels} />)}
+          </div>
+          {!filesNeeded && fileRequestAction && <div className='grid justify-items-start gap-2 border-t border-border pt-3'>
+            <p className='dashboard-caption'>{labels.fileRequest.received}</p>
+            <p className='dashboard-caption'>{labels.fileRequest.receivedHelp}</p>
+            {fileRequestAction}
+          </div>}
+          {viewer && practice && <PracticeAuthorizationEntry
+            key={JSON.stringify([viewer.userId, viewer.sessionId, practice.taxFilingCaseId, practice.returnVersionId, practice.reviewRevision])}
+            viewer={viewer} binding={practice} locale={locale} labels={labels}
+            label={inlineReview ? clientIdentityLabels[locale].practice.reviewSigning : labels.practiceAuthorization}
+            approvedCopyFallback={inlineReview ? ordinaryCopy : undefined}
+            onAccessDenied={onAccessDenied} />}
+        </aside>
+      </div>
+    </div>
 
     <div className='dashboard-case-layout'>
-      <aside className='dashboard-case-next' aria-labelledby='dashboard-next-heading'>
-        <Subheading id='dashboard-next-heading'>{labels.nextTitle}</Subheading>
-        {filesNeeded ? <p className='dashboard-case-next-title' data-remaining-files={remainingFiles}>{filesNeededTitle}</p>
-          : screenState !== 'unavailable' && screenState !== 'replacement' && <>
-          <p className='dashboard-case-next-title'>{labels.action[next]}</p>
-          <p>{approved && next === 'review' && actions.some(action => action.kind === 'conversation')
-            ? labels.correction.followUp : labels.actionBody[next]}</p>
-        </>}
-        <div className='dashboard-case-actions'>
-          {filesNeeded && fileRequestAction}
-          {primary && <CaseAction action={primary} labels={labels} primary={!filesNeeded} replacement={screenState === 'replacement'} />}
-          {screenState === 'unavailable' && onRetry && <Button onClick={onRetry}>{labels.actions.retry}</Button>}
-          {actions.filter(action => action !== primary && ['documents', 'conversation', 'correct', 'decline', 'followUp'].includes(action.kind)).map(action =>
-            <CaseAction key={action.kind} action={action} labels={labels} />)}
-        </div>
-        {!filesNeeded && fileRequestAction && <div className='grid justify-items-start gap-2 border-t border-border pt-3'>
-          <p className='dashboard-caption'>{labels.fileRequest.received}</p>
-          <p className='dashboard-caption'>{labels.fileRequest.receivedHelp}</p>
-          {fileRequestAction}
-        </div>}
-        {viewer && practice && <PracticeAuthorizationEntry
-          key={JSON.stringify([viewer.userId, viewer.sessionId, practice.taxFilingCaseId, practice.returnVersionId, practice.reviewRevision])}
-          viewer={viewer} binding={practice} locale={locale} labels={labels}
-          label={inlineReview ? clientIdentityLabels[locale].practice.reviewSigning : labels.practiceAuthorization}
-          approvedCopyFallback={inlineReview ? ordinaryCopy : undefined}
-          onAccessDenied={onAccessDenied} />}
-      </aside>
-
       <div className='dashboard-case-main'>
-        {submission && sentDate && <section className='dashboard-filing-updates dashboard-submission-receipt' aria-labelledby='dashboard-receipt-heading'>
-          <Subheading id='dashboard-receipt-heading'>
-            {submission.matchesCurrentPackage === true ? labels.submissionReceipt : labels.previousReceipt}
-          </Subheading>
-          <dl className='dashboard-filing-list'><div>
-            <dt>{labels.sentOn}</dt>
-            <dd><time dateTime={submission.sentAt}>{sentDate}</time></dd>
-          </div></dl>
-          {submission.receiptHref && isSubmissionReceiptHref(submission.receiptHref) && <div>
-            <Button asChild variant='secondary'>
-              <Link href={submission.receiptHref} prefetch={false}>{labels.openReceipt}</Link>
-            </Button>
-          </div>}
-        </section>}
-        {screenState === 'documents' && record.receivedFileCount !== undefined
-          && Number.isSafeInteger(record.receivedFileCount) && record.receivedFileCount >= 0
-          && <section className='dashboard-filing-updates'>
-            <dl className='dashboard-filing-list'><div>
-              <dt>{labels.filesReceived}</dt><dd>{record.receivedFileCount}</dd>
-            </div></dl>
-            <p className='dashboard-caption'>{labels.documentsBody}</p>
-          </section>}
-        {approved && <section className='dashboard-return-summary' aria-labelledby='dashboard-results-heading'>
-          <header className='dashboard-return-heading'>
-            <Subheading id='dashboard-results-heading' tabIndex={-1}>{labels.resultsTitle}</Subheading>
-            {date && <p className='dashboard-caption'>
-              <time dateTime={approved.approvedOn}>{labels.approvedOn.replace('{date}', date)}</time>
-            </p>}
-          </header>
-          {practiceNextSteps && <p className='dashboard-caption'>{labels.sample}</p>}
-          <dl className='dashboard-return-results'>
-            {approved.results.map((result, index) => {
-              const known = resultKnown(result);
-              const filing = currentCopy ? record.filingUpdates.find(update => update.resultIndex === index) : undefined;
-              const nextStep = practiceNextSteps && known && result.outcome !== 'even'
-                ? labels.practiceNextSteps[result.outcome === 'refund' ? 'refund'
-                  : result.jurisdiction === 'federal' ? 'federalDue' : 'stateDue'] : null;
-              return <div className='dashboard-result' key={index}>
-                <dt>{result.jurisdiction === 'federal' ? labels.federal : result.stateName}</dt>
-                <dd>
-                  <span className='dashboard-result-amount'>
-                    {known ? currency(result.amountCents!, locale) : labels.unknown}
-                  </span>
-                  {known && <span className='dashboard-caption'>{labels[result.outcome]}</span>}
-                  {nextStep && <span className='dashboard-result-next-step'>{nextStep}</span>}
-                  {filing ? <div className='dashboard-result-filing' data-filing-scope='current' data-filing-status={filing.status}>
-                    <span className='dashboard-caption'>{record.filingMode === 'practice'
-                      ? labels.filingVersion.practiceCurrent : labels.filingVersion.current}</span>
-                    {filingDetails(filing, labels, true)}
-                  </div> : <p className='dashboard-result-filing dashboard-caption' data-filing-scope='current-unavailable'>
-                    {labels.filingVersion.unavailable}
-                  </p>}
-                </dd>
-              </div>;
-            })}
-          </dl>
-          <div className='dashboard-preparation-fee'>
-            <dl><dt>{checkout ? labels.customer.feeTerms.fee : labels.preparationFee}</dt><dd>
-              {knownCents(approved.agreedPreparationFeeCents)
-                ? currency(approved.agreedPreparationFeeCents, locale) : customer ? labels.customer.noAgreedFee : labels.unknown}
-            </dd></dl>
-            {customer && knownCents(approved.agreedPreparationFeeCents) && <p className='dashboard-caption'>{labels.feesBody}</p>}
-            {checkout && viewer && correction && knownCents(approved.agreedPreparationFeeCents) ? <PreparationFeeActions
-              key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, checkout])}
-              viewer={{ ...checkout, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }}
-              amountCents={approved.agreedPreparationFeeCents} formattedAmount={currency(approved.agreedPreparationFeeCents, locale)}
-              initialStatus={approved.feePaymentStatus} locale={locale} labels={labels}
-              isCurrent={correction.isCurrent} refresh={correction.refresh} onAccessDenied={onAccessDenied} />
-              : customer ? knownCents(approved.agreedPreparationFeeCents) && approved.agreedPreparationFeeCents > 0 && <p className='dashboard-caption'
-              data-fee-status={approved.feePaymentStatus}>
-              {approved.feePaymentStatus ? labels.customer.feeStatus[approved.feePaymentStatus] : labels.customer.feeStatusUnavailable}
-            </p> : (!practiceNextSteps || knownCents(approved.agreedPreparationFeeCents))
-              && <p className='dashboard-caption'>{labels.feesBody}</p>}
-            {previewFee && <div className='dashboard-fee-preview'>
-              <p>{labels.practiceNextSteps.feePreview}</p>
-              <p className='dashboard-caption'>{labels.practiceNextSteps.feePreviewBody}</p>
-            </div>}
-          </div>
-          <div className='dashboard-copy-actions'>
-            {!inlineReview && ordinaryCopy}
-            {correction && viewer && approved.correctionRequest && <ReturnCorrectionAction
-              key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, approved.correctionRequest])}
-              binding={approved.correctionRequest} viewer={viewer} labels={labels} {...correction} onAccessDenied={onAccessDenied} />}
-            {actions.filter(action => action !== primary && action.href !== primary?.href && ['review', 'sign'].includes(action.kind))
-              .map(action => <CaseAction key={action.kind} action={action} labels={labels} />)}
-          </div>
-        </section>}
+        {approved && <div className='dashboard-case-return-details'>
+          <section className='dashboard-return-summary' aria-labelledby='dashboard-results-heading'>
+            <header className='dashboard-return-heading'>
+              <Subheading id='dashboard-results-heading' tabIndex={-1}>{labels.resultsTitle}</Subheading>
+              {date && <p className='dashboard-caption'>
+                <time dateTime={approved.approvedOn}>{labels.approvedOn.replace('{date}', date)}</time>
+              </p>}
+            </header>
+            {practiceNextSteps && <p className='dashboard-caption'>{labels.sample}</p>}
+            <dl className='dashboard-return-results'>
+              {approved.results.map((result, index) => {
+                const known = resultKnown(result);
+                const filing = currentCopy ? record.filingUpdates.find(update => update.resultIndex === index) : undefined;
+                const nextStep = practiceNextSteps && known && result.outcome !== 'even'
+                  ? labels.practiceNextSteps[result.outcome === 'refund' ? 'refund'
+                    : result.jurisdiction === 'federal' ? 'federalDue' : 'stateDue'] : null;
+                return <div className='dashboard-result' key={index}>
+                  <dt>{result.jurisdiction === 'federal' ? labels.federal : result.stateName}</dt>
+                  <dd>
+                    <span className='dashboard-result-amount'>
+                      {known ? currency(result.amountCents!, locale) : labels.unknown}
+                    </span>
+                    {known && <span className='dashboard-caption'>{labels[result.outcome]}</span>}
+                    {nextStep && <span className='dashboard-result-next-step'>{nextStep}</span>}
+                    {filing ? <div className='dashboard-result-filing' data-filing-scope='current' data-filing-status={filing.status}>
+                      <span className='dashboard-caption'>{record.filingMode === 'practice'
+                        ? labels.filingVersion.practiceCurrent : labels.filingVersion.current}</span>
+                      {filingDetails(filing, labels, true)}
+                    </div> : <p className='dashboard-result-filing dashboard-caption' data-filing-scope='current-unavailable'>
+                      {labels.filingVersion.unavailable}
+                    </p>}
+                  </dd>
+                </div>;
+              })}
+            </dl>
+            <div className='dashboard-preparation-fee'>
+              <dl><dt>{checkout ? labels.customer.feeTerms.fee : labels.preparationFee}</dt><dd>
+                {knownCents(approved.agreedPreparationFeeCents)
+                  ? currency(approved.agreedPreparationFeeCents, locale) : customer ? labels.customer.noAgreedFee : labels.unknown}
+              </dd></dl>
+              {customer && knownCents(approved.agreedPreparationFeeCents) && <p className='dashboard-caption'>{labels.feesBody}</p>}
+              {checkout && viewer && correction && knownCents(approved.agreedPreparationFeeCents) ? <PreparationFeeActions
+                key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, checkout])}
+                viewer={{ ...checkout, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }}
+                amountCents={approved.agreedPreparationFeeCents} formattedAmount={currency(approved.agreedPreparationFeeCents, locale)}
+                initialStatus={approved.feePaymentStatus} locale={locale} labels={labels}
+                isCurrent={correction.isCurrent} refresh={correction.refresh} onAccessDenied={onAccessDenied} />
+                : customer ? knownCents(approved.agreedPreparationFeeCents) && approved.agreedPreparationFeeCents > 0 && <p className='dashboard-caption'
+                data-fee-status={approved.feePaymentStatus}>
+                {approved.feePaymentStatus ? labels.customer.feeStatus[approved.feePaymentStatus] : labels.customer.feeStatusUnavailable}
+              </p> : (!practiceNextSteps || knownCents(approved.agreedPreparationFeeCents))
+                && <p className='dashboard-caption'>{labels.feesBody}</p>}
+              {previewFee && <div className='dashboard-fee-preview'>
+                <p>{labels.practiceNextSteps.feePreview}</p>
+                <p className='dashboard-caption'>{labels.practiceNextSteps.feePreviewBody}</p>
+              </div>}
+            </div>
+            <div className='dashboard-copy-actions'>
+              {!inlineReview && ordinaryCopy}
+              {correction && viewer && approved.correctionRequest && <ReturnCorrectionAction
+                key={JSON.stringify([correction.admissionKey, viewer.userId, viewer.sessionId, approved.correctionRequest])}
+                binding={approved.correctionRequest} viewer={viewer} labels={labels} {...correction} onAccessDenied={onAccessDenied} />}
+              {actions.filter(action => action !== primary && action.href !== primary?.href && ['review', 'sign'].includes(action.kind))
+                .map(action => <CaseAction key={action.kind} action={action} labels={labels} />)}
+            </div>
+          </section>
 
-        {screenState !== 'replacement' && (filingHistory.length > 0 || !approved) && <section className='dashboard-filing-updates' aria-labelledby='dashboard-filing-heading'>
-          <Subheading id='dashboard-filing-heading' tabIndex={-1}>
-            {filingTitle}
-          </Subheading>
-          {filingHistory.length ? <dl className='dashboard-filing-list'>
-            {filingHistory.map((update, index) => <div key={index}>
-              <dt>{update.jurisdiction === 'federal' ? labels.federal : update.stateName}</dt>
-              <dd data-filing-status={update.status} data-filing-scope='history'>
-                <span className='dashboard-caption block'>{update.earlierVersion ? labels.filingVersion.earlier : labels.filingVersion.unconfirmed}</span>
-                {filingDetails(update, labels, false)}
-              </dd>
-            </div>)}
-          </dl> : <p className='dashboard-caption'>{customer ? labels.customer.noFilingUpdates : labels.noFilingUpdates}</p>}
-        </section>}
+        </div>}
+
+        <div className='dashboard-case-status-details'>
+          {submission && sentDate && <section className='dashboard-filing-updates dashboard-submission-receipt' aria-labelledby='dashboard-receipt-heading'>
+            <Subheading id='dashboard-receipt-heading'>
+              {submission.matchesCurrentPackage === true ? labels.submissionReceipt : labels.previousReceipt}
+            </Subheading>
+            <dl className='dashboard-filing-list'><div>
+              <dt>{labels.sentOn}</dt>
+              <dd><time dateTime={submission.sentAt}>{sentDate}</time></dd>
+            </div></dl>
+            {submission.receiptHref && isSubmissionReceiptHref(submission.receiptHref) && <div>
+              <Button asChild variant='secondary'>
+                <Link href={submission.receiptHref} prefetch={false}>{labels.openReceipt}</Link>
+              </Button>
+            </div>}
+          </section>}
+          {screenState === 'documents' && record.receivedFileCount !== undefined
+            && Number.isSafeInteger(record.receivedFileCount) && record.receivedFileCount >= 0
+            && <section className='dashboard-filing-updates'>
+              <dl className='dashboard-filing-list'><div>
+                <dt>{labels.filesReceived}</dt><dd>{record.receivedFileCount}</dd>
+              </div></dl>
+              <p className='dashboard-caption'>{labels.documentsBody}</p>
+            </section>}
+          {screenState !== 'replacement' && (filingHistory.length > 0 || !approved) && <section className='dashboard-filing-updates' aria-labelledby='dashboard-filing-heading'>
+            <Subheading id='dashboard-filing-heading' tabIndex={-1}>
+              {filingTitle}
+            </Subheading>
+            {filingHistory.length ? <dl className='dashboard-filing-list'>
+              {filingHistory.map((update, index) => <div key={index}>
+                <dt>{update.jurisdiction === 'federal' ? labels.federal : update.stateName}</dt>
+                <dd data-filing-status={update.status} data-filing-scope='history'>
+                  <span className='dashboard-caption block'>{update.earlierVersion ? labels.filingVersion.earlier : labels.filingVersion.unconfirmed}</span>
+                  {filingDetails(update, labels, false)}
+                </dd>
+              </div>)}
+            </dl> : <p className='dashboard-caption'>{customer ? labels.customer.noFilingUpdates : labels.noFilingUpdates}</p>}
+          </section>}
+        </div>
       </div>
     </div>
   </section>;
@@ -322,32 +337,43 @@ export function ClientCaseView({ record, viewer, locale, labels, onRetry, onAcce
 export function ClientCaseViewSkeleton({ title, resultRows = 2 }: { title: string; resultRows?: number }) {
   return <section className='client-dashboard dashboard-case-view' aria-busy='true'>
     <h1 className='sr-only'>{title}</h1>
-    <div className='dashboard-case-heading' aria-hidden='true'>
-      <span className='dashboard-skeleton-fill h-4 w-32 rounded-md' />
-      <span className='dashboard-skeleton-fill h-12 w-full max-w-96 rounded-md' />
-      <span className='dashboard-skeleton-fill h-5 w-full max-w-80 rounded-md' />
+    <div className='dashboard-window dashboard-case-window' aria-hidden='true'>
+      <div className='dashboard-window-scene'>
+        <div className='dashboard-skeleton-fill dashboard-case-photo-skeleton' />
+      </div>
+      <div className='dashboard-window-panel support-glass support-glass-reading'>
+        <div className='dashboard-case-heading'>
+          <span className='dashboard-skeleton-fill h-4 w-32 rounded-md' />
+          <span className='dashboard-skeleton-fill h-12 w-full max-w-96 rounded-md' />
+          <span className='dashboard-skeleton-fill h-5 w-full max-w-80 rounded-md' />
+        </div>
+        <div className='dashboard-case-next'>
+          <span className='dashboard-skeleton-fill h-5 w-32 rounded-md' />
+          <span className='dashboard-skeleton-fill h-5 w-full rounded-md' />
+          <span className='dashboard-skeleton-fill h-11 w-full rounded-lg' />
+        </div>
+      </div>
     </div>
     <div className='dashboard-case-layout' aria-hidden='true'>
-      <div className='dashboard-case-next'>
-        <span className='dashboard-skeleton-fill h-5 w-32 rounded-md' />
-        <span className='dashboard-skeleton-fill h-5 w-full rounded-md' />
-        <span className='dashboard-skeleton-fill h-11 w-full rounded-lg' />
-      </div>
       <div className='dashboard-case-main'>
-        <div className='dashboard-filing-updates'>
-          <span className='dashboard-skeleton-fill h-6 w-40 rounded-md' />
-          <span className='dashboard-skeleton-fill h-5 w-full max-w-64 rounded-md' />
-          <span className='dashboard-skeleton-fill h-11 w-44 rounded-lg' />
+        <div className='dashboard-case-return-details'>
+          <div className='dashboard-return-summary'>
+            <span className='dashboard-skeleton-fill h-6 w-48 rounded-md' />
+            <div className='dashboard-return-results'>{Array.from({ length: resultRows }, (_, row) =>
+              <div key={row} className='dashboard-result grid gap-3'>
+                <span className='dashboard-skeleton-fill h-5 w-28 rounded-md' />
+                <span className='dashboard-skeleton-fill h-9 w-36 rounded-md' />
+              </div>)}</div>
+            <span className='dashboard-skeleton-fill h-16 w-full rounded-md' />
+            <span className='dashboard-skeleton-fill h-11 w-56 max-w-full rounded-lg' />
+          </div>
         </div>
-        <div className='dashboard-return-summary'>
-          <span className='dashboard-skeleton-fill h-6 w-48 rounded-md' />
-          <div className='dashboard-return-results'>{Array.from({ length: resultRows }, (_, row) =>
-            <div key={row} className='dashboard-result grid gap-3'>
-              <span className='dashboard-skeleton-fill h-5 w-28 rounded-md' />
-              <span className='dashboard-skeleton-fill h-9 w-36 rounded-md' />
-            </div>)}</div>
-          <span className='dashboard-skeleton-fill h-16 w-full rounded-md' />
-          <span className='dashboard-skeleton-fill h-11 w-56 max-w-full rounded-lg' />
+        <div className='dashboard-case-status-details'>
+          <div className='dashboard-filing-updates'>
+            <span className='dashboard-skeleton-fill h-6 w-40 rounded-md' />
+            <span className='dashboard-skeleton-fill h-5 w-full max-w-64 rounded-md' />
+            <span className='dashboard-skeleton-fill h-11 w-44 rounded-lg' />
+          </div>
         </div>
       </div>
     </div>

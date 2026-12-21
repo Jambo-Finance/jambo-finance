@@ -6,6 +6,7 @@ import { setRequestCookie } from 'better-auth/cookies/utils';
 import { betterAuth } from 'better-auth/minimal';
 import { nextCookies } from 'better-auth/next-js';
 import { after } from 'next/server';
+import { readCustomerReleaseStatus } from '../../configuration/customer-release';
 import * as authenticationSchema from '../../database/authentication';
 import { getDatabase } from '../database';
 import { serializeAuthenticatorOperations } from './authenticator';
@@ -27,6 +28,12 @@ import { createSessionReferences } from './session-references';
 import { createAuthenticationTransactionScope } from './transaction-scope';
 
 function createAuthentication() {
+  // Refuse an explicitly selected customer target that does not match the
+  // running settings before opening the shared Auth database.
+  if (readCustomerReleaseStatus() === 'unavailable') {
+    throw new Error('Customer authentication target is unavailable.');
+  }
+
   if (!process.env.BETTER_AUTH_SECRET?.trim()) {
     throw new Error('BETTER_AUTH_SECRET is required for authentication.');
   }

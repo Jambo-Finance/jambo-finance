@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { ChevronDown, Check } from 'lucide-react';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import { NativeSelect } from '@/components/controls/native-select';
 import { IntakeChapterArtwork } from './intake-chapter-artwork';
 import { IntakeProgress } from './page-skeletons';
@@ -13,7 +15,7 @@ import { residenceStates } from './residence-states';
 import { orderedGuidedW2FormFiles, guidedQuestionnaireVersion, householdConfirmationTopics, intakeFilingStatuses, isPristineQuestionsIntake } from './intake-contracts';
 import { answered, businessPayment, choice, count, dependentChoice, filing, form1099Purpose, form1099Type, getGuidedIncome,
   intakeSteps, intakePresentationGroups, jointFiling, jointUploadChoice, namedHouseholdPeople,
-  nextIntakeStep, person, relationship, sourceCount, type BaseStep, type JointStep, type Step } from './intake-flow-model';
+  nextIntakeStep, person, relationship, sourceCount, type BaseStep, type IntakePresentationGroup, type JointStep, type Step } from './intake-flow-model';
 import { IntakeQuestionsDocuments, IntakeQuestionsReview, IntakeReviewStep } from './intake-review';
 import type { IntakeReviewClient } from './intake-client';
 import type { IntakeQuestionUpload } from './controller';
@@ -49,6 +51,8 @@ function HouseholdConfirmationFields({ people, taxYear, value, savedIssues, need
   onChange: (decision: HouseholdDecision) => void;
 }) {
   const text = copy.householdConfirmation;
+  const confirmationPanel = useRef<HTMLDivElement>(null);
+  const pendingIssue = useRef<string | null>(null);
   const showsIssues = value && value.mode !== 'no';
   const shortNames: Record<HouseholdConfirmationTopic, string> = {
     otherClaimant: text.otherClaimant, custodyOrRelease: text.custodyRelease, jointReturn: text.jointFiling,
@@ -61,7 +65,15 @@ function HouseholdConfirmationFields({ people, taxYear, value, savedIssues, need
     ? `${person.name} (${copy.dependentNumber.replace('{number}', String(people.indexOf(person) + 1))})` : person.name;
   const optionId = (personId: string, topic: HouseholdConfirmationTopic) => `${personId}:${topic}`;
   const issues = value?.issues ?? savedIssues;
-  return <div className='grid min-w-0 gap-3' data-household-confirmation>
+  useEffect(() => {
+    if (!pendingIssue.current) return;
+    const control = [...(confirmationPanel.current?.querySelectorAll<HTMLInputElement>('input:checked') ?? [])]
+      .find(input => input.name === pendingIssue.current);
+    pendingIssue.current = null;
+    control?.focus({ preventScroll: true });
+    control?.closest('label')?.scrollIntoView({ block: 'nearest' });
+  }, [issues]);
+  return <div ref={confirmationPanel} className='grid min-w-0 gap-3' data-household-confirmation>
     <ul className='flex list-disc flex-wrap gap-x-5 gap-y-1 ps-5' aria-label={copy.sections.household}>
       {people.map(person => <li className='wrap-anywhere' key={person.id}>{displayName(person)}</li>)}
     </ul>
@@ -80,6 +92,7 @@ function HouseholdConfirmationFields({ people, taxYear, value, savedIssues, need
           const selected = event.currentTarget.value;
           for (const person of people) for (const topic of householdConfirmationTopics) {
             if (optionId(person.id, topic) === selected) {
+              pendingIssue.current = selected;
               onChange({ ...value, issues: [...issues, { personId: person.id, topic, answer: value.mode }] });
               return;
             }
@@ -133,6 +146,10 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const [countEditStep, setCountEditStep] = useState<Step | null>(null);
   const countRowsBeforeEdit = useRef<GuidedIntakeAnswers | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const [stepPickerOpen, setStepPickerOpen] = useState(false);
+  const [stepPickerHost, setStepPickerHost] = useState<HTMLDivElement | null>(null);
+  const pickerSelected = useRef(false);
+  const [returnAfterEdit, setReturnAfterEdit] = useState<Step | null>(null);
   const current = spouseEditor ?? controller.intake;
   const sourceAlive = useRef(false);
   const sourceSaving = useRef(false);
@@ -152,6 +169,10 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       : item.steps.some(fieldStep => !questionAnswered(fieldStep, intake.answers)))?.step ?? (spouseEditor ? rawSteps[0] : 'documents');
   const group = groups.find(item => item.steps.includes(rawStep))!;
   const step = group.step;
+  const dependentDetails = group.key.startsWith('dependent:')
+    ? group.steps.filter(field => /^dependent-(name|relationship|birth-date):/.test(field)) : [];
+  const visibleQuestionSteps = dependentDetails.some(field => !answered(field, answers))
+    ? dependentDetails : group.steps;
   const householdPeople = step === 'household-confirmation' ? namedHouseholdPeople(intake.answers) : [];
   const householdStamps = new Map(intake.answers.guided?.householdConfirmation?.people.map(person => [person.personId, person]));
   const savedHouseholdIssues = householdPeople.flatMap(person => householdConfirmationTopics.flatMap(topic => {
@@ -189,7 +210,14 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
         || step.startsWith('employer') || step.startsWith('business') || step.startsWith('form') || step.startsWith('spouse-') ? 'income'
           : step === 'documents' ? 'documents' : 'household';
 
-  useEffect(() => heading.current?.focus({ preventScroll: true }), [step]);
+  useEffect(() => {
+    const element = heading.current;
+    if (!element) return;
+    const reading = element.closest('.guided-intake-card')?.querySelector<HTMLElement>('[data-intake-scroll]');
+    if (reading) reading.scrollTop = 0;
+    if (element.getBoundingClientRect().top < 0) element.scrollIntoView({ block: 'start' });
+    element.focus({ preventScroll: true });
+  }, [step]);
   useEffect(() => {
     if (questionUpload && !activeQuestionUpload) controller.clearIntakeDocumentReturn(intake.taxFilingCaseId);
   }, [activeQuestionUpload, controller, intake.taxFilingCaseId, questionUpload]);
@@ -208,6 +236,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   }
 
   function move(next: Step) {
+    setReturnAfterEdit(null);
     const destination = groups.find(item => item.steps.includes(next));
     next = destination?.step ?? next;
     if (step === 'documents' && next !== 'documents') controller.clearIntakeDocumentReturn(intake.taxFilingCaseId);
@@ -226,6 +255,11 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     setInvalid(false);
     setSelectedStep(next);
     setCountEditStep(null);
+  }
+
+  function editFromReview(next: Step, returnToReview = true) {
+    move(next);
+    if (returnToReview) setReturnAfterEdit('review');
   }
 
   function editAnswers(patch: Partial<IntakeAnswers>, fieldStep: Step = step) {
@@ -266,6 +300,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       if (dependentCountField) {
         if (parsed.data > 0) next.dependents = Array.from({ length: parsed.data }, (_, index) =>
           guided.dependents?.[index] ?? original.dependents?.[index] ?? { id: crypto.randomUUID(), name: '' });
+        else if (unifiedDependentCount) delete next.dependents;
         if (unifiedDependentCount) next.hasDependents = parsed.data === 0 ? 'no' : 'yes';
         if (earlyDocuments && parsed.data !== answers.dependentCount) delete next.homeCosts;
       } else if (baseStep === 'forms-1099-count') {
@@ -349,6 +384,15 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       || !item.steps.every(field => questionAnswered(field, acknowledged.answers)));
     const next = questionsOnly ? nameOnW2Shortcut && rawNext
       ? savedGroups.find(item => item.steps.includes(rawNext))?.step : nextGroup?.step : rawNext;
+    const returnIndex = savedGroups.findIndex(item => item.step === returnAfterEdit);
+    if (!nameOnW2Shortcut && returnIndex > savedIndex) {
+      const unfinished = savedGroups.slice(savedIndex + 1, returnIndex).find(item => item.step === 'documents'
+        ? !earlyDocuments || missingDocumentSources(acknowledged).length > 0
+        : item.steps.some(field => !questionAnswered(field, acknowledged.answers)));
+      move(unfinished?.step ?? savedGroups[returnIndex].step);
+      if (unfinished) setReturnAfterEdit(returnAfterEdit);
+      return;
+    }
     if (next) move(next);
   }
 
@@ -507,6 +551,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       </div> : <ChoiceField name='dependents' value={dependentChoice(answers)} options={choice.options}
         labels={copy.choices} onChange={value => {
           const next = { ...guided, hasDependents: value };
+          if (questionsOnly && value === 'no') delete next.dependents;
           edit({ guided: next, dependentCount: value === 'no' ? 0 : value === 'yes'
             ? guided.dependents?.length ?? (answers.dependentCount || null) : null });
         }} />;
@@ -548,7 +593,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       break;
     case 'dependent-birth-date': {
       const unsure = currentDependent?.birthDate === 'unsure';
-      field = <div className='account-intake-field'>
+      field = <div className='account-intake-field' data-dependent-date>
         <input id='intake-dependent-birth-date' type='date' min='0001-01-01' max={`${intake.taxYear}-12-31`}
           aria-labelledby={questionsOnly ? questionLabelId(fieldStep) : 'guided-intake-question'} value={unsure ? '' : currentDependent?.birthDate ?? ''} disabled={unsure}
           onChange={event => editDependent({ birthDate: event.target.value || undefined })} />
@@ -908,7 +953,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     const snapshot = current.getSnapshot(), acknowledged = snapshot.intake;
     if (snapshot.phase !== 'editing' || snapshot.viewerUserId !== state.viewerUserId || snapshot.busy || snapshot.dirty
       || !acknowledged || acknowledged.taxFilingCaseId !== intake.taxFilingCaseId || !['saved', 'idle'].includes(snapshot.saveState)) return;
-    const ordered = intakePresentationGroups(intakeSteps(acknowledged.answers, acknowledged.taxYear), true, true);
+    const ordered = intakePresentationGroups(questionSteps(acknowledged.answers, acknowledged.taxYear), true, true);
     const returnStep = documentReturnStep(ordered);
     if (returnStep) { move(returnStep); return; }
     const documentIndex = ordered.findIndex(item => item.step === 'documents');
@@ -1031,11 +1076,76 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     && status.sizeBytes === file.receipt.sizeBytes));
   const currentFormFile = currentFormFiles.length === 1 ? currentFormFiles[0] : formFiles.length === 1 ? formFiles[0] : undefined;
   const workspace = step === 'documents' || step === 'review';
+  const openingPhotoMotion = step === 'filing' && !spouseEditor && !state.dirty
+    && (pristine || !questionsOnly && intake.revision === 0 && intake.answers.filingStatus === null
+      && intake.answers.residenceState === null && intake.answers.dependentCount === null && !intake.answers.guided);
+  const localHouseholdEdit = step === 'household-confirmation'
+    && householdEdit?.taxFilingCaseId === intake.taxFilingCaseId && householdEdit.revision === intake.revision;
+  const pickerBlocked = blocked || state.busy || state.dirty || countEdited || localHouseholdEdit || sourcePending || Boolean(activeQuestionUpload);
+  function stepPickerLabel(item: IntakePresentationGroup) {
+    const spouse = item.step.startsWith('spouse-');
+    const [base, rawIndex] = item.step.replace(/^spouse-/, '').split(':');
+    const rowIndex = Number(rawIndex ?? 0);
+    const income = getGuidedIncome(intake.answers, spouse ? 'spouse' : 'primary');
+    const named = (label: string, name?: string | null) => name?.trim() ? `${label} · ${name}` : label;
+    const numbered = (label: string) => label.replace('{number}', String(rowIndex + 1));
+    const forPerson = (label: string) => spouse && !spouseEditor ? `${copy.joint.spouseIncome} · ${label}` : label;
+    if (item.step === 'household-confirmation') return copy.householdConfirmation.heading.replace('{year}', String(intake.taxYear));
+    if (item.key === 'filing') return copy.sections.filing;
+    if (item.key === 'dependents') return copy.sections.household;
+    if (item.key === 'income-overview') return copy.sections.income;
+    if (questionsOnly && item.key.startsWith('dependent:')) return named(numbered(copy.dependentNumber), intake.answers.guided?.dependents?.[rowIndex]?.name);
+    if (questionsOnly && /^(spouse-)?business:/.test(item.key)) return forPerson(named(numbered(copy.businessNumber), income.businesses?.[rowIndex]?.name));
+    if (questionsOnly && /^(spouse-)?form-1099:/.test(item.key)) return forPerson(numbered(copy.form1099Number));
+    if (base === 'employer-name') return forPerson(named(numbered(copy.employerNumber), income.employers?.[rowIndex]?.name));
+    return questionLabel(item.step);
+  }
+  function completedPickerStep(item: IntakePresentationGroup, position: number) {
+    return position < index && item.step !== 'documents' && item.step !== 'review'
+      && item.steps.every(field => questionAnswered(field, intake.answers));
+  }
   const questionHeading = <header className='guided-intake-heading'>
-    {!spouseEditor && <ol className='guided-intake-sections' aria-label={copy.sectionsLabel}>
+    <div className='guided-intake-progress'>
+      {!spouseEditor && <ol className='guided-intake-sections' aria-label={copy.sectionsLabel}>
       {(earlyDocuments ? [['filing', copy.sections.filing], ['household', copy.sections.household], ['income', copy.sections.income],
         ['followups', copy.sections.followups], ['review', copy.sections.review]] : Object.entries(copy.sections).filter(([key]) => key !== 'followups')).map(([key, label]) => <li key={key} aria-current={key === section ? 'step' : undefined}>{label}</li>)}
-    </ol>}
+      </ol>}
+      <Dialog open={stepPickerOpen} onOpenChange={setStepPickerOpen}>
+        <DialogTrigger asChild><Button type='button' variant='secondary' data-guided-step-picker-trigger disabled={pickerBlocked}>
+          {copy.steps} <ChevronDown size={16} aria-hidden='true' />
+        </Button></DialogTrigger>
+        {stepPickerHost && <DialogContent container={stepPickerHost} data-guided-step-picker aria-describedby={undefined}
+          onCloseAutoFocus={event => {
+            if (!pickerSelected.current) return;
+            pickerSelected.current = false;
+            event.preventDefault();
+            heading.current?.focus({ preventScroll: true });
+          }}>
+          <div className='flex items-center justify-between gap-3'>
+            <DialogTitle className='text-lg font-semibold'>{copy.sectionsLabel}</DialogTitle>
+            <DialogClose asChild><Button type='button' variant='secondary' data-guided-step-picker-close>{labels.Documents.close}</Button></DialogClose>
+          </div>
+          <ol className='guided-intake-picker-list'>
+            {groups.map((item, position) => {
+              const complete = completedPickerStep(item, position);
+              return <li key={item.key}>
+                <Button type='button' variant='secondary' data-guided-step-picker-item={item.step}
+                  aria-current={position === index ? 'step' : undefined} disabled={pickerBlocked || !complete}
+                  onClick={() => {
+                    if (pickerBlocked || !complete) return;
+                    pickerSelected.current = true;
+                    setStepPickerOpen(false);
+                    move(item.step);
+                    setReturnAfterEdit(step);
+                  }}>
+                  <span>{stepPickerLabel(item)}</span>{complete && <Check size={18} aria-hidden='true' />}
+                </Button>
+              </li>;
+            })}
+          </ol>
+        </DialogContent>}
+      </Dialog>
+    </div>
     <h2 id='guided-intake-question' ref={heading} tabIndex={-1}>{title}</h2>
     {spouseStep && !spouseEditor && <p className='account-status'>{copy.joint.spouseIncome}{joint?.spouseName ? ` · ${joint.spouseName}` : ''}</p>}
     {sourceLabel && sourceLabel !== title && !(earlyDocuments && group.key.includes('business:'))
@@ -1045,6 +1155,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   </header>;
   return <IntakeDisclosureGroup as='section' className='guided-intake' data-guided-grouped={questionsOnly || undefined} data-guided-intake-step={step} data-guided-workspace={workspace || undefined} data-questionnaire-mode={questionnaireMode} aria-busy={state.busy}>
     <div className='guided-intake-meta flex flex-wrap items-center justify-between gap-2'>
+      <div className='contents' ref={setStepPickerHost} />
       <div className='guided-intake-case-meta'>
         <span>{questionsOnly ? labels.Questions.case : copy.practice} · {labels.fields.taxYear} {intake.taxYear}</span>
         <span data-guided-save-status role='status'>
@@ -1055,7 +1166,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       </div>
       {questionsOnly && !spouseEditor && !workspace && !pristine && <Button type='button' variant='secondary' data-guided-summary
         aria-label={labels.Questions.reviewContinue}
-        disabled={blocked || state.dirty || countEdited} onClick={() => move('review')}>
+        disabled={blocked || state.dirty || countEdited || localHouseholdEdit} onClick={() => move('review')}>
         <span className='guided-intake-summary-full'>{labels.Questions.reviewContinue}</span>
         <span className='guided-intake-summary-short'>{copy.sections.review}</span>
       </Button>}
@@ -1072,7 +1183,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       </IntakeDisclosure>}
     </div>
     <div className='guided-intake-scene' data-documents={step === 'documents' || step === 'review' || undefined}>
-      <IntakeChapterArtwork section={section === 'followups' ? 'income' : section} />
+      <IntakeChapterArtwork section={section === 'followups' ? 'income' : section} openingAutoPlay={openingPhotoMotion} />
       <div className='guided-intake-card'>
         <span className='guided-intake-glass support-glass support-glass-reading' aria-hidden='true' />
         {navigating && !workspace && <div data-intake-progress className='absolute inset-0 z-10 grid place-items-center rounded-[inherit] bg-background/90'>
@@ -1081,7 +1192,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
         {step !== 'review' && questionHeading}
         {step === 'review' && questionsOnly && !reviewClient ? <IntakeQuestionsReview intake={intake} locale={locale}
           collectionAvailable={Boolean(documents)}
-          heading={questionHeading} disabled={blocked || state.dirty} onEdit={move} onDocuments={() => move('documents')} />
+          heading={questionHeading} disabled={blocked || state.dirty} onEdit={editFromReview} onDocuments={() => move('documents')} />
           : step === 'review' && reviewClient ? <IntakeReviewStep client={reviewClient} intake={intake}
           submissionMode={questionsOnly} documentSnapshot={state.documents}
           heading={questionHeading}
@@ -1114,6 +1225,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             {state.error && <p className='account-status basis-full' role='alert' data-tone='error'>{error}</p>}
           </footer>}
         </> : <form data-intake-activity onSubmit={continueStep} noValidate>
+          <div className='guided-intake-question-body' data-intake-scroll role='region' aria-labelledby='guided-intake-question'>
           {baseStep === 'wages' && canUseW2Name && <details className='guided-intake-notes'>
             <summary className='min-h-11 cursor-pointer py-3'>{labels.Documents.w2HelpToggle}</summary>
             <p>{labels.Documents.w2Help}</p>
@@ -1130,7 +1242,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             aria-describedby={[!questionsOnly && dependentHint && 'guided-dependent-hint', !questionsOnly && form1099Hint && 'guided-1099-hint', error && (!questionsOnly || !invalid) && 'guided-intake-error'].filter(Boolean).join(' ') || undefined}>
             {questionsOnly && group.steps.some(fileProvidesPrintedDetails) && <Button type='button' variant='secondary'
               onClick={() => move('documents')}>{labels.Questions.documentsTitle}</Button>}
-            {questionsOnly ? group.steps.filter(fieldStep => !fileProvidesPrintedDetails(fieldStep)
+            {questionsOnly ? visibleQuestionSteps.filter(fieldStep => !fileProvidesPrintedDetails(fieldStep)
               && (!earlyDocuments || !['dependent-count', 'employer-count', 'business-count', 'forms-1099-count'].includes(fieldStep.replace(/^spouse-/, '')))).map(fieldStep => {
               const received = receivedRecord(fieldStep, answers);
               if (received) return <p key={fieldStep} id={`${questionLabelId(fieldStep)}-upload`} tabIndex={-1}
@@ -1159,6 +1271,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             }) : renderQuestionField(step)}
           </fieldset>
           {error && (!questionsOnly || !invalid || earlyDocuments && Boolean(invalidField?.includes('count')) && invalidField !== 'dependent-count') && <p id='guided-intake-error' className='account-status' data-tone='error' role='alert'>{error}</p>}
+          </div>
           <div className='account-action-row'>
             {index > 0 && <Button variant='secondary' disabled={blocked}
               onClick={event => void previousStep(event.currentTarget.form)}>{copy.back}</Button>}
@@ -1167,7 +1280,8 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             {conflict ? <Button onClick={() => {
               if (window.confirm(labels.leaveWarning)) void current.reload();
             }}>{labels.reload}</Button> : <Button type='submit' data-guided-continue disabled={navigating}>
-              {uncertain || sourcePending ? labels.retry : spouseEditor && index === steps.length - 1 ? labels.save : copy.continue}
+              {uncertain || sourcePending ? labels.retry : returnAfterEdit === 'review' ? copy.saveReview
+                : returnAfterEdit ? copy.saveReturn : spouseEditor && index === steps.length - 1 ? labels.save : copy.continue}
             </Button>}
           </div>
         </form>}

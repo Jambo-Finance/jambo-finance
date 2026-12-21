@@ -1083,6 +1083,40 @@ test('current recipient is rechecked after rendering and loss prevents external 
   assert.equal(f.calls.sent.length, 0);
 });
 
+test('a malformed saved recipient cannot reach ZeptoMail even with an eligible notice', async () => {
+  for (const recipientEmail of ['one@example.invalid,two@example.invalid', 'one@example.invalid;two@example.invalid',
+    'one@example.invalid\nBcc:two@example.invalid', 'one@@example.invalid', '@example.invalid', 'one@',
+    'one@example', '<one@example.invalid>', '', null]) {
+    const f = fixture({ recipientEmail });
+    const requests = captureZeptoMail(f);
+    assert.deepEqual(await f.process(base.id), { deliveryId: base.id, state: 'skipped', reason: 'recipient-unavailable' });
+    assert.equal(f.calls.eligibility, 0);
+    assert.deepEqual(f.calls.sent, []);
+    assert.deepEqual(f.calls.accepted, []);
+    assert.deepEqual(requests, []);
+  }
+  const address = 'fictional+launch@example.invalid';
+  const valid = fixture({ recipientEmail: address });
+  const requests = captureZeptoMail(valid);
+  assert.equal((await valid.process(base.id)).state, 'accepted');
+  assert.deepEqual(requests.map(request => request.to), [[{ email_address: { address } }]]);
+});
+
+test('an ordinary notice whose attempt expires during pacing cannot reach ZeptoMail', async () => {
+  let time = now;
+  const f = fixture({}, { now: () => time, async pace(submit) {
+    time = base.leaseExpiresAt;
+    return submit();
+  } });
+  const requests = captureZeptoMail(f);
+  await assert.rejects(() => f.process(base.id), /requires retry or review/);
+  assert.equal(f.calls.eligibility, 2);
+  assert.deepEqual(f.calls.failed, [{ code: 'interrupted', terminal: false }]);
+  assert.deepEqual(f.calls.accepted, []);
+  assert.deepEqual(f.calls.sent, []);
+  assert.deepEqual(requests, []);
+});
+
 test('origin mismatch and revoked guest challenge never submit mail', async () => {
   const wrong = fixture({ origin: 'https://other.invalid' });
   assert.equal((await wrong.process(base.id)).reason, 'origin-mismatch');
@@ -2139,6 +2173,58 @@ test('Ordinary document request wakes a parked Mail worker', {
 });
 
 describe('Case delivery', () => {
+  test('practice signing capture keeps both named signers on one approved package', {
+    skip: process.env.JAMBO_WORKER_PRACTICE_SIGNING_PAIR !== '1',
+  }, async t => {
+    const { createPracticeSigningRequestCapture } = await import('../../web/tests/database/case-notification-runtime.mjs');
+    t.mock.method(globalThis, 'fetch', () => assert.fail('Practice signing capture cannot make an outbound request'));
+    const origin = 'https://portal.example.invalid';
+    const taxFilingCaseId = randomUUID(), returnVersionId = randomUUID(), reviewRevision = 3;
+    const protectedPath = `/dashboard?practiceReturn=${taxFilingCaseId}&returnVersionId=${returnVersionId}&reviewRevision=${reviewRevision}`;
+    const approval = { taxFilingCaseId, approvalEventId: randomUUID(), returnVersionId, reviewRevision,
+      form8879ArtifactVersionId: randomUUID(), protectedPath, deliveryMode: 'capture-only' };
+    const signers = ['en', 'sw'].map((locale, index) => ({
+      saved: { ...approval, id: randomUUID(), recipientUserId: `fictional-signer-${index + 1}`,
+        taxpayerSubjectId: randomUUID(), signerGrantId: randomUUID(), signerGrantRevision: index + 1,
+        identityInputRevision: 2, identitySubjectRevision: 3, membershipRevision: index + 1, locale },
+      recipientEmail: `signer-${index + 1}@example.invalid`,
+    }));
+    const [primary, spouse] = signers;
+    const publication = signer => ({ ...signer.saved, recipientEmail: signer.recipientEmail });
+    const admitted = new Map(signers.map(signer => [signer.saved.id, publication(signer)]));
+    const invite = (signer, readCurrent = async () => admitted.get(signer.saved.id) ?? null) =>
+      createPracticeSigningRequestCapture({ saved: signer.saved, origin, sentAt: new Date('2026-12-16T20:00:00Z'), readCurrent });
+
+    const crossed = invite(primary, async () => publication(spouse));
+    await assert.rejects(() => crossed.capture(), /exact saved request/);
+    assert.equal(crossed.count, 0);
+    let reads = 0;
+    const changedPackage = invite(primary, async () => ++reads === 1 ? publication(primary)
+      : { ...publication(primary), form8879ArtifactVersionId: randomUUID() });
+    await assert.rejects(() => changedPackage.capture(), /changed while its message was rendering/);
+    assert.equal(changedPackage.count, 0);
+
+    for (const signer of signers) {
+      const invitation = invite(signer);
+      const [captured, replay] = await Promise.all([invitation.capture(), invitation.capture()]);
+      const { id, locale } = signer.saved;
+      assert.deepEqual(captured, { eventId: id, href: `${origin}/${locale}${protectedPath}`, liveMail: false });
+      assert.equal(replay, captured);
+      assert.equal(await invitation.capture(), captured);
+      assert.equal(invitation.count, 1);
+    }
+
+    let spouseReads = 0;
+    const withdrawn = invite(spouse, async () => {
+      if (++spouseReads === 2) admitted.delete(spouse.saved.id);
+      return admitted.get(spouse.saved.id) ?? null;
+    });
+    assert.equal(await withdrawn.capture(), null);
+    assert.equal(spouseReads, 2);
+    assert.equal(withdrawn.count, 0);
+    assert.equal(admitted.get(primary.saved.id).recipientUserId, primary.saved.recipientUserId);
+  });
+
   const key = Buffer.alloc(32, 31), now = new Date('2030-01-01T00:00:00Z');
   const base = { id: '11111111-1111-4111-8111-111111111111', kind: 'case-reply', ticketId: null,
     taxFilingCaseId: '22222222-2222-4222-8222-222222222222', caseMessageId: '33333333-3333-4333-8333-333333333333',

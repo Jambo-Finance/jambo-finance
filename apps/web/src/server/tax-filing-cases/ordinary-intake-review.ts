@@ -224,11 +224,19 @@ async function readApprovedJointEvidence(transaction: TaxFilingCaseTransaction, 
   return { rule, approvedEngagement, approvedConsent, primary, spouseIdentity };
 }
 
+// Saving No can retain earlier rows in a draft. The Texas rule must also
+// exclude those rows from the full answer snapshot that goes to Staff.
+function hasNoDependents({ dependentCount, guided }: IntakeRecord['answers']) {
+  return dependentCount === 0 && guided?.hasDependents === 'no'
+    && !guided.dependents?.length && !guided.householdConfirmation?.people.length;
+}
+
 /** Presentation only. The caller holds the draft lock. No file selection,
  * rule adoption, token or Send may result from this check. */
 export async function readOrdinaryDraftReviewProof(transaction: TaxFilingCaseTransaction, intake: IntakeRecord,
   userId: string, policy: OrdinaryIntakeReviewPolicy, readers: OrdinaryIntakeEvidenceReaders) {
-  if (!getJointSpouseBinding(intake) || intake.answers.residenceState !== 'TX' || intake.taxYear !== 2026) return null;
+  if (!getJointSpouseBinding(intake) || intake.answers.residenceState !== 'TX' || intake.taxYear !== 2026
+    || !hasNoDependents(intake.answers)) return null;
   const access = await readActiveClientAccess(transaction, intake.taxFilingCaseId, userId);
   if (!access) accessDenied();
   const scope = buildOrdinaryIntakeEvidenceScope(intake, userId, access.revision, policy.ruleSetVersionId, policy.ruleSha256);
@@ -268,7 +276,7 @@ function buildReviewPreflight(policy: OrdinaryIntakeReviewPolicy, readers: Ordin
       || answers.guided?.questionnaireVersion !== 3 || !isGuidedIntakeAnswers(answers.guided)) accessDenied();
     const { guided } = answers;
     const { joint, employers } = guided;
-    if (answers.dependentCount !== 0 || guided.hasDependents !== 'no' || !employers || employers.length !== 1
+    if (!hasNoDependents(answers) || !employers || employers.length !== 1
       || (employers[0].name !== null && !employers[0].name?.trim()) || guided.wages !== 'yes'
       || guided.business !== 'no' || guided.has1099Forms !== 'no'
       || joint?.agreement !== 'yes' || joint.maritalChange !== 'no' || joint.differentStates !== 'no'

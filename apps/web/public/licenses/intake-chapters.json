@@ -149,5 +149,203 @@
       "sha256": "40be9820f9b294ac87fb33a74ca152d78f179e799d5651bc0f13649c3c4169b8",
       "path": "/images/intake-chapters/records-phone.webp"
     }
-  ]
+  ],
+  "windowRemasters": {
+    "selectedOn": "2026-12-18",
+    "artwork": "ImageGen adaptations of the three corresponding Pexels photos. Composition and details differ from the originals. Dashboard and Intake use these adaptations. The six earlier crops are retained for reference.",
+    "masterSize": [
+      1586,
+      992
+    ],
+    "position": "28% 44%",
+    "encoding": {
+      "avif": "Lossy AV1, 4:4:4, libavif 1.4.2, AOM, speed 5. Source is the adapted PNG.",
+      "webp": "Full width is the original Window review WebP. Portrait crops use cwebp quality 90, method 6, sharp YUV from the adapted PNG. All WebP files are lossy."
+    },
+    "photos": [
+      {
+        "role": "family",
+        "masterSha256": "40222321e3a70c7004112e4449c6a62dc267000e8a44957970655357d00bfc8f",
+        "avifQuality": 71,
+        "crops": [
+          {
+            "x": 196,
+            "y": 0,
+            "width": 886,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/family-window-886.avif",
+                "bytes": 80612,
+                "sha256": "7f4c9a59b7faaaec98ec68337666d0f8ed37ac2585e11c8baa29a92ef43a8db3"
+              },
+              {
+                "path": "/images/intake-chapters/family-window-886.webp",
+                "bytes": 122570,
+                "sha256": "9ac91f57573f6702c1cb76f1db6c16df4581f6d55ead3777e67e2817e63b1a90"
+              }
+            ]
+          },
+          {
+            "x": 112,
+            "y": 0,
+            "width": 1186,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/family-window-1186.avif",
+                "bytes": 103035,
+                "sha256": "0766fb2029e8f125a58bd0e7b0ff8cb8c071e68fc3c3148d900492c7209fca2a"
+              },
+              {
+                "path": "/images/intake-chapters/family-window-1186.webp",
+                "bytes": 151574,
+                "sha256": "b76eaf4c00003ed5aa88a758d10944c84cbb15b36758eae98c46fb59c01c885d"
+              }
+            ]
+          },
+          {
+            "x": 0,
+            "y": 0,
+            "width": 1586,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/family-window-1586.avif",
+                "bytes": 134506,
+                "sha256": "cfc39647ba78f11476d3268b22128c6652a057823667d5bfcbdbdb4305b91eae"
+              },
+              {
+                "path": "/images/intake-chapters/family-window-1586.webp",
+                "bytes": 206958,
+                "sha256": "dd33b22c7d38af7e5c9b624c0c5f25bb4663fb24bc07f34e47fecf08a04c5c59"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "role": "work",
+        "masterSha256": "eaa388ee877a1c319221c825d524ff1a538ec08b25521fc014210e51b1bd6b50",
+        "avifQuality": 70,
+        "crops": [
+          {
+            "x": 196,
+            "y": 0,
+            "width": 886,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/work-window-886.avif",
+                "bytes": 81185,
+                "sha256": "11db0052e1430dd37b5b9206ef5a321a9b8bc04856216879fa158d0920c03914"
+              },
+              {
+                "path": "/images/intake-chapters/work-window-886.webp",
+                "bytes": 157518,
+                "sha256": "78c602a922f2d56cd85c3b34e05c0f6232e96294e2e89443bc2a9d7c2c3ad30f"
+              }
+            ]
+          },
+          {
+            "x": 112,
+            "y": 0,
+            "width": 1186,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/work-window-1186.avif",
+                "bytes": 102415,
+                "sha256": "4ae67dcc66586535094b16a1cbcaee3ee070ae2ba7120a86c0632106941e35cf"
+              },
+              {
+                "path": "/images/intake-chapters/work-window-1186.webp",
+                "bytes": 201000,
+                "sha256": "8a5d00f0d59eaf2fc3b6a074cce0e5c63a115307cf6754401e4caf150135be23"
+              }
+            ]
+          },
+          {
+            "x": 0,
+            "y": 0,
+            "width": 1586,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/work-window-1586.avif",
+                "bytes": 125994,
+                "sha256": "e4486dbd68d43a96e7f0969334420cccfc769351215014bee53a54f6460b753b"
+              },
+              {
+                "path": "/images/intake-chapters/work-window-1586.webp",
+                "bytes": 250960,
+                "sha256": "5dc414f33ff82e502b95e094d745449deb09f95c1cffacd80531dc938cdb72b7"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "role": "records",
+        "masterSha256": "c5cc017e7c08b05cd10efea1ec9198d59259baf2c6bc61a012f5d072c8653bff",
+        "avifQuality": 79,
+        "crops": [
+          {
+            "x": 196,
+            "y": 0,
+            "width": 886,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/records-window-886.avif",
+                "bytes": 126488,
+                "sha256": "44ed8e89d54a8af7a7a9d5f6a5ff40fa7c3876c7b8c61fe664dfe106d0392680"
+              },
+              {
+                "path": "/images/intake-chapters/records-window-886.webp",
+                "bytes": 176178,
+                "sha256": "df18853bee25c3ce126dd91a5138f946f74dd0a884afbfcc8bf4068c82700d28"
+              }
+            ]
+          },
+          {
+            "x": 112,
+            "y": 0,
+            "width": 1186,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/records-window-1186.avif",
+                "bytes": 166153,
+                "sha256": "aa09c4e92912fe1c247ee1e525e80f3d6ed4f03afbaa3561a27994064fae7770"
+              },
+              {
+                "path": "/images/intake-chapters/records-window-1186.webp",
+                "bytes": 228708,
+                "sha256": "f8bc501f0b090e99d331c2bbdb5de2f0f621372656d0e1f6c3113fa509be5c80"
+              }
+            ]
+          },
+          {
+            "x": 0,
+            "y": 0,
+            "width": 1586,
+            "height": 992,
+            "files": [
+              {
+                "path": "/images/intake-chapters/records-window-1586.avif",
+                "bytes": 216595,
+                "sha256": "d9a5247fa80b1eadcb8176b35693c0f29feb8570be66025ed969ebac67520f41"
+              },
+              {
+                "path": "/images/intake-chapters/records-window-1586.webp",
+                "bytes": 316674,
+                "sha256": "3b698d2ea32b57fcaf745ebb585d9d2707dd09c5aa04b72a5ff736c2bcf23bcd"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }

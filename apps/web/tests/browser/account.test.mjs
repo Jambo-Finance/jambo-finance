@@ -23,6 +23,28 @@ import { createPracticeSelfEmployment, practiceSelfEmploymentPath } from './prac
 
 const fictionalCheckedPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6p9K0AAAAASUVORK5CYII=';
 
+// Shared by the controller checks and the browser's saved, still-scanning draft.
+const guidedIds = {
+  dependent: '11111111-1111-4111-8111-111111111111', employer: '22222222-2222-4222-8222-222222222222',
+  business: '33333333-3333-4333-8333-333333333333', form: '44444444-4444-4444-8444-444444444444',
+  version: '55555555-5555-4555-8555-555555555555',
+};
+function mockGuidedReceipt() {
+  return { kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
+    source: { type: 'employer', id: guidedIds.employer, record: 'w2' }, caption: null, contentType: 'application/pdf',
+    versionId: guidedIds.version, receipt: { documentId: 'a'.repeat(64), versionId: guidedIds.version,
+      sizeBytes: 128, sha256: 'b'.repeat(64), state: 'received' } };
+}
+function mockIntakeDocuments(intake, viewerUserId = 'client-a', onBehalfAllowed = false) {
+  return { viewerUserId, taxFilingCaseId: intake.taxFilingCaseId, revision: intake.revision,
+    actor: 'primary', onBehalfAllowed, items: globalThis.structuredClone(intake.documentReceipts ?? []), failedUpload: null };
+}
+function mockDocumentSafety(file = mockGuidedReceipt(), patch = {}) {
+  return { versionId: file.versionId, documentId: file.receipt.documentId, sha256: file.receipt.sha256,
+    sizeBytes: file.receipt.sizeBytes, current: true, status: 'pending', reason: null, checkedAt: null, preview: null,
+    ...globalThis.structuredClone(patch) };
+}
+
 const sections = {
   page: runAccountPageChecks,
   'account-policy': runAccountPolicyChecks,
@@ -2246,7 +2268,7 @@ async function runAccountPageChecks() {
       const opening = single.find(group => group.key === 'dependents');
       assert.deepEqual(opening.steps, ['dependents', 'dependent-count', 'qualifying-person', 'home-costs']);
       assert.ok(single.indexOf(opening) < single.indexOf(card));
-      assert.ok(card.steps.includes('dependent-birth-date:0'));
+      assert.deepEqual(card.steps.slice(0, 3), ['dependent-name:0', 'dependent-birth-date:0', 'dependent-relationship:0']);
       assert.equal(card.steps.some(step => step === 'qualifying-person' || step === 'home-costs'), false);
       assert.equal(answered('qualifying-person', answers), true);
       assert.equal(answered('home-costs', answers), false);
@@ -2364,11 +2386,6 @@ test('the spouse editor reads and writes only the exact current participant sect
     });
 
 
-    const guidedIds = {
-      dependent: '11111111-1111-4111-8111-111111111111', employer: '22222222-2222-4222-8222-222222222222',
-      business: '33333333-3333-4333-8333-333333333333', form: '44444444-4444-4444-8444-444444444444',
-      version: '55555555-5555-4555-8555-555555555555',
-    };
     function expandedAnswers() {
       return { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1,
         guided: { hasDependents: 'yes', qualifyingPerson: 'child', homeCosts: 'yes',
@@ -2380,21 +2397,6 @@ test('the spouse editor reads and writes only the exact current participant sect
             payment: 'mixed', has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'unsure' }],
           has1099Forms: 'yes', forms1099: [{ id: guidedIds.form, type: '1099-nec', payer: 'Example Payer',
             businessId: guidedIds.business, purpose: 'business' }] } };
-    }
-    function mockGuidedReceipt() {
-      return { kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
-        source: { type: 'employer', id: guidedIds.employer, record: 'w2' }, caption: null, contentType: 'application/pdf',
-        versionId: guidedIds.version, receipt: { documentId: 'a'.repeat(64), versionId: guidedIds.version,
-          sizeBytes: 128, sha256: 'b'.repeat(64), state: 'received' } };
-    }
-    function mockIntakeDocuments(intake, viewerUserId = 'client-a', onBehalfAllowed = false) {
-      return { viewerUserId, taxFilingCaseId: intake.taxFilingCaseId, revision: intake.revision,
-        actor: 'primary', onBehalfAllowed, items: globalThis.structuredClone(intake.documentReceipts ?? []), failedUpload: null };
-    }
-    function mockDocumentSafety(file = mockGuidedReceipt(), patch = {}) {
-      return { versionId: file.versionId, documentId: file.receipt.documentId, sha256: file.receipt.sha256,
-        sizeBytes: file.receipt.sizeBytes, current: true, status: 'pending', reason: null, checkedAt: null, preview: null,
-        ...globalThis.structuredClone(patch) };
     }
 
     test('document safety projections bind processing states to exact immutable receipts', () => {
@@ -2682,6 +2684,44 @@ test('the spouse editor reads and writes only the exact current participant sect
           intake: { ...clone(before), revision: before.revision + 1, questionnaireMode: 'questions-only',
             answers: { ...clone(before.answers), guided }, documentReceipts: clone(before.documentReceipts ?? []) } };
       }
+
+      test('An exact zero-dependent acknowledgement expires earlier confirmations and refuses stale or changed answers', async () => {
+        const person = { id: guidedIds.dependent, name: 'Fictional dependent', otherClaimant: 'no' };
+        const confirmation = { taxYear: 2026, questionVersion: 1, people: [{ personId: person.id,
+          otherClaimant: { answer: 'no', scopeRevision: 9, actorUserId: 'client-a', confirmedAtUtc: '2026-11-09T12:00:00.000Z' } }] };
+        const original = { ...record(caseA, 9, { filingStatus: 'single', residenceState: 'TX', dependentCount: 1,
+          guided: { questionnaireVersion: 3, hasDependents: 'yes', dependents: [person], householdConfirmation: confirmation } }),
+          questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
+        for (const response of ['exact', 'stale-person', 'stale-stamp', 'missing-envelope', 'changed-answer']) {
+          const f = fixture({ save: async (input, _signal, server) => {
+            assert.equal(input.expectedRevision, 9);
+            assert.equal(input.answers.dependentCount, 0);
+            assert.equal(input.answers.guided.hasDependents, 'no');
+            assert.equal(input.answers.guided.dependents, undefined);
+            assert.equal(input.householdConfirmation, undefined);
+            const answers = { ...clone(input.answers), guided: { ...clone(input.answers.guided),
+              householdConfirmation: { ...confirmation, people: [] } } };
+            if (response === 'stale-person') answers.guided.dependents = [person];
+            if (response === 'stale-stamp') answers.guided.householdConfirmation = confirmation;
+            if (response === 'missing-envelope') delete answers.guided.householdConfirmation;
+            if (response === 'changed-answer') answers.residenceState = 'CA';
+            server.intake = { ...clone(original), revision: 10, answers };
+            return { viewerUserId: 'client-a', intake: clone(server.intake) };
+          } });
+          f.server.intake = clone(original);
+          await f.controller.open('client-a');
+          const guided = { ...original.answers.guided, hasDependents: 'no' };
+          delete guided.dependents;
+          f.controller.edit({ dependentCount: 0, guided });
+          await f.controller.save();
+          const state = f.controller.getSnapshot();
+          assert.equal(state.intake.revision, response === 'exact' ? 10 : 9);
+          assert.equal(state.saveState, response === 'exact' ? 'saved' : 'unconfirmed');
+          assert.deepEqual(state.intake.documentReceipts, original.documentReceipts);
+          if (response === 'exact') assert.deepEqual(state.intake.answers.guided.householdConfirmation.people, []);
+          f.controller.dispose();
+        }
+      });
 
       test('configured version adoption preserves the existing MFJ case and retries its exact native intent', async () => {
         const f = fixture();
@@ -5392,7 +5432,7 @@ async function runAccountRouteChecks() {
     'configuration/customer-release', 'server/authentication/development-signup-policy',
     'server/tax-filing-cases/intake-document-runtime',
     'server/authentication/session-policy-handler', 'app/api/account/intake/route', 'app/api/account/dashboard/route',
-    'app/api/account/intake/documents/route', 'lib/route-identifiers',
+    'app/api/account/intake/documents/route', 'server/tax-filing-cases/intake-documents-handler', 'lib/route-identifiers',
     'features/client-account/intake-contracts', 'server/tax-filing-cases/intake-handler', 'server/tax-filing-cases/request',
     ...Object.keys(operations).map(path => `app/api/account/${path}/route`)];
   const sources = Object.fromEntries(await Promise.all(names.map(async name => [name,
@@ -5819,7 +5859,8 @@ async function runAccountRouteChecks() {
     assert.equal(reviewReads, 1);
   });
 
-  test('The named Client can read and accept an offer from the exact saved Send through the Account route', async () => {
+  test('The named Client can read and accept an offer from the exact saved Send through the Account route', async t => {
+    const { readCurrentPreparationQuote, matchesPreparationQuote } = await import('../../src/server/tax-filing-cases/preparation-quote-model.ts');
     const f = fixture('local', { settings: { JAMBO_ORDINARY_INTAKE_RELEASE_APPROVAL_ID: randomUUID() } });
     const { viewer } = profileDTO;
     const taxFilingCaseId = randomUUID(), submissionId = randomUUID();
@@ -5833,26 +5874,59 @@ async function runAccountRouteChecks() {
     const acceptance = { eventId: randomUUID(), kind: 'acceptance', quoteRevision: reference.revision, recordedAt: status.serverNow };
     const expectedRead = { ...receiptInput, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
     const command = { quote: reference, requestId: randomUUID(), confirmed: true };
+    const staffReference = { ...reference, quoteId: randomUUID(), revision: 1 };
+    const staffCommand = { quote: staffReference, requestId: randomUUID(), confirmed: true };
+    const staffAcceptance = { ...acceptance, eventId: randomUUID(), quoteRevision: staffReference.revision };
+    const revisedReference = { ...reference, quoteId: randomUUID(), revision: 3, amountCents: 16000 };
+    const revisedCommand = { quote: revisedReference, requestId: randomUUID(), confirmed: true };
+    const revisedAcceptance = { ...acceptance, eventId: randomUUID(), quoteRevision: revisedReference.revision };
+    const founder = 'fictional-assigned-founder';
+    const staffScope = { caseId: taxFilingCaseId, submissionId, assignmentId: randomUUID(), completenessRequestId: randomUUID(),
+      assignedSeniorUserId: 'fictional-assigned-staff', payerUserId: viewer.userId, payerAccessRevision: 1 };
+    const founderScope = { ...staffScope, assignmentId: randomUUID(), completenessRequestId: randomUUID(), assignedSeniorUserId: founder };
+    const currentTerms = { termsId: reference.termsId, termsSha256: reference.termsSha256 };
+    const projectDirect = (reference, accepted = null) => readCurrentPreparationQuote({ scope: founderScope, currentTerms,
+      proposal: { ...reference, scope: founderScope, proposerUserId: founder, termsText },
+      directFounderUserId: founder, approval: null, acceptance: accepted });
     const policy = { caseId: taxFilingCaseId }, pickup = {};
-    const calls = [];
-    let quoteReply = null, acceptanceReply = acceptance;
-    let quoteChanged = false;
+    const calls = [], denied = [];
+    let quoteReply = null, acceptanceReply = acceptance, expectedCommand = command;
+    let panelCommands = null, loseAcceptance = false;
+    function admitQuote(headers, input, admitted, operation) {
+      assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
+      assert.equal(admitted, policy);
+      assert.equal(input.taxFilingCaseId, taxFilingCaseId); assert.equal(input.submissionId, submissionId);
+      if (input.expectedViewerUserId !== viewer.userId || input.expectedViewerSessionId !== viewer.sessionId) {
+        denied.push(operation);
+        throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      }
+    }
     const quotes = {
       getOrdinaryPreparationQuotePolicy(ordinary, caseId) {
         assert.equal(ordinary, pickup); assert.equal(caseId, taxFilingCaseId);
         return policy;
       },
       async readOwnPreparationQuote(headers, input, admitted) {
-        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
-        assert.equal(admitted, policy); assert.deepEqual(input, expectedRead);
+        admitQuote(headers, input, admitted, 'read');
+        assert.deepEqual(input, expectedRead);
         calls.push('read');
         return quoteReply;
       },
       async acceptOwnPreparationQuote(headers, input, admitted) {
-        assert.equal(headers.get('cookie'), 'synthetic-private-cookie');
-        assert.equal(admitted, policy); assert.deepEqual(input, { ...expectedRead, ...command });
+        admitQuote(headers, input, admitted, 'accept');
+        if (panelCommands) {
+          const { quote, requestId, confirmed, ...scope } = input;
+          assert.deepEqual(scope, expectedRead);
+          assert.match(requestId, /^[0-9a-f-]{36}$/i);
+          assert.equal(confirmed, true);
+          panelCommands.push({ quote, requestId, confirmed });
+        } else assert.deepEqual(input, { ...expectedRead, ...expectedCommand });
         calls.push('accept');
-        if (quoteChanged) throw new APIError('CONFLICT', { code: 'PREPARATION_QUOTE_CHANGED' });
+        if (!quoteReply || !matchesPreparationQuote(input.quote, quoteReply.reference)) throw new APIError('CONFLICT', { code: 'PREPARATION_QUOTE_CHANGED' });
+        if (loseAcceptance) {
+          loseAcceptance = false;
+          throw new APIError('SERVICE_UNAVAILABLE', { code: 'INTAKE_UNAVAILABLE' });
+        }
         return acceptanceReply;
       },
     };
@@ -5870,34 +5944,196 @@ async function runAccountRouteChecks() {
       },
     });
     const { loadIntakeClient: loadClient } = await loadIntakeClientFixture(ts, compilerOptions);
-    const { readIntakeSubmissionReceipt, createIntakePreparationQuoteClient } = loadClient(async (endpoint, options) => {
+    const intake = loadClient(async (endpoint, options) => {
       assert.equal(endpoint, '/api/account/intake'); assert.equal(options.credentials, 'same-origin');
       const response = await route.POST(request('local', 'intake', options));
       privateResponse(response);
+      if (response.status === 403) assert.deepEqual(await response.clone().json(), { code: 'FORBIDDEN' });
       return response;
     });
+    const { readIntakeSubmissionReceipt, createIntakePreparationQuoteClient, createIntakePreparationOfferController } = intake;
     const signal = new AbortController().signal;
     const reopened = await readIntakeSubmissionReceipt(receiptInput, signal);
     assert.deepEqual(reopened, receipt);
-    const client = createIntakePreparationQuoteClient(reopened.confirmation, viewer);
+    const spouse = { userId: 'fictional-spouse', sessionId: 'fictional-spouse-session' };
+    const practiceConfirmation = { ...reopened.confirmation };
+    delete practiceConfirmation.mode;
+    assert.throws(() => createIntakePreparationQuoteClient({ ...reopened, confirmation: practiceConfirmation }, viewer), { statusCode: 403 });
+    assert.throws(() => createIntakePreparationQuoteClient(reopened, spouse), { statusCode: 403 });
+    assert.deepEqual(calls, []);
+    const client = createIntakePreparationQuoteClient(reopened, viewer);
     await assert.rejects(client.read(signal), { statusCode: 403 });
     assert.deepEqual(calls, []);
     f.settings.JAMBO_PREPARATION_QUOTE_DEPLOYMENT = 'fictional profile';
     assert.equal(await client.read(signal), null);
-    quoteReply = { ...offer, approvalId: randomUUID() };
+    // An ordinary Staff proposal still needs the separate founder approval reference.
+    const staffOffer = { ...offer, reference: staffReference };
+    quoteReply = readCurrentPreparationQuote({ scope: staffScope, currentTerms,
+      proposal: { ...staffReference, scope: staffScope, proposerUserId: staffScope.assignedSeniorUserId, termsText },
+      approval: { id: randomUUID(), quoteId: staffReference.quoteId, founderUserId: founder }, acceptance: null });
+    assert.deepEqual(await client.read(signal), staffOffer);
+    expectedCommand = staffCommand;
+    acceptanceReply = staffAcceptance;
+    assert.deepEqual(await client.accept(staffCommand, signal), staffAcceptance);
+
+    // The direct assigned-founder offer is itself its price authority. There
+    // is no second approval ID to obtain or action to ask the payer to perform.
+    quoteReply = projectDirect(reference);
+    assert.equal(quoteReply.approvalId, reference.quoteId);
+    await assert.rejects(client.accept(staffCommand, signal), { statusCode: 409, code: 'PREPARATION_QUOTE_CHANGED' });
     const ready = await client.read(signal);
     assert.deepEqual(ready, offer);
-    const accept = extra => client.accept({ ...command, quote: ready.reference, ...extra }, signal);
-    await assert.rejects(accept({ confirmed: false }), { statusCode: 400 });
-    assert.deepEqual(calls, ['read', 'read']);
-    quoteChanged = true;
-    await assert.rejects(accept(), { statusCode: 409, code: 'PREPARATION_QUOTE_CHANGED' });
-    quoteChanged = false;
-    assert.deepEqual(await accept(), acceptance);
-    acceptanceReply = { ...acceptance, quoteRevision: reference.revision + 1 };
-    await assert.rejects(accept(), { statusCode: 502 });
+    expectedCommand = command;
+    acceptanceReply = acceptance;
+    const beforeDenied = [...calls];
+    await assert.rejects(client.accept({ ...command, confirmed: false }, signal), { statusCode: 400 });
+    // Native Case authority must also refuse a foreign viewer or a changed session.
+    const spouseAttempt = createIntakePreparationQuoteClient({ ...reopened, viewerUserId: spouse.userId }, spouse);
+    const expiredAttempt = createIntakePreparationQuoteClient(reopened, { ...viewer, sessionId: 'expired-fictional-session' });
+    for (const unauthorized of [spouseAttempt, expiredAttempt]) {
+      await assert.rejects(unauthorized.read(signal), { statusCode: 403, code: 'FORBIDDEN' });
+      await assert.rejects(unauthorized.accept(command, signal), { statusCode: 403, code: 'FORBIDDEN' });
+    }
+    assert.deepEqual(calls, beforeDenied);
+    assert.deepEqual(denied, ['read', 'accept', 'read', 'accept']);
+    assert.deepEqual(await client.accept({ ...command, quote: ready.reference }, signal), acceptance);
+    assert.deepEqual(await client.accept(command, signal), acceptance);
+    const accepted = { approvalId: reference.quoteId, payerUserId: viewer.userId, payerAccessRevision: founderScope.payerAccessRevision };
+    quoteReply = projectDirect(reference, accepted);
+    assert.deepEqual(await client.read(signal), { ...offer, state: 'accepted' });
+
+    const revisedOffer = { ...offer, reference: revisedReference };
+    quoteReply = projectDirect(revisedReference, accepted);
+    await assert.rejects(client.accept(command, signal), { statusCode: 409, code: 'PREPARATION_QUOTE_CHANGED' });
+    const revised = await client.read(signal);
+    assert.deepEqual(revised, revisedOffer);
+    expectedCommand = revisedCommand;
+    acceptanceReply = revisedAcceptance;
+    assert.deepEqual(await client.accept({ ...revisedCommand, quote: revised.reference }, signal), revisedAcceptance);
+    acceptanceReply = { ...revisedAcceptance, quoteRevision: reference.revision };
+    await assert.rejects(client.accept(revisedCommand, signal), { statusCode: 502 });
     quoteReply = { ...quoteReply, state: 'proposed' };
     await assert.rejects(client.read(signal), { statusCode: 502 });
+    assert.deepEqual(await readIntakeSubmissionReceipt(receiptInput, signal), receipt);
+
+    await t.test('the receipt fee controls render both languages and recover an exact acceptance', async () => {
+      const React = require('react');
+      const { renderToStaticMarkup } = require('react-dom/server');
+      const readCatalog = async (name, locale) => JSON.parse(await readFile(new URL(`../../message-catalogs/${name}/${locale}.json`, import.meta.url), 'utf8'));
+      const dashboard = { en: await readCatalog('dashboard', 'en'), sw: await readCatalog('dashboard', 'sw') };
+      const labels = { en: await readCatalog('account/intake', 'en'), sw: await readCatalog('account/intake', 'sw') };
+      const mapped = {
+        react: React, 'react/jsx-runtime': require('react/jsx-runtime'),
+        '@/components/controls/button': { Button: props => {
+          const native = { ...props };
+          delete native.variant;
+          return React.createElement('button', native);
+        } },
+        '../client-dashboard/labels': { dashboardLabels: dashboard }, './intake-client': intake,
+        './intake-documents': {}, 'next/navigation': {}, '../authentication/continuation': {},
+        '../tax-filing-cases/client-routes': {}, './context': {}, './intake-page': {},
+        './intake-page-replacement': {}, './spouse-intake': {}, './intake-contracts': {}, './intake-review-model': {},
+      };
+      const loaded = { exports: {} };
+      new Function('module', 'exports', 'require', ts.transpileModule(
+        await readFile(new URL('../../src/features/client-account/case-intake-content.tsx', import.meta.url), 'utf8'),
+        { compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } },
+      ).outputText)(loaded, loaded.exports, name => {
+        assert.ok(Object.hasOwn(mapped, name), `Unexpected preparation offer dependency ${name}`);
+        return mapped[name];
+      });
+      const { PreparationOfferView } = loaded.exports;
+      let current = true;
+      const panel = createIntakePreparationOfferController(client, () => current);
+      const render = (locale, state = panel.getSnapshot()) => renderToStaticMarkup(React.createElement(PreparationOfferView, {
+        state, locale, retryLabel: labels[locale].retry, onRead: panel.read, onAccept: panel.accept,
+      }));
+      const amount = (locale, cents) => new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
+        style: 'currency', currency: 'USD', minimumFractionDigits: 2,
+      }).format(cents / 100);
+      function assertApproved(cents) {
+        for (const locale of ['en', 'sw']) {
+          const copy = dashboard[locale].caseView.customer.feeTerms, html = render(locale);
+          assert.ok(html.includes(copy.fee)); assert.ok(html.includes(amount(locale, cents)));
+          assert.ok(html.includes(termsText)); assert.ok(html.includes(copy.accept));
+          assert.match(html, /<button type="button">/); assert.match(html, /aria-labelledby=/);
+          assert.equal(html.includes(copy.checkout), false);
+          assert.doesNotMatch(html, /<a\b/);
+        }
+      }
+
+      quoteReply = null;
+      await panel.read();
+      assert.equal(render('en'), ''); assert.equal(render('sw'), '');
+      const deniedPanel = createIntakePreparationOfferController(spouseAttempt, () => true);
+      await deniedPanel.read();
+      assert.equal(render('en', deniedPanel.getSnapshot()), '');
+
+      panelCommands = [];
+      quoteReply = projectDirect(reference);
+      await panel.read();
+      assertApproved(15000);
+      const escaped = render('en', { ...panel.getSnapshot(), offer: { ...offer, termsText: '<img src=x onerror=alert(1)>' } });
+      assert.ok(escaped.includes('&lt;img')); assert.doesNotMatch(escaped, /<img\b/);
+      quoteReply = projectDirect(revisedReference, accepted);
+      await panel.accept();
+      assert.equal(panel.getSnapshot().offer, null);
+      assert.equal(panel.getSnapshot().feedback, 'changed');
+      assert.deepEqual(panelCommands[0].quote, reference);
+      for (const locale of ['en', 'sw']) {
+        const copy = dashboard[locale].caseView.customer.feeTerms, html = render(locale);
+        assert.ok(html.includes(copy.changed)); assert.ok(html.includes(copy.review));
+        assert.equal(html.includes(amount(locale, 15000)), false);
+        assert.equal(html.includes(copy.accept), false); assert.equal(html.includes(termsText), false);
+      }
+      await panel.accept();
+      assert.equal(panelCommands.length, 1, 'A changed-price notice cannot accept the stale offer.');
+      await panel.read();
+      assertApproved(16000);
+      acceptanceReply = revisedAcceptance;
+      loseAcceptance = true;
+      const submitting = panel.accept();
+      for (const locale of ['en', 'sw']) {
+        const html = render(locale);
+        assert.ok(html.includes(dashboard[locale].caseView.customer.feeTerms.saving));
+        assert.match(html, /<button[^>]+disabled/);
+      }
+      await Promise.all([submitting, panel.accept()]);
+      assert.equal(panelCommands.length, 2);
+      assert.equal(panel.getSnapshot().feedback, 'uncertain');
+      for (const locale of ['en', 'sw']) {
+        const copy = dashboard[locale].caseView.customer.feeTerms, html = render(locale);
+        assert.ok(html.includes(copy.uncertain)); assert.ok(html.includes(labels[locale].retry));
+        assert.equal(html.includes(copy.checkout), false);
+      }
+      await panel.accept();
+      assert.deepEqual(panelCommands[2], panelCommands[1], 'An uncertain acceptance retains the exact offer and request ID.');
+      assert.deepEqual(panelCommands[2].quote, revisedReference);
+      assert.notEqual(panelCommands[2].requestId, panelCommands[0].requestId);
+      assert.equal(panel.getSnapshot().offer.state, 'accepted');
+      quoteReply = projectDirect(revisedReference, { ...accepted, approvalId: revisedReference.quoteId });
+      const reopenedPanel = createIntakePreparationOfferController(client, () => current);
+      await reopenedPanel.read();
+      for (const locale of ['en', 'sw']) {
+        const copy = dashboard[locale].caseView.customer.feeTerms, html = render(locale, reopenedPanel.getSnapshot());
+        assert.ok(html.includes(copy.accepted)); assert.ok(html.includes(amount(locale, 16000)));
+        assert.doesNotMatch(html, /<button\b|<a\b/);
+      }
+
+      let finishRead;
+      const delayed = createIntakePreparationOfferController({ read: () => new Promise(resolve => { finishRead = resolve; }),
+        async accept() { assert.fail('A concealed receipt cannot accept a fee.'); } }, () => current);
+      const reading = delayed.read();
+      current = false;
+      delayed.conceal(); panel.conceal(); reopenedPanel.conceal();
+      finishRead(offer);
+      await reading;
+      assert.equal(render('en', delayed.getSnapshot()), '');
+      assert.equal(render('sw'), '');
+      await panel.accept();
+      assert.equal(panelCommands.length, 3);
+      assert.deepEqual(await readIntakeSubmissionReceipt(receiptInput, signal), receipt);
+    });
   });
 
   test('A committed joint replacement wakes only its admitted fixture worker', async () => {
@@ -5936,6 +6172,125 @@ async function runAccountRouteChecks() {
     wakeAfterUpload('saved');
     await scheduled.shift()();
     assert.deepEqual(wakes, [fixtureSocket, deploymentSocket, deploymentSocket]);
+  });
+
+  test('Client checked previews release only exact freshly admitted bytes and clear the private buffer', async t => {
+    const f = fixture();
+    const { sql } = require('drizzle-orm');
+    const taxFilingCaseId = randomUUID(), replacementRequestId = randomUUID(), versionId = randomUUID(), previewId = randomUUID();
+    const viewer = profileDTO.viewer, png = Buffer.from(fictionalCheckedPng, 'base64');
+    const source = { type: 'employer', id: randomUUID(), record: 'w2' };
+    const file = { versionId, source, owner: 'primary' };
+    const safety = { status: 'safe', current: true, preview: { id: previewId } };
+    const derivative = { id: 'a'.repeat(64), page: 1, contentType: 'image/png', sizeBytes: png.length,
+      sha256: createHash('sha256').update(png).digest('hex') };
+    const forbidden = () => new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+    const routeIdentifiers = evaluate('lib/route-identifiers', f.settings, require);
+    const bodyParser = evaluate('server/tax-filing-cases/request', f.settings, name => {
+      assert.equal(name, 'server-only'); return {};
+    });
+
+    async function check(mode, scenario, expectedStatus) {
+      const replacement = mode === 'replacement', abort = new AbortController(), calls = [];
+      const document = scenario === 'changed-authority' ? { ...file, owner: 'spouse' } : file;
+      const intake = { revision: 5, answers: {}, documentReceipts: [document] };
+      const transaction = {};
+      const storageBytes = scenario === 'truncated' ? Buffer.from(png.subarray(0, -1)) : Buffer.from(png);
+      if (scenario === 'corrupt') storageBytes[storageBytes.length - 1] ^= 1;
+      const returnedReceipt = scenario === 'wrong-receipt' ? { ...derivative, id: 'c'.repeat(64) } : { ...derivative };
+      let afterRead = false;
+      function checkSession(headers) { assert.equal(headers.get('cookie'), 'synthetic-private-cookie'); }
+      async function admit(headers, caseId, work, completion) {
+        checkSession(headers);
+        assert.equal(caseId, taxFilingCaseId);
+        calls.push(afterRead ? 'final admission' : 'initial admission');
+        const caseIntake = afterRead && scenario === 'changed-revision' ? { ...intake, revision: 6 } : intake;
+        const result = await work({ transaction, intake: caseIntake, userId: viewer.userId, file: document, safety });
+        if (completion) assert.ok(completion());
+        if (afterRead && scenario === 'revoked') throw forbidden();
+        if (afterRead && scenario === 'cancelled') abort.abort();
+        return result;
+      }
+      const handlerModules = {
+        'server-only': {}, 'node:crypto': { createHash }, 'better-auth/api': { APIError, isAPIError },
+        'drizzle-orm': require('drizzle-orm'), '../../configuration/authentication-access': f.boundary,
+        '../../lib/route-identifiers': routeIdentifiers, '../authentication/session-policy-handler': f.transport,
+        '../authentication/current-session': { resolveCurrentSession(headers) { checkSession(headers); return viewer; } },
+        './intake-mock-runtime': {}, './request': bodyParser,
+        '../../features/client-account/intake-review-model': { getGuidedDocumentRequirements: () => [{ source }] },
+        './intake-guided': { canonicalGuidedJson: JSON.stringify },
+        './intake-spouse-permissions': {
+          readOwnMockSpousePermission: () => ({ viewerUserId: viewer.userId, intake }),
+          readMockSpouseUploadAuthority: () => ({ id: afterRead ? 'new' : 'original', sequence: afterRead ? 2 : 1,
+            personBindingHash: 'synthetic-spouse', predicate: sql`true` }),
+        },
+        './intake': { withOwnIntakeRead: (headers, caseId, _policy, work, completion) => admit(headers, caseId, work, completion),
+          withOwnIntakeReplacementPreview(headers, scope, _policy, work) {
+            assert.equal(scope.replacementRequestId, replacementRequestId);
+            if (scope.versionId !== versionId || scope.previewId !== previewId) throw forbidden();
+            return admit(headers, scope.taxFilingCaseId, work);
+          } },
+      };
+      const { createIntakeDocumentsHandler } = evaluate('server/tax-filing-cases/intake-documents-handler', f.settings, name => {
+        assert.ok(Object.hasOwn(handlerModules, name), `Unexpected checked preview dependency ${name}`);
+        return handlerModules[name];
+      });
+      const runtime = {
+        configuration: { caseIds: [taxFilingCaseId], replacementReceipts: true }, guided: {},
+        storage: {
+          async readDerivative(id) {
+            assert.equal(id, derivative.id);
+            calls.push('private read'); afterRead = true;
+            return { receipt: returnedReceipt, bytes: storageBytes };
+          },
+        },
+        documentSafety: {
+          assertDocumentSubject(_transaction, input) {
+            assert.equal(input.userId, viewer.userId); assert.equal(input.document, document);
+          },
+          readDocumentSafety: () => [afterRead && scenario === 'superseded' ? { ...safety, current: false } : safety],
+          readDocumentDerivative(_transaction, caseId, selected, selectedSafety, page) {
+            assert.equal(caseId, taxFilingCaseId); assert.equal(selected, document); assert.equal(selectedSafety, safety);
+            assert.equal(page, 1);
+            return afterRead && scenario === 'changed-derivative' ? { ...derivative, id: 'b'.repeat(64) } : derivative;
+          },
+          documentSafetyPredicate: () => sql`true`,
+        },
+      };
+      const route = createIntakeDocumentsHandler({ getRuntime: async () => replacement ? runtime : undefined,
+        forOwnDraft: async () => ({ runtime }) });
+      const pathname = '/api/account/intake/documents?caseId=' + taxFilingCaseId
+        + (replacement ? '&replacementRequestId=' + replacementRequestId : '');
+      const operation = replacement ? { operation: 'preview-replacement', replacementRequestId } : { operation: 'preview' };
+      const response = await route(request('local', 'intake', { method: 'POST', pathname, signal: abort.signal,
+        body: { ...operation, versionId: scenario === 'wrong-selection' ? randomUUID() : versionId, previewId, page: 1 } }));
+      privateResponse(response);
+      assert.equal(response.status, expectedStatus);
+      if (scenario === 'wrong-selection') {
+        assert.ok(!afterRead, 'A wrong initial version never reaches private storage.');
+      } else {
+        assert.deepEqual(calls, ['initial admission', 'private read', 'final admission']);
+        assert.ok(storageBytes.every(byte => byte === 0), 'The original storage buffer is cleared before the response is read.');
+      }
+      if (expectedStatus === 200) {
+        assert.equal(response.headers.get('content-type'), 'image/png');
+        assert.equal(response.headers.get('content-length'), String(png.length));
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+      } else {
+        assert.match(response.headers.get('content-type'), /^application\/json/u);
+        assert.deepEqual(await response.json(), { code: expectedStatus === 409 ? 'INTAKE_CHANGED'
+          : expectedStatus === 403 ? 'FORBIDDEN' : 'INTAKE_UNAVAILABLE' });
+      }
+    }
+    for (const mode of ['draft', 'replacement']) {
+      for (const [scenario, expected] of [['exact', 200], ['truncated', 403], ['corrupt', 403], ['wrong-receipt', 403],
+        ['changed-derivative', 409], ['wrong-selection', 403], ['revoked', 403], ['cancelled', 503]]) {
+        await t.test(`${mode} ${scenario}`, () => check(mode, scenario, expected));
+      }
+    }
+    await t.test('draft changed revision', () => check('draft', 'changed-revision', 409));
+    await t.test('draft superseded selection', () => check('draft', 'superseded', 403));
+    await t.test('draft changed authority', () => check('draft', 'changed-authority', 403));
   });
 
   test('Intake timing failures never replay work or reveal private diagnostics', async () => {
@@ -9246,9 +9601,11 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const practiceIntakeReviewPath = '/api/account/practice-intake-review';
   const intakeDocumentsPath = '/api/account/intake/documents';
   const reviewedReturnPath = '/api/tax-filing-cases/reviewed-return';
+  const windowLayoutMode = process.env.JAMBO_ACCOUNT_WINDOW_LAYOUT;
   const clientCaseFlowMode = process.env.JAMBO_ACCOUNT_CLIENT_CASE_FLOW;
   const clientCaseHeadingsOnly = clientCaseFlowMode === 'headings';
-  const clientCaseFlowSelected = clientCaseFlowMode === '1' || clientCaseHeadingsOnly;
+  const dashboardPhotos = clientCaseFlowMode === 'photos';
+  const clientCaseFlowSelected = clientCaseFlowMode === '1' || clientCaseHeadingsOnly || dashboardPhotos;
   const ordinaryStaffInApp = process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === 'in-app';
   const ordinaryStaffHandoffSelected = ordinaryStaffInApp || process.env.JAMBO_ACCOUNT_ORDINARY_STAFF_HANDOFF === '1';
   const freshCustomerLockReturn = process.env.JAMBO_ACCOUNT_FRESH_CUSTOMER === 'lock-return';
@@ -9894,7 +10251,7 @@ export default async function Page({params,searchParams}:{params:Promise<{caseId
   })} /></NormalIntakeMockProvider>;`}` : ''}
   ${withPractice ? `const location = await params;
   if (location.caseId === ${JSON.stringify(guidedIntakeCaseId)}) {
-    ${databaseRun?.realDocuments ? `if (query.packageReview === '1' || ${JSON.stringify(process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1')}) return <NormalIntakeMockProvider enabled>
+    ${databaseRun?.realDocuments || !databaseRun && (['1', 'motion', 'motion-remainder'].includes(windowLayoutMode)) ? `if (query.packageReview === '1' || ${JSON.stringify(process.env.JAMBO_ACCOUNT_FILE_PICKER_RETURN === '1' || process.env.JAMBO_ACCOUNT_DIRECT_FILE_UPLOAD === '1')}) return <NormalIntakeMockProvider enabled>
       <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />
     </NormalIntakeMockProvider>;` : ''}
     ${databaseRun?.automaticReceipts ? `return <IntakeDocumentsProvider apiPath=${JSON.stringify(intakeDocumentsPath)} phoneOrigin='https://handoff.example' practiceControls>
@@ -10034,7 +10391,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           residenceState: null, dependentCount: null } } : state;
       return { taxFilingCaseId, taxYear: 2026, revision: record.revision,
         answers: { ...record.answers }, updatedAt: new Date(started + record.revision * 1000).toISOString(),
-        ...(guidedCase && taxFilingCaseId === guidedIntakeCaseId ? { documentReceipts: projectReviewFiles(jointCase.snapshot(jointBinding)) } : {}) };
+        ...(guidedCase && taxFilingCaseId === guidedIntakeCaseId ? { documentReceipts: projectReviewFiles(jointCase.snapshot(jointBinding)) } : {}),
+        ...(state.scanStatus ? { questionnaireMode: 'questions-only', checkedDocumentsEnabled: true, ordinaryReviewEnabled: true } : {}) };
     };
     function policy() {
       if (state.nativePolicy) return state.nativePolicy;
@@ -10274,6 +10632,31 @@ export default function Page(){return <SyntheticDestination destination='public-
       const call = { path: url.pathname, method: request.method, operation: input?.operation ?? null };
       calls.push(call);
       const reply = (value, status = 200) => ({ value, status });
+      if (state.scanStatus && (url.pathname === intakeDocumentsPath || url.pathname === '/api/account/intake' && input.operation === 'review')) {
+        assert.equal(policy().state, 'active');
+        const draft = intake(guidedIntakeCaseId);
+        const [file] = draft.documentReceipts;
+        const status = state.scanStatus;
+        if (url.pathname === intakeDocumentsPath) {
+          assert.equal(request.method, 'GET');
+          assert.equal(url.searchParams.get('caseId'), guidedIntakeCaseId);
+          if (state.jointSnapshotGate) await state.jointSnapshotGate.promise;
+          const finished = status === 'safe' || status === 'blocked';
+          const safety = mockDocumentSafety(file, { status, checkedAt: finished ? new Date().toISOString() : null,
+            reason: status === 'blocked' ? 'unsupported' : null,
+            preview: status === 'safe' ? { id: randomUUID(), pageCount: 1, contentType: 'image/png' } : null });
+          return reply({ ...mockIntakeDocuments(draft, state.viewer), safety: [safety] });
+        }
+        assert.equal(status, 'safe');
+        assert.deepEqual(input.input, { taxFilingCaseId: guidedIntakeCaseId, selectedVersionIds: [file.versionId] });
+        const checks = { identityApproved: true, consentAccepted: true, failedUpload: false, fileChecks: { [file.versionId]: status } };
+        const files = draft.documentReceipts;
+        return reply({ data: { ...resolveGuidedIntakeReview({ intake: draft, files, checks }), checklistVersion: 'guided-office-v3',
+          viewerUserId: state.viewer, taxFilingCaseId: guidedIntakeCaseId, revision: draft.revision, taxYear: draft.taxYear,
+          answers: draft.answers, files, draftFilesHash: 'd'.repeat(64), reviewToken: randomUUID(), confirmation: null,
+          versionSelection: { id: randomUUID(), ruleSetVersionId: randomUUID(), taxSlayerMappingVersionId: null,
+            ruleKey: 'fictional-joint', ruleVersion: 1, questionnaireVersion: 3, mappingKey: null, mappingVersion: null } } });
+      }
       if (reviewedReturnRole) return handleReviewedReturn(url, request, input, call);
       if (databaseRun && guidedCase) {
         const action = { '/api/account/session/status': 'status', '/api/account/session/activity': 'activity',
@@ -11341,8 +11724,8 @@ export default function Page(){return <SyntheticDestination destination='public-
     const box = await page.eval(async selector => {
       const node = document.querySelector(selector);
       if (!node || node.disabled || !node.checkVisibility()) return null;
-      const withinJointOverlay = node.closest('[data-joint-composer], [data-joint-preview-dialog], [data-intake-camera-dialog]');
-      if (withinJointOverlay) {
+      const withinFixedOverlay = node.closest('[data-joint-composer], [data-joint-preview-dialog], [data-intake-camera-dialog], [data-guided-step-picker], [data-dashboard-photo-control]');
+      if (withinFixedOverlay) {
         // Let the fixed panel finish positioning before sending pointer input.
         node.scrollIntoView({ block: 'nearest' });
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -11351,11 +11734,11 @@ export default function Page(){return <SyntheticDestination destination='public-
       }
       const rect = node.getBoundingClientRect();
       const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-      return { x, y, hit: !withinJointOverlay || node.contains(document.elementFromPoint(x, y)) };
+      return { x, y, hit: !withinFixedOverlay || node.contains(document.elementFromPoint(x, y)) };
     }, selector);
     assert.ok(box, `Clickable source element: ${selector}`);
     const { hit, x, y } = box;
-    assert.ok(hit, `The joint overlay obscured ${selector} at ${x}, ${y}.`);
+    assert.ok(hit, `The fixed panel obscured ${selector} at ${x}, ${y}.`);
     await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x, y });
     await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x, y });
   }
@@ -11449,6 +11832,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (image && !image.complete) await image.decode().catch(() => {});
       const glass = scene?.querySelector('.guided-intake-glass');
       const sceneBox = scene?.getBoundingClientRect(), photoBox = picture?.getBoundingClientRect();
+      const cardBox = scene?.querySelector('.guided-intake-card')?.getBoundingClientRect();
+      const workspace = Boolean(scene?.closest('[data-guided-workspace]'));
       const pictureStyle = picture && getComputedStyle(picture), glassStyle = glass && getComputedStyle(glass);
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
       const context = canvas.getContext('2d');
@@ -11461,6 +11846,7 @@ export default function Page(){return <SyntheticDestination destination='public-
         .reduce((sum,value,index)=>sum+value*[.2126,.7152,.0722][index],0);
       const caption = picture?.querySelector('.intake-chapter-photo-caption');
       const captionStyle = caption && getComputedStyle(caption);
+      const captionBox = caption?.getBoundingClientRect();
       const background = captionStyle && rgba(captionStyle.backgroundColor);
       const captionVisible = Boolean(caption?.checkVisibility());
       const captionContrasts = captionVisible ? [...caption.querySelectorAll('h2,h3,p,span')].filter(node=>node.textContent.trim())
@@ -11477,6 +11863,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       const links = [...document.querySelectorAll('.client-account-navigation a')];
       const visibleLinks = links.filter(link => link.getClientRects().length > 0);
       const phoneBackdrop = window.matchMedia('(max-width:42rem)').matches;
+      const narrowCaption = window.matchMedia('(max-width:760px)').matches;
+      const portraitCaption = window.matchMedia('(min-width:761px) and (max-width:960px) and (orientation:portrait)').matches;
       return {
         photoVisible: Boolean(pictureStyle && pictureStyle.display !== 'none' && pictureStyle.visibility !== 'hidden'
           && Number(pictureStyle.opacity) > 0 && photoBox.width > 0 && photoBox.height > 0),
@@ -11484,9 +11872,11 @@ export default function Page(){return <SyntheticDestination destination='public-
         photoSource: image?.currentSrc, photoLayers: picture?.querySelectorAll('img').length,
         photoCoversScene: Boolean(sceneBox && photoBox && photoBox.top <= sceneBox.top + 1
           && photoBox.left <= sceneBox.left + 1 && photoBox.right >= sceneBox.right - 1 && photoBox.bottom >= sceneBox.bottom - 1),
-        phoneBackdrop,
-        photoLeftFraction: sceneBox && photoBox ? (photoBox.left - sceneBox.left) / sceneBox.width : null,
-        photoRightGap: sceneBox && photoBox ? sceneBox.right-photoBox.right : null,
+        phoneBackdrop, narrowCaption, portraitCaption, workspace,
+        cardOnRight: Boolean(sceneBox && cardBox && cardBox.left >= sceneBox.left + sceneBox.width * .25
+          && cardBox.right >= sceneBox.right - 32 && cardBox.right <= sceneBox.right + 1),
+        captionLeftOfCard: Boolean(captionBox && cardBox && captionBox.right <= cardBox.left + 1),
+        captionAboveCard: Boolean(captionBox && cardBox && captionBox.bottom <= cardBox.top + 1),
         photoMask: image && getComputedStyle(image).maskImage,
         photoWash: picture && getComputedStyle(picture, '::after').backgroundImage,
         captionVisible, captionContrasts, captionFilter: captionStyle?.backdropFilter,
@@ -11513,26 +11903,31 @@ export default function Page(){return <SyntheticDestination destination='public-
       assert.equal(surface.glassAlpha, 255, 'Accessibility modes use an opaque reading surface.');
       if (surface.forcedColors) assert.equal(surface.photoVisible, false, 'Forced colors hides the decorative photo.');
     } else {
-      assert.equal(surface.photoVisible, true, 'The selected chapter photo remains visible on Documents and Review.');
+      assert.equal(surface.photoVisible, true, 'The selected chapter photo remains visible.');
       assert.equal(surface.photoLoaded, true);
-      assert.match(surface.photoSource,/\/images\/intake-chapters\/(family|work|records)-(phone|desktop)\.webp/);
-      if (surface.phoneBackdrop) {
-        assert.equal(surface.photoCoversScene, true, 'Only phones use the full workspace photo backdrop.');
-        assert.equal(surface.photoMask, 'none');
-        assert.match(surface.photoWash, /gradient/);
-        assert.match(surface.glassFilter, /blur\(/);
-        assert.equal(surface.glassOpacity, '82%');
-        assert.ok(Math.abs(surface.glassAlpha - 209) <= 1, 'Phones retain their 82% glass reading surface.');
+      assert.match(surface.photoSource,/\/images\/intake-chapters\/(family|work|records)-window-(886|1186|1586)\.(avif|webp)$/);
+      assert.equal(surface.photoCoversScene, true, 'The Window photo covers the complete scene at every width.');
+      assert.equal(surface.photoMask, 'none');
+      assert.match(surface.photoWash, /gradient/);
+      if (surface.workspace) {
+        assert.equal(surface.glassOpacity, '100%');
+        assert.equal(surface.glassFilter, 'none', 'Documents and Review keep an opaque reading surface.');
+        assert.equal(surface.glassAlpha, 255);
+      } else {
+        assert.equal(surface.glassOpacity, '94%');
+        assert.match(surface.glassFilter, /blur\(7px\)/);
+        assert.ok(Math.abs(surface.glassAlpha - 240) <= 1, 'The question panel uses 94% glass.');
+      }
+      if (surface.narrowCaption) {
         assert.equal(surface.captionVisible,false,'The phone crop has no empty caption panel.');
       } else {
-        assert.equal(surface.photoCoversScene, false, 'Desktop keeps the photo arranged on the right.');
-        assert.ok(surface.photoLeftFraction>=.4 && surface.photoLeftFraction<=.7,'The photo occupies the right-hand lane.');
-        assert.ok(Math.abs(surface.photoRightGap)<=2,'The chapter photo aligns with the scene’s right edge.');
-        assert.equal(surface.photoMask, 'none','The new scene uses its own complete photo crop.');
-        assert.equal(surface.glassOpacity, '100%');
-        assert.equal(surface.glassFilter, 'none', 'The desktop form does not blur the photo behind it.');
-        assert.equal(surface.glassAlpha, 255, 'Desktop keeps its opaque reading panel.');
-        assert.equal(surface.captionVisible,true,'Desktop keeps the photo caption.');
+        assert.equal(surface.captionVisible,true,'Wider layouts keep the photo caption.');
+        if (surface.portraitCaption) {
+          assert.equal(surface.captionAboveCard,true,'The portrait tablet caption remains above the reading panel.');
+        } else {
+          assert.equal(surface.cardOnRight,true,'Desktop places the reading panel on the right.');
+          assert.equal(surface.captionLeftOfCard,true,'The desktop caption remains outside the reading panel.');
+        }
         assert.equal(surface.captionFilter,'none','The caption adds no extra blur.');
         assert.ok(surface.captionContrasts.length>=2);
         for (const caption of surface.captionContrasts) {
@@ -11659,14 +12054,16 @@ export default function Page(){return <SyntheticDestination destination='public-
     const recoverySignIn = ['intake-recovery', 'guided-intake', 'guided-loading', 'review-checks'].includes(selection);
     const before = await hashes(recoverySignIn);
     const receipt = { selection,
-      scope: clientCaseHeadingsOnly ? 'Client case headings and page question dialog with fictional HTTP replies.'
+      scope: dashboardPhotos ? 'Dashboard Window photographs with fictional saved replies.'
+        : clientCaseHeadingsOnly ? 'Client case headings and page question dialog with fictional HTTP replies.'
         : clientCaseFlowSelected ? 'Client case actions with fictional HTTP replies.'
         : databaseRun?.ordinaryStaffHandoff ? 'Fresh Texas joint Intake through ordinary Send and assigned Staff pickup.'
         : databaseRun?.californiaTiming ? 'Standard local app routes, native sign-in and automatic file checks in the California rehearsal.'
         : databaseRun ? 'Actual Intake UI and native signed session with an owned socket PostgreSQL fixture.'
         : 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
       limits: clientCaseFlowSelected
-        ? [clientCaseHeadingsOnly ? 'Actual Client Dashboard and question dialog with simulated return pages.'
+        ? [dashboardPhotos ? 'Actual Dashboard and photo controls with fictional saved replies.'
+          : clientCaseHeadingsOnly ? 'Actual Client Dashboard and question dialog with simulated return pages.'
           : 'Actual Client Dashboard and requested-files components with separate fictional admitted states.',
           'No native sign-in, database, upload, Send, provider delivery, filing, or physical-device claim.']
         : databaseRun?.ordinaryStaffHandoff
@@ -11789,7 +12186,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       }, art);
       await settled();
       assert.equal(await page.eval(selector=>document.querySelector(selector).dataset.photoPlaying,art),'false',
-        'The slideshow starts still until the client presses Play.');
+        'After the opening Pause, the slideshow remains still until the client presses Play.');
       const initial=await currentPhoto();
       const contrasts=[];
       const initialTheme=await page.eval(()=>document.documentElement.dataset.theme);
@@ -11805,93 +12202,330 @@ export default function Page(){return <SyntheticDestination destination='public-
       const controlsByViewport=[];
       for (const [width,height] of [[320,699],[1440,900]]) {
         await page.setViewport({width,height,mobile:width<700});
-        const disclosure='[data-photo-options]';
-        const before=await page.eval(selector=>{
-          const button=document.querySelector(selector);
-          return {label:button.innerText.trim(),expanded:button.getAttribute('aria-expanded'),
-            actions:[...button.parentElement.querySelectorAll('button')].filter(node=>node.checkVisibility()).length,
-            step:document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep,route:location.href};
-        },disclosure);
-        assert.equal(before.label,catalog[locale].intake.Chapters.controls);
-        assert.equal(before.expanded,'false'); assert.equal(before.actions,1);
-        await click(page,disclosure);
-        const bounds=await page.eval(selector=>{
-          const button=document.querySelector(selector), group=document.getElementById(button.getAttribute('aria-controls'));
-          return [button,...group.querySelectorAll('button')].map(control=>{
-            const {x,y,width,height,right,bottom}=control.getBoundingClientRect();
-            const card=document.querySelector('.guided-intake-card').getBoundingClientRect();
-            return {x,y,width,height,right,bottom,clearOfForm:bottom<=card.top || x>=card.right,
-              visible:control.checkVisibility() && control.contains(document.elementFromPoint(x+width/2,y+height/2))};
-          });
-        },disclosure);
-        assert.equal(bounds.length,4);
-        assert.ok(bounds.every(box=>box.visible && box.clearOfForm && box.x>=0 && box.right<=width
+        await page.eval(() => window.scrollTo(0, 0));
+        const before=await page.eval(()=>[document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep,location.href]);
+        const bounds=await page.eval(()=>[...document.querySelectorAll('[data-dashboard-tools] :is([data-photo-toggle],[data-client-session-lock])')].map(control=>{
+          const {x,y,width,height,right,bottom}=control.getBoundingClientRect();
+          return {x,y,width,height,right,bottom,label:control.getAttribute('aria-label'),
+            clearOfForm:bottom<=document.querySelector('.guided-intake-card').getBoundingClientRect().top,
+            visible:control.checkVisibility() && control.contains(document.elementFromPoint(x+width/2,y+height/2))};
+        }));
+        assert.deepEqual(bounds.map(box=>box.label), [catalog[locale].intake.Chapters.play,catalog[locale].overview.session.lockNow]);
+        assert.ok(bounds.every(box=>box.visible && box.clearOfForm && box.x>=0 && box.right<=width && box.y>=0 && box.bottom<=height
           && box.width>=44 && box.height>=44),JSON.stringify({locale,width,bounds}));
-        const manual=[];
-        for(let attempt=0;attempt<20;attempt++) {
-          await settled();
-          const previous=await currentPhoto(), started=process.hrtime.bigint();
-          await click(page,'[data-photo-next]');
-          await waitFor(page,({art,previous})=>{
-            const layer=document.querySelector(art+' [data-photo-current="true"]'), image=layer?.querySelector('img');
-            return layer?.dataset.photoId!==previous && image?.complete && image.naturalWidth>0;
-          },{art,previous});
-          manual.push(Number(process.hrtime.bigint()-started)/1e6);
-          assert.ok(await page.eval(selector=>document.querySelector(selector).querySelectorAll('img').length<=2,art));
-        }
-        const timing=measurePracticeTiming(manual);
-        assert.equal(timing.attempts,20); assert.equal(timing.failures,0);
-        assert.ok(timing.p95Ms<2000,'Warm manual chapter-photo changes stay below two seconds at p95.');
+        await toggleIntakePhoto(page,true);
+        await toggleIntakePhoto(page,false);
         assert.deepEqual(await page.eval(()=>[document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep,
-          location.href]),[before.step,before.route],'Photo controls keep the same form question and route.');
-        controlsByViewport.push({viewport:[width,height],label:before.label,bounds,timing});
-        if (width<700) await click(page,disclosure);
+          location.href]),before,'Photo controls keep the same question and route.');
+        controlsByViewport.push({viewport:[width,height],bounds});
       }
-      await settled();
-      const beforeBack=await currentPhoto();
-      await click(page,'[data-photo-previous]');
-      await waitFor(page,({art,previous})=>document.querySelector(art+' [data-photo-current="true"]')?.dataset.photoId!==previous,
-        {art,previous:beforeBack});
-      await settled();
-      await page.eval(selector=>{
-        const node=document.querySelector(selector);
-        const sample=()=>{
-          window.chapterPhotoBurst.maxImages=Math.max(window.chapterPhotoBurst.maxImages,node.querySelectorAll('img').length);
-          if(!node.querySelector('[data-photo-current="true"] img')) window.chapterPhotoBurst.blankFrames++;
-        };
-        window.chapterPhotoBurst={maxImages:node.querySelectorAll('img').length,blankFrames:0};
-        window.chapterPhotoBurstObserver=new MutationObserver(sample);
-        window.chapterPhotoBurstObserver.observe(node,{childList:true,subtree:true,attributes:true,attributeFilter:['data-photo-current']});
-      },art);
-      await click(page,'[data-photo-next]');
-      await click(page,'[data-photo-next]');
-      await click(page,'[data-photo-previous]');
-      await settled();
-      const burst=await page.eval(()=>{
-        window.chapterPhotoBurstObserver.disconnect(); return window.chapterPhotoBurst;
-      });
-      assert.ok(burst.maxImages<=2,'Rapid photo changes never accumulate a third image.');
-      assert.equal(burst.blankFrames,0,'Rapid changes retain a current photo while the next one loads.');
-      await click(page,'[data-photo-toggle]');
-      await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='true',art);
+      await toggleIntakePhoto(page,true);
       await page.eval(()=>document.querySelector('input[name="filingStatus"]').focus());
       await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='false',art);
-      assert.equal(await page.eval(()=>document.querySelector('[data-photo-options]').getAttribute('aria-expanded')),'false');
-      await click(page,'[data-photo-options]');
+      assert.equal(await page.eval(()=>document.querySelector('[data-photo-toggle]').getAttribute('aria-pressed')),'false');
       await page.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
       await waitFor(page,()=>document.querySelector('[data-photo-toggle]')?.disabled);
-      assert.equal(await page.eval(()=>document.querySelector('[data-photo-next]').disabled),false,
-        'Reduced motion keeps manual still-photo navigation available.');
-      const reducedBefore=await currentPhoto();
-      await click(page,'[data-photo-next]');
-      await waitFor(page,({art,previous})=>document.querySelector(art+' [data-photo-current="true"]')?.dataset.photoId!==previous,
-        {art,previous:reducedBefore});
-      await settled();
+      assert.equal(await page.eval(()=>document.querySelector('[data-photo-next],[data-photo-previous]')===null),true);
+      assert.equal(await currentPhoto(),initial);
       await page.send('Emulation.setEmulatedMedia',{features:[]});
       await waitFor(page,()=>!document.querySelector('[data-photo-toggle]')?.disabled);
-      await click(page,'[data-photo-options]');
-      (receipt.chapterPhotos??=[]).push({locale,initial,staticDefault:true,manualPrevious:true,
-        focusStopsPlayback:true,reducedMotionStopsAutoplay:true,manualUnderReducedMotion:true,maxImages:2,rapidChanges:burst,contrasts,controlsByViewport});
+      (receipt.chapterPhotos??=[]).push({locale,initial,openingPaused:true,
+        focusStopsPlayback:true,reducedMotionStopsAutoplay:true,contrasts,controlsByViewport});
+    }
+
+    async function checkWindowSession(current,locale,route,result) {
+      const {page,model}=current;
+      const lock='[data-dashboard-tools] [data-client-session-lock]';
+      const toggle='[data-dashboard-tools] [data-photo-toggle]';
+      // Exercise the existing fixture's warning state, without changing session policy.
+      const labels = catalog[locale].overview.session;
+      model.state.lastActivity = Date.now() - 1_681_000;
+      await current.goto(route);
+      await waitFor(page, labels => {
+        const warning = document.querySelector('[data-dashboard-tools] [data-client-session-warning]');
+        return warning?.querySelector('[role="status"]')?.textContent.includes(labels.warningTitle)
+          && warning.querySelector('[data-client-session-lock]')?.textContent.trim() === labels.lockNow;
+      }, labels);
+      assert.ok(await page.eval(() => [...document.querySelectorAll('[data-client-session-warning] button')].every(button => {
+        const r = button.getBoundingClientRect();
+        return r.width >= 44 && r.height >= 44 && r.x >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && !button.disabled;
+      })));
+      await clickText(page, labels.keepWorking);
+      await waitFor(page, ({ lock, label }) => !document.querySelector('[data-client-session-warning]')
+        && document.querySelector(lock)?.title === label, { lock, label: labels.lockNow });
+      result.warningAndRenewal = true;
+      await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await waitFor(page, toggle => document.querySelector(toggle)?.disabled, toggle);
+      await click(page, lock);
+      await waitFor(page, () => !document.querySelector('.dashboard-window, [data-guided-intake-step], [data-photo-toggle]'));
+      assert.equal(model.calls.filter(call => call.path === '/api/account/session/lock' && call.method === 'POST').length, 1);
+      result.reducedMotionAndLock = true;
+    }
+
+    async function toggleIntakePhoto(page, playing) {
+      await click(page,'[data-dashboard-tools] [data-photo-toggle]');
+      await waitFor(page,playing=>document.querySelector('[data-intake-chapter-artwork]')?.dataset.photoPlaying===String(playing)
+        && document.querySelector('[data-dashboard-tools] [data-photo-toggle]')?.getAttribute('aria-pressed')===String(playing),playing);
+    }
+
+    async function guidedRemasteredPhotos({wideCorrection=false}={}) {
+      const roles = ['family', 'work', 'records'];
+      const viewports = wideCorrection ? [[834,1194],[1194,834],[1440,900]]
+        : [[390,844], [834,1194], [1194,834], [1440,900], [390,564]];
+      const art = '.guided-intake-scene > [data-intake-chapter-artwork]';
+      const action = '.dashboard-hero-actions button.dashboard-action';
+      const privateFields = '[data-guided-intake-step] input,[data-guided-intake-step] select,[data-guided-intake-step] textarea,[data-joint-item],[data-review-file-version],[src^="blob:"],[href^="blob:"]';
+      const remasterPattern = /^\/images\/intake-chapters\/(family|work|records)-window-(886|1186|1586)\.(avif|webp)$/;
+      const chapterAsset = pathname => pathname.startsWith('/images/intake-chapters/');
+      const manifest=(await readJson('public/licenses/intake-chapters.json')).windowRemasters;
+      const assets=manifest.photos.flatMap(photo=>photo.crops.flatMap(crop=>crop.files.map(file=>({
+        ...file,role:photo.role,width:crop.width,height:crop.height,
+      }))));
+      assert.equal(assets.length,18);
+      for(const asset of assets) {
+        assert.equal(before[`public${asset.path}`],asset.sha256);
+        assert.equal((await lstat(path.join(app,'public',asset.path.slice(1)))).size,asset.bytes);
+        assert.equal(asset.height,992);
+      }
+      receipt.guidedWindowRemasterAssets={verified:assets.length,wideAvifBytes:assets.filter(asset=>asset.width===1586&&asset.path.endsWith('.avif')).reduce((sum,asset)=>sum+asset.bytes,0)};
+      function assertSource(image, expectedRole) {
+        assert.equal(image.role, expectedRole);
+        const selected=remasterPattern.exec(image.path);
+        assert.equal(selected?.[1], expectedRole, `Expected the remastered ${expectedRole}, got ${image.path}`);
+        assert.ok(before[`public${image.path}`], `The selected asset must be part of the source hashes: ${image.path}`);
+        const [width,height]=image.viewport;
+        const expectedWidth=height>=560&&width/height<=3/5?886:height>=560&&width/height<=4/5?1186:1586;
+        assert.equal(Number(selected[2]),expectedWidth, 'The viewport selects the reviewed crop.');
+        assert.equal(selected[3],'avif','Chromium selects the AVIF stage.');
+        assert.deepEqual([image.naturalWidth,image.naturalHeight],[expectedWidth,992]);
+        assert.equal(image.loaded,true);
+        assert.deepEqual(image.sources.map(source=>[source.type,new URL(source.srcset, 'http://localhost').pathname]),
+          [886,1186].flatMap(size=>['avif','webp'].map(format=>[`image/${format}`,`/images/intake-chapters/${expectedRole}-window-${size}.${format}`]))
+            .concat([['image/avif',`/images/intake-chapters/${expectedRole}-window-1586.avif`]]));
+        assert.equal(image.fallback,`/images/intake-chapters/${expectedRole}-window-1586.webp`);
+      }
+      function settled(page, role) {
+        return waitFor(page, ({art,role}) => {
+          const figure=document.querySelector(art), layer=figure?.querySelector('[data-photo-current="true"]'), image=layer?.querySelector('img');
+          return Boolean(figure?.querySelectorAll('img').length===1 && layer?.dataset.photoId===role && image?.complete && image.naturalWidth>0);
+        },{art,role});
+      }
+      function photoSource(page) {
+        return page.eval(selector=>{
+          const figure=document.querySelector(selector), layer=figure.querySelector('[data-photo-current="true"]'), image=layer.querySelector('img');
+          return {role:layer.dataset.photoId,path:new URL(image.currentSrc).pathname,viewport:[innerWidth,innerHeight],naturalWidth:image.naturalWidth,naturalHeight:image.naturalHeight,
+            loaded:image.complete&&image.naturalWidth>0,layers:figure.querySelectorAll('img').length,
+            sources:[...layer.querySelectorAll('source')].map(source=>({media:source.media,type:source.type,srcset:source.srcset,sizes:source.sizes})),
+            fallback:new URL(image.src).pathname,imageSrcset:image.srcset,imageSizes:image.sizes};
+        },art);
+      }
+      async function geometry(page) {
+        return page.eval(async selector=>{
+          await document.fonts.ready;
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          const scene=document.querySelector('.guided-intake-scene'), figure=document.querySelector(selector), card=scene.querySelector('.guided-intake-card');
+          const image=figure?.querySelector('[data-photo-current="true"] img'), next=card.querySelector('[data-guided-continue]');
+          const box=node=>node?.getBoundingClientRect().toJSON();
+          const bounds=box(scene), panel=box(card), photo=box(figure);
+          const hit=node=>{const rect=node.getBoundingClientRect();return node.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));};
+          const controls=[...document.querySelectorAll('[data-dashboard-tools] :is([data-photo-toggle],[data-client-session-lock])')].map(control=>({
+            label:control.getAttribute('aria-label'),box:box(control),hit:hit(control),
+          }));
+          return {viewport:[innerWidth,innerHeight],devicePixelRatio:window.devicePixelRatio,theme:document.documentElement.dataset.theme,
+            scene:bounds,card:panel,photo,image:box(image),layer:box(image?.parentElement),
+            oldControls:Boolean(document.querySelector('[data-photo-previous],[data-photo-next],.guided-intake-scene button[data-photo-toggle]')),
+            objectFit:image&&getComputedStyle(image).objectFit,objectPosition:image&&getComputedStyle(image).objectPosition,
+            imageTransform:image&&getComputedStyle(image).transform,imageTransformOrigin:image&&getComputedStyle(image).transformOrigin,
+            overflow:document.documentElement.scrollWidth-innerWidth,bodyOverflow:document.body.scrollWidth-innerWidth,
+            inFlow:document.querySelector('.client-account').hasAttribute('data-intake-in-flow'),continue:box(next),continueHit:next?hit(next):false,
+            controls,photoCoversScene:Boolean(photo&&photo.left<=bounds.left+1&&photo.right>=bounds.right-1&&photo.top<=bounds.top+1&&photo.bottom>=bounds.bottom-1)};
+        },art);
+      }
+      const results=receipt.guidedWindowRemasters=[];
+      for (const locale of ['en','sw']) for (const [width,height] of viewports) {
+        const root=await mkdtemp(path.join(output,'guided-intake-test-'));
+        const initialTheme=locale==='en'?'light':'dark';
+        let current, covering, admission, stopRequests;
+        const entry={locale,viewport:[width,height],initialTheme,layouts:[],rotation:'Shortened slide wait in the crop fixture only. Real fade and image loading.'};
+        results.push(entry);
+        try {
+          const jointCase=await createPracticeJointCase(root,guidedIntakeCaseId);
+          current=await scenario(initialTheme,width,height,undefined,jointCase);
+          const {page,model}=current;
+          await page.setViewport({width,height,mobile:width<672});
+          await current.goto(`/${locale}/dashboard`);
+          await waitFor(page,selector=>document.querySelector(selector)?.matches(':enabled'),action);
+          await page.eval(async()=>{
+            const image=document.querySelector('.dashboard-window [data-photo-current="true"] img');
+            if(image&&!image.complete) await image.decode().catch(()=>{});
+          });
+          assert.equal(model.state.draft,false);
+          await page.send('Network.setCacheDisabled',{cacheDisabled:true});
+          const requests=[];
+          stopRequests=browser.on(page.sessionId,'Network.requestWillBeSent',({request,type})=>{
+            const url=new URL(request.url);
+            if (url.origin===publicOrigin&&chapterAsset(url.pathname)) requests.push({path:url.pathname,type});
+          });
+          await click(page,action);
+          const ready=()=>waitFor(page,exact=>location.pathname===exact&&document.querySelector('[data-guided-intake-step="filing"]')?.getAttribute('aria-busy')==='false',guidedIntakeRoute(locale));
+          await ready();
+          await settled(page,'family');
+          const playing=()=>page.eval(selector=>document.querySelector(selector)?.dataset.photoPlaying,art);
+          if (await playing()==='true') {
+            await click(page,'[data-photo-toggle]');
+            await waitFor(page,selector=>document.querySelector(selector)?.dataset.photoPlaying==='false',art);
+          }
+          entry.initial=await photoSource(page);
+          assertSource(entry.initial,'family');
+          assert.equal(entry.initial.layers,1);
+          await page.eval(()=>window.scrollTo(0,0));
+          entry.initialGeometry=await geometry(page);
+          entry.initialRequests=requests.slice();
+          assert.deepEqual([...new Set(requests.map(request=>request.path))],[entry.initial.path], 'The opening requests only its selected remastered image.');
+          stopRequests(); stopRequests=null;
+          await page.send('Network.setCacheDisabled',{cacheDisabled:false});
+
+          admission=deferred(); model.state.draftOpenGate=admission;
+          const loadingRequests=[];
+          stopRequests=browser.on(page.sessionId,'Network.requestWillBeSent',({request})=>{
+            const url=new URL(request.url);
+            if (url.origin===publicOrigin&&chapterAsset(url.pathname)) loadingRequests.push(url.pathname);
+          });
+          covering=await coverPage(page,privateFields);
+          await page.send('Page.bringToFront');
+          await accessSkeleton(page,'intake',privateFields,locale);
+          const loadingGeometry=await geometry(page);
+          assert.equal(await page.eval(()=>document.querySelectorAll('[data-intake-loading] .guided-intake-scene img').length),0,
+            'A held admission does not render an unconfirmed chapter image.');
+          assert.deepEqual(loadingRequests,[],'A held admission does not request an unconfirmed chapter photo.');
+          for(const part of ['scene','card']) for(const field of ['width','height']) {
+            assert.ok(Math.abs(loadingGeometry[part][field]-entry.initialGeometry[part][field])<=1,
+              `The held admission keeps the ${part} ${field}: ${locale} ${width}×${height}`);
+          }
+          entry.loading={requests:loadingRequests.slice(),geometry:loadingGeometry,privateFieldsAbsent:true,nativeIndeterminateProgress:true};
+          if (height<700||width===390||width===1440) await captureAccess(page,`window-remaster-loading-${locale}-${width}x${height}`);
+          stopRequests(); stopRequests=null;
+          model.state.draftOpenGate=null; admission.resolve(); admission=null;
+          await ready(); await covering.close(); covering=null;
+          await settled(page,'family');
+          assert.equal(await playing(),'false','Returning to a paused opening does not restart it.');
+          const photoRequests=[];
+          stopRequests=browser.on(page.sessionId,'Network.requestWillBeSent',({request})=>{
+            const url=new URL(request.url);
+            if(url.origin===publicOrigin&&chapterAsset(url.pathname)) photoRequests.push(url.pathname);
+          });
+
+          async function nextPhoto(role) {
+            // Only shorten the next ten-second slide wait. The separate motion run checks real time.
+            await page.eval(()=>{
+              const original=window.setTimeout;
+              window.setTimeout=function(callback,ms,...args) {
+                if (ms===10_000 && document.querySelector('[data-intake-chapter-artwork][data-photo-playing="true"]')) {
+                  window.setTimeout=original;
+                  return original(callback,180,...args);
+                }
+                return original(callback,ms,...args);
+              };
+            });
+            await toggleIntakePhoto(page,true);
+            await waitFor(page,({art,role})=>{
+              const figure=document.querySelector(art), current=figure?.querySelector('[data-photo-current="true"]'), image=current?.querySelector('img');
+              return current?.dataset.photoId===role&&image?.complete&&image.naturalWidth>0&&figure.querySelectorAll('img').length<=2;
+            },{art,role});
+            await toggleIntakePhoto(page,false);
+          }
+          function assertPlacement(layout,role) {
+            assert.equal(layout.oldControls,false);
+            assert.deepEqual(layout.controls.map(item=>item.label),[catalog[locale].intake.Chapters.play,catalog[locale].overview.session.lockNow]);
+            assert.ok(layout.controls.every(({box,hit})=>hit&&box.width>=44&&box.height>=44
+              && box.left>=0&&box.right<=width+1&&box.top>=0&&box.bottom<=layout.card.top+1),
+              JSON.stringify({locale,width,height,role,controls:layout.controls}));
+            assert.equal(layout.objectFit,'cover');
+            assert.equal(layout.objectPosition,role==='records'?'38% 100%':'28% 44%');
+            if (role==='records') {
+              assert.ok(layout.image.height>=layout.layer.height*2-1 && Math.abs(layout.image.bottom-layout.layer.bottom)<1,
+                'The hand in the upper half stays outside the visible folder crop.');
+            }
+          }
+          for (const theme of [initialTheme,initialTheme==='light'?'dark':'light']) {
+            if (await page.eval(()=>document.documentElement.dataset.theme)!==theme) {
+              await click(page,'.account-masthead button.account-theme-button');
+              await waitFor(page,theme=>document.documentElement.dataset.theme===theme,theme);
+              await ready();
+            }
+            for (const role of roles) {
+              await settled(page,role);
+              await page.eval(()=>window.scrollTo(0,0));
+              const image=await photoSource(page), layout=await geometry(page);
+              const surface=await guidedWorkspaceSurface(page);
+              assertSource(image,role);
+              assertGuidedWorkspaceSurface(surface);
+              assert.deepEqual(layout.viewport,[width,height]);
+              assertPlacement(layout,role);
+              assert.equal(layout.imageTransform,role==='family'&&width>=701?'matrix(1.1, 0, 0, 1.1, 0, 0)':'none');
+              assert.ok(layout.overflow<=1&&layout.bodyOverflow<=1,JSON.stringify({locale,width,height,theme,role,layout}));
+              assert.equal(layout.photoCoversScene,true);
+              if (!layout.continueHit || layout.continue?.bottom>height+1) {
+                assert.equal(layout.inFlow,true,'Only the normal short-height page flow may require scrolling to Continue.');
+                await page.eval(()=>document.querySelector('[data-guided-continue]').scrollIntoView({block:'center'}));
+                const reachable=await geometry(page);
+                assert.equal(reachable.continueHit,true,'Continue is reachable after scrolling.');
+                await page.eval(()=>window.scrollTo(0,0));
+              }
+              entry.layouts.push({theme,role,image,geometry:layout,surface});
+              if (theme===initialTheme||width===390||width===1440&&role==='family') {
+                await captureAccess(page,`window-remaster-${locale}-${width}x${height}-${theme}-${role}`);
+              }
+              await nextPhoto(roles[(roles.indexOf(role)+1)%roles.length]);
+            }
+          }
+          if (await page.eval(()=>document.documentElement.dataset.theme)!==initialTheme) {
+            await click(page,'.account-masthead button.account-theme-button');
+            await waitFor(page,theme=>document.documentElement.dataset.theme===theme,initialTheme);
+            await ready();
+          }
+          await settled(page,'family');
+          assert.equal(model.createBodies.length,1); assert.equal(model.saveBodies.length,0);
+          assert.equal(await page.eval(()=>document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep),'filing');
+          entry.answersUnchanged=true;
+          await click(page,'label:has(input[name="filingStatus"][value="single"])');
+          await click(page,'[data-guided-continue]');
+          await waitFor(page,()=>document.querySelector('[data-guided-intake-step="dependents"]')?.getAttribute('aria-busy')==='false');
+          await waitFor(page,selector=>document.querySelector(selector)?.dataset.photoSection==='household',art);
+          entry.household=[];
+          const householdRoles=wideCorrection?['family','records','work']:['family','records'];
+          const householdThemes=wideCorrection?[initialTheme,initialTheme==='light'?'dark':'light']:[initialTheme];
+          for(const theme of householdThemes) {
+            if(await page.eval(()=>document.documentElement.dataset.theme)!==theme) {
+              await click(page,'.account-masthead button.account-theme-button');
+              await waitFor(page,theme=>document.documentElement.dataset.theme===theme,theme);
+            }
+            for(const [index,role] of householdRoles.entries()) {
+              await settled(page,role);
+              await page.eval(()=>window.scrollTo(0,0));
+              const image=await photoSource(page), layout=await geometry(page);
+              assertSource(image,role);
+              assert.ok(layout.overflow<=1&&layout.bodyOverflow<=1);
+              assertPlacement(layout,role);
+              entry.household.push({theme,role,image,geometry:layout});
+              await captureAccess(page,`window-remaster-household-${locale}-${width}x${height}-${theme}-${role}`);
+              if(wideCorrection||index<householdRoles.length-1) await nextPhoto(householdRoles[(index+1)%householdRoles.length]);
+            }
+          }
+          assert.equal(model.createBodies.length,1); assert.equal(model.saveBodies.length,1);
+          entry.rotationRequests=[...new Set(photoRequests)];
+          assert.ok(photoRequests.every(pathname=>remasterPattern.test(pathname)), 'Intake does not request any old portrait during chapter changes.');
+          stopRequests();stopRequests=null;
+        } catch(error) {
+          entry.failure=error.message;
+          if (current) await captureAccess(current.page,`window-remaster-failed-${locale}-${width}x${height}`).catch(()=>{});
+          throw error;
+        } finally {
+          if (current) current.model.state.draftOpenGate=null;
+          admission?.resolve(); stopRequests?.(); await covering?.close(); await current?.close();
+          await rm(root,{recursive:true,force:true});
+        }
+      }
     }
     async function coverPage(page, selector) {
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
@@ -13330,6 +13964,187 @@ export default function Page(){return <SyntheticDestination destination='public-
       const confirmationText = catalog.en.intake.guided.householdConfirmation;
       const chooseIssue = '[data-household-choose-issue]';
       try {
+
+        if (context.householdFirstTime) {
+          const answerChoice = (name, value) => click(page, `label:has(input[name="${name}"][value="${value}"])`);
+          const advance = async step => { await submit(); await ready(step); };
+          const write = async (selector, value) => {
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            await page.send('Input.insertText', { text: String(value) });
+            await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value,
+              { selector, value: String(value) });
+          };
+          const fieldSteps = () => page.eval(() => [...document.querySelectorAll('[data-guided-question]')]
+            .map(field => field.dataset.guidedQuestion));
+          const blankDetails = async index => {
+            assert.deepEqual(await fieldSteps(), ['name', 'birth-date', 'relationship'].map(field => `dependent-${field}:${index}`));
+            assert.deepEqual(await page.eval(() => [document.querySelector('#intake-dependent-name').value,
+              document.querySelector('#intake-dependent-relationship').value, document.querySelector('#intake-dependent-birth-date').value,
+              document.querySelector('#intake-dependent-birth-date-unsure').checked]), ['', '', '', false]);
+            assert.equal(await page.eval(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+            assert.equal(await page.eval(() => {
+              const bounds = document.querySelector('[data-intake-scroll]').getBoundingClientRect();
+              return ['#intake-dependent-name', '#intake-dependent-birth-date', '#intake-dependent-relationship'].every(selector => {
+                const control = document.querySelector(selector).getBoundingClientRect();
+                return control.top >= bounds.top - 1 && control.bottom <= bounds.bottom + 1;
+              });
+            }), true, 'All three blank details fit the first phone view.');
+          };
+          const openSteps = async step => {
+            await click(page, '[data-guided-step-picker-trigger]');
+            await click(page, `[data-guided-step-picker-item="${step}"]`);
+            await ready(step);
+          };
+          const nextLabel = () => page.eval(() => document.querySelector('[data-guided-continue]').textContent.trim());
+
+          const initial = await read();
+          await resume(); await ready('filing');
+          assert.equal(await page.eval(() => document.querySelector('input[name="filingStatus"]:checked')), null);
+          await answerChoice('filingStatus', 'single');
+          await choose(page, '#intake-residence-state', 'TX');
+          await advance('dependents');
+          assert.deepEqual(await page.eval(() => [document.querySelector('#intake-dependents').value,
+            document.querySelector('[data-guided-dependent-uncertain]').getAttribute('aria-pressed')]), ['', 'false']);
+          await submit();
+          await waitFor(page, () => document.activeElement?.id === 'intake-dependents'
+            && Boolean(document.querySelector('[data-guided-question="dependents"] [role="alert"]')));
+          assert.equal((await read()).answers.dependentCount, null);
+          await typeNumber(page, 2);
+          await advance('dependent-name:0');
+          await blankDetails(0);
+          await captureAccess(page, 'first-time-dependent-en');
+          await submit();
+          await waitFor(page, () => document.activeElement?.id === 'intake-dependent-name'
+            && Boolean(document.querySelector('[data-guided-question="dependent-name:0"] [role="alert"]')));
+          await write('#intake-dependent-name', 'Fictional Alex');
+          await choose(page, '#intake-dependent-relationship', 'child');
+          await submit();
+          await waitFor(page, () => document.activeElement?.id === 'intake-dependent-birth-date'
+            && Boolean(document.querySelector('[data-guided-question="dependent-birth-date:0"] [role="alert"]')));
+          // The headless harness delivers the native field's value through its
+          // real input event. The physical date-picker interaction is separate.
+          await page.eval(() => {
+            const input = document.querySelector('#intake-dependent-birth-date');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '2015-06-20');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          await waitFor(page, () => Boolean(document.querySelector('#intake-dependent-months')));
+          assert.deepEqual(await fieldSteps(), ['name', 'birth-date', 'relationship', 'months', 'disability', 'self-support']
+            .map(field => `dependent-${field}:0`));
+          await write('#intake-dependent-months', 12);
+          await answerChoice('dependentDisability', 'no');
+          await answerChoice('dependentSelfSupport', 'no');
+          await advance('dependent-name:1');
+          const onePerson = await read();
+          assert.equal(onePerson.answers.guided.dependents[0].name, 'Fictional Alex');
+          assert.equal(onePerson.answers.guided.dependents[1].name, '');
+          await resume('sw'); await ready('dependent-name:1');
+          await blankDetails(1);
+          await captureAccess(page, 'first-time-dependent-sw');
+          await write('#intake-dependent-name', 'Fictional Taylor');
+          await choose(page, '#intake-dependent-relationship', 'parent');
+          await click(page, '#intake-dependent-birth-date-unsure');
+          await waitFor(page, () => Boolean(document.querySelector('[data-guided-question="dependent-filer-support:1"]')));
+          assert.deepEqual(await fieldSteps(), ['name', 'birth-date', 'relationship', 'months', 'disability', 'self-support', 'filer-support']
+            .map(field => `dependent-${field}:1`));
+          await click(page, '#intake-dependent-months-unsure');
+          await answerChoice('dependentDisability', 'unsure');
+          await answerChoice('dependentSelfSupport', 'no');
+          await answerChoice('dependentFilerSupport', 'yes');
+          await advance('household-confirmation');
+          const beforeConfirmation = await read();
+          const people = beforeConfirmation.answers.guided.dependents;
+          assert.deepEqual(people[0], onePerson.answers.guided.dependents[0]);
+          assert.equal(people[1].birthDate, 'unsure');
+          assert.equal(people[1].monthsAtHome, 'unsure');
+          assert.equal(beforeConfirmation.answers.guided.householdConfirmation, undefined);
+          await click(page, '[data-guided-summary]'); await ready('review');
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-questionnaire-answer="household-confirmation"]'))), true);
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-questionnaire-answer^="dependent-other-claimant:"]'))), false);
+          await click(page, '[data-questionnaire-answer="household-confirmation"]'); await ready('household-confirmation');
+          assert.equal(await page.eval(() => document.querySelector('input[name="householdConfirmation"]:checked')), null);
+          await submit();
+          await waitFor(page, () => document.activeElement?.getAttribute('name') === 'householdConfirmation');
+          assert.deepEqual(await read(), beforeConfirmation);
+          await selectDecision('unsure');
+          await choose(page, chooseIssue, people[1].id + ':custodyOrRelease', '');
+          await waitFor(page, name => document.activeElement?.getAttribute('name') === name, people[1].id + ':custodyOrRelease');
+          assert.equal(await page.eval(() => {
+            const bounds = document.querySelector('[data-intake-scroll]').getBoundingClientRect();
+            const label = document.activeElement.closest('label').getBoundingClientRect();
+            return label.top >= bounds.top - 1 && label.bottom <= bounds.bottom + 1;
+          }), true, 'The complete focused exception choice is visible.');
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-household-topic]')].map(item =>
+            [item.dataset.householdTopic, item.querySelector('legend span').textContent, item.querySelector('input:checked').value])),
+          [['custodyOrRelease', 'Fictional Taylor', 'unsure']]);
+          await captureAccess(page, 'first-time-dependent-confirmation-sw');
+          await advance('wages');
+          const firstConfirmation = await read();
+          const stamps = firstConfirmation.answers.guided.householdConfirmation.people;
+          assert.equal(stamps[0].custodyOrRelease.answer, 'no');
+          assert.equal(stamps[1].custodyOrRelease.answer, 'unsure');
+          await answerChoice('wages', 'no');
+          await answerChoice('business', 'no');
+          await answerChoice('forms1099', 'no');
+          await advance('review');
+          await openSteps('dependent-name:0');
+          assert.equal(await nextLabel(), catalog.sw.intake.guided.saveReview);
+          await write('#intake-dependent-name', 'Fictional Alexis');
+          await advance('household-confirmation');
+          const renewal = await read();
+          assert.equal(renewal.answers.guided.householdConfirmation.people.some(row => row.personId === people[0].id), false);
+          assert.deepEqual(renewal.answers.guided.householdConfirmation.people.find(row => row.personId === people[1].id), stamps[1]);
+          assert.equal(await page.eval(() => document.querySelector('input[name="householdConfirmation"]:checked')), null);
+          assert.equal(await nextLabel(), catalog.sw.intake.guided.saveReview);
+          await selectDecision('unsure');
+          assert.equal(await page.eval(() => document.querySelector('[data-household-topic="custodyOrRelease"] input:checked').value), 'unsure');
+          await advance('review');
+          const final = await read();
+          assert.equal(final.answers.guided.dependents[0].name, 'Fictional Alexis');
+          assert.deepEqual(final.answers.guided.householdConfirmation.people.find(row => row.personId === people[1].id), stamps[1]);
+          assert.deepEqual(final.documentReceipts, []);
+          await captureAccess(page, 'first-time-dependent-review-sw');
+
+          const samples = [];
+          for (let iteration = 0; iteration < 20; iteration++) {
+            await openSteps('dependent-name:0');
+            const started = process.hrtime.bigint();
+            await advance('review');
+            samples.push(Number(process.hrtime.bigint() - started) / 1e6);
+          }
+          assert.deepEqual(await read(), final, 'Unchanged returns to Review do not write another answer.');
+          await resume('en'); await ready('review');
+          await openSteps('dependent-name:0');
+          assert.equal(await nextLabel(), catalog.en.intake.guided.saveReview);
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependent-name').value), 'Fictional Alexis');
+          await advance('review');
+          await captureAccess(page, 'first-time-dependent-review-en');
+          const p95 = samples.toSorted((a, b) => a - b)[18];
+          await openSteps('dependents');
+          await typeNumber(page, 0);
+          await advance('review');
+          const zero = await read();
+          assert.equal(zero.answers.dependentCount, 0);
+          assert.equal(zero.answers.guided.hasDependents, 'no');
+          assert.equal(zero.answers.guided.dependents?.length ?? 0, 0);
+          assert.equal(zero.answers.guided.householdConfirmation?.people.length ?? 0, 0);
+          assert.deepEqual(zero.documentReceipts, final.documentReceipts);
+          await resume('en'); await ready('review');
+          assert.deepEqual(await read(), zero);
+          await openSteps('dependents');
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependents').value), '0');
+          await advance('review');
+          await captureAccess(page, 'first-time-dependent-zero-en');
+          context.householdProof = { viewport: [390, 699], locales: ['en', 'sw'], native: true, initialRevision: initial.revision,
+            confirmedRevision: final.revision, finalRevision: zero.revision, blankEntryBothLanguages: true, firstMissingFieldFocused: true,
+            applicableFollowupsOnly: true, individualExceptionPreserved: true, renewedAffectedPersonOnly: true,
+            returnToReview: true, zeroClearsCurrentDependents: true, zeroRetainedAfterReload: true,
+            noUploadOrSend: true, warmUnchangedReturnToReview: { samples, p95 } };
+          receipt.flows.push({ name: 'First-time Household entry, confirmation and Review return', ...context.householdProof });
+          assert.ok(p95 < 2000);
+          return;
+        }
 
         if (context.householdWording) {
           const sw = catalog.sw.intake.guided.householdConfirmation;
@@ -18477,7 +19292,7 @@ export default function Page(){return <SyntheticDestination destination='public-
             assert.equal(context.documents.snapshot().failedUpload.requestId, requestId);
           }
           context.inactiveFailureDoesNotBlock = true;
-          await clickText(page, catalog.en.overview.session.lockNow);
+          await click(page, '[data-intake-session-in-navigation] [data-client-session-lock]');
           await waitFor(page, title => document.body.innerText.includes(title)
             && !document.querySelector('[data-intake-review],[data-joint-case]'), catalog.en.overview.session.lockedTitle);
           const locked = await context.backend.session('status');
@@ -18511,13 +19326,148 @@ export default function Page(){return <SyntheticDestination destination='public-
       } finally { await current.close(); }
     }
 
-    async function guidedIntakeReview({ loadingOnly = false, reviewChecksOnly = false } = {}) {
+    async function ordinaryIntakeDuringScan({ windowOnly = false, motionOnly = false } = {}) {
+      const { initialTexasReviewSendProof2026: example } = await import('../tax-practice.test.mjs');
+      const file = { ...mockGuidedReceipt(), source: example.documentBinding.source };
+      const jointCase = { caseId: guidedIntakeCaseId, snapshot: () => ({ items: [file] }) };
+      for (const [locale, width, height] of [['en', 390, 844], ['sw', 320, 699], ['en', 1280, 800], ['sw', 1280, 800]]) {
+        const current = await scenario('light', width, height, undefined, jointCase);
+        const { page, model } = current;
+        const { state, calls } = model;
+        const copy = (await readJson(`message-catalogs/account/intake/${locale}.json`)).Review;
+        const visible = selector => waitFor(page, s => document.querySelector(s)?.checkVisibility(), selector);
+        const pending = async () => {
+          await waitFor(page, text => [...document.querySelectorAll('[data-intake-review] [role=status]')]
+            .some(row => row.checkVisibility() && row.textContent === text), copy.waitingFileChecks);
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-review-section=household]')
+            && document.querySelector('[data-review-section=income]') && !document.querySelector('[data-review-file-version]')
+            && document.querySelector('[data-review-confirm]').disabled && document.querySelector('[data-review-send]').disabled)), true);
+          assert.equal(calls.some(call => ['review', 'send-review'].includes(call.operation)), false);
+        };
+        try {
+          Object.assign(state, { draft: true, revision: 5, answers: structuredClone(example.answers), scanStatus: 'pending' });
+          const firstRead = state.jointSnapshotGate = deferred();
+          await current.goto('/' + locale + exactIntakePath(guidedIntakeCaseId) + '?packageReview=1');
+          await visible('[data-review-section=household]');
+          assert.equal(await page.eval(() => !document.querySelector('[data-review-edit]').disabled
+            && !document.querySelector('[data-review-documents]').disabled && document.querySelector('[data-review-send]').disabled), true);
+          state.jointSnapshotGate = null;
+          firstRead.resolve();
+          await pending();
+          await captureAccess(page, 'ordinary-pending-' + locale + '-' + width);
+          if (windowOnly) assertGuidedWorkspaceSurface(await guidedWorkspaceSurface(page));
+          if (motionOnly) {
+            const header = await page.eval(() => {
+              const title = document.getElementById('guided-intake-question').getBoundingClientRect();
+              const steps = document.querySelector('[data-guided-step-picker-trigger]').getBoundingClientRect();
+              const sections = document.querySelector('.guided-intake-sections').getBoundingClientRect();
+              return { still: document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying === 'false',
+                compact: sections.width <= 1 && sections.height <= 1,
+                aligned: title.top < steps.bottom && steps.top < title.bottom && title.right <= steps.left + 1,
+                edit: document.querySelector('[data-review-edit]').checkVisibility(),
+                sendBlocked: document.querySelector('[data-review-send]').disabled };
+            });
+            assert.equal(header.still, true); assert.equal(header.edit, true); assert.equal(header.sendBlocked, true);
+            assert.equal(header.compact, width < 672);
+            if (width < 672) assert.equal(header.aligned, true);
+            await click(page, '[data-review-documents]');
+            await visible('[data-guided-intake-step="documents"]');
+            assert.equal(await page.eval(() => document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying), 'false');
+            (receipt.guidedWindowReviewMotion ??= []).push({locale,width,height,...header,documentsStill:true});
+            continue;
+          }
+          assert.ok((await openIntakeReviewAnswers(page)).includes(state.answers.guided.joint.spouseName));
+          state.scanStatus = 'processing';
+          const gate = state.jointSnapshotGate = deferred();
+          await waitFor(page, () => document.querySelector('[data-review-refresh]')?.getAttribute('aria-disabled') === 'true');
+          await click(page, '[data-review-documents]');
+          state.jointSnapshotGate = null;
+          gate.resolve();
+          // Click after the receipt replaces the checklist placeholder, with
+          // the scanner still processing the file throughout this round trip.
+          await visible('[data-joint-received-groups-toggle]');
+          await visible('[data-guided-review]:enabled');
+          const start = process.hrtime.bigint();
+          await click(page, '[data-guided-review]');
+          await pending();
+          const reviewMs = Number(process.hrtime.bigint() - start) / 1e6;
+          await click(page, '[data-review-edit]');
+          await visible('[data-guided-intake-step=filing]');
+          if (windowOnly) {
+            const question = await page.eval(() => {
+              const reading = document.querySelector('.guided-intake-question-body');
+              const action = document.querySelector('[data-guided-continue]');
+              return { grouped: Boolean(document.querySelector('[data-guided-grouped]')), reading: Boolean(reading),
+                actionReachable: action.getBoundingClientRect().bottom <= innerHeight + 1,
+                horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
+            });
+            assert.deepEqual(question, { grouped: true, reading: true, actionReachable: true, horizontalOverflow: false });
+            assertGuidedWorkspaceSurface(await guidedWorkspaceSurface(page));
+            await captureAccess(page, 'guided-window-grouped-' + locale + '-' + width);
+            if (width < 400) {
+              await page.eval(() => { document.documentElement.style.fontSize = '200%'; });
+              await waitFor(page, () => document.querySelector('.client-account')?.hasAttribute('data-intake-in-flow'));
+              assert.equal(await page.eval(() => getComputedStyle(document.querySelector('.guided-intake-question-body')).overflowY), 'visible');
+              await page.eval(() => { document.documentElement.style.fontSize = ''; window.scrollTo(0, 0); });
+              await waitFor(page, () => !document.querySelector('.client-account')?.hasAttribute('data-intake-in-flow'));
+              question.largeTextPageFlow = true;
+            }
+            (receipt.guidedWindowGrouped ??= []).push({ locale, width, height, ...question });
+          }
+          await click(page, '[data-guided-continue]');
+          await typeRoutedAuthInput(page, '#intake-spouse-name', 'Edited Example');
+          await click(page, '[data-guided-continue]');
+          await visible('[data-guided-intake-step=joint-agreement]');
+          assert.equal(state.answers.guided.joint.spouseName, 'Edited Example');
+          if (windowOnly) {
+            const count = model.saveBodies.length;
+            await click(page, '[data-guided-step-picker-trigger]');
+            await visible('[data-guided-step-picker]');
+            await click(page, '[data-guided-step-picker-item="filing"]');
+            await visible('[data-guided-intake-step=filing]');
+            await click(page, '[data-guided-continue]');
+            await visible('[data-guided-intake-step=joint-agreement]');
+            assert.equal(model.saveBodies.length, count);
+            assert.equal(state.answers.guided.joint.spouseName, 'Edited Example');
+          }
+          await click(page, '[data-guided-summary]');
+          await pending();
+          assert.ok((await openIntakeReviewAnswers(page)).includes('Edited Example'));
+          state.scanStatus = 'safe';
+          await waitFor(page, () => document.querySelector('[data-review-confirm]')?.matches(':enabled'));
+          assert.equal(await page.eval(() => document.querySelector('[data-review-section=income]').open
+            && !document.querySelector('[data-review-confirm]').checked && document.querySelector('[data-review-send]').disabled), true);
+          await click(page, '[data-review-confirm]');
+          await waitFor(page, () => document.querySelector('[data-review-send]')?.matches(':enabled'));
+          state.scanStatus = 'blocked';
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, text => document.querySelector('[data-intake-review] [role=alert]')?.textContent === text,
+            copy.filesNeedAttention);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-send]').disabled
+            && !document.querySelector('[data-review-confirm]').checked
+            && document.querySelector('[data-review-section=income]').open
+            && !document.querySelector('[data-review-edit]').disabled
+            && !document.querySelector('[data-review-documents]').disabled), true);
+          assert.equal(calls.filter(call => call.operation === 'review').length, 1);
+          assert.equal(calls.some(call => call.operation === 'send-review'), false);
+          receipt.flows.push({ name: 'Ordinary Intake during a fictional W-2 check', locale, width, height, reviewMs });
+        } finally {
+          state.jointSnapshotGate?.resolve();
+          await current.close();
+        }
+      }
+    }
+
+    async function guidedIntakeReview({ loadingOnly = false, reviewChecksOnly = false, windowOnly = false, motionOnly = false } = {}) {
       const action = '.dashboard-hero-actions button.dashboard-action';
       const resume = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
       const next = '[data-guided-continue]';
       const status = value => `label:has(input[name="filingStatus"][value="${value}"])`;
       const residence = '#intake-residence-state';
-      for (const [locale, filingStatus] of reviewChecksOnly ? [] : [['en', 'single'], ['sw', 'headOfHousehold']]) {
+      const examples = [['en', 'single', 'ordinary'], ['sw', 'headOfHousehold', 'ordinary']];
+      if (windowLayoutMode === 'motion-remainder') examples.shift();
+      if (motionOnly) examples.push(['en', 'single', 'reduced-motion'], ['sw', 'headOfHousehold', 'save-data']);
+      for (const [locale, filingStatus, motionPreference] of reviewChecksOnly ? [] : examples) {
         const root = await mkdtemp(path.join(output, 'guided-intake-test-'));
         let current;
         try {
@@ -18525,6 +19475,11 @@ export default function Page(){return <SyntheticDestination destination='public-
           current = await scenario('light', 390, 699, undefined, jointCase);
           const { page, model } = current;
           await page.setViewport({ width: 390, height: 699, mobile: true });
+          if (motionPreference === 'reduced-motion') {
+            await page.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
+          } else if (motionPreference === 'save-data') {
+            await page.send('Page.addScriptToEvaluateOnNewDocument',{source:`if(!navigator.connection)Object.defineProperty(navigator,'connection',{value:new EventTarget()});Object.defineProperty(navigator.connection,'saveData',{get:()=>true,configurable:true});`});
+          }
           const exact = guidedIntakeRoute(locale);
           const timings = { saves: [], unchangedSteps: [], resumes: [] };
           const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
@@ -18588,6 +19543,107 @@ export default function Page(){return <SyntheticDestination destination='public-
           await ready('filing');
           timings.startMs = elapsed(start);
           assert.equal(model.createBodies.length, 1);
+          const photo = '[data-intake-chapter-artwork]';
+          const photoPlaying = playing => waitFor(page, ({ selector, playing }) => document.querySelector(selector)?.dataset.photoPlaying === String(playing), { selector: photo, playing });
+          const currentPhoto = () => page.eval(selector => document.querySelector(selector+' [data-photo-current="true"]')?.dataset.photoId, photo);
+          const reduced = motionPreference !== 'ordinary';
+          const opening = {locale,motionPreference,automaticOpening:false,automaticAdvance:false,explicitPause:false,answerFocusPauses:false,pausedAfterReload:false};
+          if (reduced) {
+            await waitFor(page,()=>document.querySelector('[data-photo-toggle]')?.disabled);
+            await photoPlaying(false);
+            assert.equal(await page.eval(()=>document.querySelector('[data-photo-next],[data-photo-previous]')===null),true);
+            assert.equal(await currentPhoto(),'family');
+            opening.stillUnderRestriction=true;
+          } else {
+            await photoPlaying(true);
+            opening.automaticOpening=true;
+            assert.equal(await page.eval(()=>document.querySelector('[data-photo-toggle]').getAttribute('aria-label')),catalog[locale].intake.Chapters.pause);
+            if (motionOnly && locale==='en') {
+              const previous=await currentPhoto();
+              assert.equal(await page.eval(()=>window.navigator.connection?.dispatchEvent(new Event('change'))),true);
+              await photoPlaying(true);
+              opening.ordinaryConnectionChangeKeptMotion=true;
+              const started=process.hrtime.bigint();
+              try {
+                await waitFor(page,({photo,previous})=>document.querySelector(photo+' [data-photo-current="true"]')?.dataset.photoId!==previous,{photo,previous},20_000);
+              } catch (error) {
+                (receipt.guidedWindowOpeningFailures??=[]).push(await page.eval(selector=>{
+                  const figure=document.querySelector(selector), image=figure?.querySelector('[data-photo-current="true"] img');
+                  return {playing:figure?.dataset.photoPlaying,imageLoaded:image?.complete&&image.naturalWidth>0,
+                    focus:document.activeElement?.id,visible:document.visibilityState,reduced:window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+                    saveData:Boolean(window.navigator.connection?.saveData),paused:sessionStorage.getItem('jambo-finance-intake-opening-motion')};
+                },photo));
+                await captureAccess(page,'guided-window-opening-motion-failed-'+locale);
+                throw error;
+              }
+              opening.automaticAdvance=true;
+              opening.automaticAdvanceMs=elapsed(started);
+              await captureAccess(page,'guided-window-opening-motion-'+locale);
+            }
+            if (motionOnly && locale==='sw') {
+              await captureAccess(page,'guided-window-opening-motion-'+locale);
+              await page.eval(()=>document.querySelector('input[name="filingStatus"]').focus());
+              opening.answerFocusPauses=true;
+            } else {
+              await click(page,'[data-photo-toggle]');
+              opening.explicitPause=true;
+            }
+            await photoPlaying(false);
+            assert.equal(await page.eval(()=>document.querySelector('[data-photo-toggle]').getAttribute('aria-label')),catalog[locale].intake.Chapters.play);
+          }
+          if (motionOnly) {
+            const before=structuredClone(model.state.answers);
+            await current.goto(exact); await ready('filing'); await photoPlaying(false);
+            const reloaded=await page.eval(async selector=>{
+              await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+              return {playing:document.querySelector(selector)?.dataset.photoPlaying,
+                openingPaused:sessionStorage.getItem('jambo-finance-intake-opening-motion')};
+            },photo);
+            assert.deepEqual(reloaded,{playing:'false',openingPaused:'1'});
+            opening.pausedAfterReload=true;
+            if (!reduced) {
+              const timings=[];
+              for (const [width,height] of [[390,699],[1440,900]]) {
+                await page.setViewport({width,height,mobile:width<700});
+                await waitFor(page,()=>{
+                  const toggle=document.querySelector('[data-photo-toggle]'), box=toggle?.getBoundingClientRect();
+                  return document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy')==='false'
+                    && box && box.x>=0 && box.right<=innerWidth && box.y>=0 && box.bottom<=innerHeight
+                    && toggle.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+                });
+                const plays=[], pauses=[];
+                for (let sample=0;sample<20;sample++) {
+                  let started=process.hrtime.bigint();
+                  try {
+                    await click(page,'[data-photo-toggle]'); await photoPlaying(true); plays.push(elapsed(started));
+                    started=process.hrtime.bigint();
+                    await click(page,'[data-photo-toggle]'); await photoPlaying(false); pauses.push(elapsed(started));
+                  } catch(error) {
+                    (receipt.guidedWindowToggleFailures??=[]).push({locale,width,height,sample,observed:await page.eval(()=>{
+                      const toggle=document.querySelector('[data-photo-toggle]'), box=toggle?.getBoundingClientRect();
+                      return {playing:document.querySelector('[data-intake-chapter-artwork]')?.dataset.photoPlaying,
+                        disabled:toggle?.disabled,busy:document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy'),
+                        hit:box&&toggle.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)),
+                        box:box?.toJSON(),focus:document.activeElement?.id,viewport:[innerWidth,innerHeight]};
+                    })});
+                    await captureAccess(page,`guided-window-toggle-failed-${locale}-${width}-${sample}`);
+                    throw error;
+                  }
+                }
+                const play=measurePracticeTiming(plays), pause=measurePracticeTiming(pauses);
+                assert.ok(play.p95Ms<2000 && pause.p95Ms<2000);
+                timings.push({width,height,play,pause});
+              }
+              opening.manualControls=timings;
+              await page.setViewport({width:390,height:699,mobile:true});
+            }
+            assert.deepEqual(model.state.answers,before);
+            assert.equal(model.saveBodies.length,0);
+            await captureAccess(page,`guided-window-still-${locale}-${motionPreference}`);
+            if (!reduced) await checkWindowSession(current,locale,exact,opening);
+            (receipt.guidedWindowOpeningMotion??=[]).push(opening);
+            continue;
+          }
           const initialLayout = await page.eval(selector => {
             const links = [...document.querySelectorAll('.client-account-navigation a')].filter(link => link.getClientRects().length > 0);
             const viewport = window.visualViewport;
@@ -18620,7 +19676,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           });
           const lightGlass = await glassLayout();
           assert.equal(lightGlass.photoBehindPanel, true);
-          assert.match(lightGlass.backdropFilter, /blur\([78]px\)/);
+          assert.match(lightGlass.backdropFilter, /blur\(7px\)/);
+          assert.ok(Math.abs(lightGlass.panelAlpha - 240) <= 1);
           assert.equal(lightGlass.continueInView, true);
           assert.equal(lightGlass.navigationRows, 1);
           await captureAccess(page, `guided-intake-start-${locale}`);
@@ -18628,7 +19685,8 @@ export default function Page(){return <SyntheticDestination destination='public-
           await waitFor(page, () => document.documentElement.dataset.theme === 'dark');
           const darkGlass = await glassLayout();
           assert.equal(darkGlass.photoBehindPanel, true);
-          assert.match(darkGlass.backdropFilter, /blur\([78]px\)/);
+          assert.match(darkGlass.backdropFilter, /blur\(7px\)/);
+          assert.ok(Math.abs(darkGlass.panelAlpha - 240) <= 1);
           assert.equal(darkGlass.continueInView, true);
           assert.equal(darkGlass.navigationRows, 1);
           await captureAccess(page, `guided-intake-start-dark-${locale}`);
@@ -18651,10 +19709,10 @@ export default function Page(){return <SyntheticDestination destination='public-
             const panel = document.querySelector('.guided-intake-card').getBoundingClientRect();
             const photo = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork] img');
             return { stableScene: scene.height >= 468, photoLoaded: photo.complete && photo.naturalWidth >= 576,
-              panelBesidePhoto: panel.right < scene.right - 150,
+              panelOnRight: panel.left >= scene.left + scene.width * .3 && panel.right >= scene.right - 32,
               filingTiles: document.querySelectorAll('input[name="filingStatus"]').length };
           });
-          assert.deepEqual(desktopLayout, { stableScene: true, photoLoaded: true, panelBesidePhoto: true, filingTiles: 2 });
+          assert.deepEqual(desktopLayout, { stableScene: true, photoLoaded: true, panelOnRight: true, filingTiles: 2 });
           await captureAccess(page, `guided-intake-start-desktop-${locale}`);
           {
             const saves=model.saveBodies.length;
@@ -18719,6 +19777,7 @@ export default function Page(){return <SyntheticDestination destination='public-
             for (const size of viewports) {
               await viewport(size); await ready('dependents');
               const admitted = await accessGeometry(page, boxes), admission = deferred();
+              const admittedSurface = await guidedWorkspaceSurface(page);
               const privateSelector = '[data-guided-intake-step] input,[data-guided-intake-step] select,[data-guided-intake-step] textarea,[data-joint-item],[data-review-file-version],[data-joint-preview],[src^="blob:"],[href^="blob:"]';
               let covering;
               try {
@@ -18742,9 +19801,12 @@ export default function Page(){return <SyntheticDestination destination='public-
                 assert.deepEqual(await accessGeometry(page, boxes), admitted);
                 const surface = await guidedWorkspaceSurface(page);
                 assert.equal(surface.photoVisible, true);
-                assert.equal(surface.photoCoversScene, size[0] < 672);
-                assert.equal(surface.glassOpacity, size[0] < 672 ? '82%' : '100%');
-                if (size[0] >= 672) assert.ok(surface.photoLeftFraction >= .4 && surface.photoLeftFraction <= .7);
+                assert.equal(surface.photoCoversScene, true);
+                assert.equal(surface.photoLayers,0,'The held loading shell keeps the scene without guessing a photo.');
+                assert.equal(surface.workspace, admittedSurface.workspace);
+                assert.equal(surface.glassOpacity, admittedSurface.glassOpacity);
+                assert.equal(surface.glassFilter, admittedSurface.glassFilter);
+                assert.equal(surface.glassAlpha, admittedSurface.glassAlpha);
                 await captureAccess(page, `guided-intake-checking-${size[0]}-${locale}`);
                 model.state.draftOpenGate = null; admission.resolve();
                 await ready('dependents');
@@ -18766,6 +19828,96 @@ export default function Page(){return <SyntheticDestination destination='public-
           }
           await reopen('dependents');
           assert.equal(model.state.answers.filingStatus, filingStatus);
+          {
+            const trigger='[data-guided-step-picker-trigger]';
+            const dialog='[data-guided-step-picker]';
+            const filing='[data-guided-step-picker-item="filing"]';
+            const savedAnswers=structuredClone(model.state.answers);
+            const savedCount=model.saveBodies.length;
+            const openPicker=async()=>{
+              await click(page,trigger);
+              await waitFor(page,selector=>document.querySelector(selector)?.checkVisibility(),dialog);
+            };
+            const expectClosedAndFocused=()=>waitFor(page,({trigger,dialog})=>!document.querySelector(dialog)?.checkVisibility()
+              && document.activeElement===document.querySelector(trigger),{trigger,dialog});
+            assert.equal(await page.eval(selector=>document.querySelector(selector).innerText.trim(),trigger),catalog[locale].intake.guided.steps);
+            await openPicker();
+            const picker=await page.eval(selector=>{
+              const panel=document.querySelector(selector);
+              return {heading:document.getElementById(panel.getAttribute('aria-labelledby'))?.textContent.trim(),
+                items:[...panel.querySelectorAll('[data-guided-step-picker-item]')].map(item=>({step:item.dataset.guidedStepPickerItem,
+                current:item.getAttribute('aria-current')==='step',
+                disabled:item.matches(':disabled')||item.getAttribute('aria-disabled')==='true'}))};
+            },dialog);
+            const {items}=picker;
+            assert.equal(picker.heading,catalog[locale].intake.guided.sectionsLabel);
+            assert.ok(items.some(item=>item.step==='review'&&item.disabled));
+            assert.deepEqual(items.filter(item=>item.current),[{step:'dependents',current:true,disabled:true}]);
+            assert.deepEqual(items.filter(item=>!item.disabled).map(item=>item.step),['filing'],
+              'Only the completed filing section is available to revisit.');
+            await click(page,'[data-guided-step-picker-close]');
+            await expectClosedAndFocused();
+            await openPicker();
+            const escape={key:'Escape',code:'Escape',windowsVirtualKeyCode:27};
+            await page.send('Input.dispatchKeyEvent',{type:'keyDown',...escape});
+            await page.send('Input.dispatchKeyEvent',{type:'keyUp',...escape});
+            await expectClosedAndFocused();
+            await openPicker();
+            await captureAccess(page,`guided-window-step-picker-${locale}`);
+            await click(page,filing);
+            await ready('filing');
+            await waitFor(page,({dialog})=>!document.querySelector(dialog)?.checkVisibility()
+              && document.activeElement===document.getElementById('guided-intake-question')
+              && document.querySelector('[data-intake-scroll]')?.scrollTop===0,{dialog});
+            assert.equal(await page.eval(value=>document.querySelector('input[name="filingStatus"][value="'+value+'"]').checked,filingStatus),true);
+            assert.deepEqual(model.state.answers,savedAnswers);
+            assert.equal(model.saveBodies.length,savedCount);
+            await advance('dependents');
+            await waitFor(page,()=>document.activeElement===document.getElementById('guided-intake-question')
+              && document.querySelector('[data-intake-scroll]')?.scrollTop===0);
+            assert.deepEqual(model.state.answers,savedAnswers);
+            assert.equal(model.saveBodies.length,savedCount,'Revisiting a completed section adds no duplicate Save.');
+            const timing=[];
+            if (windowOnly) {
+              for (const [width,height] of [[390,699],[1440,900]]) {
+                await page.setViewport({width,height,mobile:width<700});
+                const opened=[], closed=[];
+                for (let sample=0;sample<20;sample++) {
+                  let start=process.hrtime.bigint();
+                  await openPicker();
+                  opened.push(elapsed(start));
+                  start=process.hrtime.bigint();
+                  try {
+                    await click(page,'[data-guided-step-picker-close]');
+                    await expectClosedAndFocused();
+                  } catch (error) {
+                    (receipt.guidedStepPickerFailures??=[]).push({locale,width,height,sample,
+                      observed:await page.eval(()=>{
+                        const panel=document.querySelector('[data-guided-step-picker]');
+                        const close=panel?.querySelector('[data-guided-step-picker-close]');
+                        const box=close?.getBoundingClientRect();
+                        const hit=box&&document.elementFromPoint(box.x+box.width/2,box.y+box.height/2);
+                        return {panelOpen:panel?.getAttribute('data-state'),closeBox:box?.toJSON(),
+                          hitClose:close?.contains(hit),bodyPointerEvents:getComputedStyle(document.body).pointerEvents,
+                          active:document.activeElement?.outerHTML.slice(0,300)};
+                      })});
+                    await captureAccess(page,`guided-window-picker-failed-${locale}-${width}-${sample}`);
+                    throw error;
+                  }
+                  closed.push(elapsed(start));
+                }
+                const openTiming=measurePracticeTiming(opened), closeTiming=measurePracticeTiming(closed);
+                assert.ok(openTiming.p95Ms<2000 && closeTiming.p95Ms<2000);
+                timing.push({width,height,open:openTiming,close:closeTiming});
+              }
+            }
+            (receipt.guidedStepPicker??=[]).push({locale,items,closeFocusRestored:true,escapeFocusRestored:true,timing,
+              returnedTo:'dependents',selectedHeadingFocused:true,returnedHeadingFocused:true,readingScrollTop:0,savedAnswersUnchanged:true});
+          }
+          if (windowOnly) {
+            receipt.flows.push({name:'Window guided questions and completed step navigation',locale,viewports:[[320,699],[390,699],[1440,900]],timings});
+            continue;
+          }
           await chooseNoDependents();
           assert.equal(model.state.answers.dependentCount, 0);
           await choose(page, residence, 'CA');
@@ -19008,7 +20160,7 @@ export default function Page(){return <SyntheticDestination destination='public-
         }
       }
 
-      if (loadingOnly) return;
+      if (loadingOnly || windowOnly || motionOnly) return;
 
       for (const locale of reviewChecksOnly ? [] : ['en', 'sw']) {
         const root = await mkdtemp(path.join(output, 'guided-multiple-income-'));
@@ -19506,7 +20658,6 @@ export default function Page(){return <SyntheticDestination destination='public-
             const versions = await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].map(node => node.dataset.versionId));
             const receivedClosed = await page.eval(() => Boolean(document.querySelector('[data-joint-received-groups]:not([open])')));
             if (receivedClosed) await click(page, '[data-joint-received-groups-toggle]');
-            await click(page,'[data-photo-options]');
             await click(page,'[data-photo-toggle]');
             await waitFor(page,()=>document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying==='true');
             await click(page, '[data-guided-add-record]');
@@ -21987,7 +23138,8 @@ export default function Page(){return <SyntheticDestination destination='public-
       const changedPractice = projectDashboardReviewedCase({ review: { ...review, phase: 'changes-requested', published: null },
         submission, receivedFileCount: 3 }, { practiceAuthorizationEnabled: true });
       assert.ok(isClientCaseViewRecord(practiceReady) && isClientCaseViewRecord(changedPractice));
-      const proof = { name: 'Requested-file counts and version-bound jurisdiction results', profiles: [],
+      const proof = dashboardPhotos ? { name: 'Dashboard Window photo crops', profiles: [] }
+        : { name: 'Requested-file counts and version-bound jurisdiction results', profiles: [],
         caseId, requestId, submissionId, returnVersionId, reviewRevision: review.reviewRevision,
         simulatedAdmission: true, currentFiling, earlierFiling, practiceFiling };
       receipt.flows.push(proof);
@@ -21998,8 +23150,10 @@ export default function Page(){return <SyntheticDestination destination='public-
           failures: attempts.length - successes.length, rawAttempts: attempts };
       }
 
-      for (const locale of ['en', 'sw']) for (const [width, height] of [[390, 844], [1440, 900]]) {
-        const current = await scenario('light', width, height);
+      const sizes = dashboardPhotos ? [[320, 640], [390, 844], [768, 1024], [834, 1194], [1024, 768], [1194, 834], [1440, 900]]
+        : [[390, 844], [1440, 900]];
+      for (const locale of ['en', 'sw']) for (const [width, height] of sizes) {
+        const current = await scenario(dashboardPhotos && locale === 'sw' ? 'dark' : 'light', width, height);
         const { page, model } = current;
         const copy = catalog[locale].dashboard.caseView;
         const profile = { locale, width, height, requests: [], dashboardReturns: [], filingOpens: [] };
@@ -22072,7 +23226,93 @@ export default function Page(){return <SyntheticDestination destination='public-
           feeHasFilingStatus: Boolean(document.querySelector('.dashboard-preparation-fee [data-filing-status]')),
           overflow: document.documentElement.scrollWidth > innerWidth + 1 }));
         }
+        async function checkPhotos() {
+          const layer = '.dashboard-window [data-photo-current="true"]';
+          const ready = role => waitFor(page, ({ layer, role }) => {
+            const picture = document.querySelector(layer), image = picture?.querySelector('img');
+            return picture?.dataset.photoId === role && image?.complete && image.naturalWidth > 0
+              && document.querySelectorAll('.dashboard-window [data-photo-id]').length === 1;
+          }, { layer, role });
+          const toggle = '[data-dashboard-tools] [data-photo-toggle]';
+          const lock = '[data-dashboard-tools] [data-client-session-lock]';
+          async function playback(playing) {
+            await click(page, toggle);
+            await waitFor(page, ({ toggle, playing, label }) => {
+              const button = document.querySelector(toggle);
+              return button?.getAttribute('aria-pressed') === String(playing) && button.title === label;
+            }, { toggle, playing, label: catalog[locale].intake.Chapters[playing ? 'pause' : 'play'] });
+          }
+          profile.photos = [];
+          async function capture(state, role, initial) {
+            await ready(role);
+            const frame = await page.eval(async layer => {
+              await document.fonts.ready;
+              const picture = document.querySelector(layer), image = picture.querySelector('img');
+              const rect = picture.getBoundingClientRect(), rendered = image.getBoundingClientRect();
+              const buttons = [...document.querySelectorAll('[data-dashboard-tools] :is([data-photo-toggle], [data-client-session-lock])')];
+              const nav = document.querySelector('.client-account-navigation');
+              const links = [...nav.querySelectorAll('a')].filter(link => link.checkVisibility());
+              const year = document.querySelector('.dashboard-hero.dashboard-window + .dashboard-case-meta');
+              return { source: new URL(image.currentSrc).pathname, size: [rect.width, rect.height],
+                overflow: document.documentElement.scrollWidth - innerWidth, yearBottom: year?.getBoundingClientRect().bottom,
+                navigation: buttons.length === 2 && links.length >= 3 && nav.scrollWidth <= nav.clientWidth + 1 && links.every(link => {
+                  const r = link.getBoundingClientRect();
+                  return r.height >= 44 && r.x >= 0 && r.right <= buttons[0].getBoundingClientRect().x + 1
+                    && link.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+                }),
+                controls: !document.querySelector('[data-photo-next], [data-photo-previous], .dashboard-window [data-photo-toggle], main > .account-session')
+                  && buttons.every(button => {
+                    const b = button.getBoundingClientRect();
+                    return button.title && button.title === button.getAttribute('aria-label') && !button.disabled
+                      && b.width >= 44 && b.height >= 44 && b.bottom <= innerHeight
+                      && button.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+                  }),
+                folderOnly: rendered.height >= rect.height * 2 - 1 && Math.abs(rendered.bottom - rect.bottom) < 1,
+                assets: performance.getEntriesByType('resource').map(item => new URL(item.name).pathname)
+                  .filter(path => path.startsWith('/images/intake-chapters/') || path.includes('records-at-kitchen-table')) };
+            }, layer);
+            profile.photos.push({ state, role, ...frame });
+            await captureAccess(page, `dashboard-${locale}-${width}-${state}-${role}`);
+            assert.match(frame.source, new RegExp(`/${role}-window-(1186|1586)[.]avif$`));
+            if (initial) assert.deepEqual([...new Set(frame.assets)], [frame.source]);
+            assert.ok(frame.controls && frame.navigation && frame.overflow <= 1, JSON.stringify(frame));
+            if (frame.yearBottom && width <= 390) assert.ok(frame.yearBottom <= height + 1, JSON.stringify(frame));
+            if (role === 'records') assert.ok(frame.folderOnly, JSON.stringify(frame));
+          }
+          for (const state of ['welcome', 'resume', 'drafts', 'case', 'filing']) {
+            model.state.draft = state === 'drafts' || state === 'resume';
+            model.state.extraDraft = state === 'drafts';
+            model.state.answers.filingStatus = model.state.draft ? 'single' : null;
+            if (state === 'case') setRequest(1);
+            if (state === 'filing') model.state.caseView = currentFiling;
+            await current.goto(dashboard);
+            await waitFor(page, ({ toggle, lock, label }) =>
+              document.querySelector(toggle)?.getAttribute('aria-pressed') === 'false'
+              && document.querySelector(lock)?.title === label, { toggle, lock, label: catalog[locale].overview.session.lockNow });
+            await capture(state, model.state.draft ? 'work' : 'family', true);
+            if (state === 'case' && locale === 'en' && width === 390) {
+              await playback(true);
+              await capture(state, 'work', false);
+              await capture(state, 'records', false);
+              await playback(false);
+            }
+          }
+          if (locale === 'en' && [390, 834, 1440].includes(width)) {
+            const plays = [], pauses = [];
+            for (let i = 0; i < 21; i++) for (const playing of [true, false]) {
+              const start = performance.now();
+              await playback(playing);
+              if (i) (playing ? plays : pauses).push(performance.now() - start);
+            }
+            profile.play = measurePracticeTiming(plays);
+            profile.pause = measurePracticeTiming(pauses);
+          }
+          if (width === 320 || width === 1440) {
+            await checkWindowSession(current,locale,dashboard,profile);
+          }
+        }
         try {
+          if (dashboardPhotos) { await checkPhotos(); continue; }
           setRequest(1);
           await current.goto(dashboard);
           await waitForCount(2);
@@ -22245,12 +23485,12 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(model.calls.filter(call => call.fileRequestId === requestId).length >= 21, true);
           assert.equal(model.calls.some(call => call.path === intakeDocumentsPath && call.method !== 'GET'), false);
         } finally {
-          if (!clientCaseHeadingsOnly) profile.timings = { requests: summary(profile.requests), dashboardReturns: summary(profile.dashboardReturns),
+          if (clientCaseFlowMode === '1') profile.timings = { requests: summary(profile.requests), dashboardReturns: summary(profile.dashboardReturns),
             filingOpens: summary(profile.filingOpens) };
           await current.close();
         }
       }
-      if (!clientCaseHeadingsOnly) assert.ok(proof.profiles.every(profile => Object.values(profile.timings)
+      if (clientCaseFlowMode === '1') assert.ok(proof.profiles.every(profile => Object.values(profile.timings)
         .every(timing => timing.attempts === 20 && timing.failures === 0)), 'Each warm action must have 20 successful observations per profile.');
     }
 
@@ -23008,8 +24248,13 @@ export default function Page(){return <SyntheticDestination destination='public-
           else if (databaseRun.pageRetry) await nativePageTwoDatabaseReview();
           else if (databaseRun.questionsOnly) await nativeQuestionsOnlyReview();
           else await nativeGuidedDatabaseReview();
+        } else if (recoverySignIn && selection === 'guided-intake' && ['remasters','remasters-wide'].includes(windowLayoutMode)) {
+          await guidedRemasteredPhotos({wideCorrection:windowLayoutMode==='remasters-wide'});
         } else if (recoverySignIn) {
-          await guidedIntakeReview({ loadingOnly: selection === 'guided-loading', reviewChecksOnly: selection === 'review-checks' });
+          const windowOnly = selection === 'guided-intake' && ['1','motion','motion-remainder'].includes(windowLayoutMode);
+          const motionOnly = windowOnly && windowLayoutMode !== '1';
+          await guidedIntakeReview({ loadingOnly: selection === 'guided-loading', reviewChecksOnly: selection === 'review-checks', windowOnly, motionOnly });
+          if (windowOnly) await ordinaryIntakeDuringScan({windowOnly:true,motionOnly});
         }
         if (selection === 'intake-recovery') {
           await practiceW2Walkthrough();
@@ -23759,7 +25004,7 @@ export async function GET(request: Request) {
   }
 
   async function runNativeGuidedDatabase(preview = false, questionsOnly = false, pageRetry = false, realDocuments = false,
-    { householdConfirmation = false, householdWording = false } = {}) {
+    { householdConfirmation = false, householdWording = false, householdFirstTime = false } = {}) {
     assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
     assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
     const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
@@ -23775,7 +25020,7 @@ export async function GET(request: Request) {
     const port = marker.address().port;
     await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
     const publicOrigin = 'http://localhost:' + port;
-    const context = { phase: 'before', questionsOnly, pageRetry, automaticReceipts, realDocuments, householdConfirmation, householdWording,
+    const context = { phase: 'before', questionsOnly, pageRetry, automaticReceipts, realDocuments, householdConfirmation, householdWording, householdFirstTime,
       backend: null, documents: null, files: [], saved: null,
       requests: [], receiptRequests: [], dropNextSave: false, failNextReceiptRecord: false, hostGenerations: [], fileEvidence: [],
       checks: { consentAccepted: false, fileChecks: {} } };
@@ -23859,7 +25104,7 @@ export async function GET(request: Request) {
         jointReturn: 'no', otherClaimant: 'no' });
       const householdPerson = name => ({ id: randomUUID(), name, relationship: 'child', birthDate: '2015-06-20',
         monthsAtHome: 12, disabled: 'no', selfSupport: 'no' });
-      const answers = householdConfirmation ? { filingStatus: 'single', residenceState: 'TX', dependentCount: 2,
+      const answers = householdFirstTime ? created.answers : householdConfirmation ? { filingStatus: 'single', residenceState: 'TX', dependentCount: 2,
         guided: { questionnaireVersion: created.answers.guided.questionnaireVersion, hasDependents: 'yes',
           dependents: [householdPerson('Fictional Alex'), householdPerson('Fictional Taylor')], business: 'no', has1099Forms: 'no' } }
         : { filingStatus: 'headOfHousehold', residenceState: realDocuments ? 'TX' : 'CA', dependentCount: 2,
@@ -23868,7 +25113,11 @@ export async function GET(request: Request) {
           qualifyingPerson: 'child', homeCosts: 'yes', wages: 'yes', employers: [employer],
           business: 'yes', businesses: [{ ...business, ...(automaticReceipts ? { vehicleUse: 'no' } : {}) }],
           has1099Forms: 'yes', forms1099 } };
-      if (automaticReceipts) {
+      if (householdFirstTime) {
+        assert.deepEqual(created.answers, { filingStatus: null, residenceState: null, dependentCount: null,
+          guided: { questionnaireVersion: created.answers.guided.questionnaireVersion } });
+        context.saved = structuredClone(created);
+      } else if (automaticReceipts) {
         let expectedRevision = created.revision;
         if (realDocuments) {
           // The configured real Case is an existing empty draft. Use the same
@@ -23983,7 +25232,8 @@ export async function GET(request: Request) {
         } finally { await relay.close(); }
         return;
       }
-      const phases = householdWording ? ['before'] : ['before', 'after'];
+      const singlePhase = householdWording || householdFirstTime;
+      const phases = singlePhase ? ['before'] : ['before', 'after'];
       for (const phase of phases) {
         context.phase = phase;
         if (phase === 'after') {
@@ -24006,12 +25256,12 @@ export async function GET(request: Request) {
           } });
         await assert.rejects(access(context.hostGenerations.at(-1).temporaryDirectory), { code: 'ENOENT' });
       }
-      if (!householdWording) assert.notEqual(context.hostGenerations[0].pid, context.hostGenerations[1].pid);
+      if (!singlePhase) assert.notEqual(context.hostGenerations[0].pid, context.hostGenerations[1].pid);
       const finalCounts = await context.backend.counts();
       await context.backend.close();
       assert.ok(context.backend.generations.every(generation => generation.exitedAt && generation.exitCode === 0));
       proof = {
-        caseId: guidedIntakeCaseId, actualNextRestart: !householdWording, actualNativeBackendRestart: !householdWording,
+        caseId: guidedIntakeCaseId, actualNextRestart: !singlePhase, actualNativeBackendRestart: !singlePhase,
         ...(questionsOnly ? { questionnaireMode: 'questions-only' } : {}), automaticReceipts, realDocuments,
         sameBrowserOrigin: publicOrigin, sameNativeSession: true,
         ...(realDocuments ? { samePrivateQuarantineAcrossRestart: true } : { sameDurableMockRoot: true }),
@@ -24408,9 +25658,10 @@ export async function GET(request: Request) {
       return;
     }
     const namedHousehold = process.env.JAMBO_ACCOUNT_NAMED_HOUSEHOLD;
-    if (namedHousehold === '1' || namedHousehold === 'wording') {
+    if (namedHousehold === '1' || namedHousehold === 'wording' || namedHousehold === 'first-time') {
       assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for named Household confirmation.');
-      await runNativeGuidedDatabase(false, true, true, false, { householdConfirmation: true, householdWording: namedHousehold === 'wording' });
+      await runNativeGuidedDatabase(false, true, true, false, { householdConfirmation: true,
+        householdWording: namedHousehold === 'wording', householdFirstTime: namedHousehold === 'first-time' });
       return;
     }
     if (process.env.JAMBO_ACCOUNT_QUESTIONS_ONLY === '1') {

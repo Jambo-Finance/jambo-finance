@@ -10,6 +10,7 @@ import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createFixture } from './fixture.mjs';
 import { copyIntakeMigrationPrefix } from './migration-prefix.mjs';
 import { createRuntime } from './runtime.mjs';
@@ -17,7 +18,7 @@ import { createClientCaseConversationRuntime } from './client-case-conversation-
 import { captureReplacementNeededBrowserMail, captureReviewReadyBrowserMail, loadCaseNotificationEngine,
   prepareDocumentRequestBrowserMail, prepareReplacementNeededBrowserMail, prepareReviewReadyBrowserMail } from './case-notification-runtime.mjs';
 import { buildPgBossQueueGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
-import { buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
+import { buildFinanceRegistrarGrantStatements, buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const appRequire = createRequire(path.join(app, 'package.json'));
@@ -64,10 +65,38 @@ function additionalDocumentGrants(role, options) {
   return buildNeonDocumentGrantStatements(role, 'web', options).filter(statement => !existing.has(statement));
 }
 
-export async function installPreparationQuoteFixture(owner, webRole, { routes }) {
+async function assertDisposableCaseOwner(owner) {
   assert.match(owner.options.host, /^\/(?:private\/)?tmp\/tax-filing-case-schema-[a-zA-Z0-9]+$/);
   assert.equal(owner.options.user, 'tax_filing_case_schema_fixture');
   assert.equal((await owner.query('SELECT inet_server_addr() AS address')).rows[0].address, null);
+}
+
+export async function installFixtureFeeTables(owner, webRole, office) {
+  await assertDisposableCaseOwner(owner);
+  const files = ['0043_tax_filing_case_preparation_fees.sql'];
+  if (office) files.push('0046_tax_filing_case_preparation_fee_evidence.sql');
+  for (const name of files) await owner.query(await readFile(path.join(migrationsFolder, name), 'utf8'));
+  const options = { preparationFees: true, ...(office ? { preparationFeeEvidence: true } : {}) };
+  for (const grant of additionalDocumentGrants(webRole, options)) await owner.query(grant);
+}
+
+export async function openFixtureFeeRegistrar(owner) {
+  await assertDisposableCaseOwner(owner);
+  const role = 'fixture_preparation_fee_registrar';
+  await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+  for (const statement of buildFinanceRegistrarGrantStatements(role)) await owner.query(statement);
+  return new Pool({ ...owner.options, user: role, max: 1, application_name: 'preparation_fee_registrar_fixture' });
+}
+
+export async function grantFixtureFeeAccess(tx, caseId, id, userId, scope, grantorId) {
+  assert.notEqual(userId, grantorId);
+  await tx.execute(sql`INSERT INTO tax_filing_case_preparation_fee_grant
+    (id,case_id,user_id,membership_revision,scope,granted_by_user_id,granted_at,expires_at)
+    VALUES(${id},${caseId},${userId},1,${scope},${grantorId},clock_timestamp(),clock_timestamp()+interval '1 hour')`);
+}
+
+export async function installPreparationQuoteFixture(owner, webRole, { routes }) {
+  await assertDisposableCaseOwner(owner);
   if (routes) {
     for (const migration of ['0039_tax_filing_case_file_requests', '0040_tax_filing_case_file_request_instruction']) {
       await owner.query(await readFile(path.join(migrationsFolder, `${migration}.sql`), 'utf8'));
@@ -80,6 +109,7 @@ export async function installPreparationQuoteFixture(owner, webRole, { routes })
     if (existing && (await owner.query('SELECT to_regclass($1) AS name', [existing[1]])).rows[0].name) continue;
     await owner.query(statement);
   }
+  await owner.query(await readFile(path.join(migrationsFolder, '0052_tax_filing_founder_offer.sql'), 'utf8'));
   for (const statement of additionalDocumentGrants(webRole, { preparationQuotes: true })) {
     if (statement.includes('"tax_filing_preparation_quote_event"')) await owner.query(statement);
   }
@@ -238,10 +268,14 @@ async function restoreJointW2Inventory(root, joint, storage) {
     [{ uploadRequestId, documentReceipt: file }]);
 }
 
-async function renderRestoredStaffW2(source, expectedSha256) {
-  const pdf = restoredStaffW2(source, expectedSha256);
+async function renderRestoredStaffW2(pdf) {
+  // The bundled macOS renderer may lack its font configuration. Prefer the
+  // installed Poppler for this fictional page only, retaining the PATH fallback.
+  const homebrew = '/opt/homebrew/bin/pdftoppm';
+  const renderer = process.platform === 'darwin' && await access(homebrew).then(() => true, () => false)
+    ? homebrew : 'pdftoppm';
   const png = await new Promise((resolve, reject) => {
-    const child = execFile('pdftoppm', ['-f', '1', '-l', '1', '-singlefile', '-scale-to', '1600', '-png', '-'], {
+    const child = execFile(renderer, ['-f', '1', '-l', '1', '-singlefile', '-scale-to', '1600', '-png', '-'], {
       encoding: 'buffer', timeout: 5000, maxBuffer: 4 * 1024 * 1024,
     }, (error, stdout, stderr) => {
       if (error) reject(error);
@@ -295,7 +329,9 @@ function jointPracticeDocuments(packageId, example, multipageReview = false) {
     `Primary W-2 wages: ${dollars(example.primaryW2.box1Cents)}; spouse wages: ${dollars(example.incomeScope.spouseIncomeCents)}`];
   const deductions = [`Joint standard deduction: ${dollars(expected.standardDeductionCents)}`,
     `Taxable income: ${dollars(expected.taxableIncomeCents)}`];
-  const notes = ['No Texas state return; no preparation fee agreed.', 'No actual agency filing or signature.'];
+  // Only the payer sees the agreement. Neither shared document carries its price.
+  const notes = [example.recordValues.agreedPreparationFeeCents === null
+    ? 'No Texas state return; no preparation fee agreed.' : 'No Texas state return.', 'No actual agency filing or signature.'];
   return [
     multipageReview ? ['return-copy', [...common, ...income, figures[0]],
       [[...common, ...deductions, figures[1]], [...common, ...figures.slice(2), ...notes]]]
@@ -303,6 +339,23 @@ function jointPracticeDocuments(packageId, example, multipageReview = false) {
     ['form-8879', [...common, 'Separate unsigned Form 8879 practice authorization', ...figures,
       'Both taxpayers unsigned; no PIN, signature or identity proof.', 'Practice confirmation is stored separately by Identity.']],
   ];
+}
+
+const practiceW2Sha256 = '74c85c0f78ba0c07b5e9a65a5d30621e1812c1516755f9fd451a6b4552a3322c';
+
+function practicePdf([kind, lines, additionalPages]) {
+  const bytes = fictionalFixturePdf(lines, { additionalPages });
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  return { kind, bytes, sha256, sizeBytes: bytes.length, contentType: 'application/pdf' };
+}
+
+async function registerPracticeArtifact(client, caseId, submissionId, preparedPackageId, kind,
+  { artifactId, artifactVersionId, sha256, sizeBytes }) {
+  await client.query(`INSERT INTO tax_filing_case_reviewed_return_artifact
+    (case_id,source_submission_id,prepared_package_id,artifact_id,artifact_version_id,kind,sha256,size_bytes,content_type,storage_locator,checked_at,retention_active)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'application/pdf',$9::jsonb,clock_timestamp(),true)`,
+  [caseId, submissionId, preparedPackageId, artifactId, artifactVersionId, kind, sha256, sizeBytes,
+    JSON.stringify({ provider: 'local-reviewed-return', artifactVersionId })]);
 }
 
 async function prepareReviewedReturnTables(owner, role, { practiceFiling, practiceSigningInvitation, practiceVerification } = {}) {
@@ -469,28 +522,31 @@ async function registerReviewedReturnPracticePair({ owner, documentRoot, caseId,
     assert.equal(access.length, 1);
     if (californiaFilingReplacement) assert.equal(access[0].role, 'staff');
     const artifacts = {};
-    for (const [kind, lines, additionalPages] of definitions) {
-      const artifactId = randomUUID(), artifactVersionId = randomUUID(), bytes = fictionalFixturePdf(lines, { additionalPages });
-      const sha256 = createHash('sha256').update(bytes).digest('hex'), filename = path.join(directory, artifactVersionId + '.pdf');
+    for (const definition of definitions) {
+      const { kind, bytes, sha256, sizeBytes, contentType } = practicePdf(definition);
+      const artifactId = randomUUID(), artifactVersionId = randomUUID();
+      const filename = path.join(directory, artifactVersionId + '.pdf');
       await writeFile(filename, bytes, { mode: 0o600, flag: 'wx' }); ownedFiles.push(filename);
-      await connection.query(`INSERT INTO tax_filing_case_reviewed_return_artifact
-        (case_id,source_submission_id,prepared_package_id,artifact_id,artifact_version_id,kind,sha256,size_bytes,content_type,storage_locator,checked_at,retention_active)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,'application/pdf',$9::jsonb,clock_timestamp(),true)`,
-      [caseId, selection.submissionId, preparedPackageId, artifactId, artifactVersionId, kind, sha256, bytes.length,
-        JSON.stringify({ provider: 'local-reviewed-return', artifactVersionId })]);
-      artifacts[kind] = { artifactId, artifactVersionId, sha256, sizeBytes: bytes.length, contentType: 'application/pdf' };
+      artifacts[kind] = { artifactId, artifactVersionId, sha256, sizeBytes, contentType };
+      await registerPracticeArtifact(connection, caseId, selection.submissionId, preparedPackageId, kind, artifacts[kind]);
     }
+    const quotedDraft = jointPractice?.example.recordValues.agreedPreparationFeeCents != null;
     const grants = filingStage === 'corrected' || texasCorrection ? []
+      : quotedDraft && !jointPractice.approve ? [['record', staff.userId, 1]]
       : [['record', staff.userId, 1], ['review', staff.userId, 1], ['client', clientUserId, null]];
     for (const [scope, userId, membershipRevision] of grants) {
       await connection.query(`INSERT INTO tax_filing_case_reviewed_return_grant
         (case_id,user_id,scope,membership_revision,granted_by_user_id,expires_at)
         VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '1 hour')`, [caseId, userId, scope, membershipRevision, staff.grantedByUserId]);
     }
-    if (jointPractice) {
+    if (jointPractice && (!quotedDraft || jointPractice.approve)) {
       // Case participation is a separate prerequisite. The spouse gets no ordinary reviewed-return grant.
       await connection.query(`INSERT INTO tax_filing_case_client_access (tax_filing_case_id,user_id,granted_by_user_id)
-        VALUES($1,$2,$3)`, [caseId, jointPractice.spouseUserId, staff.grantedByUserId]);
+        VALUES($1,$2,$3) ON CONFLICT (tax_filing_case_id,user_id) DO NOTHING`,
+      [caseId, jointPractice.spouseUserId, staff.grantedByUserId]);
+      const active = await connection.query(`SELECT 1 FROM tax_filing_case_client_access
+        WHERE tax_filing_case_id=$1 AND user_id=$2 AND revoked_at IS NULL FOR SHARE`, [caseId, jointPractice.spouseUserId]);
+      assert.equal(active.rowCount, 1);
     }
     await connection.query('COMMIT');
     return { preparedPackageId, returnCopy: artifacts['return-copy'], form8879: artifacts['form-8879'] };
@@ -698,10 +754,164 @@ function replacementTables(load) {
 }
 
 /** Fictional approvals only. The mounted handlers still check saved evidence. */
+export async function seedRouteAssurance(owner, person) {
+  assert.equal(owner.options.user, 'tax_filing_case_schema_fixture');
+  assert.match(owner.options.host, /^\/tmp\/tax-filing-case-schema-[a-zA-Z0-9]+$/);
+  const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
+  await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,
+    recovery_codes_version=$3,recovery_codes_acknowledged_version=$3 WHERE id=$1`,
+  [person.userId, authenticatorVersion, recoveryVersion]);
+  await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+    VALUES($1,$2,'synthetic-unused-secret','synthetic-unused-encrypted-codes',true)`, [randomUUID(), person.userId]);
+  await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+    factor_authenticator_version=$2,factor_recovery_codes_version=NULL,factor_passkey_id=NULL WHERE id=$1`,
+  [person.sessionId, authenticatorVersion]);
+}
+
+function savedQuoteSelection(approvedReceipt, staffControls = false) {
+  if (staffControls) return process.env.JAMBO_CASE_STAFF_CONTROLS === '1' && approvedReceipt === true;
+  return process.env.JAMBO_TEST_SECTION === 'preparation-quoted-return';
+}
+
+export async function withSavedPriceApproval(work, { assignedFounder = false } = {}) {
+  assert.equal(typeof work, 'function');
+  assert.ok(savedQuoteSelection(true) && process.env.JAMBO_JOINT_BROWSER === 'development-populated'
+    && process.env.JAMBO_CASE_SAVED_W2_PRICE !== '1');
+  return withApprovedReceipt(work, assignedFounder);
+}
+
+function checkStaffOrigin(publicOrigin) {
+  const location = new URL(publicOrigin);
+  assert.equal(location.origin, publicOrigin);
+  assert.equal(location.protocol, 'http:');
+  assert.equal(location.hostname, 'localhost');
+  assert.ok(location.port && location.port !== '3000');
+  return location;
+}
+
+// Only the Staff suite receives these functions. Never serialize the callback or expose it over HTTP.
+export async function withStaffCaseControls({ publicOrigin }, work) {
+  checkStaffOrigin(publicOrigin);
+  assert.ok(savedQuoteSelection(typeof work === 'function', true));
+  return withApprovedReceipt(work, true, publicOrigin);
+}
+
+async function withApprovedReceipt(work, assignedFounder, publicOrigin) {
+  const staffControls = publicOrigin !== undefined;
+  const report = JSON.parse(await readFile(new URL(
+    '../../../../docs/output/.tmp/account-browser/run-Z5mhqZ/review.json', import.meta.url), 'utf8'));
+  const fixture = await createSubmissionIntakeFixture({ documentSafety: true });
+  const owner = fixture.pool;
+  const resources = new globalThis.AsyncDisposableStack();
+  resources.defer(async () => {
+    await fixture.close();
+    await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+  });
+  try {
+    const runtime = await createRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, nativeBrowserOrigin: publicOrigin ?? 'http://localhost:43891' });
+    resources.defer(() => runtime.close());
+    const savedStaffPreviewDirectory = staffControls ? path.join(fixture.directory, 'staff-preview') : undefined;
+    if (savedStaffPreviewDirectory) await mkdir(savedStaffPreviewDirectory, { mode: 0o700 });
+    let quoteDeployment;
+    const { ordinaryProof } = await createIntakeRuntime(fixture.runtimePool, {
+      fixtureOwnerPool: owner, currentRuntime: runtime, questions: true,
+      realDocumentConfiguration: { freshCustomer: true, ordinaryStaffHandoff: true, savedStaffReceipt: true, caseIds: [], assignedFounder,
+        staffControls, savedStaffPreviewDirectory,
+        readPreparationQuoteDeployment: () => quoteDeployment, configureQuoteDeployment(value) { quoteDeployment = value; } },
+      approvedReceipt: true,
+    });
+    const saved = await ordinaryProof.restoreSavedStaffReceipt(report);
+    const { taxFilingCaseId, submissionId, versionId, payer } = saved;
+    await seedRouteAssurance(owner, payer);
+    const input = { taxFilingCaseId, submissionId, selectedVersionIds: [versionId] };
+    const pickup = await ordinaryProof.pickupOrdinarySubmission(input);
+    await saved.verify(pickup);
+    const { started, approvedContext } = await ordinaryProof.continueOrdinaryPreparationFromQuote(input, payer.headers);
+    assert.equal(started.assignmentId, pickup.assignmentId);
+    if (staffControls) return await work(await ordinaryProof.staffControls({ saved, pickup, approvedContext, resources }));
+    return await work({ fixture, taxFilingCaseId, submissionId, primaryUserId: payer.userId,
+      preparerUserId: pickup.viewer.userId, record: approvedContext.record, assertAcceptedPreparationFee: approvedContext.assertAcceptedPreparationFee });
+  } finally { await resources.disposeAsync(); }
+}
+
+// The private test can publish independently checked evidence. Only the two
+// browser actions can turn that evidence into an invoice and a payment record.
+async function prepareStaffFeeControls({ owner, webRole, origin, load, resources, approvedContext }) {
+  const { caseId, staff, primary, policy, operatorUserId, record, runtime } = approvedContext;
+  const approval = { returnVersionId: record.version.returnVersionId, reviewRevision: record.reviewRevision };
+  const amount = { amountCents: 15000, currency: 'USD' };
+  const termsId = randomUUID(), providerAccountId = randomUUID(), providerInvoiceRef = randomUUID();
+  const issue = randomUUID(), reconcile = randomUUID();
+  await installFixtureFeeTables(owner, webRole, true);
+  const pool = await openFixtureFeeRegistrar(owner);
+  resources.defer(() => pool.end());
+  const registrar = drizzle({ client: pool });
+  await drizzle({ client: owner }).transaction(async tx => {
+    await grantFixtureFeeAccess(tx, caseId, issue, staff.userId, 'issue', operatorUserId);
+    await grantFixtureFeeAccess(tx, caseId, reconcile, staff.userId, 'reconcile', operatorUserId);
+  });
+  const { createPreparationFeeService, registerOfficePreparationFeeEvidenceInTransaction } =
+    load('server/tax-filing-cases/preparation-fee');
+  let cleared;
+  const fee = { caseId, lane: 'office', reviewedReturn: policy, termsId, providerAccountId, officeEvidence: { caseId },
+    checkoutOrigin: 'https://checkout.fixture.invalid',
+    async isRoutineSettlement(_tx, selected) { return !!cleared && isDeepStrictEqual(selected, cleared); } };
+  const { agreementId } = await createPreparationFeeService(fee).acceptOwnAgreement(primary.headers, {
+    taxFilingCaseId: caseId, expectedViewerUserId: primary.userId, expectedViewerSessionId: primary.sessionId,
+    ...approval, ...amount, termsId, requestId: randomUUID(), accepted: true,
+  });
+  const scope = { taxFilingCaseId: caseId, agreementId, providerInvoiceRef };
+  const invoice = { ...scope, requestId: randomUUID(), grantId: issue, kind: 'invoice', action: 'verify',
+    previousId: null, invoiceId: null, providerEvidenceRef: providerInvoiceRef };
+  const payment = { ...invoice, requestId: randomUUID(), grantId: reconcile, kind: 'event', providerEvidenceRef: randomUUID() };
+  async function register(command) {
+    const binding = await runtime.resolveCurrentSession(staff.headers);
+    const result = await registrar.transaction(tx => registerOfficePreparationFeeEvidenceInTransaction(tx, binding, command, {
+      ...fee, async readVerifiedEvidence(transaction, selected) {
+        const { kind, invoiceId, providerEvidenceRef } = command;
+        assert.deepEqual(selected, { ...scope, ...approval, termsId, providerAccountId, kind, invoiceId, providerEvidenceRef });
+        const [row] = (await transaction.execute(sql`SELECT clock_timestamp() AS instant`)).rows;
+        const occurredAt = new Date(row.instant);
+        if (kind === 'event') cleared = { ...scope, ...approval, ...amount, termsId, providerAccountId, invoiceId,
+          providerEvidenceRef, occurredAt, payerUserId: primary.userId, issuerUserId: staff.userId };
+        return { ...selected, ...amount, verifiedAt: occurredAt, occurredAt,
+          status: kind === 'event' ? 'settled' : null, checkout: null };
+      },
+    }));
+    assert.equal(result.evidenceId, command.requestId);
+    return { evidenceId: result.evidenceId, expectedGrantId: command.grantId };
+  }
+  async function registerSettlement() {
+    const { rows } = await owner.query(`SELECT id FROM tax_filing_case_preparation_fee_invoice
+      WHERE agreement_id=$1 AND provider_account_id=$2 AND provider_invoice_ref=$3 AND grant_id=$4
+        AND issued_by_user_id=$5 AND issued_by_session_id=$6`,
+    [agreementId, providerAccountId, providerInvoiceRef, issue, staff.userId, staff.sessionId]);
+    assert.equal(rows.length, 1, 'Record the verified invoice before registering settlement.');
+    return register({ ...payment, invoiceId: rows[0].id });
+  }
+  const { createReviewedReturnRequestHandler } = load('server/tax-filing-cases/reviewed-return-handler');
+  return { ...approval, registerInvoice: () => register(invoice), registerSettlement,
+    handler: createReviewedReturnRequestHandler({ origin, policy, staffOperations: { preparationFee: fee } }),
+    async verifyPayment() {
+      assert.ok(cleared);
+      const { rows } = await owner.query(`SELECT id, status FROM tax_filing_case_preparation_fee_event
+        WHERE invoice_id=$1 AND provider_account_id=$2 AND provider_evidence_ref=$3 AND grant_id=$4
+          AND actor_user_id=$5 AND actor_session_id=$6 AND amount_cents=15000 AND currency='USD'`,
+      [cleared.invoiceId, providerAccountId, payment.providerEvidenceRef, reconcile, staff.userId, staff.sessionId]);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, 'settled');
+      return { invoiceId: cleared.invoiceId, settlementId: rows[0].id };
+    } };
+}
+
 async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, documents, previewStorage, origin, approvalId, scopeKey,
   preassignedEligibility = false, jointBrowser = false, ordinaryFileRequest = false, jointW2Replacement = false, jointW2App = false,
-  configureQuoteDeployment }) {
+  configureQuoteDeployment, approvedReceipt, requestFounder, assignedFounder = Boolean(requestFounder), staffControls = false }) {
   assert.ok(runtime.prepareBrowserSignIn);
+  const quotedReceipt = !documents && !!configureQuoteDeployment && savedQuoteSelection(approvedReceipt, staffControls);
+  if (staffControls) assert.ok(quotedReceipt && assignedFounder && previewStorage && !preassignedEligibility && !jointW2Replacement);
+  assert.ok(!assignedFounder || (quotedReceipt && approvedReceipt === true && !preassignedEligibility)
+    || (requestFounder && ordinaryFileRequest && preassignedEligibility && jointW2Replacement));
   const host = owner.options.host;
   assert.ok(typeof host === 'string' && /^\/(?:private\/)?tmp\/tax-filing-case-schema-[a-zA-Z0-9]+$/.test(host));
   assert.equal((await owner.query('SELECT inet_server_addr() AS address')).rows[0].address, null);
@@ -717,13 +927,13 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       for (const statement of source.split('--> statement-breakpoint').filter(value => value.trim())) await connection.query(statement);
     });
   }
-  if (jointW2Replacement) {
-    assert.ok(preassignedEligibility && ordinaryFileRequest && !jointBrowser && !documents);
+  if (jointW2Replacement || staffControls) {
+    if (jointW2Replacement) assert.ok(preassignedEligibility && (ordinaryFileRequest || quotedReceipt) && !jointBrowser && !documents);
     await installFixtureTables(owner, generateDrizzleJson(replacementTables(load)));
   }
   const unusedProducerGrants = documents ? [] : buildPgBossQueueGrantStatements(webRole, 'producer');
   for (const statement of buildNeonDocumentGrantStatements(webRole, 'web', {
-    ordinaryIntakeStaffHandoff: true, requestedPageReplacement: jointW2Replacement,
+    ordinaryIntakeStaffHandoff: true, requestedPageReplacement: jointW2Replacement || staffControls,
   })) {
     if (!unusedProducerGrants.includes(statement)) await owner.query(statement);
   }
@@ -732,13 +942,19 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
   const reviewRuntime = load('server/tax-filing-cases/ordinary-intake-review-runtime');
   const actors = {};
   let seniorLogin;
-  for (const [name, role] of [['staff', 'staff'], ['primary', 'admin'], ['backup', 'admin']]) {
+  const retainFounder = actor => owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,
+    staff_status,can_handle_support,can_manage_support) VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`,
+  [actor.userId, randomUUID()]);
+  for (const [name, role] of [['staff', assignedFounder ? 'admin' : 'staff'], ['primary', 'admin'], ['backup', 'admin']]) {
+    if (assignedFounder && name === 'backup') {
+      actors.backup = actors.staff;
+      continue;
+    }
     const seeded = await runtime.seed();
-    // The backup approver only supplies the stored roster reference in the
-    // read-only case. Leave the native enrollment slot for the second Staff viewer.
-    // The joint app needs only the Staff actor and two taxpayers enrolled.
-    // Its admin rows are roster references, never browser users.
-    const rosterOnly = preassignedEligibility && name === 'backup' || (jointBrowser || ordinaryFileRequest) && role === 'admin';
+    // Keep enrollment slots for the people who actually sign in. Only the
+    // backup's roster ID is used for eligibility and the two quote setups.
+    const rosterOnly = (preassignedEligibility || configureQuoteDeployment) && name === 'backup'
+      || (jointBrowser || ordinaryFileRequest) && role === 'admin' && name !== 'staff';
     const enrollment = rosterOnly ? undefined : await runtime.prepareBrowserSignIn(seeded);
     const actor = enrollment?.person ?? seeded;
     if (jointW2App && name === 'staff') seniorLogin = enrollment;
@@ -746,9 +962,7 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     if (role === 'admin') {
       await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
         VALUES($1,'active',true,true)`, [actor.userId]);
-      await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,
-        staff_status,can_handle_support,can_manage_support) VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`,
-      [actor.userId, randomUUID()]);
+      if (!assignedFounder || name !== 'staff' || requestFounder) await retainFounder(actor);
     }
     actors[name] = actor;
   }
@@ -763,24 +977,28 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       requiredAssenters: ['primary', 'spouse'] },
     consent: { policyVersion: 'ordinary-consent-v1', contentSha256: model.digest('Fictional consent only'),
       requiredAssenters: ['primary', 'spouse'] } };
-  const qualificationId = randomUUID();
   await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
     (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
     VALUES($1,$2,1,2026,3,$3,$4::jsonb,$5::jsonb,$6::jsonb,'approved',$7)`,
   [rule.id, rule.key, rule.checklistVersion, JSON.stringify(rule.states), JSON.stringify(rule.filingStatuses), JSON.stringify(definition), rule.reviewReference]);
-  await owner.query(`INSERT INTO tax_filing_preparation_worker(user_id,membership_revision,scope_key,level)
-    VALUES($1,1,$2,'senior')`, [actors.staff.userId, scopeKey]);
-  await owner.query(`INSERT INTO tax_filing_preparation_access_review
-    (id,user_id,membership_revision,scope_key,reference,worksite,expires_at,approved_at,
-      approved_by_user_id,approved_by_session_id,approval_request_id)
-    VALUES($1,$2,1,$3,'Fictional ordinary proof qualification','Owned disposable fixture',clock_timestamp()+interval '1 day',
-      clock_timestamp(),$4,$5,$6)`, [qualificationId, actors.staff.userId, scopeKey,
-    actors.primary.userId, actors.primary.sessionId, randomUUID()]);
+  if (!assignedFounder) {
+    await owner.query(`INSERT INTO tax_filing_preparation_worker(user_id,membership_revision,scope_key,level)
+      VALUES($1,1,$2,'senior')`, [actors.staff.userId, scopeKey]);
+    await owner.query(`INSERT INTO tax_filing_preparation_access_review
+      (id,user_id,membership_revision,scope_key,reference,worksite,expires_at,approved_at,
+        approved_by_user_id,approved_by_session_id,approval_request_id)
+      VALUES($1,$2,1,$3,'Fictional ordinary proof qualification','Owned disposable fixture',clock_timestamp()+interval '1 day',
+        clock_timestamp(),$4,$5,$6)`, [randomUUID(), actors.staff.userId, scopeKey,
+      actors.primary.userId, actors.primary.sessionId, randomUUID()]);
+  }
+  // The same independent operator issues the grants in either founder position.
+  const [primaryId, backupId] = requestFounder === 'primary'
+    ? [actors.staff.userId, actors.primary.userId] : [actors.primary.userId, actors.backup.userId];
   await owner.query(`INSERT INTO tax_filing_case_intake_release_approval
     (id,revision,scope_key,profile,profile_sha256,approved_by_user_id,approval_reference,
       primary_approver_id,backup_approver_id,operations_user_id,starts_at,expires_at)
-    VALUES($1,1,$2,$3::jsonb,$4,$5,$6,$5,$7,$5,clock_timestamp(),clock_timestamp()+interval '1 day')`,
-  [approvalId, scopeKey, JSON.stringify(profile), model.digest(profile), actors.primary.userId, randomUUID(), actors.backup.userId]);
+    VALUES($1,1,$2,$3::jsonb,$4,$5,$6,$7,$8,$5,clock_timestamp(),clock_timestamp()+interval '1 day')`,
+  [approvalId, scopeKey, JSON.stringify(profile), model.digest(profile), actors.primary.userId, randomUUID(), primaryId, backupId]);
   const selected = await reviewRuntime.getOrdinaryIntakeReviewRuntime(origin);
   assert.ok(selected?.forOwnReview, 'The real selected ordinary review runtime must compose.');
   const pickupPolicy = await reviewRuntime.getOrdinaryPreparationPickupPolicy(origin);
@@ -850,7 +1068,8 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     const old = admitted.get(caseId);
     if (old) {
       assert.deepEqual(old.scope, captured.scope); assert.equal(old.file.versionId, versionId);
-      return { approvalId, caseAuthorityId: old.id, versionId, scopeSha256: old.scope.scopeSha256 };
+      return { approvalId, caseAuthorityId: old.id, versionId, scopeSha256: old.scope.scopeSha256,
+        primaryUserId: old.userId, spouseUserId: old.evidence.spouse.taxpayerUserId };
     }
     const evidence = ordinaryEvidence(captured.userId, captured.scope);
     const id = randomUUID();
@@ -868,7 +1087,20 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
         VALUES($1,$2,$3,1,$4,'Fictional exact ordinary Staff review')`, [randomUUID(), caseId, actors.staff.userId, actors.primary.userId]);
     });
     admitted.set(caseId, { ...captured, id, evidence });
-    return { approvalId, caseAuthorityId: id, versionId, scopeSha256: captured.scope.scopeSha256 };
+    return { approvalId, caseAuthorityId: id, versionId, scopeSha256: captured.scope.scopeSha256,
+      primaryUserId: captured.userId, spouseUserId: evidence.spouse.taxpayerUserId };
+  }
+  async function allowFixtureW2Review(transaction, taxFilingCaseId, userId, sourceId, versionId, canReplace = false) {
+    await transaction.execute(sql`INSERT INTO tax_filing_preparation_fact_review_grant
+      (id,case_id,reviewer_user_id,membership_revision,person,source_id,form_number,can_record,can_correct,can_approve,
+        can_request_replacement,granted_by_user_id,grant_reason,expires_at)
+      VALUES (${randomUUID()},${taxFilingCaseId},${userId},1,'primary',${sourceId},1,true,false,false,
+        ${canReplace},
+        ${actors.primary.userId},'Fictional eligibility check',clock_timestamp()+interval '1 hour')`);
+    await transaction.execute(sql`INSERT INTO tax_filing_case_document_preview_grant
+      (id,tax_filing_case_id,version_id,user_id,membership_revision,purpose,granted_by_user_id,grant_reason,expires_at)
+      VALUES (${randomUUID()},${taxFilingCaseId},${versionId},${userId},1,'preview',${actors.primary.userId},
+        'Fictional eligibility check',clock_timestamp()+interval '1 hour')`);
   }
   async function restoreSavedStaffReceipt(report, jointApp) {
     if (jointApp) {
@@ -880,13 +1112,25 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     assert.equal(report.flows.length, 1);
     const [flow] = report.flows;
     assert.equal(flow.case, 'joint-tx');
-    assert.ok(flow.assignedStaffRead?.queueConfirmedAssignment && flow.assignedStaffRead.sameReceipt);
-    const { taxFilingCaseId, submissionId, selectedVersionIds } = flow.assignedStaffRead;
+    const populated = quotedReceipt && approvedReceipt === true;
+    const taxFilingCaseId = flow.registration.caseId;
+    const { submissionId, selectedVersionIds } = flow.assignedStaffRead;
+    assert.ok(flow.assignedStaffRead.sameReceipt);
+    if (populated) {
+      assert.equal(taxFilingCaseId, 'f3f113cb-f167-4c8f-a7d7-d241c78c862e');
+      assert.equal(submissionId, 'd57a67d2-b3dd-4c72-ab91-e375e10edbae');
+      assert.equal(flow.quoteAndStart.assignmentId, flow.assignedStaffRead.assignmentId);
+      assert.equal(flow.quoteAndStart.submissionId, submissionId);
+      assert.equal(flow.quoteAndStart.agreedPreparationFeeCents, 15000);
+      assert.equal(flow.submission.reopenedOriginalReceipt, true);
+    } else {
+      assert.equal(flow.assignedStaffRead.taxFilingCaseId, taxFilingCaseId);
+      assert.ok(flow.assignedStaffRead.queueConfirmedAssignment);
+    }
     const { revision } = flow.submission;
     const [upload] = flow.uploads;
     const { source, versionId, uploadRequestId, sha256 } = upload;
     assert.equal(flow.uploads.length, 1);
-    assert.equal(taxFilingCaseId, flow.registration.caseId);
     assert.equal(submissionId, flow.submission.id);
     assert.equal(revision, 9);
     assert.equal(flow.worker.outcome, 'safe');
@@ -898,13 +1142,23 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     for (const id of [taxFilingCaseId, submissionId, versionId, uploadRequestId, flow.registration.startRequestId, source.id]) {
       assert.match(id, uuid);
     }
-    assert.equal(sha256, '32cac6f922649c08b0f1e658c10d2afdb6467a41d6bacbeb7925afc8d8152bf9',
-      'The retained PDF hash fixes the previously checked fictional 779-byte source.');
+    let sizeBytes = 779, pdf;
+    if (populated) {
+      assert.equal(versionId, 'd52f5e75-109f-4d90-a71a-55c5eceef4e0');
+      assert.equal(sha256, practiceW2Sha256);
+      assert.equal(upload.preparedJointW2, true);
+      pdf = await readFile(new URL('../../../../docs/output/.tmp/account-browser/texas-joint-w2-iXfJG4/fictional-2026-texas-joint-w2.pdf', import.meta.url));
+      assert.equal(createHash('sha256').update(pdf).digest('hex'), sha256);
+      sizeBytes = pdf.length;
+    } else {
+      assert.equal(sha256, '32cac6f922649c08b0f1e658c10d2afdb6467a41d6bacbeb7925afc8d8152bf9',
+        'The retained PDF hash fixes the previously checked fictional 779-byte source.');
+    }
     const sentAt = new Date(report.completedAt);
     assert.equal(sentAt.toISOString(), report.completedAt);
     const documentId = createHash('sha256').update(JSON.stringify([taxFilingCaseId, 'w2', 'primary',
       source.type, source.id, source.record])).digest('hex');
-    const fileReceipt = { versionId, receipt: { documentId, versionId, sha256, sizeBytes: 779, state: 'received' },
+    const fileReceipt = { versionId, receipt: { documentId, versionId, sha256, sizeBytes, state: 'received' },
       kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole', caption: null,
       contentType: 'application/pdf', source };
     const seededClient = await runtime.seed();
@@ -930,13 +1184,14 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     const attemptId = randomUUID(), leaseToken = randomUUID();
     const preview = previewStorage ? {
       previewId: attemptId, sourceSha256: sha256, sourceSizeBytes: fileReceipt.receipt.sizeBytes, reconstructed: true,
-      page: await previewStorage.publishDerivative(attemptId, 1, await renderRestoredStaffW2(source, sha256)),
+      page: await previewStorage.publishDerivative(attemptId, 1, await renderRestoredStaffW2(pdf ?? restoredStaffW2(source, sha256))),
     } : undefined;
-    const checkedPage = preview?.page ?? (preassignedEligibility ? {
+    const checkedPage = preview?.page ?? (preassignedEligibility || quotedReceipt ? {
       id: model.digest([attemptId, 1]), sha256: model.digest('fictional eligibility metadata'),
       page: 1, sizeBytes: 32, contentType: 'image/png',
     } : undefined);
-    const previewGrantId = preview ? randomUUID() : undefined;
+    // The priced case receives both permissions only after the founder picks it up.
+    const previewGrantId = preview && !staffControls ? randomUUID() : undefined;
     const savedAssignmentId = preassignedEligibility || jointApp ? randomUUID() : undefined;
     let unassigned;
     if (preassignedEligibility) {
@@ -1008,7 +1263,7 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
         ...(!jointApp && { ordinaryAuthority }) };
       const reviewToken = model.digest(jointApp
         ? { review: snapshot, ruleSetVersion: selected.snapshot.ruleSetVersion, taxSlayerMappingVersion: selected.snapshot.taxSlayerMappingVersion }
-        : jointW2Replacement
+        : jointW2Replacement || quotedReceipt
           ? { review: { ...snapshot, ordinaryAuthority: undefined }, ordinaryAuthority, rules: selected.snapshot.ruleSetVersion, mapping: null }
           : { review: snapshot, rules: selected.snapshot.ruleSetVersion });
       await transaction.execute(sql`INSERT INTO tax_filing_case_guided_intake_handoff
@@ -1043,7 +1298,7 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
         VALUES (${taxFilingCaseId},${submissionId},${authorityId},${ordinaryAuthority.sha256})`);
       await transaction.execute(sql`INSERT INTO tax_filing_preparation_case
         (case_id,scope_key,review_mode,consent_current,readiness_current,primary_approver_id,backup_approver_id,operations_user_id)
-        VALUES (${taxFilingCaseId},${scopeKey},'delegated',true,true,${actors.primary.userId},${actors.backup.userId},${actors.primary.userId})`);
+        VALUES (${taxFilingCaseId},${scopeKey},'delegated',true,true,${primaryId},${backupId},${actors.primary.userId})`);
       if (savedAssignmentId && unassigned) {
         await transaction.execute(sql`INSERT INTO tax_filing_preparation_pickup
           (id,case_id,worker_id,worker_revision,state,requested_at,decided_at)
@@ -1053,16 +1308,8 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
           (tax_filing_case_id,reviewer_user_id,membership_revision,granted_by_user_id,grant_reason)
           VALUES (${taxFilingCaseId},${unassigned.userId},1,${actors.primary.userId},'Fictional eligibility check')`);
         for (const { userId } of [actors.staff, unassigned]) {
-          await transaction.execute(sql`INSERT INTO tax_filing_preparation_fact_review_grant
-            (id,case_id,reviewer_user_id,membership_revision,person,source_id,form_number,can_record,can_correct,can_approve,
-              can_request_replacement,granted_by_user_id,grant_reason,expires_at)
-            VALUES (${randomUUID()},${taxFilingCaseId},${userId},1,'primary',${source.id},1,true,false,false,
-              ${jointW2Replacement && userId === actors.staff.userId},
-              ${actors.primary.userId},'Fictional eligibility check',clock_timestamp()+interval '1 hour')`);
-          await transaction.execute(sql`INSERT INTO tax_filing_case_document_preview_grant
-            (id,tax_filing_case_id,version_id,user_id,membership_revision,purpose,granted_by_user_id,grant_reason,expires_at)
-            VALUES (${randomUUID()},${taxFilingCaseId},${versionId},${userId},1,'preview',${actors.primary.userId},
-              'Fictional eligibility check',clock_timestamp()+interval '1 hour')`);
+          await allowFixtureW2Review(transaction, taxFilingCaseId, userId, source.id, versionId,
+            jointW2Replacement && userId === actors.staff.userId);
         }
       }
     });
@@ -1088,7 +1335,7 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       // Keep all four sessions independent. The first three consumed the native
       // two-factor enrollment allowance for this loopback address.
       let jointW2;
-      if (jointW2Replacement) {
+      if (jointW2Replacement && !quotedReceipt && !requestFounder) {
         await delay(10_100);
         const enrolledSpouse = (await runtime.prepareBrowserSignIn(spouse)).person;
         const actor = ({ userId, sessionId, headers }) => ({ userId, sessionId, headers });
@@ -1114,6 +1361,9 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       const state = await savedState();
       return { ...input, versionId, revision, sourceId: source.id, assignmentId: savedAssignmentId,
         ...(jointW2 ? { jointW2 } : {}),
+        ...(requestFounder ? { requestProof: { owner, load, pickupPolicy, approvalId, staff: actors.staff, unassigned } } : {}),
+        ...(jointW2Replacement && quotedReceipt ? { correction: { load, rule, intake, fileReceipt, client, scope, evidence,
+          worker: actors.staff, administrator: actors.primary, other: unassigned } } : {}),
         viewer: { userId, sessionId }, browserCookie: headers.get('cookie'),
         unassigned: { viewer: { userId: unassigned.userId, sessionId: unassigned.sessionId }, browserCookie: unassigned.headers.get('cookie') },
         ...(ordinaryFileRequest ? { recipient: { userId: client.userId, browserCookie: client.headers.get('cookie') } } : {}),
@@ -1146,6 +1396,15 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
             operation: 'confirmCompleteness', input_id: submissionId, pickup_id: savedAssignmentId });
         } };
     }
+    if (quotedReceipt) admitted.set(taxFilingCaseId, { id: authorityId, userId: client.userId, file: fileReceipt, scope, evidence });
+    if (assignedFounder) {
+      // An Admin label and the exact Intake grant alone cannot qualify a preparer.
+      const refused = await staffRequest({ pathname: '/api/staff-workspace/preparation', method: 'POST', headers,
+        body: { operation: 'pickup', input: { caseId: taxFilingCaseId, requestId: randomUUID(),
+          expectedViewerUserId: userId, expectedViewerSessionId: sessionId } } });
+      assert.equal(refused.status, 403);
+      await retainFounder(actors.staff);
+    }
     const queue = await staffRequest({ pathname: '/api/staff-workspace/preparation', method: 'POST', headers, body: { operation: 'read' } });
     assert.equal(queue.status, 200);
     assert.ok(queue.value.data.available.some(row => row.caseId === taxFilingCaseId));
@@ -1153,7 +1412,9 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       body: { operation: 'read', input } });
     assert.equal(denied.status, 403);
     return { ...input, versionId, revision, viewer: { userId, sessionId }, browserCookie: headers.get('cookie'),
-      ...(preview ? { preview, async revokeCheckedPreview() {
+      ...(quotedReceipt ? { payer: client, spouseUserId: spouse.userId, sourceId: source.id } : {}),
+      ...(preview ? { preview } : {}),
+      ...(previewGrantId ? { async revokeCheckedPreview() {
         const changed = await owner.query(`UPDATE tax_filing_case_document_preview_grant
           SET revoked_at=clock_timestamp(),revoked_by_user_id=$2,revocation_reason='Synthetic exact preview withdrawal'
           WHERE id=$1 AND tax_filing_case_id=$3 AND version_id=$4 AND revoked_at IS NULL RETURNING id`,
@@ -1193,8 +1454,99 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     assert.ok(!queue.mine.some(row => row.caseId === input.taxFilingCaseId));
     return { viewer, browserCookie: headers.get('cookie') };
   }
+  async function recordQuotedDraft({ taxFilingCaseId: caseId, submissionId, selectedVersionIds }, started,
+    primary, spouseLogin, agreedPreparationFeeCents) {
+    const clientUserId = primary.userId, spouseUserId = spouseLogin.person.userId;
+    const { jointTexasExample2026: sample } = await import('../tax-practice.test.mjs');
+    const example = { ...sample, recordValues: { ...sample.recordValues, agreedPreparationFeeCents } };
+    const { results } = example.recordValues;
+    const documentRoot = path.join(host, 'native-private-documents');
+    await mkdir(documentRoot, { mode: 0o700, recursive: true });
+    await prepareReviewedReturnTables(owner, webRole, { practiceVerification: !!approvedReceipt });
+    const staff = actors.staff;
+    const pair = await registerReviewedReturnPracticePair({ owner, documentRoot, caseId, clientUserId,
+      selection: { submissionId, documentVersionIds: selectedVersionIds },
+      staff: { userId: staff.userId, assignmentId: started.assignmentId, grantedByUserId: actors.primary.userId },
+      jointPractice: { spouseUserId, example, multipageReview: true, approve: !!approvedReceipt } });
+    // The fixture's uncompressed PDFs and local custody stand in for a provider export.
+    async function verifyCopy(artifact) {
+      const bytes = await readFile(path.join(documentRoot, 'reviewed-return', artifact.artifactVersionId + '.pdf'));
+      assert.equal(bytes.length, artifact.sizeBytes);
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), artifact.sha256);
+      const source = bytes.toString('latin1');
+      assert.match(source, /Practice refund: \$1,000\.00/);
+      assert.doesNotMatch(source, /fee|\$150\.00/i);
+      return source.match(/\/Type \/Page\b/g).length;
+    }
+    const returnPages = await verifyCopy(pair.returnCopy), formPages = await verifyCopy(pair.form8879);
+    const policy = { practiceCases: [], deployment: {
+      scopes: [{ scopeKey, taxYear: example.taxYear, requiredStateCodes: example.expectedServerRequiredStateCodes }],
+      admitsArtifact(row) {
+        const expected = { 'return-copy': pair.returnCopy, 'form-8879': pair.form8879 }[row.kind];
+        return !!expected && row.caseId === caseId && row.sourceSubmissionId === submissionId
+          && row.preparedPackageId === pair.preparedPackageId && row.artifactId === expected.artifactId
+          && row.artifactVersionId === expected.artifactVersionId && row.sizeBytes === expected.sizeBytes
+          && row.sha256 === expected.sha256 && row.contentType === expected.contentType
+          && row.storageLocator.provider === 'local-reviewed-return' && row.storageLocator.artifactVersionId === row.artifactVersionId;
+      },
+    } };
+    const service = load('server/tax-filing-cases/reviewed-return');
+    const viewer = { taxFilingCaseId: caseId, expectedViewerUserId: staff.userId, expectedViewerSessionId: staff.sessionId };
+    const first = await service.readStaffReviewedReturn(staff.headers, viewer, policy);
+    assert.equal(first.record, null);
+    assert.equal(first.caseRevision, started.caseRevision);
+    const select = ({ artifactId, artifactVersionId }) => ({ artifactId, artifactVersionId });
+    const save = { ...viewer, action: 'record', requestId: randomUUID(),
+      expectedCaseRevision: first.caseRevision, expectedReviewRevision: 0, expectedReturnVersionId: null,
+      sourceSubmissionId: submissionId, results, agreedPreparationFeeCents,
+      returnCopy: select(pair.returnCopy), form8879: select(pair.form8879) };
+    const write = command => service.recordStaffReviewedReturn(staff.headers, command, policy);
+    const priceConflict = error => error.statusCode === 409 && error.body?.code === 'RETURN_CHANGED';
+    if (quotedReceipt && (!approvedReceipt || testQuoteHistory)) {
+      await assert.rejects(write({ ...save, agreedPreparationFeeCents: agreedPreparationFeeCents + 1 }), priceConflict);
+    }
+    const saved = await write(save);
+    const { record, sourceMatchesCurrent } = await service.readStaffReviewedReturn(staff.headers, viewer, policy);
+    assert.equal(sourceMatchesCurrent, true);
+    assert.equal(record.phase, 'draft');
+    assert.equal(record.approval, null);
+    const { version } = record;
+    assert.equal(version.source.sourceSubmissionId, submissionId);
+    assert.deepEqual(version.source.sourceDocumentVersionIds, selectedVersionIds);
+    assert.deepEqual(version.returnCopy, pair.returnCopy);
+    assert.deepEqual(version.form8879, pair.form8879);
+    assert.deepEqual(version.results, results);
+    assert.equal(version.agreedPreparationFeeCents, agreedPreparationFeeCents);
+    if (quotedReceipt && (!approvedReceipt || testQuoteHistory)) {
+      assert.equal(record.reviewRevision, 1);
+      const edit = { ...save, expectedReviewRevision: record.reviewRevision, expectedReturnVersionId: version.returnVersionId };
+      for (const amount of [null, agreedPreparationFeeCents + 1]) {
+        await assert.rejects(write({ ...edit, requestId: randomUUID(), agreedPreparationFeeCents: amount }), priceConflict);
+      }
+      assert.deepEqual(await write(save), saved);
+      assert.deepEqual((await service.readStaffReviewedReturn(staff.headers, viewer, policy)).record, record);
+    }
+    const prepared = { sourceSubmissionId: submissionId, agreedPreparationFeeCents: version.agreedPreparationFeeCents,
+      federalRefundCents: version.results[0].amountCents, returnPages, formPages };
+    if (!approvedReceipt) return { prepared };
+    let approved = record;
+    for (const action of ['submit-review', 'approve']) {
+      await write({ ...viewer, action, requestId: randomUUID(), expectedCaseRevision: first.caseRevision,
+        expectedReviewRevision: approved.reviewRevision, expectedReturnVersionId: version.returnVersionId });
+      const next = await service.readStaffReviewedReturn(staff.headers, viewer, policy);
+      assert.equal(next.sourceMatchesCurrent, true);
+      assert.deepEqual(next.record.version, version);
+      assert.equal(next.record.phase, action === 'approve' ? 'approved' : 'in-review');
+      approved = next.record;
+    }
+    assert.equal(approved.approval.actorUserId, staff.userId);
+    const approvedContext = { runtime, policy, caseId, operatorUserId: actors.primary.userId,
+      record: approved, primary, staff, assertAcceptedPreparationFee: service.assertAcceptedPreparationFee };
+    return { prepared, approvedContext };
+  }
+  const testQuoteHistory = quotedReceipt && process.env.JAMBO_TEST_SECTION === 'preparation-quoted-return';
   async function continueOrdinaryPreparationFromQuote(input, clientHeaders) {
-    assert.ok(documents && configureQuoteDeployment, 'Use the active ordinary document fixture.');
+    assert.ok((documents || quotedReceipt) && configureQuoteDeployment, 'Use the active ordinary document fixture.');
     const { queue } = await readOrdinaryStaffPickup(input);
     const { taxFilingCaseId: caseId, submissionId } = input;
     const current = admitted.get(caseId);
@@ -1206,13 +1558,14 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     const staffPath = '/api/staff-workspace/preparation', clientPath = '/api/account/intake';
     const intake = load('app/api/account/intake/route').POST;
     const staff = actors.staff, founder = actors.primary;
-    async function post(pathname, actor, operation, command = {}) {
+    async function post(pathname, actor, operation, command = {}, expected = 200) {
       const response = await (pathname === staffPath ? preparation : intake)(request(pathname, 'POST', actor.headers, {
         operation, input: { taxFilingCaseId: caseId, submissionId, expectedViewerUserId: actor.userId,
           expectedViewerSessionId: actor.sessionId, ...command },
       }));
       const result = await json(response);
-      assert.equal(result.status, 200, `${operation} returned ${result.status} ${result.value.code ?? ''}`);
+      assert.equal(result.status, expected, `${operation} returned ${result.status} ${result.value.code ?? ''}`);
+      if (expected === 403) assert.deepEqual(Object.keys(result.value), ['code']);
       return result.value.data;
     }
     async function readReceipt() {
@@ -1226,6 +1579,14 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     assert.equal(receipt.id, submissionId);
     assert.equal(receipt.mode, 'ordinary');
     const selection = { sourceId: current.file.source.id, documentVersionId: current.file.versionId };
+    // A real pickup does not itself grant access to the form or its checked page.
+    await drizzle({ client: owner }).transaction(async transaction => {
+      const assigned = await transaction.execute(sql`SELECT id FROM tax_filing_preparation_pickup
+        WHERE id=${assignmentId} AND case_id=${caseId} AND worker_id=${staff.userId} AND worker_revision=1
+          AND state='assigned' AND ended_at IS NULL FOR UPDATE`);
+      assert.equal(assigned.rows.length, 1);
+      await allowFixtureW2Review(transaction, caseId, staff.userId, selection.sourceId, selection.documentVersionId, staffControls);
+    });
     let review = await post(staffPath, staff, 'readFactsAdmission', selection);
     assert.equal(review.assignmentId, assignmentId);
     const terms = preparationQuoteFixtureTerms();
@@ -1238,29 +1599,104 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
       review = await post(staffPath, staff, 'readFactsAdmission', selection);
     }
     assert.equal(review.status, 'human-review-complete');
-    const { latestQuoteId } = await post(staffPath, staff, 'readStaffPreparationQuote');
+    const { latestQuoteId, currentTerms } = await post(staffPath, staff, 'readStaffPreparationQuote');
     assert.equal(latestQuoteId, null);
-    const proposed = await post(staffPath, staff, 'proposePreparationQuote', {
-      requestId: randomUUID(), expectedLatestQuoteId: latestQuoteId, amountCents: 15000,
-    });
-    const { quote: draft } = await post(staffPath, founder, 'readFounderPreparationQuote');
-    assert.equal(draft.reference.quoteId, proposed.eventId);
+    assert.deepEqual(currentTerms, terms);
     const decision = quote => ({ requestId: randomUUID(), confirmed: true, quote });
-    await post(staffPath, founder, 'approvePreparationQuote', decision(draft.reference));
     const payerActor = { ...payer, headers: clientHeaders };
+    const start = quote => ({ ...selection, assignmentId, requestId: randomUUID(),
+      expectedCaseRevision: review.caseRevision, expectedReviewToken: review.reviewToken, confirmed: true, quote });
+    const price = { requestId: randomUUID(), expectedLatestQuoteId: latestQuoteId, amountCents: 15000,
+      expectedTermsId: currentTerms.termsId, expectedTermsSha256: currentTerms.termsSha256 };
+    let prior;
+    if (assignedFounder && testQuoteHistory) {
+      await post(staffPath, founder, 'proposePreparationQuote', price, 403);
+      await post(staffPath, staff, 'proposePreparationQuote', { ...price, expectedTermsId: randomUUID() }, 409);
+      assert.equal((await post(staffPath, staff, 'readStaffPreparationQuote')).latestQuoteId, null);
+      const original = await post(staffPath, staff, 'proposePreparationQuote', { ...price, requestId: randomUUID(), amountCents: 15500 });
+      const initial = await post(clientPath, payerActor, 'read-preparation-quote');
+      assert.equal(initial.approvalId, original.eventId);
+      prior = decision(initial.reference);
+      await post(clientPath, payerActor, 'accept-preparation-quote', prior);
+      price.expectedLatestQuoteId = original.eventId;
+    }
+    const proposed = await post(staffPath, staff, 'proposePreparationQuote', price);
+    assert.equal(proposed.kind, assignedFounder ? 'founder-offer' : 'proposal');
+    const { quote: draft } = assignedFounder ? await post(staffPath, staff, 'readStaffPreparationQuote')
+      : await post(staffPath, founder, 'readFounderPreparationQuote');
+    assert.equal(draft.reference.quoteId, proposed.eventId);
+    if (testQuoteHistory) {
+      assert.deepEqual(await post(staffPath, staff, 'proposePreparationQuote', price), proposed);
+      await post(staffPath, staff, 'approvePreparationQuote', decision(draft.reference), 403);
+    }
+    if (assignedFounder) {
+      assert.equal(draft.approvalId, proposed.eventId);
+    } else {
+      assert.equal(draft.state, 'proposed');
+      assert.equal(await post(clientPath, payerActor, 'read-preparation-quote'), null);
+      await post(staffPath, founder, 'approvePreparationQuote', decision(draft.reference));
+    }
     const offer = await post(clientPath, payerActor, 'read-preparation-quote');
     assert.equal(offer.state, 'approved'); assert.deepEqual(offer.reference, draft.reference);
-    const acceptance = await post(clientPath, payerActor, 'accept-preparation-quote', decision(offer.reference));
+    assert.equal(offer.termsText, terms.termsText);
+    if (prior) {
+      await post(clientPath, payerActor, 'accept-preparation-quote', prior, 409);
+      await post(staffPath, staff, 'startPreparing', start(prior.quote), 409);
+      await post(staffPath, staff, 'startPreparing', start(offer.reference), 403);
+      assert.deepEqual((await post(staffPath, staff, 'readFactsAdmission', selection)).startReadiness, { canStart: false });
+    }
+    const spouseLogin = await runtime.prepareBrowserSignIn(spouse);
+    const other = spouseLogin.person;
+    assert.equal(other.userId, current.evidence.spouse.taxpayerUserId);
+    assert.notEqual(other.userId, payer.userId);
+    await post(clientPath, other, 'read-preparation-quote', {}, 403);
+    const accept = decision(offer.reference);
+    if (testQuoteHistory) await post(clientPath, other, 'accept-preparation-quote', accept, 403);
+    const acceptance = await post(clientPath, payerActor, 'accept-preparation-quote', accept);
     const accepted = await post(clientPath, payerActor, 'read-preparation-quote');
     assert.equal(accepted.state, 'accepted'); assert.deepEqual(accepted.reference, offer.reference);
-    const started = await post(staffPath, staff, 'startPreparing', { ...selection, assignmentId, requestId: randomUUID(),
-      expectedCaseRevision: review.caseRevision, expectedReviewToken: review.reviewToken, confirmed: true, quote: accepted.reference });
+    const command = start(accepted.reference);
+    if (testQuoteHistory) {
+      assert.deepEqual(await post(clientPath, payerActor, 'accept-preparation-quote', accept), acceptance);
+      assert.deepEqual((await post(staffPath, staff, 'readFactsAdmission', selection)).startReadiness,
+        { canStart: true, quote: accepted.reference });
+      await post(staffPath, staff, 'startPreparing', { ...command, assignmentId: randomUUID() }, 409);
+    }
+    const started = await post(staffPath, staff, 'startPreparing', command);
+    if (testQuoteHistory) {
+      assert.deepEqual(await post(staffPath, staff, 'startPreparing', command), started);
+      await post(staffPath, staff, 'startPreparing', start(accepted.reference), 409);
+      if (assignedFounder) {
+        const reopened = await post(staffPath, staff, 'readFactsAdmission', selection);
+        assert.equal(reopened.status, 'preparation-started');
+        assert.deepEqual(reopened.startReceipt, started);
+        assert.deepEqual(reopened.startReadiness, { canStart: false });
+        await post(staffPath, founder, 'readFactsAdmission', selection, 403);
+      }
+    }
     assert.equal(started.quoteId, accepted.reference.quoteId);
     assert.equal(started.taxFilingCaseId, caseId); assert.equal(started.submissionId, submissionId);
     assert.equal(started.assignmentId, assignmentId); assert.equal(started.workflowState, 'PREP_IN_PROGRESS');
+    // Follow the saved Start to the accepted price, with a separate approval for Staff.
+    const { rows } = await owner.query(`SELECT p.id AS "quoteId",p.revision,p.amount_cents::int AS "amountCents",
+        p.currency,p.terms_id AS "termsId",p.terms_sha256 AS "termsSha256"
+      FROM tax_filing_preparation_action a
+      JOIN tax_filing_preparation_quote_event e ON e.id=a.input_id AND e.kind='acceptance'
+      JOIN tax_filing_preparation_quote_event b ON b.id=e.previous_id AND b.kind=e.previous_kind
+      JOIN tax_filing_preparation_quote_event p ON
+        (b.kind='approval' AND p.id=b.previous_id AND p.kind='proposal') OR (b.kind='founder-offer' AND p.id=b.id)
+      WHERE a.operation='admitFacts' AND a.pickup_id=$1 AND a.request_id=$2 AND e.id=$3
+        AND p.case_id=$4 AND p.submission_id=$5 AND p.assignment_id=a.pickup_id AND p.payer_user_id=$6
+        AND e.actor_user_id=$6 AND a.actor_user_id=$7 AND b.actor_user_id=$8`,
+    [assignmentId, started.requestId, acceptance.eventId, caseId, submissionId, payer.userId, staff.userId,
+      assignedFounder ? staff.userId : founder.userId]);
+    assert.deepEqual(rows, [accepted.reference]);
+    const agreedPreparationFeeCents = rows[0].amountCents;
     assert.deepEqual(await readReceipt(), receipt);
-    return { started, acceptance, quote: accepted.reference, agreedPreparationFeeCents: accepted.reference.amountCents,
-      primaryUserId: payer.userId, spouseUserId: current.evidence.spouse.taxpayerUserId };
+    const draftResult = await recordQuotedDraft(input, started, payerActor, spouseLogin, agreedPreparationFeeCents);
+    if (!approvedReceipt) assert.deepEqual(await readReceipt(), receipt);
+    return { started, acceptance, quote: accepted.reference, agreedPreparationFeeCents, ...draftResult,
+      primaryUserId: payer.userId, spouseUserId: other.userId, spouseQuoteWithheld: true };
   }
   async function pickupOrdinarySubmission(input) {
     const { taxFilingCaseId: caseId, submissionId, selectedVersionIds } = input;
@@ -1289,7 +1725,52 @@ async function createOrdinaryIntakeProof({ owner, webRole, runtime, load, docume
     picked.set(caseId, { command, assignmentId });
     return { submissionId, assignmentId, viewer, browserCookie: actors.staff.headers.get('cookie') };
   }
+  async function forStaffBrowser({ saved, pickup, approvedContext, resources }) {
+    const { taxFilingCaseId, submissionId, sourceId, versionId, revision, preview } = saved;
+    const { viewer, assignmentId, browserCookie } = pickup;
+    const { handler, verifyPayment, ...fees } = await prepareStaffFeeControls({ owner, webRole, origin, load, approvedContext, resources });
+    const { ordinaryReplacementAuthority } = load('server/tax-filing-cases/ordinary-intake-authority');
+    const scope = { taxFilingCaseId, submissionId, sourceId, documentVersionId: versionId };
+    const { createPreparationRequestHandler } = load('server/tax-filing-cases/preparation-handler');
+    const attachments = createPreparationRequestHandler({ origin, ordinaryPickup: pickupPolicy,
+      jointReplacement: { approvalId, scope, authority: (phase, id) => ordinaryReplacementAuthority(approvalId, scope, phase, id) },
+      getOrdinaryPreviewStorage: async () => ({ readDerivative: previewStorage.readDerivative }) });
+    const readReceipt = async () => (await owner.query(`SELECT id,review_token,snapshot FROM tax_filing_case_guided_intake_handoff
+      WHERE tax_filing_case_id=$1`, [taxFilingCaseId])).rows;
+    const original = await readReceipt();
+    assert.deepEqual(original.map(row => row.id), [submissionId]);
+    return Object.freeze({ taxFilingCaseId, submissionId, versionId, revision, sourceId, preview,
+      assignmentId, viewer, browserCookie, ...fees,
+      async request(input) {
+        const { pathname, method, headers, body } = input;
+        const operation = (typeof body === 'string' && body ? JSON.parse(body) : body)?.operation;
+        if (pathname === '/api/tax-filing-cases/reviewed-return') {
+          assert.ok(method === 'POST' && ['staffRead', 'preparationFeeStaffRead', 'preparationFeeStaffOffers',
+            'preparationFeeStaffWrite'].includes(operation));
+          return json(await handler(request(pathname, method, headers, body)));
+        }
+        if (pathname === '/api/staff-workspace/preparation' && method === 'POST'
+          && ['listAttachments', 'previewAttachment', 'requestReplacement'].includes(operation)) {
+          return json(await attachments(request(pathname, method, headers, body)));
+        }
+        return staffRequest(input);
+      },
+      async verify() {
+        const payment = await verifyPayment();
+        const { rows } = await owner.query(`SELECT id, submission_id, predecessor_version_id, requesting_user_id,
+          requesting_session_id, assignment_id, source_id FROM tax_filing_case_intake_page_request WHERE tax_filing_case_id=$1`,
+        [taxFilingCaseId]);
+        assert.equal(rows.length, 1);
+        const [{ id: replacementRequestId, ...recorded }] = rows;
+        assert.deepEqual(recorded, { submission_id: submissionId, predecessor_version_id: versionId,
+          requesting_user_id: viewer.userId, requesting_session_id: viewer.sessionId, assignment_id: assignmentId, source_id: sourceId });
+        assert.deepEqual(await readReceipt(), original);
+        return { ...payment, replacementRequestId, unchanged: true };
+      },
+    });
+  }
   return Object.freeze({ approvalId, scopeKey, forOwnReview: selected.forOwnReview,
+    ...(staffControls ? { staffControls: forStaffBrowser } : {}),
     admitOrdinaryReviewEvidence, prepareOrdinaryStaffBrowser, pickupOrdinarySubmission, restoreSavedStaffReceipt,
     ...(configureQuoteDeployment ? { continueOrdinaryPreparationFromQuote } : {}),
     ordinaryStaffRequest: staffRequest });
@@ -1926,7 +2407,7 @@ export async function createQuestionsIntakeFixture({
 export async function createIntakeRuntime(pool, options) {
   const { guided: guidedOptions, questions = false, spouseBrowser = false, mockDocuments: mockDocumentOptions,
     versioning: versionOptions, normalMock, normalDocuments, features, realDocumentConfiguration, currentRuntime,
-    householdConfirmationCaseId, ...runtimeOptions } = options ?? {};
+    householdConfirmationCaseId, approvedReceipt, ...runtimeOptions } = options ?? {};
   assert.ok(!mockDocumentOptions || questions === true && !guidedOptions,
     'Mock document completion belongs only to the explicit questions-only fixture.');
   assert.ok(!spouseBrowser || questions && runtimeOptions.nativeBrowserOrigin
@@ -1946,7 +2427,8 @@ export async function createIntakeRuntime(pool, options) {
   const readQuoteDeployment = realDocumentConfiguration?.readPreparationQuoteDeployment;
   const configureQuoteDeployment = realDocumentConfiguration?.configureQuoteDeployment;
   assert.ok(readQuoteDeployment === undefined || typeof readQuoteDeployment === 'function' && ordinaryStaffHandoff
-    && (realDocumentConfiguration.preassignedEligibility || !savedStaffReceipt && typeof configureQuoteDeployment === 'function'),
+    && (realDocumentConfiguration.preassignedEligibility || typeof configureQuoteDeployment === 'function'
+      && (!savedStaffReceipt || savedQuoteSelection(approvedReceipt, realDocumentConfiguration.staffControls))),
     'Quote routes require the ordinary receipt fixture.');
   const ordinaryApprovalId = ordinaryStaffHandoff ? randomUUID() : undefined;
   const ordinaryScopeKey = ordinaryStaffHandoff ? `ordinary-browser:${ordinaryApprovalId}` : undefined;
@@ -2040,6 +2522,8 @@ export async function createIntakeRuntime(pool, options) {
     if (readQuoteDeployment) names.push('database/tax-filing-case-file-requests', 'database/tax-filing-case-preparation-quote',
       'server/tax-filing-cases/preparation-quote-model', 'server/tax-filing-cases/preparation-quote',
       'features/tax-filing-cases/client-routes', 'server/tax-filing-cases/private-file-requests');
+    if (realDocumentConfiguration?.staffControls) names.push('server/tax-filing-cases/reviewed-return-handler',
+      'server/tax-filing-cases/preparation-fee', 'database/tax-filing-case-preparation-fee');
     if (realDocumentConfiguration?.ordinaryFileRequest) {
       names.push('database/tax-filing-case-file-requests', 'database/tax-filing-case-notifications',
         'server/tax-filing-cases/private-file-requests', 'server/tax-filing-cases/replacement-notices',
@@ -2050,7 +2534,7 @@ export async function createIntakeRuntime(pool, options) {
       });
       replacements.set(file('server/tax-filing-cases/reviewed-return-handler'), { getReviewedReturnRuntime: async () => undefined });
     }
-    if (savedApp && !jointW2App) names.push('database/tax-filing-case-reviewed-return',
+    if (savedApp && !jointW2App || configureQuoteDeployment) names.push('database/tax-filing-case-reviewed-return',
       'database/tax-filing-case-filing', 'database/tax-filing-case-notifications',
       'server/tax-filing-cases/reviewed-return', 'server/tax-filing-cases/reviewed-return-model');
     if (realDocumentConfiguration?.protectedFileTiming) names.push('server/authentication/database-trace');
@@ -2175,7 +2659,9 @@ export async function createIntakeRuntime(pool, options) {
       owner: runtimeOptions.fixtureOwnerPool, webRole: pool.options.user, runtime, load, documents: ordinaryDocuments,
       previewStorage, origin: runtime.caseRequestOrigin, approvalId: ordinaryApprovalId, scopeKey: ordinaryScopeKey,
       preassignedEligibility: realDocumentConfiguration.preassignedEligibility,
-      configureQuoteDeployment,
+      configureQuoteDeployment, approvedReceipt, assignedFounder: realDocumentConfiguration.assignedFounder,
+      staffControls: realDocumentConfiguration.staffControls,
+      requestFounder: realDocumentConfiguration.requestFounder,
       ordinaryFileRequest: realDocumentConfiguration.ordinaryFileRequest,
       jointW2Replacement: realDocumentConfiguration.jointW2Replacement,
       jointBrowser: savedApp && !jointW2App, jointW2App,
@@ -2421,20 +2907,19 @@ async function readCompletedDocumentTiming(owner, caseId, versionId, visibleAt, 
 /** Rebuild one retained fictional package in a new socket-only database. Only
  * the ordinary native Staff handlers are exposed to the browser bridge. */
 export async function startSavedOrdinaryStaffIntakeBackend({ publicOrigin, report, checkedPreview = false, preassignedEligibility = false,
-  ordinaryFileRequest = false, jointW2Replacement = false, processorProfilePath, processorProfileSha256, isolatedAppSecret, jointWorkerMode }) {
+  ordinaryFileRequest = false, jointW2Replacement = false, processorProfilePath, processorProfileSha256, isolatedAppSecret, jointWorkerMode,
+  requestFounder }) {
   assert.ok(typeof checkedPreview === 'boolean' && typeof preassignedEligibility === 'boolean' && !(checkedPreview && preassignedEligibility));
   assert.ok(typeof ordinaryFileRequest === 'boolean' && (!ordinaryFileRequest || preassignedEligibility));
+  assert.ok(requestFounder === undefined || ['primary', 'backup'].includes(requestFounder)
+    && ordinaryFileRequest && !jointW2Replacement && !processorProfilePath && !processorProfileSha256);
   assert.ok(typeof jointW2Replacement === 'boolean' && (!jointW2Replacement || ordinaryFileRequest
     && path.isAbsolute(processorProfilePath) && /^[0-9a-f]{64}$/.test(processorProfileSha256)));
   assert.ok(jointWorkerMode === undefined || jointW2Replacement && !isolatedAppSecret
     && ['wake', 'missed'].includes(jointWorkerMode) && process.env.JAMBO_TEST_SECTION === 'joint-w2-worker');
   assert.ok(isolatedAppSecret === undefined || jointW2Replacement && typeof isolatedAppSecret === 'string'
     && /^[a-zA-Z0-9_-]{64}$/.test(isolatedAppSecret), 'Only the isolated joint W-2 app may share its sign-in setting.');
-  const location = new URL(publicOrigin);
-  assert.equal(location.origin, publicOrigin);
-  assert.equal(location.protocol, 'http:');
-  assert.equal(location.hostname, 'localhost');
-  assert.ok(location.port && location.port !== '3000');
+  const location = checkStaffOrigin(publicOrigin);
   const fixture = await createSubmissionIntakeFixture({ documentSafety: true });
   let runtime;
   async function close() {
@@ -2463,6 +2948,7 @@ export async function startSavedOrdinaryStaffIntakeBackend({ publicOrigin, repor
       ...(isolatedAppSecret ? { isolatedAppSecret } : {}),
       questions: true, realDocumentConfiguration: { freshCustomer: true, ordinaryStaffHandoff: true,
         savedStaffReceipt: true, preassignedEligibility, caseIds: [], ordinaryFileRequest, savedRequestStorage, jointWorker,
+        ...(requestFounder ? { requestFounder, jointW2Replacement: true } : {}),
         ...(jointW2Replacement ? { jointW2Replacement, processorProfileSha256 } : {}), ...(checkedPreview ? {
           savedStaffPreviewDirectory: path.join(fixture.directory, 'restored-staff-w2'),
         } : {}) } });

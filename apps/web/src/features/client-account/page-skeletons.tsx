@@ -1,5 +1,4 @@
 import { AccountSettingsSkeleton } from '../account-settings/skeleton';
-import { IntakeChapterArtwork } from './intake-chapter-artwork';
 
 export function AccountOverviewSkeleton() {
   return <div aria-hidden='true'>
@@ -24,7 +23,8 @@ export function IntakePageLoading({ guided = false, workspace = false, label }: 
   if (guided) return <section className='guided-intake' data-intake-loading data-guided-workspace={workspace || undefined}>
     <div className='guided-intake-meta' aria-hidden='true' />
     <div className='guided-intake-scene'>
-      <IntakeChapterArtwork section='filing' />
+      {/* Wait for the saved chapter before requesting its first photograph. */}
+      <div className='intake-chapter-artwork' data-intake-chapter-artwork aria-hidden='true' />
       <div className='guided-intake-card'>
         <span className='guided-intake-glass support-glass support-glass-reading' aria-hidden='true' />
         <IntakeProgress label={label} />

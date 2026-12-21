@@ -621,6 +621,36 @@ jobs:
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/delivery"
 
+      - name: Clear the two public homepages in Cloudflare
+        if: success() && (github.event_name == 'push' || inputs.deploy)
+        timeout-minutes: 1
+        working-directory: ${{ runner.temp }}
+        env:
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
+        run: |
+          node --input-type=module <<'PURGE'
+          const { CLOUDFLARE_ZONE_ID: zone, CLOUDFLARE_PURGE_TOKEN: token } = process.env;
+          if (!zone && !token) {
+            console.log('::notice::Skipping homepage purge. Cloudflare settings are absent. Keep homepage caching disabled until both are configured.');
+            process.exit(0);
+          }
+          const files = ['https://jambofinance.com/en', 'https://jambofinance.com/sw'];
+          try {
+            if (!/^[a-f0-9]{32}$/i.test(zone ?? '') || !token?.trim()) throw Error();
+            const response = await fetch('https://api.cloudflare.com/client/v4/zones/' + zone + '/purge_cache', {
+              method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+              headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ files }),
+            });
+            if (!response.ok || (await response.json()).success !== true) throw Error();
+            console.log('Cloudflare accepted the request to clear /en and /sw.');
+          } catch {
+            console.error('::error::Leaseweb accepted the release. Check the Cloudflare zone and purge token, then use Custom Purge for ' + files.join(' and ') + '.');
+            process.exitCode = 1;
+          }
+          PURGE
+
   vps:
     name: Check restricted VPS connection
     if: >-

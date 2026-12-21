@@ -13,7 +13,7 @@ import { taxFilingCaseGuidedIntake, taxFilingCaseGuidedIntakeHandoff } from '../
 import { taxFilingCaseIntake } from '../../database/tax-filing-case-intake';
 import { taxFilingCaseIntakeSubmissionVersions } from '../../database/tax-filing-case-intake-submissions';
 import { taxFilingCaseIntakeRuleSelection } from '../../database/tax-filing-case-intake-versions';
-import { preparationCase } from '../../database/tax-filing-case-preparation';
+import { preparationAction, preparationCase } from '../../database/tax-filing-case-preparation';
 import { reviewedReturnArtifact, reviewedReturnEvent, reviewedReturnGrant, reviewedReturnVersion } from '../../database/tax-filing-case-reviewed-return';
 import { isGuidedDocumentReceipts, isGuidedIntakeAnswers, isGuidedIntakeReviewFacts,
   type IntakeRecord, type IntakeReview, type IntakeReviewConfirmation } from '../../features/client-account/intake-contracts';
@@ -29,7 +29,7 @@ import { lockDashboardSessionAccess, lockResourceSessionAccess } from '../authen
 import { databaseNow, withWorkspaceActor, type WorkspaceContext } from '../staff-workspace/access';
 import { documentSafetyPredicate, readDocumentSafety } from './document-safety';
 import { submissionFilesMatchDraft } from './document-model';
-import { readPreparationIntakeInTransaction } from './intake';
+import { readPreparationIntakeInTransaction, verifyRetainedOrdinaryHandoff } from './intake';
 import { canonicalGuidedJson, hasOrdinaryIntakeAuthority, projectGuidedIntake, projectIntakeHandoffConfirmation,
   projectIntakeReviewVersions, projectOrdinaryIntakeHandoffConfirmation } from './intake-guided';
 import { assertIntakeReviewGrant, readPreparationIntakeSubmissionInTransaction } from './intake-submissions';
@@ -326,6 +326,72 @@ function assertReviewedScope(version: PreparedReturnVersion, states: readonly st
   try { validateReturnResults(version.results, states); } catch { changed('RETURN_CHANGED'); }
 }
 
+/** Under the Case lock, follow Start to the exact accepted offer. A Staff
+ * proposal has independent approval; the assigned founder's direct offer is
+ * already the price authority. Both histories pin the same payer and source. */
+async function acceptedPreparationFeeQuery(transaction: Tx, caseId: string, submissionId: string) {
+  const { preparationQuoteEvent: offer } = await import('../../database/tax-filing-case-preparation-quote');
+  const approval = alias(offer, 'price_approval');
+  const acceptance = alias(offer, 'price_acceptance');
+  const later = alias(offer, 'later_price');
+  const query = transaction.select({ amount: offer.amountCents }).from(offer)
+    .leftJoin(approval, and(eq(offer.kind, 'proposal'), eq(approval.previousId, offer.id),
+      eq(approval.kind, 'approval'), eq(approval.previousKind, 'proposal')))
+    .innerJoin(acceptance, and(eq(acceptance.kind, 'acceptance'), or(
+      and(eq(offer.kind, 'proposal'), eq(acceptance.previousId, approval.id), eq(acceptance.previousKind, 'approval')),
+      and(eq(offer.kind, 'founder-offer'), eq(acceptance.previousId, offer.id), eq(acceptance.previousKind, 'founder-offer')))))
+    .innerJoin(preparationAction, and(eq(preparationAction.operation, 'admitFacts'), eq(preparationAction.inputId, acceptance.id),
+      eq(preparationAction.pickupId, offer.assignmentId), eq(preparationAction.actorUserId, offer.proposerUserId)))
+    .innerJoin(taxFilingCase, and(eq(taxFilingCase.id, offer.caseId), eq(taxFilingCase.createdByUserId, offer.payerUserId)))
+    .where(and(eq(offer.caseId, caseId), eq(offer.submissionId, submissionId), inArray(offer.kind, ['proposal', 'founder-offer']),
+      sql`NOT EXISTS (SELECT 1 FROM ${offer} AS ${later} WHERE ${later.caseId} = ${offer.caseId}
+        AND ${inArray(later.kind, ['proposal', 'founder-offer'])} AND ${later.revision} > ${offer.revision})`)).limit(2);
+  return { query };
+}
+
+export async function assertAcceptedPreparationFee(transaction: Tx, caseId: string, submissionId: string, amount: number | null) {
+  if (amount === null) changed('RETURN_CHANGED');
+  const { query } = await acceptedPreparationFeeQuery(transaction, caseId, submissionId);
+  const matches = await query;
+  if (matches.length !== 1 || matches[0].amount !== amount) changed('RETURN_CHANGED');
+}
+
+/** Internal source check under the senior's locked Case. The parent may be
+ * used to trace history only. Its price is never assigned to the correction. */
+export async function readCorrectedPreparationSourceInTransaction(context: WorkspaceContext, filing: CaseRow, approvalId: string,
+  policy: ReviewedReturnPolicy, expected: { assignmentId: string; source: ReturnSourceBinding }) {
+  if (!policy.deployment || filing.workflowState !== 'PREP_IN_PROGRESS') accessDenied();
+  const { transaction, binding } = context, caseId = filing.id;
+  const enrollment = await readPreparationFactEnrollment(context);
+  const { assignmentId } = await assertPreparationFactAssignment(context, caseId, enrollment, 'PREP_IN_PROGRESS');
+  if (assignmentId !== expected.assignmentId) accessDenied();
+  await assertIntakeReviewGrant(context, [caseId]);
+  const scope = await reviewedScope(transaction, filing, policy);
+  const source = await currentSource(transaction, filing, policy);
+  if (source.confirmation.mode !== 'ordinary' || !same(source.binding, expected.source)
+    || source.files.length !== 1 || source.safety[0]?.preview?.pageCount !== 1) changed('RETURN_SOURCE_CHANGED');
+
+  const { taxFilingCaseIntakePageRequest: request, taxFilingCaseIntakePageResponse: sent } =
+    await import('../../database/tax-filing-case-intake-submissions');
+  const { ordinaryReplacementAuthority } = await import('./ordinary-intake-authority');
+  const parent = taxFilingCaseGuidedIntakeHandoff;
+  const childId = source.binding.sourceSubmissionId;
+  const [link] = await transaction.select({ parent, requestId: request.id,
+    sourceId: request.sourceId, documentVersionId: request.predecessorVersionId }).from(sent)
+    .innerJoin(request, eq(request.id, sent.replacementRequestId))
+    .innerJoin(parent, and(eq(parent.id, request.submissionId), eq(parent.taxFilingCaseId, caseId)))
+    .where(and(eq(sent.taxFilingCaseId, caseId), eq(sent.handoffId, childId), eq(sent.kind, 'send'),
+      eq(sent.replacementVersionId, source.files[0].versionId), eq(request.expectedSourceToken, parent.reviewToken),
+      eq(request.assignmentId, assignmentId), eq(request.requestingUserId, binding.userId)));
+  if (!link) changed('RETURN_SOURCE_CHANGED');
+  await verifyRetainedOrdinaryHandoff(transaction, link.parent);
+  const submissionId = link.parent.id;
+  const authority = ordinaryReplacementAuthority(approvalId, { taxFilingCaseId: caseId, submissionId,
+    sourceId: link.sourceId, documentVersionId: link.documentVersionId }, 'sent', link.requestId, childId);
+  const proof = sql<boolean>`(${scope.predicate}) AND (${sourcePredicate(caseId, source)}) AND (${authority})`;
+  return { submissionId, requestId: link.requestId, proof };
+}
+
 /** Exact replay returns the original event, never a new revision or a claim
  * that its approval still applies. Current authority is checked first. */
 async function writeCommand(transaction: Tx, filing: CaseRow, source: Source, previous: ReturnReviewSnapshot | null,
@@ -341,6 +407,11 @@ async function writeCommand(transaction: Tx, filing: CaseRow, source: Source, pr
       || replay.payloadHash !== payloadHash || replay.action !== command.action) changed('REQUEST_KEY_REUSED');
     return { receipt: replay.snapshot.lastEvent, matchesCurrent: previous?.lastEvent.eventId === replay.id
       && same(replay.snapshot.version.source, source.binding) };
+  }
+  if (source.confirmation.mode === 'ordinary' && actor.kind === 'staff'
+    && (command.action === 'record' || command.action === 'submit-review' || command.action === 'approve')) {
+    await assertAcceptedPreparationFee(transaction, filing.id, source.binding.sourceSubmissionId,
+      command.action === 'record' ? command.agreedPreparationFeeCents : previous?.version.agreedPreparationFeeCents ?? null);
   }
   let version: PreparedReturnVersion | undefined;
   if (command.action === 'record') {

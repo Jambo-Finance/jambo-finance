@@ -13,6 +13,7 @@ From the repository root with pinned dependencies installed:
 pnpm --filter @jambo-finance/mail build
 pnpm --filter @jambo-finance/mail test
 pnpm test mail transport
+pnpm test mail transport-recipient
 pnpm test mail feedback
 ```
 
@@ -33,6 +34,20 @@ The Case routing candidate uses the approved tax filings mailbox and exact deliv
 marker. Auth messages and signed-out proof codes omit Reply-To.
 [Protected settings](../../scripts/ci/README.md#owner-controlled-application-settings)
 · [Case reference capture](../../apps/worker/README.md#case-reply-routing-and-trusted-references).
+
+The shared direct sender validates one recipient mailbox before any provider
+request, using the existing address shape, control-character and 320-byte
+limits. It preserves supported addresses exactly, including mixed case and
+plus tags. Invalid recipients fail locally with a generic error. This format
+check does not establish verified contact or replace domain authorization.
+
+On December 16, `pnpm test mail transport-recipient` passed its one focused
+offline case. All 23 malformed inputs failed before any fake provider call;
+five supported forms retained their exact payload spelling, including Unicode
+and the existing 320-byte boundary. The case reads the current transport and
+configuration source in memory and injects the request function. It writes no
+compiled output and exercises no live provider or Auth journey. Earlier cases
+were not rerun. No temporary files or running resources were created.
 
 Enqueue on the domain transaction with `fromDrizzle(tx, sql)` and native
 pg-boss job insertion. Jobs contain only a delivery ID. Producers and worker

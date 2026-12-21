@@ -272,7 +272,7 @@ describe('Dashboard session recovery', () => {
     assert.deepEqual([requests.status, requests.profile, calls.list], [[], [], []]);
   });
 
-  test('the Staff Workspace link appears above Dashboard content only with current admission', async () => {
+  async function dashboardFrameFixture() {
     const require = createRequire(import.meta.url);
     const react = require('react');
     const { renderToStaticMarkup } = require('react-dom/server');
@@ -296,8 +296,10 @@ describe('Dashboard session recovery', () => {
     const intakeLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
       require(`../../message-catalogs/account/intake/${locale}.json`)]));
     let locale = 'en';
-    let context;
-    const navigation = { useRouter: () => ({}), usePathname: () => '/dashboard',
+    let context, navigationProps;
+    let pathname = '/dashboard';
+    let parameters = new URLSearchParams();
+    const navigation = { useRouter: () => ({}), usePathname: () => pathname,
       Link({ href, onNavigate, prefetch, ...props }) {
         if (href === '/staff') {
           assert.equal(prefetch, false);
@@ -312,35 +314,43 @@ describe('Dashboard session recovery', () => {
       '@/components/navigation/language-selector': {}, '@/components/theme/theme-switch': {},
       '../staff-workspace/http-client': {}, '../tax-filing-cases/client-routes': clientRoutes, './navigation.css': {},
     });
-    const { ClientAccountFrame } = loadFrame({ ...shared, 'next-intl': {}, 'next/navigation': { useSearchParams: () => new URLSearchParams() },
+    const { ClientAccountFrame } = loadFrame({ ...shared, 'next-intl': {}, 'next/navigation': { useSearchParams: () => parameters },
+      'lucide-react': { LockKeyhole: () => null },
       '@/components/controls/button': button,
       '@/localization/navigation': navigation, '../authentication/flow-provider': {}, '../authentication/authentication-flow': {},
       '../authentication/use-session-redirect': { useSessionRedirect() {} }, '../authentication/reauthentication-dialog': {},
-      '../authentication/continuation': { authenticationContinuationForLocation: () => '/dashboard',
-        defaultAuthenticationContinuation: '/dashboard', withAuthenticationContinuation: href => href, withClientRecovery: href => href },
+      '../authentication/continuation': fixtures.load()('authentication/continuation'),
       '../authentication/client-session-recovery': {},
       '../client-dashboard/dashboard': { ClientDashboardSkeleton: () => null }, '../client-dashboard/labels': { dashboardLabels },
-      '../client-dashboard/navigation': { ...workspace, ClientAccountNavigation: () => null },
+      '../client-dashboard/navigation': { ...workspace, ClientAccountNavigation(props) { navigationProps = props; return null; } },
       '../client-dashboard/session-lock': { dashboardSessionRecovery, ClientDashboardSessionLock: () => null },
       '../general-support/customer-support-skeleton': { CustomerSupportSkeleton: () => null },
       '../tax-filing-cases/client-conversation-skeleton': { ClientConversationSkeleton: () => null },
       '../tax-filing-cases/client-routes': clientRoutes,
-      './page-skeletons': { AccountOverviewSkeleton: () => null, IntakePageSkeleton: () => null },
-      '../staff-session/session-panel': { StaffSessionPanel: () => null }, './context': { useClientAccount: () => context },
+      './page-skeletons': { AccountOverviewSkeleton: () => null, IntakePageLoading: () => null },
+      '../staff-session/session-panel': { ClientSessionLockButton: () => null, StaffSessionPanel: () => null },
+      './context': { useClientAccount: () => context },
       './account.css': {}, '../client-dashboard/shell.css': {}, '../authentication/screens.css': {},
     });
     const store = snapshot => ({ subscribe: () => () => {}, getServerSnapshot: () => snapshot, getSnapshot: () => snapshot });
-    function render(policy, staffAccess, sessionPhase = 'ready', intakePhase = 'summary') {
+    function render(policy, staffAccess, sessionPhase = 'ready', intakePhase = 'summary', hasUnsavedWork = false) {
       const profile = confirmed().profile;
       context = { locale, labels: { session: {}, access: {} }, intakeLabels: intakeLabels[locale],
-        controller: { intake: store({ phase: intakePhase, drafts: [] }), session: store({ phase: sessionPhase }) },
+        controller: { intake: store({ phase: intakePhase, drafts: [], hasUnsavedWork }), session: store({ phase: sessionPhase }) },
         state: { phase: 'active', profile: { ...profile, session: { ...profile.session, policy } },
           reauthenticationKey: null, staffAccess },
       };
       return renderToStaticMarkup(react.createElement(ClientAccountFrame, null, react.createElement('section', { id: 'draft-content' })));
     }
+    return { dashboardLabels, intakeLabels, render, get navigationProps() { return navigationProps; },
+      setLocation(path, search, language) { pathname = path; parameters = new URLSearchParams(search); locale = language; } };
+  }
 
-    for (locale of ['en', 'sw']) {
+  test('the Staff Workspace link appears above Dashboard content only with current admission', async () => {
+    const frame = await dashboardFrameFixture();
+    const { dashboardLabels, intakeLabels, render } = frame;
+    for (const locale of ['en', 'sw']) {
+      frame.setLocation('/dashboard', '', locale);
       const staffHref = `href="/${locale}/staff"`;
       const loading = render('client', false, 'ready', 'checking');
       assert.ok(loading.includes(`role="status" class="sr-only">${intakeLabels[locale].loading}</p>`));
@@ -359,6 +369,49 @@ describe('Dashboard session recovery', () => {
         assert.equal(render(policy, staffAccess, phase).includes(staffHref), false);
       }
     }
+  });
+
+  test('Dashboard language switching preserves only the exact practice signing invitation', async t => {
+    const frame = await dashboardFrameFixture();
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { confirm: () => false } });
+    t.after(() => originalWindow ? Object.defineProperty(globalThis, 'window', originalWindow) : Reflect.deleteProperty(globalThis, 'window'));
+
+    const changes = [];
+    let pathname = '/dashboard';
+    const loadSelector = await compileSource('components/navigation/language-selector.tsx');
+    const { useLocaleChange: createLocaleChange } = loadSelector({
+      'react/jsx-runtime': createRequire(import.meta.url)('react/jsx-runtime'),
+      'next-intl': { hasLocale: (locales, locale) => locales.includes(locale) },
+      '@/components/controls/native-select': {},
+      '@/localization/navigation': { usePathname: () => pathname, useRouter: () => ({ replace: (...args) => changes.push(args) }) },
+      '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+    });
+    const version = '22222222-2222-4222-8222-222222222222';
+    const receipt = '33333333-3333-4333-8333-333333333333';
+    const search = `?practiceReturn=${caseA}&returnVersionId=${version}&reviewRevision=3`;
+    const invitation = `/dashboard${search}`;
+    const switchLanguage = (path, query, currentLocale, nextLocale, hasUnsavedWork = false) => {
+      pathname = path;
+      frame.setLocation(path, query, currentLocale);
+      frame.render('client', false, 'ready', 'summary', hasUnsavedWork);
+      const { localeDestination: destination, beforeNavigate: beforeChange } = frame.navigationProps;
+      createLocaleChange({ currentLocale, destination, beforeChange })(nextLocale);
+      return changes.pop();
+    };
+    const navigation = (destination, locale) => [destination, { locale, scroll: false }];
+
+    assert.deepEqual(switchLanguage('/dashboard', search, 'en', 'sw'), navigation(invitation, 'sw'));
+    assert.deepEqual(switchLanguage('/dashboard', search, 'sw', 'en'), navigation(invitation, 'en'));
+    assert.equal(switchLanguage('/dashboard', search, 'en', 'sw', true), undefined);
+
+    for (const invalid of [`${search}&practiceReturn=${caseB}`, `${search}&receiptId=${receipt}`,
+      search.replace(version, 'invalid'), search.replace('&reviewRevision=3', ''), '?notice=example', '']) {
+      assert.deepEqual(switchLanguage('/dashboard', invalid, 'en', 'sw'), navigation('/dashboard', 'sw'));
+    }
+    assert.deepEqual(switchLanguage('/account', search, 'sw', 'en'), navigation('/account', 'en'));
+    const intakePath = `/dashboard/tax-filing-cases/${caseA}/intake`;
+    assert.deepEqual(switchLanguage(intakePath, `?receiptId=${receipt}`, 'en', 'sw'), navigation(`${intakePath}?receiptId=${receipt}`, 'sw'));
   });
 
   test('Dashboard transport makes one private read and checks the viewer, policy and draft projection together', async () => {
@@ -768,7 +821,7 @@ async function dashboardView(controller, initialLocale = 'sw') {
   const loadDashboard = await compileSource('features/client-dashboard/dashboard.tsx');
   let selectedAction = null, navigating = false, locale = initialLocale, search = new URLSearchParams();
   const paths = [];
-  const { ClientDashboard: Dashboard } = loadDashboard({
+  const { ClientDashboard: Dashboard, ClientDashboardSkeleton } = loadDashboard({
     'react/jsx-runtime': require('react/jsx-runtime'),
     'next/dynamic': { __esModule: true, default: () => 'client-practice-authorization-panel' },
     'next/navigation': { useSearchParams: () => search },
@@ -777,7 +830,8 @@ async function dashboardView(controller, initialLocale = 'sw') {
       useState: () => [selectedAction, next => { selectedAction = typeof next === 'function' ? next(selectedAction) : next; }],
       useTransition: () => [navigating, work => { navigating = true; work(); }],
     },
-    './filing-artwork': { FilingArtwork: 'filing-artwork' }, '@/components/controls/button': { Button: 'button' },
+    '../client-account/intake-chapter-artwork': { WindowArtwork: 'window-artwork' },
+    '@/components/controls/button': { Button: 'button' },
     '@/localization/navigation': { Link: 'a', useRouter: () => ({ push: path => paths.push(path) }) },
     '../client-account/context': { useClientAccount: () => ({ controller, locale, state: controller.getSnapshot() }) },
     '../tax-filing-cases/case-reference': { shortCaseReference: id => id.slice(0, 8) },
@@ -796,7 +850,7 @@ async function dashboardView(controller, initialLocale = 'sw') {
     const overview = Dashboard();
     return overview.type(overview.props);
   }
-  return { ClientDashboard, elements, paths, dashboardLabels, setLocale: next => { locale = next; },
+  return { ClientDashboard, ClientDashboardSkeleton, elements, paths, dashboardLabels, setLocale: next => { locale = next; },
     setSearch: value => { search = new URLSearchParams(value); },
     finishNavigation() { navigating = false; } };
 }
@@ -841,6 +895,8 @@ describe('Dashboard case views', async () => {
     '@/components/controls/button': { Button }, '@/localization/navigation': { Link },
     '../client-identity/labels': { clientIdentityLabels: Object.fromEntries(['en', 'sw'].map(locale => [locale,
       require(`../../message-catalogs/client-identity/${locale}.json`)])) },
+    '../client-account/intake-chapter-artwork': { WindowArtwork: ({ section, compact }) =>
+      react.createElement('span', { 'data-window-artwork': section, 'data-compact': compact }) },
     '../tax-filing-cases/client-routes': fixtures.load()('tax-filing-cases/client-routes'),
     './return-correction': { ReturnCorrectionAction: 'return-correction-action' },
     './preparation-fee-actions': { PreparationFeeActions: 'preparation-fee-actions' },
@@ -1503,6 +1559,12 @@ describe('Dashboard case views', async () => {
   test('approved federal refund, state amount due and agreed fee stay separate in both languages', () => {
     for (const locale of ['en', 'sw']) {
       const { tree, html, labels } = render(readyRecord(), locale);
+      const [scene] = elements(tree, node => node.props.className === 'dashboard-window-scene');
+      assert.ok(renderToStaticMarkup(scene).includes('data-window-artwork="review"'));
+      const [panel] = elements(tree, node => node.props.className?.includes('dashboard-window-panel'));
+      assert.ok(renderToStaticMarkup(panel).includes(labels.state.ready.title));
+      assert.ok(renderToStaticMarkup(panel).includes(labels.actions.review));
+      assert.equal(renderToStaticMarkup(panel).includes('data-window-artwork='), false);
       const results = elements(tree, node => node.props.className === 'dashboard-result').map(renderToStaticMarkup);
       const format = cents => new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
         style: 'currency', currency: 'USD', minimumFractionDigits: 2,
@@ -1939,6 +2001,10 @@ describe('Dashboard case views', async () => {
             assert.deepEqual(params, [caseId, actor.userId]);
             return { rows: actor.userId === customer.actor.userId ? [[actor.userId, 1]] : [] };
           }
+          if (query.startsWith('select "tax_filing_case_preparation_fee_invoice"."id" from')) {
+            assert.ok(params.includes(caseId) && params.includes(agreementId) && params.includes(invoiceId));
+            return { rows: [] };
+          }
           if (query.includes('from "tax_filing_case_preparation_fee_invoice" inner join')) {
             for (const binding of [caseId, customer.returnVersionId, actor.userId, termsId, providerAccountId]) assert.ok(params.includes(binding));
             return { rows: [[String(amountCents), 'USD', agreementId, invoiceId, providerAccountId, providerInvoiceRef, issuedAt,
@@ -1949,20 +2015,18 @@ describe('Dashboard case views', async () => {
             return { rows: [[agreementId, String(amountCents), 'USD', issuedAt, invoiceId, providerAccountId, providerInvoiceRef, issuedAt,
               null, null, null, null, null]] };
           }
-          if (query.startsWith('select "tax_filing_case_preparation_fee_invoice".')) {
-            assert.ok(params.includes(caseId) && params.includes(invoiceId));
-            return { rows: [] };
-          }
           assert.ok(query.includes('from "tax_filing_case_preparation_fee_evidence"'));
           const [kind] = params;
           if (kind === 'invoice') {
             assert.deepEqual(params, ['invoice', agreementId, providerAccountId, providerInvoiceRef, providerInvoiceRef, 2]);
             if (customer.invoiceWithdrawn) return { rows: [] };
-            return { rows: [[id(104), 'verify', providerInvoiceRef, String(amountCents), 'USD', null, issuedAt, verifiedAt, null, null, null]] };
+            return { rows: [[id(104), 'verify', 'invoice', null, providerAccountId, providerInvoiceRef,
+              providerInvoiceRef, String(amountCents), 'USD', null, issuedAt, verifiedAt, null, null, null]] };
           }
           assert.deepEqual(params, ['checkout', agreementId, invoiceId, providerAccountId, providerInvoiceRef, 2]);
-          return { rows: [[checkoutEvidenceId, customer.withdrawn ? 'withdraw' : 'verify', 'checkout-proof', String(amountCents), 'USD', null,
-            issuedAt, customer.withdrawn ? null : verifiedAt, checkoutOrigin, checkoutLocator, checkoutExpiresAt]] };
+          return { rows: [[checkoutEvidenceId, customer.withdrawn ? 'withdraw' : 'verify', 'checkout', invoiceId, providerAccountId,
+            providerInvoiceRef, 'checkout-proof', String(amountCents), 'USD', null, issuedAt, customer.withdrawn ? null : verifiedAt,
+            checkoutOrigin, checkoutLocator, checkoutExpiresAt]] };
         });
         transactionOwners.set(transaction, customer);
         await access.recheckResourceAccess(transaction, actor);
@@ -2735,6 +2799,9 @@ describe('Dashboard case views', async () => {
       assert.equal(controller.getSnapshot().caseView, null);
       const page = ClientDashboard();
       assert.equal(dashboardElements(page, node => node.type === 'client-case-view').length, 0);
+      if (controller.getSnapshot().phase !== 'active') {
+        assert.equal(dashboardElements(page, node => node.type === 'window-artwork').length, 0);
+      }
       assert.equal(JSON.stringify(page).includes(copyHref), false);
     }
     assertConcealed();
@@ -2765,6 +2832,8 @@ describe('Dashboard case views', async () => {
     assert.equal(panel.props.record, record);
     assert.equal(panel.props.embedded, true);
     assert.ok(dashboardElements(fresh, node => node.props['data-dashboard-draft'] === fixtures.caseB).length);
+    assert.equal(dashboardElements(fresh, node => node.type === 'window-artwork').length, 0,
+      'The admitted case owns the photo controls when a draft is also displayed.');
     assert.equal(requests.dashboard.length, 3, 'Rendering a case alongside a draft does not start another private request.');
   });
 });
@@ -2790,6 +2859,7 @@ describe('Dashboard draft actions', () => {
     const accountTable = { id: 'user-id' };
     const caseTable = { id: 'case-id', createdByUserId: 'creator', taxYear: 'tax-year', serviceCode: 'service', workflowState: 'workflow' };
     const intakeTable = { taxFilingCaseId: 'case-id' };
+    const guidedIntakeTable = { taxFilingCaseId: 'case-id', guidedAnswers: 'guided-answers', documentReceipts: 'document-receipts' };
     const membershipTable = { taxFilingCaseId: 'case-id', userId: 'member', revokedAt: 'revoked' };
 
     for (const denyAt of [null, 2, 3, 4]) {
@@ -2821,7 +2891,7 @@ describe('Dashboard draft actions', () => {
         'server-only': {}, 'node:crypto': require('node:crypto'), 'better-auth/api': { APIError, isAPIError },
         'drizzle-orm': require('drizzle-orm'), '../../database/audit-events': {},
         '../../database/authentication': { user: accountTable }, '../../database/tax-filing-case-intake': { taxFilingCaseIntake: intakeTable },
-        '../../database/tax-filing-case-guided-intake': {}, '../../database/tax-filing-case-intake-versions': {},
+        '../../database/tax-filing-case-guided-intake': { taxFilingCaseGuidedIntake: guidedIntakeTable }, '../../database/tax-filing-case-intake-versions': {},
         '../../database/tax-filing-case-intake-submissions': {}, '../../database/tax-filing-case-preparation': {},
         '../../database/staff-workspace': {},
         '../../database/tax-filing-cases': { taxFilingCase: caseTable, taxFilingCaseClientAccess: membershipTable },
@@ -3077,7 +3147,13 @@ describe('Dashboard draft actions', () => {
     }
 
     const page = ClientDashboard();
-    assert.equal(elements(page, node => node.type === 'filing-artwork').length, 0);
+    const [windowScene] = elements(page, node => node.props.className === 'dashboard-window-scene');
+    const [artwork] = elements(windowScene, node => node.type === 'window-artwork');
+    assert.equal(artwork.props.compact, true);
+    assert.equal(artwork.props.section, 'income');
+    assert.equal(elements(page, node => node.type === 'window-artwork').length, 1);
+    assert.equal(elements(page, node => node.props.className?.includes('dashboard-window-panel'))
+      .flatMap(panel => elements(panel, node => node.type === 'window-artwork')).length, 0);
     row(page, caseB).button.onClick();
     row(page, caseA).button.onClick(); // A second click before rerender must not replace the selected feedback.
     const pending = ClientDashboard();
@@ -3107,20 +3183,47 @@ describe('Dashboard draft actions', () => {
     assert.equal(row(ClientDashboard(), caseB).status, '');
     controller.session.conceal();
     assert.equal(elements(ClientDashboard(), node => node.type === 'li').length, 0);
-    assert.equal(elements(ClientDashboard(), node => node.type === 'filing-artwork').length, 0);
+    assert.equal(elements(ClientDashboard(), node => node.type === 'window-artwork').length, 0);
   });
 
   test('the filing summary links to its exact draft and opens it only after admission', async t => {
     const result = Promise.withResolvers();
     const { controller, calls, server } = fixture(t, { drafts: [], read: () => result.promise });
     await ready(controller);
-    const { ClientDashboard, elements, paths, dashboardLabels } = await dashboardView(controller, 'en');
+    const { ClientDashboard, ClientDashboardSkeleton, elements, paths, dashboardLabels } = await dashboardView(controller, 'en');
     const summaryLink = () => elements(ClientDashboard(), node => node.type === 'a'
       && node.props.className === 'dashboard-case-meta')[0];
     assert.equal(summaryLink(), undefined);
+    const initialArtwork = elements(ClientDashboard(), node => node.type === 'window-artwork')[0];
+    assert.equal(initialArtwork.props.section, 'filing');
+    assert.equal(initialArtwork.props.compact, true);
+    const [initialHeading] = elements(ClientDashboard(), node => node.type === 'h1');
+    assert.equal(initialHeading.props.children, dashboardLabels.en.greetings.welcome);
+    assert.equal(elements(ClientDashboard(), node => node.props.className === 'dashboard-hero-description')[0].props.children,
+      dashboardLabels.en.filing.firstBody);
+
+    server.drafts = [draft(caseA, 0)];
+    assert.equal(await controller.retryDashboardIntake(), true);
+    const welcome = ClientDashboard();
+    const [progress] = elements(welcome, node => node.props.className === 'dashboard-progress');
+    assert.equal(progress.props.children[0].props.children, dashboardLabels.en.filing.progress.zero);
+    assert.equal(elements(welcome, node => node.props.className === 'dashboard-hero-description').length, 0);
 
     server.drafts = [draft(caseA, 1)];
     assert.equal(await controller.retryDashboardIntake(), true);
+    const resumed = ClientDashboard();
+    const [resumedArtwork] = elements(resumed, node => node.type === 'window-artwork');
+    assert.equal(resumedArtwork.props.section, 'income');
+    assert.equal(resumedArtwork.props.compact, true);
+    assert.equal(elements(resumed, node => node.type === 'h1')[0].props.children, dashboardLabels.en.drafts.resume);
+    const [hero] = elements(resumed, node => node.props.className === 'dashboard-hero dashboard-window');
+    assert.equal(elements(hero, node => node.props.className === 'dashboard-case-meta').length, 0);
+    const skeleton = ClientDashboardSkeleton({ title: dashboardLabels.en.title, description: dashboardLabels.en.filing.firstBody, draftRows: 1 });
+    assert.equal(skeleton.props['aria-busy'], 'true');
+    assert.equal(elements(skeleton, node => node.type === 'window-artwork' || node.type === 'button' || node.type === 'a').length, 0);
+    const [skeletonHero] = elements(skeleton, node => node.props.className === 'dashboard-hero dashboard-window');
+    assert.equal(elements(skeletonHero, node => node.props.className === 'dashboard-case-meta').length, 0);
+    assert.equal(elements(skeleton, node => node.props.className === 'dashboard-case-meta').length, 1);
     const link = summaryLink();
     assert.equal(link.props.href, `/dashboard/tax-filing-cases/${caseA}/intake`);
     assert.equal(link.props.prefetch, false);
@@ -3175,6 +3278,27 @@ describe('Dashboard draft actions', () => {
         const content = await readFile(new URL(`../../public${source}`, import.meta.url));
         assert.ok(content.byteLength < 32 * 1024);
       }
+    }
+
+    const loadWindow = await compileSource('features/client-account/intake-chapter-artwork.tsx');
+    const react = require('react');
+    const { WindowArtwork } = loadWindow({
+      'react/jsx-runtime': require('react/jsx-runtime'), react, 'react-dom': require('react-dom'),
+      'lucide-react': require('lucide-react'), 'next/image': require('next/image'),
+      '@/components/controls/button': { Button: 'button' },
+      './context': { useClientAccount: () => ({ intakeLabels: require('../../message-catalogs/account/intake/en.json') }) },
+    });
+    for (const [section, compact, expected] of [['filing', true, 'family'], ['income', true, 'work'],
+      ['review', true, 'family'], ['review', false, 'records']]) {
+      const markup = renderToStaticMarkup(react.createElement(WindowArtwork, { section, compact }));
+      assert.equal(markup.match(/<picture /g)?.length, 1);
+      assert.ok(markup.includes(`data-photo-id="${expected}"`));
+      const urls = [...new Set(markup.match(/\/images\/[^" ]+\.(?:avif|webp)/g))];
+      const widths = compact ? [1186, 1586] : [886, 1186, 1586];
+      assert.deepEqual(urls, widths.flatMap(width => ['avif', 'webp'].map(format =>
+        `/images/intake-chapters/${expected}-window-${width}.${format}`)));
+      assert.match(markup, /<img[^>]*alt=""/);
+      assert.match(markup, /data-photo-playing="false"/);
     }
   });
 

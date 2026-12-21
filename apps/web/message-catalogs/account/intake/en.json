@@ -41,6 +41,7 @@
   "documentsUnavailable": "You cannot submit identity evidence or upload tax documents here yet.",
   "guided": {
     "practice": "Practice case",
+    "steps": "Steps",
     "sectionsLabel": "Intake sections",
     "sections": {
       "filing": "Filing basics",
@@ -179,6 +180,8 @@
       "unsure": "Not sure"
     },
     "continue": "Continue",
+    "saveReview": "Save & review",
+    "saveReturn": "Save & return",
     "back": "Back",
     "edit": "Edit answers",
     "dependentNumber": "Dependent {number}",

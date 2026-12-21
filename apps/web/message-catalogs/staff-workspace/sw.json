@@ -523,6 +523,9 @@
   },
   "preparationWorksheet": {
     "parentHome": "Alilipia zaidi ya nusu ya gharama za makazi makuu ya mzazi",
+    "dependentReported": "Taarifa za mteja · Hazijathibitishwa",
+    "dependentIdentifier": "Namba ya utambulisho wa tax",
+    "dependentIdentifierUnavailable": "Haipatikani",
     "fields": {
       "filing": "Hali iliyopangwa ya kuwasilisha ritani",
       "dependents": "Wategemezi waliotajwa",
@@ -624,6 +627,12 @@
     "fee": "Angalia ankara ya ada",
     "noInvoice": "Hakuna ankara inayohusiana na idhini hii.",
     "noAction": "Hakuna hatua ya uwasilishaji inayopatikana.",
+    "noFeeAction": "Hakuna hatua ya ada inayopatikana.",
+    "feeSettlementCleared": "Ushahidi wa malipo umethibitishwa. Hakuna kizuizi cha kuyarekodi.",
+    "feeActions": {
+      "record-invoice": "Rekodi ankara iliyotolewa",
+      "record-settlement": "Rekodi uthibitisho wa kupokea malipo"
+    },
     "practice": "Rekodi za mfano kwa mazoezi",
     "chooseEvidence": "Ushahidi wa kurekodi",
     "choose": "Chagua mojawapo",
@@ -808,13 +817,23 @@
     "completenessSaving": "Tunahifadhi uthibitisho…",
     "completenessConfirmed": "Ukaguzi wa taarifa za awali umekamilika.",
     "completenessUncertain": "Hatukuweza kujua kama ukaguzi wako umehifadhiwa. Jaribu tena ili uhakikishe.",
-    "preparationFeePending": "Kabla ya kuanza kuandaa ritani, mwanzilishi lazima aidhinishe ada na mteja aikubali.",
+    "preparationFeePending": "Unaweza kuanza baada ya mteja kukubali ada ya sasa na ukaguzi wote wa maandalizi kukamilika.",
+    "feeAmount": "Ada ya kuandaa ritani (USD)",
+    "feeAmountHelp": "Weka kiasi kilicho zaidi ya sifuri, chenye hadi tarakimu mbili baada ya nukta.",
+    "feeTerms": "Masharti ya sasa ya ada",
+    "feeOfferChanged": "Pendekezo la ada au masharti yake yamebadilika. Onyesha upya ili ukague masharti ya sasa.",
+    "sendFeeOffer": "Tuma pendekezo la ada",
+    "proposeFeeOffer": "Pendekeza ada",
+    "feeAwaitingFounder": "Inasubiri idhini ya mwanzilishi.",
+    "feeAwaitingClient": "Inasubiri mteja akubali ada.",
+    "feeAccepted": "Mteja amekubali ada hii.",
     "startPreparingTitle": "Uanze kuandaa ritani ya jalada hili?",
     "startPreparingHelp": "Kuanza kuandaa ritani kunazuia mteja kuhariri taarifa za awali za jalada hili. Hatua hii haitoi ruhusa ya kusaini, wala haiwasilishi ritani.",
     "preparationReadinessLoading": "Tunakagua ruhusa ya kuandaa ritani…",
     "preparationReadinessUnavailable": "Hatukuweza kukagua ruhusa ya kuandaa ritani. Jaribu tena.",
     "preparationAdmissionChanged": "Kuna mabadiliko kwenye kifurushi ulichokichagua au ruhusa ya kuandaa ritani. Kagua jalada la sasa kabla ya kuendelea.",
     "preparationAdmissionUncertain": "Hatukuweza kuthibitisha kama kazi ya kuandaa ritani imeanza. Jaribu ombi lilelile tena ili kuangalia matokeo yake.",
+    "ordinaryStartUncertain": "Hatukuweza kuthibitisha kama kazi ya kuandaa ritani imeanza. Onyesha upya ili uangalie hali iliyohifadhiwa.",
     "preparationStarted": "Kazi ya kuandaa ritani imeanza.",
     "startPreparingSaving": "Tunaanza kuandaa ritani…"
   }

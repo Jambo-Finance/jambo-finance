@@ -1375,7 +1375,9 @@ export async function POST(request:Request) {
           assert.ok(markup.includes(labels.staff.intakeSubmissions.savedCopy));
           for (const section of ['household', 'income', 'files', 'questions']) assert.ok(markup.includes(`data-review-section="${section}"`));
           assert.match(markup, /<article\b[^>]*data-staff-intake-snapshot/);
-          assert.doesNotMatch(markup, /<(?:details|summary)(?:\s|>)/, 'The submitted document must be readable without opening disclosures.');
+          const worksheet = markup.split('<article')[1];
+          assert.ok(worksheet, 'The Staff document is present.');
+          assert.doesNotMatch(worksheet, /<(?:details|summary)(?:\s|>)/, 'The submitted answers stay readable without opening disclosures.');
           const targets = [...markup.matchAll(/\bhref="#([^"\s]+)"/g)].map(match => match[1]);
           assert.equal(targets.length, 5, 'The document index covers household, income, files, questions and saved versions.');
           assert.equal(new Set(targets).size, targets.length);
@@ -1467,7 +1469,10 @@ export async function POST(request:Request) {
           assert.ok(collapsed.includes(`<strong>${catalogs[locale].intake.Review.files}</strong>`));
           const document = renderToStaticMarkup(jsx.jsx(StaffIntakeDocument,
             { submission: { confirmation, review: expanded }, locale, labels: catalogs[locale].staff }));
-          assert.doesNotMatch(document, /<(?:details|summary)(?:\s|>)/);
+          const worksheet = document.split('<article')[1];
+          assert.ok(worksheet, 'The saved Staff worksheet remains a document.');
+          assert.doesNotMatch(worksheet, /<(?:details|summary)(?:\s|>)/, 'Only the navigation index folds; the Staff answers stay expanded.');
+          assert.match(document, /<nav[^>]*class="staff-intake-document-index"[^>]*>[^]*<details/);
           const attachments = catalogs[locale].staff.intakeSubmissions.attachments;
           const filesLink = [...document.matchAll(/href="#([^"]+-files)">([^<]+)<\/a>/g)];
           assert.equal(filesLink.length, 1);
@@ -1501,6 +1506,196 @@ export async function POST(request:Request) {
         }
       });
 
+      function dependentWorksheetDetail() {
+        const saved = detail();
+        const answers = saved.submission.review.answers;
+        answers.dependentCount = 2;
+        Object.assign(answers.guided, { hasDependents: 'yes', dependents: [
+          { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'Nia Example', relationship: 'child',
+            birthDate: '2018-05-01', monthsAtHome: 12, disabled: 'no', selfSupport: 'no', jointReturn: 'no', otherClaimant: 'no' },
+          { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', name: 'Leo Example', relationship: 'unsure',
+            monthsAtHome: 0, disabled: 'unsure', selfSupport: 'unsure', jointReturn: 'unsure', otherClaimant: 'unsure', custodyOrRelease: 'unsure' },
+        ] });
+        return saved;
+      }
+
+      test('dependent worksheet cards preserve each person, blanks, uncertainty and unavailable identifiers', () => {
+        const { IntakeSavedPackageSummary } = clients('client-account/intake-review.tsx');
+        const { StaffIntakeDocument } = clients('staff-workspace/intake-document.tsx');
+        const saved = dependentWorksheetDetail(), before = structuredClone(saved);
+        assert.deepEqual(readStaffIntakeSubmissionDetail(saved, caseId, submissionId), saved);
+        const withNumber = structuredClone(saved);
+        withNumber.submission.review.answers.guided.dependents[0].taxId = 'FICTIONAL-NUMBER';
+        assert.throws(() => readStaffIntakeSubmissionDetail(withNumber, caseId, submissionId), invalid);
+        for (const locale of ['en', 'sw']) {
+          const labels = catalogs[locale], copy = labels.staff.preparationWorksheet;
+          const render = submission => renderToStaticMarkup(jsx.jsx(StaffIntakeDocument, { submission, locale, labels: labels.staff }));
+          const markup = render(saved.submission);
+          for (const [index, name, other] of [[0, 'Nia Example', 'Leo Example'], [1, 'Leo Example', 'Nia Example']]) {
+            const group = markup.split(`data-review-answer-group="dependent:${index}"`)[1]?.split('</section>')[0];
+            assert.ok(group?.includes(name) && !group.includes(other));
+            const id = group.match(/id="([^"]+-dependent-\d+)"/)[1];
+            assert.equal(markup.split(`href="#${id}"`).length - 1, 1);
+            assert.ok(group.includes(copy.dependentReported) && group.includes(copy.dependentIdentifier));
+            assert.ok(group.includes(`data-staff-dependent-number="unavailable">${copy.dependentIdentifierUnavailable}`));
+            const facts = [...group.matchAll(/<dt>([^<]+)<\/dt>/g)].map(match => match[1]);
+            assert.deepEqual(facts.slice(0, 3), [labels.intake.guided.questions['dependent-name'],
+              labels.intake.guided.questions['dependent-birth-date'], copy.fields['dependent-relationship']]);
+            assert.doesNotMatch(group, /<button|<input|<textarea|clipboard|data-copy/);
+          }
+          const first = markup.split('data-review-answer-group="dependent:0"')[1].split('</section>')[0];
+          const second = markup.split('data-review-answer-group="dependent:1"')[1].split('</section>')[0];
+          assert.ok(first.includes('2018') && first.includes(labels.intake.guided.choices.no));
+          assert.ok(second.includes(labels.intake.Review.notAnswered) && second.includes(labels.intake.guided.choices.unsure));
+          assert.match(second, /<dd>0<\/dd>/);
+          const unnamed = structuredClone(saved.submission);
+          unnamed.review.answers.guided.dependents[1].name = '';
+          const unnamedCard = render(unnamed).split('data-review-answer-group="dependent:1"')[1].split('</section>')[0];
+          assert.ok(unnamedCard.includes(labels.intake.guided.dependentNumber.replace('{number}', '2')));
+          assert.ok(unnamedCard.includes(labels.intake.Review.notAnswered));
+          const noDependents = structuredClone(saved.submission);
+          noDependents.review.answers.dependentCount = 0;
+          noDependents.review.answers.guided.hasDependents = 'no';
+          assert.doesNotMatch(render(noDependents), /data-review-answer-group="dependent:|Nia Example|Leo Example|data-staff-dependent-number/);
+          const client = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary, { review: saved.submission.review, locale }));
+          assert.match(client, /<details[^>]*data-review-answer-group="dependent:0"/);
+          assert.doesNotMatch(client, /data-staff-dependent-number|staff-intake-dependent/);
+        }
+        assert.deepEqual(saved, before);
+      });
+
+      test('dependent worksheet contents opens the selected person on phone and desktop in both locales', {
+        skip: process.env.JAMBO_STAFF_DEPENDENT_BROWSER !== '1', timeout: 240_000,
+      }, async t => {
+        const [{ createServer }, { mkdir, mkdtemp, writeFile }, { Browser }, { startWorkspaceHost }] = await Promise.all([
+          import('node:http'), import('node:fs/promises'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+        ]);
+        const saved = dependentWorksheetDetail(), before = structuredClone(saved), capability = randomUUID() + randomUUID();
+        const errors = [], reports = [];
+        let activeReads = 0;
+        const signInId = randomUUID(), sessionRevision = randomUUID(), expiresAt = Date.now() + 15 * 60000;
+        const policy = () => ({ state: 'active', policy: 'staff', reason: null, signInId, revision: sessionRevision,
+          serverNow: new Date().toISOString(), warningAt: new Date(expiresAt - 120000).toISOString(),
+          idleExpiresAt: new Date(expiresAt).toISOString(), absoluteExpiresAt: new Date(expiresAt + 3600000).toISOString() });
+        const bridge = createServer(async (request, response) => {
+          const reply = (status, payload) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(payload));
+          const send = data => reply(200, { data });
+          if (request.headers['x-jambo-local-capability'] !== capability) return reply(403, { code: 'FORBIDDEN' });
+          try {
+            let raw = '';
+            for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 8192); }
+            const { operation, input } = raw ? JSON.parse(raw) : {};
+            if (request.url?.startsWith('/api/staff-workspace/session/')) return reply(200, policy());
+            if (request.url === '/api/staff-workspace' && operation === 'entry') return send({ sessionPolicy: policy(), admission: {
+              viewer: { ...viewer, fullName: 'Fictional Staff', email: 'staff@example.invalid' },
+              membership: { role: 'staff', state: 'active', revision: 1 }, sessionPolicy: policy(),
+              capabilities: { caseConversations: false, generalSupport: false, manageCaseConversations: false, manageGeneralSupport: false },
+            } });
+            if (request.url === '/api/staff/intake-submissions') {
+              if (operation === 'listPage') return send({ viewer, submissions: [row], nextCursor: null });
+              assert.equal(operation, 'read'); assert.deepEqual(input, { taxFilingCaseId: caseId, submissionId });
+              activeReads++; return send(saved);
+            }
+            if (request.url === '/api/staff-workspace/preparation' && operation === 'readNoticeIssues') {
+              return send({ viewer, taxFilingCaseId: caseId, submissionId, noticeIssues: [] });
+            }
+            reply(403, { code: 'FORBIDDEN' });
+          } catch (error) { errors.push(String(error)); reply(500, { code: 'WORKSPACE_UNAVAILABLE' }); }
+        });
+        const root = await mkdtemp(path.join(app, '../../docs/output/.tmp/staff-dependent-browser-'));
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+        const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+        try {
+          await startWorkspaceHost({ fixtureFile: path.join(app, 'tests/browser/general-support-fixture.tsx'), hostname: 'localhost',
+            nativeAuth: true, bridge: { origin: bridgeOrigin, capability }, async prepare({ appDirectory, publicOrigin }) {
+              const fixture = JSON.stringify(path.join(app, 'tests/browser/general-support-fixture'));
+              for (const locale of ['en', 'sw']) {
+                const worksheet = path.join(appDirectory, locale, 'staff/work/intake', caseId);
+                await mkdir(worksheet, { recursive: true });
+                await writeFile(path.join(worksheet, 'layout.tsx'), `import { GeneralSupportFixtureLayout } from ${fixture};
+import { getAuthenticationMessages } from '@/features/authentication/messages';
+import { StaffIntakeSubmissionsProvider } from '@/features/staff-workspace/intake-submissions';
+import type { ReactNode } from 'react';
+export default async function Layout({ children }: { children: ReactNode }) { return <GeneralSupportFixtureLayout surface='staff' locale='${locale}'
+ origin={${JSON.stringify(publicOrigin)}} authenticationMessages={await getAuthenticationMessages('${locale}') }>
+ <StaffIntakeSubmissionsProvider rehearsalEnabled ordinaryEnabled={false}>{children}</StaffIntakeSubmissionsProvider></GeneralSupportFixtureLayout>; }`);
+                await writeFile(path.join(worksheet, 'page.tsx'), `import { WorkspaceIntakeSubmissionsPage } from '@/features/staff-workspace/intake-submissions';
+export default function Page() { return <WorkspaceIntakeSubmissionsPage caseId=${JSON.stringify(caseId)} submissionId=${JSON.stringify(submissionId)} />; }`);
+              }
+              const css = path.join(appDirectory, 'review.css');
+              await writeFile(css, await readFile(css, 'utf8') + ['staff-workspace', 'client-account']
+                .map(name => '\n@source ' + JSON.stringify(path.join(app, 'src/features', name)) + ';').join('') + '\n');
+              const layout = path.join(appDirectory, 'layout.tsx');
+              await writeFile(layout, (await readFile(layout, 'utf8')).replace('data-theme="light"', 'data-theme="light" style={{ colorScheme: \'light\' }}'));
+            }, async onReady({ publicOrigin, child }) {
+              let browser;
+              try {
+                browser = await Browser.launch();
+                for (const locale of ['en', 'sw']) for (const width of [390, 1440]) {
+                  const page = await browser.newPage({ width, height: width === 390 ? 844 : 1000 });
+                  const key = async () => {
+                    for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter',
+                      windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r', unmodifiedText: '\r' } : {}) });
+                  };
+                  const waitFor = async (check, description) => {
+                    for (let attempt = 0; attempt < 500; attempt++) {
+                      if (errors.length) assert.fail(errors[0]);
+                      if (await check()) return;
+                      await delay(20);
+                    }
+                    assert.fail('Staff dependent worksheet did not show ' + description);
+                  };
+                  const focus = selector => page.eval(selector => {
+                    const node = globalThis.document.querySelector(selector);
+                    if (!node?.getClientRects().length) return false;
+                    node.focus(); return globalThis.document.activeElement === node;
+                  }, selector);
+                  try {
+                    await page.goto(`${publicOrigin}/${locale}/staff/work/intake/${caseId}?submissionId=${submissionId}`, { settleMs: 0 });
+                    await waitFor(() => page.eval(() => globalThis.document.querySelectorAll('.staff-intake-dependent').length === 2), 'two dependent cards');
+                    const boundReads = activeReads;
+                    const selected = await page.eval(() => Array.from(globalThis.document.querySelectorAll('.staff-intake-dependent'))
+                      .map(card => ({ id: card.id, text: card.innerText, count: card.querySelectorAll('[data-staff-dependent-number="unavailable"]').length,
+                        controls: card.querySelectorAll('button,input,textarea').length })));
+                    assert.equal(selected.length, 2);
+                    assert.ok(selected[0].text.includes('Nia Example') && !selected[0].text.includes('Leo Example'));
+                    assert.ok(selected[1].text.includes('Leo Example') && !selected[1].text.includes('Nia Example'));
+                    assert.ok(selected[1].text.includes(catalogs[locale].intake.Review.notAnswered));
+                    assert.ok(selected[1].text.includes(catalogs[locale].intake.guided.choices.unsure));
+                    assert.ok(selected.every(row => row.count === 1 && row.controls === 0));
+                    const samplesMs = [];
+                    for (let index = 0; index < 21; index++) {
+                      const target = selected[index % 2].id;
+                      const contents = '.staff-intake-document-index details';
+                      if (!await page.eval(selector => globalThis.document.querySelector(selector).open, contents)) {
+                        assert.ok(await focus(contents + ' summary')); await key();
+                        await waitFor(() => page.eval(selector => globalThis.document.querySelector(selector).open, contents), 'the contents menu');
+                      }
+                      assert.ok(await focus(`a[href="#${target}"]`));
+                      const began = globalThis.performance.now(); await key();
+                      await waitFor(() => page.eval(id => {
+                        const card = globalThis.document.getElementById(id), rect = card.getBoundingClientRect();
+                        return decodeURIComponent(globalThis.location.hash.slice(1)) === id && globalThis.document.activeElement === card
+                          && rect.top >= -1 && rect.top < globalThis.window.innerHeight;
+                      }, target), 'the selected card and its keyboard focus');
+                      if (index) samplesMs.push(globalThis.performance.now() - began);
+                      if (index === 1) await page.screenshot({ path: path.join(root, `${locale}-${width}.png`), format: 'png' });
+                    }
+                    assert.equal(activeReads, boundReads, 'Contents navigation must reuse the admitted saved receipt.');
+                    assert.equal(await page.eval(() => globalThis.document.documentElement.scrollWidth > globalThis.window.innerWidth + 1), false);
+                    reports.push({ locale, width, samplesMs, p95Ms: [...samplesMs].sort((a, b) => a - b)[18] });
+                  } finally { await page.close(); }
+                }
+                assert.deepEqual(errors, []); assert.deepEqual(saved, before);
+                await writeFile(path.join(root, 'result.json'), JSON.stringify({ scope: 'actual Staff components with fictional saved receipt and replies', reports }, null, 2) + '\n');
+              } finally { await browser?.close(); child.kill('SIGTERM'); }
+            },
+          });
+        } finally { await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); }); }
+        t.diagnostic('Fictional dependent worksheet browser evidence: ' + root);
+      });
+
       test('only the eligible exact 1099 row offers a checked copy in the Staff worksheet', () => {
         const { StaffIntakeDocument } = load()('staff-workspace/intake-document.tsx');
         const { IntakeSavedPackageSummary } = clients('client-account/intake-review.tsx');
@@ -1525,37 +1720,40 @@ export async function POST(request:Request) {
         assert.doesNotMatch(client, /data-staff-submitted-preview/);
       });
 
-      function worksheetDocumentFixture({ role = 'admin', locale = 'en', submission = detail().submission,
-        respond = () => ({ taxFilingCaseId: caseId, viewer, files: [{ versionId, purposes: ['tax-preparation'] }] }),
+      function worksheetDocumentFixture({ role = 'admin', locale = 'en', submission = detail().submission, admittedViewer = viewer,
+        respond = () => ({ taxFilingCaseId: caseId, viewer: admittedViewer, files: [{ versionId, purposes: ['tax-preparation'] }] }),
         respondAttachments = () => ({ attachments: [], request: null, canRequestFiles: false }), respondNoticeIssues = () => [] } = {}) {
           const document = new globalThis.EventTarget(); document.hidden = false;
           const state = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
-            viewer: { ...viewer }, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'export-sign-in' },
+            viewer: { ...admittedViewer }, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'export-sign-in' },
           } };
           const session = { phase: 'ready' }, slots = [], effects = [], cleanups = [], reads = [], attachmentReads = [];
           let cursor = 0;
           const controller = { getSnapshot: () => state, session: { getSnapshot: () => session },
             takeOriginalDownloadReturn() {},
             recheckSession() { state.phase = 'concealed'; } };
+          function scheduleEffect(run, deps) {
+            const i = cursor++;
+            if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+            slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); });
+          }
           const documentReact = { ...react, useId: () => 'original-export-fixture', useCallback: callback => callback,
             useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
             useState(value) { const i = cursor++; slots[i] ??= { value: typeof value === 'function' ? value() : value };
               return [slots[i].value, next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }]; },
-            useEffect(run, deps) { const i = cursor++;
-              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
-              slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); }); },
+            useEffect: scheduleEffect, useLayoutEffect: scheduleEffect,
           };
           const { StaffIntakeDocument } = load({ document, documentReact,
             context: { useWorkspace: () => ({ state, controller, locale, labels: catalogs[locale].staff }) },
             preparationFactsClient: {
               createOriginalDocumentExportHttpPort(selectedCase, selectedViewer) {
-                assert.equal(selectedCase, caseId); assert.deepEqual(selectedViewer, viewer);
+                assert.equal(selectedCase, caseId); assert.deepEqual(selectedViewer, admittedViewer);
                 return { async read(signal, locale) { reads.push({ signal, locale }); return respond(); },
                   download() { assert.fail('Showing an option cannot export the original.'); } };
               },
               createSubmittedAttachmentsHttpPort(selected, selectedViewer) {
                 assert.deepEqual(selected, { taxFilingCaseId: caseId, submissionId: submission.confirmation.id });
-                assert.deepEqual(selectedViewer, viewer);
+                assert.deepEqual(selectedViewer, admittedViewer);
                 return {
                   async read() { attachmentReads.push('listAttachments'); return respondAttachments(); },
                   async readNoticeIssues() { attachmentReads.push('readNoticeIssues'); return respondNoticeIssues(); },
@@ -1646,6 +1844,591 @@ export async function POST(request:Request) {
           requestable.state.epoch++;
           assert.doesNotMatch(requestable.render(), /data-staff-request-files/);
         } finally { requestable.unmount(); }
+      });
+
+      test('either founder sees authorized checked files and requests without receiving original export authority', async () => {
+        const saved = detail().submission;
+        saved.confirmation.mode = 'ordinary';
+        saved.review.draftFilesHash = 'a'.repeat(64);
+        const before = structuredClone(saved);
+        for (const name of ['fictional-founder-one', 'fictional-founder-two']) {
+          const admittedViewer = { userId: name, sessionId: `${name}-session` };
+          let allowed = true;
+          const view = worksheetDocumentFixture({ admittedViewer, submission: saved,
+            respond: () => ({ taxFilingCaseId: caseId, viewer: admittedViewer, files: [] }),
+            respondAttachments() {
+              if (!allowed) throw new WorkspaceRequestError('FORBIDDEN', 403);
+              return { attachments: [{ versionId, tag: 'w2', canPreview: true,
+                safety: { status: 'safe', preview: { id: randomUUID(), pageCount: 1, contentType: 'image/png' } } }],
+                request: null, canRequestFiles: true };
+            },
+          });
+          const protectedActions = /data-staff-request-files|data-staff-submitted-preview-open|data-staff-original-export-open/;
+          try {
+            assert.doesNotMatch(view.render(), protectedActions);
+            await setImmediate();
+            const markup = view.render();
+            assert.match(markup, /data-staff-request-files/);
+            assert.ok(markup.includes(`data-staff-submitted-preview-open="${versionId}"`));
+            assert.doesNotMatch(markup, /data-staff-original-export-open/);
+            allowed = false; view.state.epoch++;
+            assert.doesNotMatch(view.render(), protectedActions);
+            await setImmediate();
+            assert.doesNotMatch(view.render(), protectedActions);
+            assert.deepEqual(saved, before);
+          } finally { view.unmount(); }
+        }
+      });
+
+      test('Folio worksheet keeps the checked page and fee actions usable in EN and SW', {
+        skip: process.env.JAMBO_STAFF_FOLIO_BROWSER !== '1', timeout: 480_000,
+      }, async t => {
+        const [{ createServer }, { mkdir, mkdtemp, writeFile }, { Browser }, { startWorkspaceHost }] = await Promise.all([
+          import('node:http'), import('node:fs/promises'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+        ]);
+        const saved = ordinaryJointDetail(), version = saved.submission.review.files[0];
+        const snapshot = JSON.stringify(saved), fakeViewer = { ...viewer };
+        const expectedViewer = { expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const bound = { taxFilingCaseId: caseId, submissionId, ...expectedViewer };
+        const attachmentBinding = { viewer: fakeViewer, taxFilingCaseId: caseId, submissionId };
+        const previewId = randomUUID(), assignmentId = randomUUID(), returnVersionId = randomUUID();
+        const time = '2026-12-16T12:00:00.000Z', reviewRevision = 6;
+        const safety = { versionId, documentId: version.receipt.documentId, sizeBytes: version.receipt.sizeBytes,
+          sha256: version.receipt.sha256, current: true, status: 'safe', reason: null, checkedAt: time,
+          preview: { id: previewId, pageCount: 1, contentType: 'image/png' } };
+        const replacement = { taxFilingCaseId: caseId, submissionId, sourceId: employerId, documentVersionId: versionId,
+          formNumber: 1, part: 'whole', page: 1, expectedSourceToken: saved.submission.review.reviewToken };
+        const feeBinding = { taxFilingCaseId: caseId, returnVersionId, reviewRevision, viewer: fakeViewer, lane: 'office' };
+        const feeInput = { taxFilingCaseId: caseId, returnVersionId, reviewRevision, ...expectedViewer };
+        const feeAmount = { amountCents: 15000, currency: 'USD' };
+        const feeOffers = ['record-invoice', 'record-settlement'].map(action => ({ action, ...feeAmount,
+          evidenceId: randomUUID(), expectedGrantId: randomUUID() }));
+        const copyArtifact = { artifactId: randomUUID(), artifactVersionId: randomUUID(), sha256: 'e'.repeat(64),
+          contentType: 'application/pdf', sizeBytes: 100 };
+        const approved = { taxFilingCaseId: caseId, returnVersionId, reviewRevision, eventId: randomUUID(), requestId: randomUUID(),
+          action: 'approve', phase: 'approved', actorKind: 'staff', actorUserId: viewer.userId, reason: null, recordedAt: time };
+        const returnReview = { taxFilingCaseId: caseId, taxYear: 2026, caseRevision: 7, sourceSubmissionId: submissionId,
+          sourceMatchesCurrent: true, requiredStateCodes: [], allowedActions: [], artifacts: [], record: {
+            taxFilingCaseId: caseId, taxYear: 2026, reviewRevision, phase: 'approved', approval: approved, lastEvent: approved,
+            version: { taxFilingCaseId: caseId, taxYear: 2026, returnVersionId, returnRevision: 4, returnCopy: copyArtifact,
+              form8879: null, results: [{ jurisdiction: 'federal', outcome: 'refund', amountCents: 100000 }],
+              agreedPreparationFeeCents: feeAmount.amountCents, source: { sourceSubmissionId: submissionId,
+                sourceReviewToken: saved.submission.review.reviewToken, sourceDocumentVersionIds: [versionId] } } } };
+        const startReceipt = { taxFilingCaseId: caseId, submissionId, assignmentId, requestId: randomUUID(),
+          caseRevision: 7, workflowState: 'PREP_IN_PROGRESS', admittedAt: time, quoteId: randomUUID() };
+        const capability = randomUUID() + randomUUID(), signInId = randomUUID(), sessionRevision = randomUUID();
+        const expiresAt = Date.now() + 30 * 60000, absoluteExpiresAt = new Date(expiresAt + 30 * 60000).toISOString();
+        const sessionPolicy = () => ({ state: 'active', policy: 'admin', reason: null, signInId, revision: sessionRevision,
+          serverNow: new Date().toISOString(), warningAt: new Date(expiresAt - 120000).toISOString(),
+          idleExpiresAt: new Date(expiresAt).toISOString(), absoluteExpiresAt });
+        let png, scenario;
+        const errors = [];
+        const bridge = createServer(async (request, response) => {
+          const reply = (status, payload) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(payload));
+          const send = data => reply(200, { data });
+          if (request.headers['x-jambo-local-capability'] !== capability || !scenario) return reply(403, { code: 'FORBIDDEN' });
+          try {
+            let raw = '';
+            for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 16384); }
+            const { operation, input } = raw ? JSON.parse(raw) : {};
+            if (request.url?.startsWith('/api/staff-workspace/session/')) return reply(200, sessionPolicy());
+            if (request.url === '/api/staff-workspace' && operation === 'entry') {
+              const policy = sessionPolicy();
+              return send({ sessionPolicy: policy, admission: { viewer: { ...fakeViewer, fullName: 'Fictional Founder', email: 'founder@example.invalid' },
+                membership: { role: 'admin', state: 'active', revision: 1 }, sessionPolicy: policy,
+                capabilities: { caseConversations: false, generalSupport: false, manageCaseConversations: false, manageGeneralSupport: false } } });
+            }
+            if (request.url === '/api/staff/intake-submissions') {
+              if (operation === 'list' || operation === 'listPage') {
+                assert.deepEqual(input, {});
+                return send({ viewer: fakeViewer, submissions: [{ ...row, mode: 'ordinary' }], ...(operation === 'listPage' ? { nextCursor: null } : {}) });
+              }
+              assert.equal(operation, 'read'); assert.deepEqual(input, { taxFilingCaseId: caseId, submissionId });
+              return send(saved);
+            }
+            if (request.url === '/api/staff-workspace/preparation') {
+              if (operation === 'listAttachments') {
+                assert.deepEqual(input, bound);
+                return send({ ...attachmentBinding, attachments: [{ versionId, tag: 'w2', safety, canPreview: true,
+                  ...(!scenario.replacement ? { replacement } : {}) }] });
+              }
+              if (operation === 'readNoticeIssues') { assert.deepEqual(input, bound); return send({ ...attachmentBinding, noticeIssues: [] }); }
+              if (operation === 'readOriginalExportOptions') return send({ taxFilingCaseId: caseId, viewer: fakeViewer, files: [] });
+              if (operation === 'readFactsAdmission') {
+                assert.deepEqual(input, { ...bound, sourceId: employerId, documentVersionId: versionId });
+                return send({ mode: 'ordinary', viewer: fakeViewer, taxFilingCaseId: caseId, submissionId, sourceId: employerId,
+                  documentVersionId: versionId, assignmentId, canAdmit: false, caseRevision: 7, reviewToken: replacement.expectedSourceToken,
+                  status: 'preparation-started', startReadiness: { canStart: false }, startReceipt });
+              }
+              if (operation === 'previewAttachment') {
+                assert.deepEqual(input, { ...bound, versionId, previewId, page: 1 });
+                assert.ok(png); scenario.previewReads++;
+                return response.writeHead(200, { 'content-type': 'image/png', 'x-jambo-finance-preview-length': String(png.length),
+                  'cache-control': 'private, no-store', 'cross-origin-resource-policy': 'same-origin',
+                  'content-security-policy': "default-src 'none'; sandbox", 'x-content-type-options': 'nosniff', vary: 'Cookie, Origin, Sec-Fetch-Site' }).end(png);
+              }
+              assert.equal(operation, 'requestReplacement');
+              const { requestId, ...command } = input;
+              assert.match(requestId, /^[0-9a-f-]{36}$/); assert.equal(scenario.replacement, null);
+              assert.deepEqual(command, { ...bound, sourceId: employerId, documentVersionId: versionId, pageDocumentVersionId: versionId,
+                expectedSourceToken: replacement.expectedSourceToken, instruction: 'Replace this fictional W-2 page.' });
+              scenario.replacement = { replacementRequestId: randomUUID(), taxFilingCaseId: caseId, submissionId, sourceId: employerId,
+                formNumber: 1, part: 'whole', pageDocumentVersionId: versionId, requestedAt: time, status: 'requested', workflowState: 'CLIENT_ACTION_REQUIRED' };
+              scenario.replacementWrites++;
+              return send(scenario.replacement);
+            }
+            assert.equal(request.url, '/api/tax-filing-cases/reviewed-return');
+            if (operation === 'staffRead') {
+              assert.deepEqual(input, { taxFilingCaseId: caseId, ...expectedViewer }); return send(returnReview);
+            }
+            if (operation === 'preparationFeeStaffRead') {
+              assert.deepEqual(input, feeInput); scenario.feeReads++;
+              return send({ ...feeBinding, invoice: scenario.invoice ? { ...feeAmount, status: scenario.invoice, issuedAt: time } : null });
+            }
+            const offer = !scenario.invoice ? feeOffers[0] : scenario.invoice === 'issued' && scenario.settlementCleared ? feeOffers[1] : undefined;
+            if (operation === 'preparationFeeStaffOffers') {
+              assert.deepEqual(input, feeInput); scenario.offerReads++;
+              return send({ ...feeBinding, offers: offer ? [offer] : [] });
+            }
+            assert.equal(operation, 'preparationFeeStaffWrite'); assert.ok(offer);
+            const { requestId, ...command } = input;
+            const { action, evidenceId, expectedGrantId } = offer;
+            assert.match(requestId, /^[0-9a-f-]{36}$/);
+            assert.deepEqual(command, { ...feeInput, action, evidenceId, expectedGrantId });
+            assert.ok(!scenario.feeWrites.some(row => row.requestId === requestId));
+            scenario.feeWrites.push({ requestId, action, evidenceId });
+            scenario.invoice = action === 'record-invoice' ? 'issued' : 'settled';
+            return send({ ...feeBinding, ...feeAmount, action, evidenceId, requestId });
+          } catch (error) {
+            errors.push(String(error));
+            if (!response.headersSent) reply(500, { code: 'WORKSPACE_UNAVAILABLE' }); else response.end();
+          }
+        });
+        const output = path.join(app, '../../docs/output/.tmp');
+        await mkdir(output, { recursive: true });
+        const root = await mkdtemp(path.join(output, 'staff-folio-browser-'));
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+        const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+        const reports = [];
+        try {
+          await startWorkspaceHost({ fixtureFile: path.join(app, 'tests/browser/general-support-fixture.tsx'), hostname: 'localhost',
+            nativeAuth: true, bridge: { origin: bridgeOrigin, capability }, async prepare({ appDirectory, publicOrigin }) {
+              const fixture = JSON.stringify(path.join(app, 'tests/browser/general-support-fixture'));
+              for (const language of ['en', 'sw']) {
+                const work = path.join(appDirectory, language, 'staff/work'), worksheet = path.join(work, 'intake', caseId);
+                await mkdir(worksheet, { recursive: true });
+                await writeFile(path.join(work, 'layout.tsx'), `import { GeneralSupportFixtureLayout } from ${fixture};
+import { getAuthenticationMessages } from '@/features/authentication/messages';
+import { StaffIntakeSubmissionsProvider } from '@/features/staff-workspace/intake-submissions';
+import type { ReactNode } from 'react';
+export default async function Layout({ children }: { children: ReactNode }) { return <GeneralSupportFixtureLayout surface='staff' locale='${language}'
+ origin={${JSON.stringify(publicOrigin)}} authenticationMessages={await getAuthenticationMessages('${language}')}>
+ <StaffIntakeSubmissionsProvider rehearsalEnabled={false} ordinaryEnabled>{children}</StaffIntakeSubmissionsProvider></GeneralSupportFixtureLayout>; }`);
+                await writeFile(path.join(work, 'page.tsx'), `import { WorkspaceWorkPage } from '@/features/staff-workspace/work';
+export default function Page() { return <WorkspaceWorkPage />; }`);
+                await writeFile(path.join(worksheet, 'page.tsx'), `import { WorkspaceIntakeSubmissionsPage } from '@/features/staff-workspace/intake-submissions';
+export default function Page() { return <WorkspaceIntakeSubmissionsPage caseId=${JSON.stringify(caseId)} submissionId=${JSON.stringify(submissionId)} preparedReturnEnabled />; }`);
+              }
+              const css = path.join(appDirectory, 'review.css');
+              await writeFile(css, await readFile(css, 'utf8') + ['staff-workspace', 'client-account']
+                .map(name => '\n@source ' + JSON.stringify(path.join(app, 'src/features', name)) + ';').join('') + '\n');
+              // The fixture's theme provider applies the initial light color scheme.
+              // Match it in this temporary root so the development overlay cannot
+              // cover the lowermost worksheet controls.
+              const rootLayout = path.join(appDirectory, 'layout.tsx');
+              await writeFile(rootLayout, (await readFile(rootLayout, 'utf8'))
+                .replace('data-theme="light"', 'data-theme="light" style={{ colorScheme: \'light\' }}'));
+              await mountStaffPreparationBridgeRoute(appDirectory, publicOrigin, bridgeOrigin, capability);
+            }, async onReady({ publicOrigin, child }) {
+              let browser;
+              try {
+                browser = await Browser.launch();
+                for (const { locale, width } of [{ locale: 'en', width: 390 }, { locale: 'sw', width: 390 },
+                  { locale: 'en', width: 1440 }, { locale: 'sw', width: 1440 }]) {
+                  scenario = { previewReads: 0, feeReads: 0, offerReads: 0, feeWrites: [], invoice: null, settlementCleared: false,
+                    replacement: null, replacementWrites: 0 };
+                  const prefix = `${locale}-${width}`, labels = catalogs[locale].staff;
+                  const page = await browser.newPage({ width, height: width === 390 ? 844 : 1000 });
+                  try {
+                    const waitFor = async (check, description) => {
+                      for (let attempt = 0; attempt < 600; attempt++) {
+                        if (errors.length) assert.fail(errors[0]);
+                        try { const result = await check(); if (result) return result; }
+                        catch (error) { if (!/context.*destroyed|cannot find context/i.test(String(error))) throw error; }
+                        await delay(50);
+                      }
+                      assert.fail('The fictional Folio did not show ' + description);
+                    };
+                    const visible = (selector, text) => page.eval(({ selector, text }) => Array.from(globalThis.document.querySelectorAll(selector))
+                      .some(node => node.getClientRects().length && (text === undefined || node.textContent.includes(text))), { selector, text });
+                    const click = async (selector, text) => {
+                      const point = await waitFor(() => page.eval(({ selector, text }) => {
+                        const control = Array.from(globalThis.document.querySelectorAll(selector)).find(node => node.getClientRects().length
+                          && !node.matches(':disabled') && (text === undefined || node.textContent.trim() === text));
+                        if (!control) return null;
+                        control.scrollIntoView({ block: 'center' }); const box = control.getBoundingClientRect();
+                        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                      }, { selector, text }), selector + ' ' + (text ?? ''));
+                      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+                      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+                    };
+                    const key = async (name, code) => {
+                      for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', {
+                        type, key: name, code: name, windowsVirtualKeyCode: code,
+                        ...(name === 'Enter' && type === 'keyDown' ? { text: '\r', unmodifiedText: '\r' } : {}),
+                      });
+                    };
+                    const capture = async (name, target) => {
+                      if (target) await page.eval(selector => globalThis.document.querySelector(selector)?.scrollIntoView({ block: 'center' }), target);
+                      assert.equal(await page.eval(() => globalThis.document.documentElement.scrollWidth > globalThis.window.innerWidth + 1), false, name);
+                      const filename = `${prefix}-${name}.png`;
+                      await page.screenshot({ path: path.join(root, filename), format: 'png' }); return filename;
+                    };
+                    await page.goto(`${publicOrigin}/${locale}/staff/work`, { settleMs: 0 });
+                    const queueItem = `[data-work-item="intake:${submissionId}"]`;
+                    await waitFor(() => visible('.workspace-work-queues ' + queueItem), 'the Work queue and exact submission');
+                    const images = [await capture('queue')];
+                    await click(queueItem);
+                    await click('#staff-work-detail a', labels.intakeSubmissions.open);
+                    const previewAction = `[data-staff-submitted-preview-open="${versionId}"]`, dialog = `[data-staff-submitted-preview="${versionId}"]`;
+                    await waitFor(() => visible(previewAction), 'the exact checked worksheet');
+                    assert.equal(await page.eval(id => Boolean(globalThis.document.querySelector(`[data-staff-intake-confirmation="${id}"]`)), submissionId), true);
+                    const summary = '.staff-intake-document-index summary';
+                    const openContents = () => page.eval(() => globalThis.document.querySelector('.staff-intake-document-index details')?.open === true);
+                    await page.eval(selector => globalThis.document.querySelector(selector).focus(), summary);
+                    const wasOpen = await openContents(); await key('Enter', 13);
+                    await waitFor(async () => await openContents() !== wasOpen, 'keyboard contents toggle');
+                    if (!await openContents()) { await key('Enter', 13); await waitFor(openContents, 'reopened contents'); }
+                    images.push(await capture('folio'));
+                    if (await openContents()) await click(summary);
+                    if (!png) png = Buffer.from(await page.eval(() => {
+                      const c = globalThis.document.createElement('canvas'); c.width = 700; c.height = 440;
+                      const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+                      x.fillStyle = '#242424'; x.font = 'bold 24px sans-serif'; x.fillText('FICTIONAL W-2', 24, 38);
+                      x.font = '18px sans-serif'; x.fillText('Sample employer · Visual fixture only', 24, 76);
+                      x.strokeStyle = '#657182'; x.lineWidth = 2; x.strokeRect(20, 94, 660, 315);
+                      for (let i = 1; i <= 4; i++) { x.beginPath(); x.moveTo(20, 94 + i * 63); x.lineTo(680, 94 + i * 63); x.stroke(); }
+                      x.beginPath(); x.moveTo(350, 94); x.lineTo(350, 409); x.stroke();
+                      x.fillText('Fictional data', 34, 130); x.fillText('Checked visual sample', 364, 130);
+                      return c.toDataURL('image/png').split(',')[1];
+                    }), 'base64');
+                    const openPreview = async (verifyBytes = false) => {
+                      const before = scenario.previewReads, start = globalThis.performance.now();
+                      await click(previewAction);
+                      await waitFor(() => page.eval(selector => { const image = globalThis.document.querySelector(selector + ' img');
+                        return Boolean(image?.complete && image.naturalWidth === 700); }, dialog), 'decoded checked image');
+                      const milliseconds = globalThis.performance.now() - start;
+                      assert.equal(scenario.previewReads, before + 1);
+                      if (verifyBytes) assert.equal(await page.eval(async selector => {
+                        const image = globalThis.document.querySelector(selector + ' img');
+                        const bytes = await (await globalThis.fetch(image.src)).arrayBuffer();
+                        return Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
+                      }, dialog), createHash('sha256').update(png).digest('hex'));
+                      return milliseconds;
+                    };
+                    const closePreview = async () => {
+                      await key('Escape', 27);
+                      await waitFor(() => page.eval(({ dialog, previewAction }) => !globalThis.document.querySelector(dialog)
+                        && globalThis.document.activeElement?.matches(previewAction), { dialog, previewAction }), 'preview closure and returned focus');
+                    };
+                    await openPreview(true); images.push(await capture('checked-page')); await closePreview();
+                    const samplesMs = [];
+                    for (let sample = 0; sample < 20; sample++) { samplesMs.push(await openPreview()); await closePreview(); }
+                    const prepared = '#staff-prepared-return button';
+                    await waitFor(() => visible(prepared, labels.preparedReturn.title), 'Prepared return control');
+                    await page.eval(selector => globalThis.document.querySelector(selector).focus(), prepared);
+                    await key('Enter', 13);
+                    const feeView = '[data-staff-return-evidence-view="fee"]';
+                    const invoiceOffer = '[data-staff-fee-action="record-invoice"]';
+                    const openFee = async selector => {
+                      const count = scenario.offerReads, beganAt = globalThis.performance.now();
+                      await click('#staff-prepared-return button', labels.returnEvidence.fee);
+                      await waitFor(async () => scenario.offerReads === count + 1 && await visible(selector), selector);
+                      return globalThis.performance.now() - beganAt;
+                    };
+                    await openFee(invoiceOffer);
+                    images.push(await capture('invoice-offer', invoiceOffer));
+                    const feeSamplesMs = [];
+                    for (let sample = 0; sample < 20; sample++) feeSamplesMs.push(await openFee(invoiceOffer));
+                    const actionMs = {}, actionBeganAt = globalThis.performance.now();
+                    await page.eval(selector => globalThis.document.querySelector(selector).focus(), invoiceOffer);
+                    assert.equal(await page.eval(selector => globalThis.document.activeElement?.matches(selector), invoiceOffer), true);
+                    await key('Enter', 13);
+                    await waitFor(() => visible(feeView, labels.returnEvidence.invoiceStatuses.issued), 'saved invoice after readback');
+                    actionMs.invoice = globalThis.performance.now() - actionBeganAt;
+                    assert.equal(await visible('[data-staff-fee-action]'), false, 'Settlement has no action until the trusted offer is supplied.');
+                    assert.equal(await visible(feeView, labels.returnEvidence.feeSettlementCleared), false);
+                    scenario.settlementCleared = true;
+                    await openFee('[data-staff-fee-action="record-settlement"]');
+                    assert.equal(await visible(feeView, labels.returnEvidence.feeSettlementCleared), true);
+                    images.push(await capture('settlement-offer', '[data-staff-fee-action="record-settlement"]'));
+                    const settlementBeganAt = globalThis.performance.now();
+                    await click('[data-staff-fee-action="record-settlement"]');
+                    await waitFor(() => visible(feeView, labels.returnEvidence.invoiceStatuses.settled), 'saved settlement after readback');
+                    actionMs.settlement = globalThis.performance.now() - settlementBeganAt;
+                    assert.equal(await visible('[data-staff-fee-action]'), false);
+                    assert.deepEqual(scenario.feeWrites.map(row => row.action), ['record-invoice', 'record-settlement']);
+                    images.push(await capture('settled', feeView));
+                    await openPreview();
+                    await click(dialog + ' [data-staff-replace-page]');
+                    await waitFor(() => visible(dialog + ' textarea'), 'the exact page request form');
+                    await waitFor(() => page.eval(selector => globalThis.document.activeElement?.matches(selector + ' textarea'), dialog), 'focused page instruction');
+                    await page.send('Input.insertText', { text: 'Replace this fictional W-2 page.' });
+                    const replacementBeganAt = globalThis.performance.now();
+                    await click(dialog + ' button[type="submit"]', labels.preparationFacts.sendReplacementRequest);
+                    const status = dialog + ' [data-staff-ordinary-replacement-status="requested"]';
+                    await waitFor(() => visible(status, labels.preparationFacts.replacementRequested), 'the saved replacement status');
+                    actionMs.replacement = globalThis.performance.now() - replacementBeganAt;
+                    assert.equal(await visible(dialog + ' [data-staff-replace-page]'), false);
+                    images.push(await capture('replacement-requested'));
+                    await closePreview(); await openPreview(true);
+                    await waitFor(() => visible(status), 'the retained status on reopening the same checked page');
+                    await closePreview();
+                    assert.equal(scenario.replacementWrites, 1); assert.equal(JSON.stringify(saved), snapshot);
+                    const p95 = values => [...values].sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1];
+                    reports.push({ locale, width, images, samplesMs, p95Ms: p95(samplesMs), feeSamplesMs, feeP95Ms: p95(feeSamplesMs), actionMs,
+                      previewReads: scenario.previewReads, feeReads: scenario.feeReads, offerReads: scenario.offerReads,
+                      feeActions: scenario.feeWrites.map(row => row.action), replacementWrites: scenario.replacementWrites });
+                  } finally { await page.close(); }
+                }
+                assert.deepEqual(errors, []);
+                await writeFile(path.join(root, 'result.json'), JSON.stringify({ fixture: 'actual Staff components with fictional Case replies; no native DB', reports }, null, 2) + '\n');
+              } finally { await browser?.close(); child.kill('SIGTERM'); }
+            },
+          });
+        } finally { await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); }); }
+        t.diagnostic('Fictional Folio browser visual evidence: ' + root);
+      });
+
+      test('Assigned founder records verified invoice, settlement and exact replacement through the protected routes', {
+        skip: process.env.JAMBO_STAFF_FOLIO_NATIVE !== '1', timeout: 360_000,
+      }, async t => {
+        const [{ createServer }, { mkdtemp, mkdir, writeFile }, { Browser }, { startWorkspaceHost }, { withStaffCaseControls }] = await Promise.all([
+          import('node:http'), import('node:fs/promises'),
+          import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs'), import('./workspace-host.mjs'),
+          import('../database/tax-filing-case-intake-fixture.mjs'),
+        ]);
+        const marker = createServer();
+        await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+        const port = marker.address().port;
+        await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+        const origin = `http://localhost:${port}`;
+        assert.notEqual(port, 3000);
+        const root = await mkdtemp(path.join(app, '../../docs/output/.tmp/staff-folio-native-'));
+        const capability = randomUUID() + randomUUID();
+        const observed = [], errors = [];
+        const samples = { preview: [], fee: [] }, actionMs = {};
+        let result;
+        await withStaffCaseControls({ publicOrigin: origin }, async backend => {
+          const { taxFilingCaseId, submissionId, versionId, viewer: nativeViewer, preview } = backend;
+          const cookies = backend.browserCookie.split(/;\s*/).filter(pair => /^better-auth\.session_token=\S+$/.test(pair));
+          assert.equal(cookies.length, 1);
+          const nativeCookie = cookies[0];
+          const paths = new Set(['/api/staff-workspace', '/api/staff/intake-submissions', '/api/staff-workspace/preparation',
+            '/api/tax-filing-cases/reviewed-return', '/api/staff-workspace/session/status', '/api/staff-workspace/session/activity',
+            '/api/staff-workspace/session/lock']);
+          const bridge = createServer(async (request, response) => {
+            if (request.headers['x-jambo-local-capability'] !== capability || !paths.has(request.url)) {
+              response.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ code: 'FORBIDDEN' })); return;
+            }
+            try {
+              let raw = '';
+              for await (const part of request) { raw += part; assert.ok(raw.length <= 8192); }
+              const body = raw ? JSON.parse(raw) : undefined;
+              const headers = Object.fromEntries(['origin', 'sec-fetch-site', 'accept', 'content-type', 'x-jambo-finance-locale', 'cookie']
+                .flatMap(name => typeof request.headers[name] === 'string' ? [[name, request.headers[name]]] : []));
+              const reply = await backend.request({ pathname: request.url, method: request.method, headers, ...(raw ? { body: raw } : {}) });
+              observed.push({ pathname: request.url, operation: body?.operation, status: reply.status });
+              if (request.url === '/api/staff/intake-submissions' && body?.operation === 'listPage' && reply.status === 200) {
+                assert.deepEqual(reply.value.data.viewer, nativeViewer);
+                assert.ok(reply.value.data.submissions.some(row => row.id === submissionId && row.taxFilingCaseId === taxFilingCaseId),
+                  'The native Staff list must include the exact assigned receipt after approval.');
+              }
+              if (reply.png) {
+                assert.equal(body.operation, 'previewAttachment');
+                const bytes = Buffer.from(reply.png.base64, 'base64');
+                assert.deepEqual([bytes.length, createHash('sha256').update(bytes).digest('hex')], [preview.page.sizeBytes, preview.page.sha256]);
+                response.writeHead(reply.status, reply.headers).end(bytes);
+              } else response.writeHead(reply.status, reply.headers).end(JSON.stringify(reply.value));
+            } catch (error) {
+              errors.push(String(error));
+              if (!response.headersSent) response.writeHead(500, { 'content-type': 'application/json' });
+              response.end(JSON.stringify({ code: 'WORKSPACE_UNAVAILABLE' }));
+            }
+          });
+          await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+          const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+          try {
+            await startWorkspaceHost({ fixtureFile: path.join(app, 'tests/browser/general-support-fixture.tsx'), hostname: 'localhost', port,
+              nativeAuth: true, bridge: { origin: bridgeOrigin, capability }, async prepare({ appDirectory }) {
+                const fixture = JSON.stringify(path.join(app, 'tests/browser/general-support-fixture'));
+                const work = path.join(appDirectory, 'en/staff/work'), worksheet = path.join(work, 'intake', taxFilingCaseId);
+                await mkdir(worksheet, { recursive: true });
+                await mkdir(path.join(work, 'preparation'), { recursive: true });
+                await writeFile(path.join(work, 'layout.tsx'), `import { GeneralSupportFixtureLayout } from ${fixture};
+import { getAuthenticationMessages } from '@/features/authentication/messages';
+import { StaffIntakeSubmissionsProvider } from '@/features/staff-workspace/intake-submissions';
+import type { ReactNode } from 'react';
+export default async function Layout({ children }: { children: ReactNode }) { return <GeneralSupportFixtureLayout surface='staff' locale='en'
+ origin={${JSON.stringify(origin)}} authenticationMessages={await getAuthenticationMessages('en')}>
+ <StaffIntakeSubmissionsProvider rehearsalEnabled={false} ordinaryEnabled>{children}</StaffIntakeSubmissionsProvider></GeneralSupportFixtureLayout>; }`);
+                await writeFile(path.join(work, 'preparation', 'page.tsx'), `import { WorkspacePreparationPage } from '@/features/staff-workspace/preparation';
+export default function Page() { return <WorkspacePreparationPage />; }`);
+                await writeFile(path.join(worksheet, 'page.tsx'), `import { WorkspaceIntakeSubmissionsPage } from '@/features/staff-workspace/intake-submissions';
+export default function Page() { return <WorkspaceIntakeSubmissionsPage caseId=${JSON.stringify(taxFilingCaseId)} submissionId=${JSON.stringify(submissionId)} preparedReturnEnabled />; }`);
+                const css = path.join(appDirectory, 'review.css');
+                await writeFile(css, await readFile(css, 'utf8') + ['staff-workspace', 'client-account']
+                  .map(name => '\n@source ' + JSON.stringify(path.join(app, 'src/features', name)) + ';').join('') + '\n');
+                const layout = path.join(appDirectory, 'layout.tsx');
+                await writeFile(layout, (await readFile(layout, 'utf8'))
+                  .replace('data-theme="light"', 'data-theme="light" style={{ colorScheme: \'light\' }}'));
+              }, async onReady({ child }) {
+                let browser;
+                try {
+                  browser = await Browser.launch();
+                  const page = await browser.newPage({ width: 820, height: 1050 });
+                  const offset = nativeCookie.indexOf('=');
+                  try {
+                    const cookie = await page.send('Network.setCookie', { url: origin, name: nativeCookie.slice(0, offset),
+                      value: nativeCookie.slice(offset + 1), httpOnly: true, sameSite: 'Lax', path: '/' });
+                    assert.equal(cookie.success, true);
+                  } catch { assert.fail('The isolated browser could not install its fictional session.'); }
+                  const labels = catalogs.en.staff;
+                  const count = operation => observed.filter(row => row.operation === operation && row.status === 200).length;
+                  const visible = (selector, text) => page.eval(({ selector, text }) => Array.from(globalThis.document.querySelectorAll(selector))
+                    .some(node => node.getClientRects().length && (text === undefined || node.textContent.includes(text))), { selector, text });
+                  const waitFor = async (check, description) => {
+                    for (let attempt = 0; attempt < 600; attempt++) {
+                      if (errors.length) assert.fail(errors[0]);
+                      try { if (await check()) return; }
+                      catch (error) { if (!/context.*destroyed|cannot find context/i.test(String(error))) throw error; }
+                      await delay(50);
+                    }
+                    await page.screenshot({ path: path.join(root, 'failed-screen.png'), format: 'png' });
+                    const visibleText = await page.eval(() => globalThis.document.body.innerText.slice(0, 600));
+                    assert.fail('Staff did not show ' + description + '. Fictional screen: ' + visibleText);
+                  };
+                  const key = async (name, code) => {
+                    for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: name, code: name,
+                      windowsVirtualKeyCode: code, ...(name === 'Enter' && type === 'keyDown' ? { text: '\r', unmodifiedText: '\r' } : {}) });
+                  };
+                  const click = async (selector, text) => {
+                    await waitFor(() => page.eval(({ selector, text }) => {
+                      const node = Array.from(globalThis.document.querySelectorAll(selector)).find(element => element.getClientRects().length
+                        && !element.matches(':disabled') && (text === undefined || element.textContent.trim() === text));
+                      if (!node) return false;
+                      node.focus(); return globalThis.document.activeElement === node;
+                    }, { selector, text }), selector + (text ? ' ' + text : ''));
+                    await key('Enter', 13);
+                  };
+                  const capture = async (name, selector) => {
+                    if (selector) await page.eval(selector => globalThis.document.querySelector(selector)?.scrollIntoView({ block: 'center' }), selector);
+                    assert.equal(await page.eval(() => globalThis.document.documentElement.scrollWidth > globalThis.window.innerWidth + 1), false);
+                    await page.screenshot({ path: path.join(root, name + '.png'), format: 'png' });
+                  };
+                  // The native fixture exposes preparation and the saved worksheet,
+                  // not the unrelated General Support or conversation services.
+                  // Follow the preassigned founder's actual Work link from Preparation.
+                  await page.goto(origin + '/en/staff/work/preparation', { settleMs: 0 });
+                  const selectedPath = `/en/staff/work/intake/${taxFilingCaseId}?submissionId=${submissionId}`;
+                  const workLink = `[data-preparation-section="mine"] [data-preparation-case="${taxFilingCaseId}"] a[href="${selectedPath}"]`;
+                  await waitFor(() => visible(workLink), 'the assigned founder’s exact Work link');
+                  await capture('assigned-work');
+                  await click(workLink);
+                  await waitFor(() => visible(`[data-staff-intake-confirmation="${submissionId}"]`), 'the saved receipt');
+                  assert.equal(await page.eval(() => globalThis.location.pathname + globalThis.location.search),
+                    selectedPath);
+                  assert.equal(await visible('[data-staff-original-export-open]'), false);
+                  const action = `[data-staff-submitted-preview-open="${versionId}"]`, dialog = `[data-staff-submitted-preview="${versionId}"]`;
+                  const openPreview = async () => {
+                    const before = count('previewAttachment'), began = globalThis.performance.now();
+                    await click(action);
+                    await waitFor(() => page.eval(selector => { const image = globalThis.document.querySelector(selector + ' img');
+                      return Boolean(image?.complete && image.naturalWidth > 0); }, dialog), 'the exact checked PNG');
+                    assert.equal(count('previewAttachment'), before + 1);
+                    return globalThis.performance.now() - began;
+                  };
+                  const closePreview = async () => {
+                    await key('Escape', 27);
+                    await waitFor(() => page.eval(({ dialog, action }) => !globalThis.document.querySelector(dialog)
+                      && globalThis.document.activeElement?.matches(action), { dialog, action }), 'closed viewer and returned focus');
+                  };
+                  await openPreview();
+                  const decoded = await page.eval(async selector => {
+                    const element = globalThis.document.querySelector(selector + ' img');
+                    const bytes = await (await globalThis.fetch(element.src)).arrayBuffer();
+                    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+                    return { bytes: bytes.byteLength, sha256: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') };
+                  }, dialog);
+                  assert.deepEqual(decoded, { bytes: preview.page.sizeBytes, sha256: preview.page.sha256 });
+                  await capture('checked-page'); await closePreview();
+                  for (let index = 0; index < 20; index++) { samples.preview.push(await openPreview()); await closePreview(); }
+                  await click('#staff-prepared-return button', labels.preparedReturn.title);
+                  const feeView = '[data-staff-return-evidence-view="fee"]', invoice = '[data-staff-fee-action="record-invoice"]';
+                  const settlement = '[data-staff-fee-action="record-settlement"]';
+                  const readFee = async (selector, text) => {
+                    const before = count('preparationFeeStaffOffers'), began = globalThis.performance.now();
+                    await click('#staff-prepared-return button', labels.returnEvidence.fee);
+                    await waitFor(async () => count('preparationFeeStaffOffers') === before + 1 && await visible(selector, text), 'current fee status');
+                    return globalThis.performance.now() - began;
+                  };
+                  await readFee(feeView, labels.returnEvidence.noInvoice);
+                  assert.equal(await visible('[data-staff-fee-action]'), false);
+                  await backend.registerInvoice();
+                  await readFee(invoice);
+                  await capture('invoice-offer', invoice);
+                  for (let index = 0; index < 20; index++) samples.fee.push(await readFee(invoice));
+                  let started = globalThis.performance.now();
+                  await click(invoice);
+                  await waitFor(() => visible(feeView, labels.returnEvidence.invoiceStatuses.issued), 'recorded invoice');
+                  actionMs.invoice = globalThis.performance.now() - started;
+                  assert.equal(await visible(settlement), false);
+                  await backend.registerSettlement();
+                  await readFee(settlement);
+                  assert.equal(await visible(feeView, labels.returnEvidence.feeSettlementCleared), true);
+                  await capture('settlement-offer', settlement);
+                  started = globalThis.performance.now(); await click(settlement);
+                  await waitFor(() => visible(feeView, labels.returnEvidence.invoiceStatuses.settled), 'recorded settlement');
+                  actionMs.settlement = globalThis.performance.now() - started;
+                  await capture('settled', feeView);
+                  assert.equal(await visible('[data-staff-fee-action]'), false);
+                  await openPreview();
+                  await click(dialog + ' [data-staff-replace-page]');
+                  await waitFor(() => page.eval(selector => globalThis.document.activeElement?.matches(selector + ' textarea'), dialog), 'replacement instruction focus');
+                  await page.send('Input.insertText', { text: 'Replace this fictional W-2 page.' });
+                  started = globalThis.performance.now();
+                  await click(dialog + ' button[type="submit"]', labels.preparationFacts.sendReplacementRequest);
+                  await waitFor(() => visible(dialog + ' [data-staff-ordinary-replacement-status="requested"]'), 'saved replacement status');
+                  actionMs.replacement = globalThis.performance.now() - started;
+                  assert.equal(await visible(dialog + ' [data-staff-replace-page]'), false);
+                  await capture('replacement-requested');
+                  await closePreview();
+                  assert.equal(count('preparationFeeStaffWrite'), 2);
+                  assert.equal(count('requestReplacement'), 1);
+                  const saved = await backend.verify();
+                  assert.equal(saved.unchanged, true);
+                  await click('[data-session-action]', 'Lock now');
+                  await waitFor(() => page.eval(selector => !globalThis.document.querySelector(selector), action), 'worksheet concealed after lock');
+                  const denied = await backend.request({ pathname: '/api/staff-workspace/preparation', method: 'POST', headers: {
+                    cookie: nativeCookie, 'content-type': 'application/json', accept: 'image/png', origin, 'sec-fetch-site': 'same-origin' },
+                  body: { operation: 'previewAttachment', input: { taxFilingCaseId, submissionId, versionId, previewId: preview.previewId,
+                    page: preview.page.page, expectedViewerUserId: nativeViewer.userId, expectedViewerSessionId: nativeViewer.sessionId } } });
+                  assert.ok([401, 403].includes(denied.status)); assert.equal(denied.png, undefined);
+                  assert.deepEqual(errors, []);
+                  const p95 = values => [...values].sort((a, b) => a - b)[Math.ceil(values.length * .95) - 1];
+                  result = { scope: 'actual protected Case handlers and native fictional session on disposable PostgreSQL', taxFilingCaseId,
+                    submissionId, versionId, approval: { returnVersionId: backend.returnVersionId, reviewRevision: backend.reviewRevision },
+                    width: 820, locale: 'en', decoded, samplesMs: samples, p95Ms: { preview: p95(samples.preview), fee: p95(samples.fee) },
+                    actionMs, saved, deniedAfterLock: denied.status, observed };
+                } finally { await browser?.close(); child.kill('SIGTERM'); }
+              },
+            });
+          } finally { await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); }); }
+        });
+        assert.ok(result);
+        await writeFile(path.join(root, 'result.json'), JSON.stringify({ ...result, fixtureClosed: true }, null, 2) + '\n');
+        t.diagnostic('Protected Staff controls verified on the original fictional saved receipt: ' + root);
       });
 
       test('Preparation Work link opens the original fictional saved receipt', {
@@ -3066,6 +3849,166 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
           assert.ok(!invoice.includes(copy.invoiceStatuses.settled));
           assert.doesNotMatch(invoice, /<form|<button/);
         });
+
+        await context.test('either authorized founder can review and use their exact filing actions without another viewer', async () => {
+          const { StaffReturnEvidenceView, createStaffReturnEvidenceClient } = returnEvidence;
+          const manual = createStaffReturnEvidenceClient(), copy = labels.returnEvidence;
+          const beforeAdmission = state.admission;
+          const invalid = error => error instanceof WorkspaceRequestError && error.status === 502;
+          try {
+            for (const [index, name] of ['fictional-founder-one', 'fictional-founder-two'].entries()) {
+              const founder = { userId: name, sessionId: `${name}-session` };
+              const founderScope = { ...scope, ...founder, signInId: `${name}-sign-in` };
+              state.admission = { viewer: founder, membership: { revision: scope.membershipRevision, role: 'admin' },
+                sessionPolicy: { signInId: founderScope.signInId } };
+              const binding = { taxFilingCaseId: caseId, expectedViewerUserId: founder.userId, expectedViewerSessionId: founder.sessionId };
+              const submit = { ...command, ...binding, action: 'submit-review', expectedReviewRevision: 4, requestId: randomUUID() };
+              const submitted = { ...lastEvent, requestId: submit.requestId, actorUserId: founder.userId };
+              returnResponse = { receipt: submitted, matchesCurrent: true };
+              assert.deepEqual(await client.write(submit, abort, 'en'), submitted);
+              const ownReview = { ...review, record: { ...review.record, lastEvent: submitted } };
+              returnResponse = ownReview;
+              assert.ok(render({ scope: founderScope, review: await client.read(selected, founderScope, abort, 'en') }).includes(labels.preparedReturn.approve));
+              assert.ok(!render({ scope: founderScope, review: { ...ownReview, allowedActions: [] } }).includes(labels.preparedReturn.approve));
+              const approve = { ...command, ...binding, requestId: randomUUID() };
+              const approved = { ...receipt, requestId: approve.requestId, actorUserId: founder.userId };
+              returnResponse = { receipt: { ...approved, actorUserId: 'different-viewer' }, matchesCurrent: true };
+              await assert.rejects(client.write(approve, abort, 'en'), invalid);
+              returnResponse = { receipt: approved, matchesCurrent: true };
+              assert.deepEqual(await client.write(approve, abort, 'en'), approved);
+
+              const approval = { ...binding, returnVersionId: approved.returnVersionId, reviewRevision: approved.reviewRevision };
+              const selection = { ...approval, jurisdiction: 'CA' };
+              const entrySelection = { ...binding, submissionId: version.source.sourceSubmissionId };
+              returnResponse = { viewer: founder, taxFilingCaseId: caseId, submissionId: entrySelection.submissionId,
+                returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision, jurisdictions: ['federal', 'CA'] };
+              assert.deepEqual((await manual.readFilingEntry(entrySelection, abort, 'en')).jurisdictions, ['federal', 'CA']);
+              const grants = ['check', 'release', 'reconcile'].map(grantScope => ({ id: randomUUID(), scope: grantScope }));
+              const grant = Object.fromEntries(grants.map(item => [item.scope, item.id]));
+              const priorAttempt = index === 1 ? randomUUID() : null;
+              const newAttempt = randomUUID(), packageEvidenceId = randomUUID();
+              const ledger = { taxFilingCaseId: caseId, jurisdiction: 'CA', lane: 'office' };
+              const approvedBinding = { returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision };
+              const events = priorAttempt ? [{ ...ledger, eventId: randomUUID(), requestId: randomUUID(), revision: 1,
+                action: 'record-acknowledgment', outcome: 'REJECTED_RETRYABLE', evidenceId: randomUUID(), packageEvidenceId: randomUUID(),
+                attemptId: priorAttempt, previousAttemptId: null, attemptNumber: 1, recordedAt: lastEvent.recordedAt,
+                returnVersionId: returnCopy.artifactVersionId, reviewRevision: 5 }] : [];
+              const steps = [
+                { action: 'confirm-check', outcome: null, expectedGrantId: grant.release, attemptId: null, previousAttemptId: null },
+                { action: 'record-transmission', outcome: 'SUBMITTED', expectedGrantId: grant.release, attemptId: null, previousAttemptId: priorAttempt },
+                { action: 'record-acknowledgment', outcome: 'ACCEPTED', expectedGrantId: grant.reconcile, attemptId: newAttempt, previousAttemptId: null },
+              ];
+              const renderEvidence = (kind, data) => renderToStaticMarkup(jsx.jsx(StaffReturnEvidenceView, {
+                result: { kind, data }, copy, disabled: false, locale: 'en', onRecord: () => assert.fail('Rendering cannot write evidence.') }));
+              for (const step of steps) {
+                const item = { ...approvedBinding, ...step, evidenceId: randomUUID() };
+                const revision = events.length;
+                const data = { ...ledger, ...approvedBinding, viewer: founder, revision, grants, history: [...events], offers: [item] };
+                returnResponse = { ...data, grants: grants.filter(value => value.id !== item.expectedGrantId) };
+                await assert.rejects(manual.readFiling(selection, abort, 'en'), invalid);
+                returnResponse = data;
+                const admitted = await manual.readFiling(selection, abort, 'en');
+                const markup = renderEvidence('filing', admitted);
+                assert.match(markup, /<form/);
+                assert.ok(markup.includes(copy.actions[step.action]));
+                assert.ok(!markup.includes(item.evidenceId) && !markup.includes(founder.sessionId));
+                const requestId = randomUUID(), pending = { filing: admitted, offer: admitted.offers[0], requestId };
+                const sent = returnRequests.length;
+                await assert.rejects(manual.record({ ...approval, expectedViewerSessionId: 'different-session' }, pending, abort, 'en'), invalid);
+                assert.equal(returnRequests.length, sent);
+                const saved = { ...ledger, ...approvedBinding, revision: revision + 1, requestId, eventId: randomUUID(),
+                  action: step.action, outcome: step.outcome, evidenceId: item.evidenceId, packageEvidenceId, recordedAt: lastEvent.recordedAt,
+                  attemptId: step.action === 'confirm-check' ? null : newAttempt,
+                  attemptNumber: step.action === 'confirm-check' ? null : index + 1,
+                  previousAttemptId: step.action === 'confirm-check' ? null : priorAttempt };
+                returnResponse = saved;
+                assert.deepEqual(await manual.record(approval, pending, abort, 'en'), saved);
+                assert.deepEqual(returnRequests.at(-1).input, { ...binding, jurisdiction: 'CA', expectedRevision: revision, requestId,
+                  action: step.action, evidenceId: item.evidenceId, expectedGrantId: step.expectedGrantId,
+                  attemptId: step.attemptId, previousAttemptId: step.previousAttemptId });
+                events.push(saved);
+              }
+              returnResponse = { ...ledger, ...approvedBinding, viewer: founder, revision: events.length, grants, history: events, offers: [] };
+              const complete = await manual.readFiling(selection, abort, 'en');
+              assert.equal(complete.history.at(-1).outcome, 'ACCEPTED');
+              assert.doesNotMatch(renderEvidence('filing', complete), /<form/);
+              // The practice view also accepts a server-offered observation on the founder's own released attempt.
+              const ownRelease = { ...started, actorUserId: founder.userId };
+              returnResponse = { ...history, revision: ownRelease.revision, permissions: ['release', 'reconcile'],
+                grantIds: { release: releaseGrant, reconcile: reconcileGrant }, entries: [ownRelease], releaseOptions: [],
+                observationOptions: [{ jurisdiction, attemptId, attemptNumber: ownRelease.attemptNumber, occurredAt: ownRelease.occurredAt }] };
+              const practice = await filing.read(binding, abort, 'en');
+              assert.equal(practice.entries[0].actorUserId, founder.userId);
+              assert.equal(practice.observationOptions[0].attemptId, ownRelease.attemptId);
+              const ownObservation = { ...observe, ...binding, requestId: randomUUID() };
+              const observed = { ...rejection, requestId: ownObservation.requestId, actorUserId: founder.userId };
+              returnResponse = observed;
+              assert.deepEqual(await filing.write(ownObservation, abort, 'en'), observed);
+
+              returnResponse = { ...approvedBinding, viewer: founder, taxFilingCaseId: caseId, lane: 'office',
+                invoice: { amountCents: 15000, currency: 'USD', issuedAt: lastEvent.recordedAt, status: 'settled' } };
+              const fee = await manual.readFee(approval, abort, 'en');
+              assert.ok(renderEvidence('fee', fee).includes(copy.invoiceStatuses.settled));
+              assert.doesNotMatch(renderEvidence('fee', fee), /<form|<button/, 'A fee read cannot create a settlement action.');
+            }
+          } finally { state.admission = beforeAdmission; }
+        });
+
+        await context.test('invoice and verified settlement actions require the exact admitted fee evidence', async () => {
+          const { StaffReturnEvidenceView, createStaffReturnEvidenceClient } = returnEvidence;
+          const fees = createStaffReturnEvidenceClient(), approval = { ...filingViewer, returnVersionId: version.returnVersionId, reviewRevision: 6 };
+          const feeBinding = { viewer, taxFilingCaseId: caseId, returnVersionId: approval.returnVersionId, reviewRevision: approval.reviewRevision, lane: 'office' };
+          const sw = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/sw.json', import.meta.url), 'utf8'));
+          const invalid = error => error instanceof WorkspaceRequestError && error.status === 502;
+          const invoice = { amountCents: 15000, currency: 'USD', issuedAt: lastEvent.recordedAt, status: 'issued' };
+          const renderFee = (data, offers, copy, locale) => renderToStaticMarkup(jsx.jsx(StaffReturnEvidenceView, {
+            result: { kind: 'fee', data, offers }, copy, locale, disabled: false,
+            onRecord: () => assert.fail('Fee rendering cannot file a return.'), onRecordFee: () => assert.fail('Rendering cannot write evidence.'),
+          }));
+          for (const action of ['record-invoice', 'record-settlement']) {
+            const selected = { action, evidenceId: randomUUID(), expectedGrantId: randomUUID(), amountCents: invoice.amountCents, currency: 'USD' };
+            const offered = { ...feeBinding, offers: [selected] };
+            for (const mismatch of [{ viewer: { ...viewer, sessionId: 'wrong-session' } }, { taxFilingCaseId: rowId },
+              { returnVersionId: rowId }, { reviewRevision: 5 }, { lane: 'rehearsal' }, { providerInvoiceRef: 'private' },
+              { offers: [selected, selected] }, { offers: [{ ...selected, amountCents: 0 }] }]) {
+              returnResponse = { ...offered, ...mismatch };
+              await assert.rejects(fees.readFeeOffers(approval, abort, 'en'), invalid);
+            }
+            returnResponse = offered;
+            const admitted = await fees.readFeeOffers(approval, abort, 'en');
+            assert.deepEqual(returnRequests.at(-1), { operation: 'preparationFeeStaffOffers', input: approval, signal: abort, locale: 'en' });
+            const requestId = randomUUID(), pending = { feeOffers: admitted, offer: admitted.offers[0], requestId };
+            const count = returnRequests.length;
+            await assert.rejects(fees.recordFee(approval, { ...pending, offer: { ...selected } }, abort, 'en'), invalid);
+            await assert.rejects(fees.recordFee({ ...approval, expectedViewerSessionId: 'wrong-session' }, pending, abort, 'en'), invalid);
+            assert.equal(returnRequests.length, count);
+            const saved = { ...feeBinding, requestId, action, evidenceId: selected.evidenceId, amountCents: 15000, currency: 'USD' };
+            for (const mismatch of [{ requestId: rowId }, { action: action === 'record-invoice' ? 'record-settlement' : 'record-invoice' },
+              { evidenceId: rowId }, { amountCents: 14000 }, { currency: 'EUR' }, { viewer: { ...viewer, userId: 'wrong-user' } }]) {
+              returnResponse = { ...saved, ...mismatch };
+              await assert.rejects(fees.recordFee(approval, pending, abort, 'en'), invalid);
+            }
+            returnResponse = saved;
+            assert.deepEqual(await fees.recordFee(approval, pending, abort, 'en'), saved);
+            assert.deepEqual(returnRequests.at(-1), { operation: 'preparationFeeStaffWrite', signal: abort, locale: 'en', input: {
+              ...approval, requestId, action, evidenceId: selected.evidenceId, expectedGrantId: selected.expectedGrantId,
+            } });
+            assert.deepEqual(returnRequests.at(-2), returnRequests.at(-1), 'An uncertain fee reply is retried with the same evidence, grant and request.');
+            for (const [locale, copy] of [['en', labels.returnEvidence], ['sw', sw.returnEvidence]]) {
+              const data = { ...feeBinding, invoice: action === 'record-invoice' ? null : invoice };
+              const markup = renderFee(data, admitted, copy, locale);
+              assert.ok(markup.includes(copy.feeActions[action]));
+              assert.equal(markup.includes(copy.feeSettlementCleared), action === 'record-settlement');
+              assert.ok(!markup.includes(selected.evidenceId) && !markup.includes(selected.expectedGrantId));
+              for (const [read, offerRead] of [[data, { ...admitted, offers: [] }],
+                [{ ...data, lane: 'rehearsal' }, admitted],
+                [{ ...data, invoice: { ...invoice, amountCents: 14000 } }, admitted]]) {
+                const closed = renderFee(read, offerRead, copy, locale);
+                assert.ok(!closed.includes(copy.feeActions[action]) && !closed.includes(copy.feeSettlementCleared));
+              }
+            }
+          }
+        });
       });
 
       class WorkspaceRequestError extends Error {
@@ -3216,6 +4159,273 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
             confirmed: true, requestId: command.requestId });
           assert.deepEqual(view.calls[2].input, command);
         } finally { view.unmount(); }
+      });
+
+      test('assigned founder sends one exact fee offer and Start waits for current payer acceptance', async () => {
+        const assignmentId = '29399bb4-e9b7-427c-8891-000000000001', caseRevision = 5, reviewToken = 'a'.repeat(64);
+        const quoteId = '39399bb4-e9b7-427c-8891-000000000001', termsId = '49399bb4-e9b7-427c-8891-000000000001';
+        const revisedId = '59399bb4-e9b7-427c-8891-000000000001';
+        const reference = { quoteId, revision: 1, amountCents: 15000, currency: 'USD', termsId, termsSha256: 'b'.repeat(64) };
+        const currentTerms = { termsId, termsSha256: reference.termsSha256, termsText: 'Fictional preparation terms' };
+        const revised = { ...reference, quoteId: revisedId, revision: 2, amountCents: 17500 };
+        const time = '2026-12-16T10:00:00.000Z';
+        let quote = null, readiness = { canStart: false }, firstProposal, startCommand, started = false;
+        let deniedRead = false;
+        const view = fixture(async (operation, input) => {
+          assert.equal(input.expectedViewerUserId, viewer.userId);
+          assert.equal(input.expectedViewerSessionId, viewer.sessionId);
+          assert.equal(input.taxFilingCaseId, caseId);
+          assert.equal(input.submissionId, rowId);
+          if (operation === 'readFactsAdmission') return { mode: 'ordinary', viewer, ...factSelection,
+            assignmentId, caseRevision, reviewToken, canAdmit: false, status: 'human-review-complete', startReadiness: readiness };
+          if (operation === 'readStaffPreparationQuote') {
+            if (deniedRead) throw new WorkspaceRequestError('FORBIDDEN', 403);
+            return { quote, currentTerms, latestQuoteId: quote?.reference.quoteId ?? null };
+          }
+          if (operation === 'proposePreparationQuote') {
+            if (!firstProposal) {
+              firstProposal = structuredClone(input);
+              quote = { reference, state: 'approved', approvalId: quoteId, termsText: 'Fictional preparation terms' };
+              throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+            }
+            if (input.expectedLatestQuoteId === null) assert.deepEqual(input, firstProposal);
+            else {
+              assert.equal(input.expectedLatestQuoteId, quoteId); assert.equal(input.amountCents, 17500);
+              quote = { reference: revised, state: 'approved', approvalId: revisedId, termsText: 'Fictional preparation terms' };
+            }
+            return { eventId: quote.reference.quoteId, kind: 'founder-offer', quoteRevision: quote.reference.revision, recordedAt: time };
+          }
+          assert.equal(operation, 'startPreparing');
+          if (!startCommand) startCommand = structuredClone(input);
+          else assert.deepEqual(input, startCommand);
+          assert.deepEqual(input.quote, revised);
+          if (!started) { started = true; throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503); }
+          return { taxFilingCaseId: caseId, submissionId: rowId, assignmentId, requestId: input.requestId,
+            caseRevision: caseRevision + 1, workflowState: 'PREP_IN_PROGRESS', admittedAt: time, quoteId: revisedId };
+        }, factSelection, 'completeness', 'admin');
+        const read = async () => { view.render(); await setImmediate(); return view.render(); };
+        const refresh = async () => { view.render().reload(); return read(); };
+        try {
+          assert.deepEqual((await read()).state.pricing, { quote: null, currentTerms, latestQuoteId: null, canStart: false, directOffer: true });
+          await view.render().start(); await view.render().propose(0);
+          assert.equal(view.calls.length, 2);
+          await view.render().propose(15000);
+          assert.equal(view.render().state.phase, 'pricing-retry');
+          view.document.hidden = true; view.snapshot.phase = 'concealed';
+          await view.render().retryPricing();
+          assert.equal(view.calls.filter(call => call.operation === 'proposePreparationQuote').length, 1);
+          view.unmount(); view.snapshot.epoch++;
+          view.document.hidden = false; view.snapshot.phase = 'active';
+          assert.equal((await read()).state.operation, 'proposePreparationQuote');
+          await view.render().retryPricing();
+          assert.equal((await read()).state.pricing.quote.state, 'approved');
+          assert.equal(firstProposal.amountCents, 15000);
+          assert.deepEqual(Object.keys(firstProposal).sort(), ['amountCents', 'expectedLatestQuoteId', 'expectedViewerSessionId',
+            'expectedViewerUserId', 'requestId', 'submissionId', 'taxFilingCaseId', 'expectedTermsId', 'expectedTermsSha256'].sort());
+          assert.equal(firstProposal.expectedTermsId, currentTerms.termsId);
+          assert.equal(firstProposal.expectedTermsSha256, currentTerms.termsSha256);
+          await view.render().start();
+          assert.equal(view.calls.filter(call => call.operation === 'startPreparing').length, 0);
+          quote = { ...quote, state: 'accepted' }; readiness = { canStart: true, quote: reference };
+          assert.equal((await refresh()).state.pricing.canStart, true);
+          await view.render().propose(17500);
+          assert.equal((await read()).state.pricing.canStart, false, 'The old accepted amount cannot start the new revision.');
+          quote = { ...quote, state: 'accepted' };
+          assert.equal((await refresh()).state.pricing.canStart, false, 'The acceptance and current offer must match.');
+          readiness = { canStart: true, quote: revised };
+          assert.equal((await refresh()).state.pricing.canStart, true);
+          // A withdrawn quote read also conceals any previously accepted amount and Start control.
+          deniedRead = true;
+          assert.deepEqual((await refresh()).state, { phase: 'denied' });
+          await view.render().start(); deniedRead = false;
+          assert.equal((await refresh()).state.pricing.canStart, true);
+          await view.render().start();
+          assert.equal(view.render().state.phase, 'pricing-retry');
+          assert.deepEqual(startCommand, { ...factSelection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId,
+            requestId: startCommand.requestId, assignmentId, expectedCaseRevision: caseRevision, expectedReviewToken: reviewToken,
+            confirmed: true, quote: revised });
+          await view.render().retryPricing();
+          assert.deepEqual(view.render().state, { phase: 'started' });
+          assert.equal(view.calls.filter(call => call.operation === 'startPreparing').length, 2);
+          assert.equal(view.calls.filter(call => call.operation === 'approvePreparationQuote').length, 0);
+          await view.render().start();
+          assert.equal(view.calls.filter(call => call.operation === 'startPreparing').length, 2);
+        } finally { view.unmount(); }
+      });
+
+      test('ordinary Staff proposal keeps the separate approval and a withdrawn Start closed', async () => {
+        const assignmentId = '29399bb4-e9b7-427c-8891-000000000001';
+        const reference = { quoteId: '39399bb4-e9b7-427c-8891-000000000001', revision: 1, amountCents: 15000,
+          currency: 'USD', termsId: '49399bb4-e9b7-427c-8891-000000000001', termsSha256: 'b'.repeat(64) };
+        const currentTerms = { termsId: reference.termsId, termsSha256: reference.termsSha256, termsText: 'Fictional preparation terms' };
+        let quote = null, readiness = { canStart: false }, complete = false;
+        const view = fixture(async (operation, input) => {
+          if (operation === 'readFactsAdmission') return { mode: 'ordinary', viewer, ...factSelection, assignmentId,
+            caseRevision: complete ? 5 : 4, reviewToken: 'a'.repeat(64), canAdmit: false,
+            status: complete ? 'human-review-complete' : 'human-review-required', startReadiness: readiness };
+          if (operation === 'confirmCompleteness') {
+            assert.equal(input.expectedCaseRevision, 4);
+            complete = true;
+            return { mode: 'ordinary', viewer, taxFilingCaseId: caseId, submissionId: rowId, assignmentId,
+              requestId: input.requestId, confirmedAt: '2026-12-16T10:00:00.000Z', canAdmit: false, status: 'human-review-complete' };
+          }
+          if (operation === 'readStaffPreparationQuote') return { quote, currentTerms, latestQuoteId: quote?.reference.quoteId ?? null };
+          if (operation === 'proposePreparationQuote') {
+            assert.equal(input.amountCents, 15000);
+            assert.equal(input.expectedTermsId, currentTerms.termsId);
+            assert.equal(input.expectedTermsSha256, currentTerms.termsSha256);
+            quote = { reference, state: 'proposed', termsText: 'Fictional preparation terms' };
+            return { eventId: reference.quoteId, kind: 'proposal', quoteRevision: 1, recordedAt: '2026-12-16T10:00:00.000Z' };
+          }
+          assert.equal(operation, 'startPreparing');
+          throw new WorkspaceRequestError('FORBIDDEN', 403);
+        }, factSelection, 'completeness');
+        const read = async () => { view.render(); await setImmediate(); return view.render(); };
+        try {
+          assert.equal((await read()).state.review.status, 'human-review-required');
+          await view.render().propose(15000); await view.render().start();
+          assert.deepEqual(view.calls.map(call => call.operation), ['readFactsAdmission']);
+          await view.render().confirm();
+          assert.equal((await read()).state.pricing.directOffer, false);
+          await view.render().propose(15000);
+          assert.equal((await read()).state.pricing.quote.state, 'proposed');
+          await view.render().start();
+          assert.equal(view.calls.filter(call => call.operation === 'startPreparing').length, 0);
+          quote = { ...quote, state: 'accepted', approvalId: '59399bb4-e9b7-427c-8891-000000000001' };
+          readiness = { canStart: true, quote: reference };
+          view.render().reload(); assert.equal((await read()).state.pricing.canStart, true);
+          await view.render().start();
+          assert.deepEqual(view.render().state, { phase: 'denied' });
+          await view.render().retryPricing();
+          assert.equal(view.calls.filter(call => call.operation === 'startPreparing').length, 1);
+          assert.equal(view.calls.filter(call => call.operation === 'approvePreparationQuote').length, 0);
+        } finally { view.unmount(); }
+      });
+
+      test('ordinary fee creation binds the displayed terms and requires a new action after they change', async () => {
+        const firstTerms = { termsId: '49399bb4-e9b7-427c-8891-000000000001', termsSha256: 'b'.repeat(64), termsText: 'Initial fictional terms' };
+        const revisedTerms = { termsId: '49399bb4-e9b7-427c-8891-000000000002', termsSha256: 'c'.repeat(64), termsText: 'Revised fictional terms' };
+        const assignmentId = '29399bb4-e9b7-427c-8891-000000000001', quoteId = '39399bb4-e9b7-427c-8891-000000000001';
+        for (const role of ['admin', 'staff']) {
+          let currentTerms = null, quote = null;
+          let recorded = 0;
+          const view = fixture(async (operation, input) => {
+            if (operation === 'readFactsAdmission') return { mode: 'ordinary', viewer, ...factSelection, assignmentId,
+              caseRevision: 5, reviewToken: 'a'.repeat(64), canAdmit: false, status: 'human-review-complete', startReadiness: { canStart: false } };
+            if (operation === 'readStaffPreparationQuote') return { quote, currentTerms, latestQuoteId: quote?.reference.quoteId ?? null };
+            assert.equal(operation, 'proposePreparationQuote');
+            assert.equal(input.amountCents, 15000); assert.equal(input.expectedLatestQuoteId, null);
+            if (input.expectedTermsId !== currentTerms.termsId || input.expectedTermsSha256 !== currentTerms.termsSha256) {
+              throw new WorkspaceRequestError('PREPARATION_QUOTE_CHANGED', 409);
+            }
+            const { termsId, termsSha256, termsText } = currentTerms;
+            quote = { reference: { quoteId, revision: 1, amountCents: 15000, currency: 'USD', termsId, termsSha256 }, termsText,
+              ...(role === 'admin' ? { state: 'approved', approvalId: quoteId } : { state: 'proposed' }) };
+            recorded++;
+            return { eventId: quoteId, kind: role === 'admin' ? 'founder-offer' : 'proposal', quoteRevision: 1, recordedAt: '2026-12-16T10:00:00.000Z' };
+          }, factSelection, 'completeness', role);
+          const read = async () => { view.render(); await setImmediate(); return view.render(); };
+          const refresh = async () => { view.render().reload(); return read(); };
+          const writes = () => view.calls.filter(call => call.operation === 'proposePreparationQuote');
+          try {
+            assert.deepEqual((await read()).state, { phase: 'error' });
+            await view.render().propose(15000); assert.equal(writes().length, 0);
+            currentTerms = firstTerms;
+            assert.deepEqual((await refresh()).state.pricing.currentTerms, firstTerms);
+            currentTerms = revisedTerms;
+            await view.render().propose(15000);
+            assert.equal(writes()[0].input.expectedTermsId, firstTerms.termsId);
+            assert.equal(writes()[0].input.expectedTermsSha256, firstTerms.termsSha256);
+            assert.deepEqual(view.render().state, { phase: 'pricing-changed' });
+            await view.render().propose(15000); await view.render().retryPricing();
+            assert.equal(writes().length, 1); assert.equal(recorded, 0);
+            assert.deepEqual((await refresh()).state.pricing.currentTerms, revisedTerms);
+            assert.equal(writes().length, 1, 'Reading the revised terms cannot send a fee offer.');
+            await view.render().propose(15000); await read();
+            assert.equal(writes()[1].input.expectedTermsId, revisedTerms.termsId);
+            assert.equal(writes()[1].input.expectedTermsSha256, revisedTerms.termsSha256);
+            assert.notEqual(writes()[1].input.requestId, writes()[0].input.requestId);
+            assert.equal(recorded, 1);
+            // A saved quote may not stand in for different terms supplied by the current read.
+            currentTerms = firstTerms;
+            assert.deepEqual((await refresh()).state, { phase: 'error' });
+            await view.render().propose(15000); await view.render().start();
+            assert.equal(writes().length, 2);
+          } finally { view.unmount(); }
+        }
+      });
+
+      test('ordinary Start reload reads the exact saved receipt without another write and closes stale retries', async () => {
+        const assignmentId = '29399bb4-e9b7-427c-8891-000000000001', caseRevision = 5;
+        const currentTerms = { termsId: '49399bb4-e9b7-427c-8891-000000000001', termsSha256: 'b'.repeat(64), termsText: 'Fictional terms' };
+        const revisedTerms = { ...currentTerms, termsSha256: 'c'.repeat(64), termsText: 'Revised fictional terms' };
+        const reference = { quoteId: '39399bb4-e9b7-427c-8891-000000000001', revision: 1, amountCents: 15000,
+          currency: 'USD', termsId: currentTerms.termsId, termsSha256: currentTerms.termsSha256 };
+        const quote = { reference, termsText: currentTerms.termsText, state: 'accepted', approvalId: reference.quoteId };
+        let saved, committed = true, denied = false, changedTerms = false, alterReceipt = value => value;
+        const writes = [];
+        const respond = async (operation, input) => {
+          if (operation === 'readFactsAdmission') {
+            if (denied || saved && changedTerms) throw new WorkspaceRequestError('FORBIDDEN', 403);
+            const common = { mode: 'ordinary', viewer, ...factSelection, assignmentId, reviewToken: 'a'.repeat(64), canAdmit: false };
+            return saved ? alterReceipt({ ...common, caseRevision: caseRevision + 1, status: 'preparation-started',
+              startReadiness: { canStart: false }, startReceipt: saved })
+              : { ...common, caseRevision, status: 'human-review-complete',
+                startReadiness: changedTerms ? { canStart: false } : { canStart: true, quote: reference } };
+          }
+          if (operation === 'readStaffPreparationQuote') {
+            assert.equal(saved, undefined, 'A saved Start requires no new pricing read.');
+            return { latestQuoteId: reference.quoteId, quote: changedTerms ? null : quote,
+              currentTerms: changedTerms ? revisedTerms : currentTerms };
+          }
+          assert.equal(operation, 'startPreparing'); writes.push(structuredClone(input));
+          if (committed) saved = { taxFilingCaseId: caseId, submissionId: rowId, assignmentId, requestId: input.requestId,
+            caseRevision: caseRevision + 1, workflowState: 'PREP_IN_PROGRESS', admittedAt: '2026-12-16T10:00:00.000Z', quoteId: reference.quoteId };
+          throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+        };
+        const read = async view => { view.render(); await setImmediate(); return view.render(); };
+        const refresh = async view => { view.render().reload(); return read(view); };
+        const original = fixture(respond, factSelection, 'completeness', 'admin');
+        try {
+          assert.equal((await read(original)).state.pricing.canStart, true);
+          await original.render().start();
+          assert.equal(original.render().state.phase, 'pricing-retry');
+          alterReceipt = value => ({ ...value, startReceipt: { ...value.startReceipt, quoteId: rowId } });
+          assert.deepEqual((await refresh(original)).state, { phase: 'error' }, 'A different receipt cannot acknowledge this retained command.');
+          await original.render().retryPricing(); assert.equal(writes.length, 1);
+          alterReceipt = value => value;
+          assert.deepEqual((await refresh(original)).state, { phase: 'started' });
+          await original.render().start(); await original.render().retryPricing(); assert.equal(writes.length, 1);
+        } finally { original.unmount(); }
+        const reopened = fixture(respond, factSelection, 'completeness', 'admin');
+        try {
+          assert.deepEqual((await read(reopened)).state, { phase: 'started' });
+          assert.deepEqual(reopened.calls.map(call => call.operation), ['readFactsAdmission']);
+          for (const change of [
+            value => ({ ...value, startReceipt: { ...value.startReceipt, assignmentId: rowId } }),
+            value => ({ ...value, startReceipt: { ...value.startReceipt, caseRevision } }),
+            value => ({ ...value, viewer: { ...viewer, sessionId: 'other-session' } }),
+            value => ({ ...value, startReadiness: { canStart: true, quote: reference } }),
+          ]) {
+            alterReceipt = change;
+            assert.deepEqual((await refresh(reopened)).state, { phase: 'error' });
+          }
+          alterReceipt = value => value; changedTerms = true;
+          assert.deepEqual((await refresh(reopened)).state, { phase: 'denied' });
+          changedTerms = false; denied = true;
+          assert.deepEqual((await refresh(reopened)).state, { phase: 'denied' });
+          await reopened.render().start(); assert.equal(writes.length, 1);
+        } finally { reopened.unmount(); }
+        saved = undefined; committed = false; denied = false; changedTerms = false;
+        const unfinished = fixture(respond, factSelection, 'completeness', 'admin');
+        try {
+          await read(unfinished); await unfinished.render().start();
+          assert.equal((await refresh(unfinished)).state.phase, 'pricing-retry', 'An unsaved exact Start may still be retried explicitly.');
+          changedTerms = true;
+          assert.equal((await refresh(unfinished)).state.pricing.canStart, false);
+          await unfinished.render().start(); await unfinished.render().retryPricing();
+          assert.equal(writes.length, 2, 'The stale Start remains closed without another write.');
+        } finally { unfinished.unmount(); }
       });
 
       test('preparation admission requires its exact confirmed receipt across hiding, denial and source changes', async () => {
@@ -3639,6 +4849,72 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
         } finally { globalThis.fetch = fetch; }
       });
 
+      test('ordinary checked W-2 replacement requires the exact current offer and retries the same page', async () => {
+        const { source, safety } = factsData();
+        const file = source.binding.document, selection = { taxFilingCaseId: caseId, submissionId: rowId };
+        const binding = { ...selection, expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId };
+        const replacement = { ...selection, sourceId: file.source.id, documentVersionId: file.versionId,
+          expectedSourceToken: 'c'.repeat(64), formNumber: 1, part: 'whole', page: 1 };
+        const checked = { ...safety, preview: { ...safety.preview, pageCount: 1 } };
+        const row = { versionId: file.versionId, tag: 'w2', safety: checked, canPreview: true, replacement };
+        const response = { ...selection, viewer, attachments: [row] };
+        const receipt = { ...selection, sourceId: replacement.sourceId, formNumber: 1, part: 'whole',
+          pageDocumentVersionId: file.versionId, replacementRequestId: randomUUID(), requestedAt: '2026-12-17T10:00:00.000Z',
+          status: 'requested', workflowState: 'CLIENT_ACTION_REQUIRED' };
+        let list = response, outcome = new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+        const calls = [], { createSubmittedAttachmentsHttpPort } = loadFactsClient(calls, operation => {
+          if (operation === 'listAttachments') return list;
+          assert.equal(operation, 'requestReplacement');
+          if (outcome instanceof Error) throw outcome;
+          return outcome;
+        });
+        const port = createSubmittedAttachmentsHttpPort(selection, viewer, [file]), requestSignal = signal();
+        const invalidRead = error => error instanceof WorkspaceRequestError && error.status === 502;
+        const invalidWrite = error => error instanceof WorkspaceRequestError && error.status === 400;
+        for (const change of [ { ...row, canPreview: false }, { ...row, safety },
+          ...[{ taxFilingCaseId: rowId }, { submissionId: caseId }, { sourceId: caseId }, { documentVersionId: rowId },
+            { expectedSourceToken: 'invalid' }, { page: 2 }, { part: 'page-1' }, { formNumber: 2 }]
+            .map(values => ({ ...row, replacement: { ...replacement, ...values } })) ]) {
+          list = { ...response, attachments: [change] };
+          await assert.rejects(port.read(requestSignal, 'en'), invalidRead);
+        }
+        const requestId = randomUUID(), instruction = 'Please upload a clearer fictional W-2 page.';
+        const withoutOffer = { versionId: file.versionId, tag: 'w2', safety: checked, canPreview: true };
+        list = { ...response, attachments: [withoutOffer] };
+        const unavailable = (await port.read(requestSignal, 'en')).attachments[0];
+        await assert.rejects(port.requestReplacement(unavailable, requestId, instruction, requestSignal, 'en'), invalidWrite);
+        list = response;
+        const admitted = (await port.read(requestSignal, 'en')).attachments[0];
+        assert.deepEqual(admitted.replacement, replacement);
+        const request = (target = admitted, id = requestId, note = instruction) => port.requestReplacement(target, id, note, requestSignal, 'en');
+        await assert.rejects(request({ ...admitted }), invalidWrite);
+        await assert.rejects(request(admitted, requestId, ''), invalidWrite);
+        await assert.rejects(request(), error => error.status === 503);
+        const first = calls.at(-1);
+        assert.deepEqual(first, { operation: 'requestReplacement', signal: requestSignal, locale: 'en', input: { ...binding,
+          sourceId: replacement.sourceId, documentVersionId: file.versionId, pageDocumentVersionId: file.versionId,
+          expectedSourceToken: replacement.expectedSourceToken, requestId, instruction } });
+        await assert.rejects(request(admitted, randomUUID()), invalidWrite);
+        await assert.rejects(request(admitted, requestId, 'Different instruction'), invalidWrite);
+        assert.deepEqual(calls.at(-1), first);
+        outcome = { ...receipt, pageDocumentVersionId: rowId };
+        await assert.rejects(request(), invalidRead);
+        outcome = receipt;
+        const current = (await port.read(requestSignal, 'en')).attachments[0];
+        await assert.rejects(request(admitted), invalidWrite);
+        assert.deepEqual(await request(current), receipt);
+        assert.deepEqual(calls.at(-1), first);
+        const again = (await port.read(requestSignal, 'en')).attachments[0];
+        await assert.rejects(request(again, randomUUID()), invalidWrite);
+        const revoked = createSubmittedAttachmentsHttpPort(selection, viewer, [file]);
+        const target = (await revoked.read(requestSignal, 'en')).attachments[0];
+        outcome = new WorkspaceRequestError('FORBIDDEN', 403);
+        await assert.rejects(revoked.requestReplacement(target, requestId, instruction, requestSignal, 'sw'), error => error.status === 403);
+        const count = calls.length;
+        await assert.rejects(revoked.requestReplacement(target, requestId, instruction, requestSignal, 'sw'), invalidWrite);
+        assert.equal(calls.length, count);
+      });
+
       test('file requests require an exact option and retry the same native slots before acceptance', async () => {
         const selection = { taxFilingCaseId: caseId, submissionId: rowId };
         const requestId = '49399bb4-e9b7-427c-8891-000000000001';
@@ -4018,6 +5294,7 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
           './context': { useWorkspace: () => ({ labels, locale, state }) },
           '@/features/client-account/intake-contracts': intakeContracts.exports,
           './preparation-client': { usePreparation() { throw new Error('Admission cannot open the pickup queue.'); } },
+          './http-client': { WorkspaceRequestError },
           './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
           './preparation-facts': { PreparationFactsReview: props => jsx.jsx('div', { 'data-admitted-facts': props.selection.documentVersionId }) },
           './preparation-facts-client': { usePreparationFacts: () => review, usePreparationFactsAdmission: () => review,
@@ -4217,7 +5494,7 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
         assert.equal(exports.authenticationContinuationForPathname(`${pathname}?next=/staff`), null);
       });
 
-      async function renderPreparation(role, data, { feedback = null, locale = 'en' } = {}) {
+      async function renderPreparation(role, data, { feedback = null, locale = 'en', worksheet, completeness } = {}) {
         let factsRenders = 0;
         const labels = JSON.parse(await readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'));
         const react = requireApp('react'), jsx = requireApp('react/jsx-runtime');
@@ -4226,6 +5503,8 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
           react, 'react/jsx-runtime': jsx,
           '@/components/controls/button': { Button: ({ asChild, ...props }) => asChild ? props.children : jsx.jsx('button', props) },
           '@/components/controls/dialog': { Dialog: 'div', DialogContent: 'div', DialogDescription: 'p', DialogTitle: 'h3' },
+          '@/components/controls/text-field': { TextField: ({ label, hint, ...props }) =>
+            jsx.jsxs('label', { children: [label, jsx.jsx('input', props), hint] }) },
           '@/components/feedback/skeleton': { Skeleton: 'span' },
           '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
           '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
@@ -4234,8 +5513,10 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
           '@/features/client-account/intake-contracts': intakeContracts.exports,
           './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
           './preparation-facts': { PreparationFactsReview() { factsRenders++; return null; } },
-          './preparation-facts-client': { createPreparationFactsHttpPort() { throw new Error('The pickup queue does not select a saved W-2.'); } },
-          './context': { useWorkspace: () => ({ labels, locale, state: { admission: { membership: { role } } } }) },
+          './preparation-facts-client': { createPreparationFactsHttpPort() { throw new Error('The pickup queue does not select a saved W-2.'); },
+            useOrdinaryPreparationCompleteness: () => ({ state: completeness }) },
+          './context': { useWorkspace: () => ({ labels, locale, state: { phase: 'active', epoch: 1, reauthenticationKey: null,
+            admission: { viewer, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'staff-sign-in' } } } }) },
           './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback, data } }) },
         };
         const { exports } = { exports: {} };
@@ -4243,10 +5524,82 @@ export default async function Page({ params }: { params: Promise<{ requestId: st
           assert.ok(Object.hasOwn(dependencies, name), name);
           return dependencies[name];
         });
-        const markup = renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {}));
+        const markup = renderToStaticMarkup(worksheet ? jsx.jsx(exports.PreparationFactsSources, {
+          submission: worksheet, employerNumberLabel: 'Employer {number}',
+        }) : jsx.jsx(exports.WorkspacePreparationPage, {}));
         assert.equal(factsRenders, 0, 'Ordinary preparation never activates the injected synthetic facts consumer.');
         return { labels, markup, exports };
       }
+
+      test('founder pickup and ordinary worksheet use the same Work link and role-appropriate fee action', async () => {
+        const assigned = { ...queue, available: [], mine: [{ id: rowId, caseId, taxYear: 2026,
+          requesterName: 'Fictional Founder', state: 'assigned', intakeSubmissionId: factSelection.submissionId }] };
+        const document = factsData().source.binding.document;
+        const worksheet = { confirmation: { id: rowId, taxFilingCaseId: caseId, revision: 4, reviewToken: 'a'.repeat(64), mode: 'ordinary' },
+          review: { taxFilingCaseId: caseId, taxYear: 2026, revision: 4, reviewToken: 'a'.repeat(64), files: [document],
+            requirements: [{ kind: 'w2', sourceId: factSelection.sourceId, versionIds: [document.versionId] }] } };
+        const review = { status: 'human-review-complete' };
+        const reference = { quoteId: rowId, amountCents: 15000 };
+        for (const locale of ['en', 'sw']) {
+          const { labels, markup: available } = await renderPreparation('admin', { ...queue,
+            available: [{ caseId, taxYear: 2026, level: 'senior' }] }, { locale });
+          assert.match(available, /data-preparation-action="pickup"/);
+          const { markup: work } = await renderPreparation('admin', assigned, { locale });
+          assert.ok(work.includes(`href="/${locale}/staff/work/intake/${caseId}?submissionId=${rowId}">${labels.nav.work}</a>`));
+          const copy = labels.preparationFacts;
+          for (const [role, directOffer, state, canStart, action] of [
+            ['admin', true, 'approved', false, copy.sendFeeOffer],
+            ['staff', false, 'proposed', false, copy.proposeFeeOffer],
+            ['admin', true, 'accepted', true, copy.sendFeeOffer],
+          ]) {
+            const pricing = { directOffer, canStart, quote: { reference, state, termsText: 'Fictional terms' },
+              currentTerms: { termsText: 'Fictional terms' } };
+            const { markup } = await renderPreparation(role, assigned, { locale, worksheet, completeness: { phase: 'ready', review, pricing } });
+            assert.ok(markup.includes(action));
+            assert.ok(markup.includes(copy.feeAmount));
+            assert.ok(markup.includes('Fictional terms'));
+            assert.equal(markup.includes('data-start-preparing'), canStart);
+            assert.equal(markup.includes(copy.feeAwaitingFounder), state === 'proposed');
+            assert.equal(markup.includes(copy.feeAwaitingClient), state === 'approved');
+          }
+          const { markup } = await renderPreparation('admin', assigned, { locale, worksheet, completeness: { phase: 'denied' } });
+          assert.ok(markup.includes(copy.denied));
+          assert.ok(!markup.includes(copy.sendFeeOffer));
+          assert.ok(!markup.includes('data-start-preparing'));
+        }
+      });
+
+      test('ordinary worksheet displays current terms before its first fee action and reloads saved Start', async () => {
+        const document = factsData().source.binding.document;
+        const worksheet = { confirmation: { id: rowId, taxFilingCaseId: caseId, revision: 4, reviewToken: 'a'.repeat(64), mode: 'ordinary' },
+          review: { taxFilingCaseId: caseId, taxYear: 2026, revision: 4, reviewToken: 'a'.repeat(64), files: [document],
+            requirements: [{ kind: 'w2', sourceId: factSelection.sourceId, versionIds: [document.versionId] }] } };
+        const review = { status: 'human-review-complete' }, termsText = 'Current fictional office terms';
+        for (const locale of ['en', 'sw']) {
+          for (const role of ['admin', 'staff']) {
+            const pricing = { quote: null, directOffer: role === 'admin', currentTerms: { termsText }, canStart: false };
+            const { labels, markup } = await renderPreparation(role, queue, { locale, worksheet,
+              completeness: { phase: 'ready', review, pricing } });
+            const copy = labels.preparationFacts, action = role === 'admin' ? copy.sendFeeOffer : copy.proposeFeeOffer;
+            const termsAt = markup.indexOf(termsText);
+            assert.ok(markup.includes(copy.feeTerms) && termsAt > -1 && termsAt < markup.indexOf(action));
+            assert.equal(markup.split(action).length - 1, 1);
+            assert.doesNotMatch(markup, /data-start-preparing/);
+          }
+          const { labels, markup: changed } = await renderPreparation('admin', queue, { locale, worksheet,
+            completeness: { phase: 'pricing-changed' } });
+          const copy = labels.preparationFacts;
+          assert.ok(changed.includes(copy.feeOfferChanged) && changed.includes(copy.reload));
+          assert.ok(!changed.includes(copy.sendFeeOffer));
+          const { markup: uncertain } = await renderPreparation('admin', queue, { locale, worksheet,
+            completeness: { phase: 'pricing-retry', operation: 'startPreparing' } });
+          assert.ok(uncertain.includes(copy.ordinaryStartUncertain) && uncertain.includes(copy.reload));
+          const { markup: started } = await renderPreparation('admin', queue, { locale, worksheet, completeness: { phase: 'started' } });
+          assert.ok(started.includes(copy.preparationStarted));
+          assert.ok(!started.includes(copy.sendFeeOffer) && !started.includes(copy.retrySameAction));
+          assert.doesNotMatch(started, /data-start-preparing/);
+        }
+      });
 
       test('normal W-2 entry selects only exact unambiguous submitted pages grouped by employer and form', async () => {
         const { exports } = await renderPreparation('staff', queue);
@@ -11440,7 +12793,8 @@ async function runStaffWorkspaceHttpChecks() {
         if (name === './preparation-pickup') return { preparationOperations: ['pickup'] };
         if (name === './preparation-facts') return facts;
         if (name === './preparation-quote') return quotes;
-        if (['../../features/client-account/intake-contracts', './intake-guided', './document-model', './intake-mock-runtime'].includes(name)) return {};
+        if (name === './intake-guided') return { canonicalGuidedJson: JSON.stringify };
+        if (['../../features/client-account/intake-contracts', './document-model', './intake-mock-runtime'].includes(name)) return {};
         assert.fail(`Unexpected Staff preparation dependency ${name}`);
       });
     }
@@ -11995,6 +13349,68 @@ async function runStaffWorkspaceHttpChecks() {
         assert.equal((await post(operation)).status, 403);
       }
       assert.deepEqual(commands, [input, wrong].map(value => ({ value, cookie: 'synthetic-native-cookie=opaque' })));
+    });
+
+    test('Staff checked preview keeps unproved source and permission changes private', async () => {
+      const { origin, environment } = profiles.local;
+      const input = { taxFilingCaseId: revision, submissionId: signInId, sourceId: 'fictional-employer', documentVersionId: revision,
+        expectedViewerUserId: 'fictional-staff', expectedViewerSessionId: signInId, previewId: signInId, page: 1 };
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII=', 'base64');
+      const derivative = { id: 'fictional-checked-page', page: 1, sizeBytes: png.length, contentType: 'image/png',
+        sha256: createHash('sha256').update(png).digest('hex') };
+      const original = { derivative, sourceToken: 'source', authorityToken: 'authority' };
+      const changed = { ...original, sourceToken: 'changed-source' };
+      const sourceConflict = new APIError('CONFLICT', { code: 'PREPARATION_SOURCE_CHANGED' });
+      const wrongVersion = new APIError('CONFLICT', { code: 'PREPARATION_SOURCE_AMBIGUOUS' });
+      const withdrawn = new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      const locked = new APIError('UNAUTHORIZED', { code: 'SESSION_REQUIRED' });
+      for (const [name, status, after, storageChange, before = original] of [
+        ['same source', 200, original],
+        ['source changed with incomplete authority comparison', 403, changed],
+        ['changed authority', 403, { ...original, authorityToken: 'different-grant' }],
+        ['changed source and authority', 403, { ...changed, authorityToken: 'different-grant' }],
+        ['withdrawn permission', 403, withdrawn],
+        ['session loss', 401, locked],
+        ['unproved source change', 403, sourceConflict],
+        ['wrong initial version', 403, original, undefined, wrongVersion],
+        ['changed derivative', 403, { ...changed, derivative: { ...derivative, id: 'different-version' } }],
+        ['wrong receipt', 403, changed, loaded => { loaded.receipt = { ...derivative, id: 'different-version' }; }],
+        ['invalid bytes', 403, changed, loaded => { loaded.bytes[0] ^= 1; }],
+      ]) {
+        const phases = [];
+        let admissions = 0, loaded;
+        const { createPreparationRequestHandler } = loadPreparationHandler(environment, {
+          createPreparationDocumentPreviewAdmission(_headers, value, policy) {
+            assert.deepEqual(value, input);
+            assert.deepEqual(policy.mockCaseIds, [input.taxFilingCaseId]);
+            return async () => {
+              const result = ++admissions === 1 ? before : after;
+              if (result instanceof Error) throw result;
+              return result;
+            };
+          },
+        });
+        const handle = createPreparationRequestHandler({ origin, getIntakeRuntime: async () => ({ documentSafety: true,
+          configuration: { caseIds: [input.taxFilingCaseId] }, storage: { async readDerivative(id) {
+            assert.equal(id, derivative.id);
+            loaded = { receipt: derivative, bytes: Buffer.from(png) };
+            storageChange?.(loaded);
+            return loaded;
+          } } }), async measureProtectedFile(phase, work) { phases.push(phase); return work(); } });
+        const response = await handle(request('local', 'workspace', { pathname: preparationPath,
+          body: { operation: 'previewDocument', input } }));
+        assert.equal(response.status, status, name);
+        privateResponse(response);
+        if (status === 200) {
+          assert.equal(response.headers.get('content-type'), 'image/png');
+          assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+        } else {
+          assert.equal(response.headers.has('x-jambo-finance-preview-length'), false);
+          assert.deepEqual(await response.json(), { code: status === 401 ? 'SESSION_REQUIRED' : 'FORBIDDEN' });
+        }
+        assert.deepEqual(phases, before === original ? ['initial_admission', 'private_file_read', 'final_admission'] : ['initial_admission']);
+        if (loaded) assert.ok(loaded.bytes.every(byte => byte === 0), `${name} clears private storage bytes`);
+      }
     });
 
     test('ordinary Staff file requests keep admitted reads when creation is off', async () => {

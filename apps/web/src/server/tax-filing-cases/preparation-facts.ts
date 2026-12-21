@@ -24,10 +24,10 @@ import { documentSafetyPredicate, documentVersionPredicate, readDocumentSafety, 
 import { readPreparationIntakeInTransaction } from './intake';
 import { assertIntakeReviewGrant, readPreparationIntakeSubmissionInTransaction, readPreparationPreviewSource } from './intake-submissions';
 import { projectIntakeRuleSelection, readLatestIntakeRuleSelection } from './intake-versions';
-import type { PreparationQuoteReference } from './preparation-quote-model';
+import type { PreparationQuoteReference, PreparationStartReceipt } from './preparation-quote-model';
 import { assertPreparationFactAssignment, preparationFactAssignmentId, preparationFactEligibilityPredicate, lockPreparationChanges,
-  readGuardedPreparationFactEnrollment, readPreparationFactEnrollment, type OrdinaryPreparationPickupPolicy,
-  type PreparationFactEnrollment } from './preparation-pickup';
+  ordinaryPreparationCaseScope, readGuardedPreparationFactEnrollment, readPreparationFactEnrollment,
+  type OrdinaryPreparationPickupPolicy, type PreparationFactEnrollment } from './preparation-pickup';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, lockTaxFilingCase, uuid } from './transactions';
 import type { TaxFilingCaseTransaction } from './transactions';
 import type { ReplacementNoticePublication } from './replacement-notices';
@@ -252,7 +252,7 @@ function preservesRequestedPageOrder(source: Source, page: GuidedDocumentReceipt
 type AuthorityPins = Readonly<{ assignmentId: string; grantId: string; sourceToken: string }>;
 type ReplacementCompletion = Readonly<{ request: PageRequestRow; previewGrantId: string }>;
 type Completion = Readonly<{ enrollment: PreparationFactEnrollment; expected: AuthorityPins; source: Source; requiresSafe: boolean;
-  workflowState?: 'PREP_IN_PROGRESS' | 'CLIENT_ACTION_REQUIRED'; replacement?: ReplacementCompletion }>;
+  workflowState?: 'PREP_IN_PROGRESS' | 'CLIENT_ACTION_REQUIRED'; reviewGrantId?: string; replacement?: ReplacementCompletion }>;
 
 function frozenReceipt(row: ReviewRow): PreparationFactReceipt {
   const result: PreparationFactReceipt = { mode: 'synthetic-rehearsal', viewer: { userId: row.actorUserId, sessionId: row.actorSessionId },
@@ -410,7 +410,7 @@ function assignedIntakePackagePredicate(context: Pick<WorkspaceContext, 'binding
 function factCompletionPredicate(context: Pick<WorkspaceContext, 'binding'>, input: CommonInput, completion: Completion, action?: AuthorityAction) {
   const { enrollment, expected, source } = completion;
   return sql<boolean>`${currentFormGrantPredicate(context, input, enrollment, expected.grantId, action)}
-    AND ${assignedIntakePackagePredicate(context, input.taxFilingCaseId, enrollment, expected.assignmentId, completion.workflowState)}
+    AND ${assignedIntakePackagePredicate(context, input.taxFilingCaseId, enrollment, expected.assignmentId, completion.workflowState, completion.reviewGrantId)}
     AND ${and(...source.pages.map(({ document, safety }) => completion.requiresSafe
     ? documentSafetyPredicate(input.taxFilingCaseId, document, safety)
     : documentVersionPredicate(input.taxFilingCaseId, document)))!}
@@ -675,6 +675,13 @@ function parseReplacementCommand(value: unknown) {
     pageDocumentVersionId: opaque(raw.pageDocumentVersionId), instruction: boundedText(raw.instruction, 1024) };
 }
 
+function openPageRequest(caseId: string) {
+  return and(eq(taxFilingCaseIntakePageRequest.taxFilingCaseId, caseId), sql`NOT EXISTS (
+    SELECT 1 FROM ${taxFilingCaseIntakePageResponse}
+    WHERE ${taxFilingCaseIntakePageResponse.replacementRequestId} = ${taxFilingCaseIntakePageRequest.id}
+      AND ${taxFilingCaseIntakePageResponse.kind} = 'send')`)!;
+}
+
 /** Both routes pin their own source and permissions before appending the same
  * request and pausing the locked case. A retry never queues another notice. */
 async function savePageRequest(context: WorkspaceContext, command: ReturnType<typeof parseReplacementCommand>,
@@ -709,10 +716,7 @@ async function savePageRequest(context: WorkspaceContext, command: ReturnType<ty
   } else {
     if (workflowState !== 'PREP_IN_PROGRESS') changed('PREPARATION_FACTS_CHANGED');
     const open = await context.transaction.select({ id: taxFilingCaseIntakePageRequest.id }).from(taxFilingCaseIntakePageRequest)
-      .where(and(eq(taxFilingCaseIntakePageRequest.taxFilingCaseId, input.taxFilingCaseId), sql`NOT EXISTS (
-        SELECT 1 FROM ${taxFilingCaseIntakePageResponse}
-        WHERE ${taxFilingCaseIntakePageResponse.replacementRequestId} = ${taxFilingCaseIntakePageRequest.id}
-          AND ${taxFilingCaseIntakePageResponse.kind} = 'send')`)).limit(1);
+      .where(openPageRequest(input.taxFilingCaseId)).limit(1);
     if (open.length) changed('PREPARATION_FACTS_CHANGED');
     const requestedAt = await databaseNow(context.transaction);
     await beforeInsert();
@@ -832,6 +836,23 @@ export async function readPreparationFacts(headers: Headers, value: unknown, pol
 /** Shared UI contract; capabilities are current exact form grants, not role labels. */
 export type PreparationFactsResult = Awaited<ReturnType<typeof readPreparationFacts>>;
 
+type AssignedPackageInput = Pick<CommonInput, 'taxFilingCaseId' | 'submissionId' | 'expectedViewerUserId' | 'expectedViewerSessionId'>;
+type PackageAccess = Readonly<{ enrollment: PreparationFactEnrollment; assignmentId: string; reviewGrantId: string }>;
+
+function previewAuthority({ userId, sessionId }: WorkspaceContext['binding'],
+  { enrollment, assignmentId, reviewGrantId }: PackageAccess, previewGrantId: string, formGrantId: string | null = null) {
+  if (!userId || !sessionId || enrollment?.workerId !== userId || !assignmentId || !reviewGrantId || !previewGrantId) accessDenied();
+  return { userId, sessionId, enrollment, assignmentId, reviewGrantId, previewGrantId, formGrantId, policyVersion };
+}
+
+// Keep access and the exact requested page independent of changing package and safety evidence.
+function previewProof(binding: WorkspaceContext['binding'], { taxFilingCaseId, submissionId }: AssignedPackageInput,
+  access: PackageAccess, previewGrantId: string, file: { document: GuidedDocumentReceipt; previewId: string; page: number;
+    requestId?: string | null; tag?: AttachmentTag | 'w2' }, formGrantId?: string) {
+  return { authorityToken: hash(previewAuthority(binding, access, previewGrantId, formGrantId)),
+    documentToken: hash({ taxFilingCaseId, submissionId, ...file }) };
+}
+
 /** Resolve the request credential once. Each invocation still uses a fresh
  * locked admission, and the HTTP handler compares the exact evidence across I/O. */
 export function createPreparationDocumentPreviewAdmission(headers: Headers, value: unknown, policy?: PreparationFactsPolicy) {
@@ -861,7 +882,7 @@ export function createPreparationDocumentPreviewAdmission(headers: Headers, valu
       const pinned = await readPreparationPreviewSource(context, input.taxFilingCaseId, input.submissionId, {
         assignmentId: preparationFactAssignmentId(context, input.taxFilingCaseId, enrollment), formGrantId: previewFormGrantId(context, input),
       });
-      const { assignmentId, formGrantId } = pinned;
+      const { assignmentId, formGrantId, reviewGrantId } = pinned;
       const { source, evidence } = await projectSourceBinding(input, configured, pinned,
         files => readPreparationDocumentPreviewEvidence(transaction, input.taxFilingCaseId, files, {
           versionId: pageVersionId, previewId, page, userId: binding.userId, membershipRevision: enrollment.membershipRevision,
@@ -869,13 +890,13 @@ export function createPreparationDocumentPreviewAdmission(headers: Headers, valu
       const selected = source.pages.find(member => member.document.versionId === pageVersionId);
       if (!selected || selected.safety.preview?.id !== previewId) accessDenied();
       const { derivative, previewGrantId } = evidence.readPreview();
-      const completion = { enrollment, expected: { assignmentId, grantId: formGrantId, sourceToken: source.token }, source, requiresSafe: true };
+      const completion = { enrollment, reviewGrantId, source, requiresSafe: true,
+        expected: { assignmentId, grantId: formGrantId, sourceToken: source.token } };
       await session.assertCurrent(sql<boolean>`(${factCompletionPredicate(context, input, completion)}) AND (${documentPreviewGrantPredicate(previewGrantId, {
         taxFilingCaseId: input.taxFilingCaseId, versionId: pageVersionId,
         userId: binding.userId, membershipRevision: enrollment.membershipRevision })})`);
-      return { derivative, sourceToken: source.token,
-        authorityToken: hash({ viewer: { userId: binding.userId, sessionId: binding.sessionId },
-          formGrantId, previewGrantId, enrollment, assignmentId, policyVersion }) };
+      return { derivative, sourceToken: source.token, ...previewProof(binding, input,
+        { enrollment, assignmentId, reviewGrantId }, previewGrantId, { document: selected.document, previewId, page }, formGrantId) };
     }, expectedViewer);
   };
 }
@@ -884,14 +905,11 @@ export async function readPreparationDocumentPreviewMetadata(headers: Headers, v
   return createPreparationDocumentPreviewAdmission(headers, value, policy)();
 }
 
-/** 1099 is a distinct submitted-document reader, not W-2 facts authority.
- * The form's saved UUID identifies it; its screen number, payer and linked
- * business name are presentation data from the admitted immutable answers. */
-type AssignedPackageInput = Pick<CommonInput, 'taxFilingCaseId' | 'submissionId' | 'expectedViewerUserId' | 'expectedViewerSessionId'>;
+/** A 1099 uses the saved form ID and its own preview permission.
+ * Its screen number, payer and linked business name are for display. */
 type Submitted1099Input = AssignedPackageInput & Pick<CommonInput, 'sourceId' | 'documentVersionId'>;
-type Submitted1099Access = Readonly<{
-  enrollment: PreparationFactEnrollment; assignmentId: string; previewGrantId: string;
-  document: GuidedDocumentReceipt; safety: IntakeDocumentSafety; sourceToken: string; authorityToken: string;
+type Submitted1099Access = PackageAccess & Readonly<{
+  previewGrantId: string; document: GuidedDocumentReceipt; safety: IntakeDocumentSafety; sourceToken: string;
 }>;
 
 function submitted1099Input(value: unknown, preview = false) {
@@ -906,7 +924,8 @@ async function readCurrentAssignedPackage(context: WorkspaceContext, input: Assi
   const enrollment = await readPreparationFactEnrollment(context);
   await lockTaxFilingCase(context.transaction, input.taxFilingCaseId, false);
   const assignment = await assertPreparationFactAssignment(context, input.taxFilingCaseId, enrollment);
-  const { submission, selection } = await readPreparationIntakeSubmissionInTransaction(context, input.taxFilingCaseId, input.submissionId);
+  const { submission, selection, reviewGrantId } = await readPreparationIntakeSubmissionInTransaction(context,
+    input.taxFilingCaseId, input.submissionId);
   const submitted = submission.review;
   const current = await readPreparationIntakeInTransaction(context.transaction, input.taxFilingCaseId);
   const selectedRow = await readLatestIntakeRuleSelection(context.transaction, input.taxFilingCaseId);
@@ -921,11 +940,11 @@ async function readCurrentAssignedPackage(context: WorkspaceContext, input: Assi
   if (submitted.gates.some(gate => gate.status !== 'ready') || submitted.requirements.some(item => item.status !== 'complete')) {
     changed('PREPARATION_SOURCE_UNAVAILABLE');
   }
-  return { enrollment, assignmentId: assignment.assignmentId, submitted };
+  return { enrollment, assignmentId: assignment.assignmentId, reviewGrantId, submitted };
 }
 
 async function submitted1099Access(context: WorkspaceContext, input: Submitted1099Input): Promise<Submitted1099Access> {
-  const { enrollment, assignmentId, submitted } = await readCurrentAssignedPackage(context, input);
+  const { enrollment, assignmentId, reviewGrantId, submitted } = await readCurrentAssignedPackage(context, input);
   const candidates = submitted.files.filter(file => file.versionId === input.documentVersionId);
   if (candidates.length !== 1) accessDenied();
   const document = candidates[0];
@@ -944,9 +963,7 @@ async function submitted1099Access(context: WorkspaceContext, input: Submitted10
     versionId: document.versionId, userId: context.binding.userId, membershipRevision: enrollment.membershipRevision });
   const sourceToken = hash({ taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId, reviewToken: submitted.reviewToken,
     sourceId: input.sourceId, document, safety });
-  const authorityToken = hash({ viewer: { userId: context.binding.userId, sessionId: context.binding.sessionId },
-    enrollment, assignmentId, previewGrantId: preview.id, sourceToken });
-  return { enrollment, assignmentId, previewGrantId: preview.id, document, safety, sourceToken, authorityToken };
+  return { enrollment, assignmentId, reviewGrantId, previewGrantId: preview.id, document, safety, sourceToken };
 }
 
 function withSubmitted1099<Result>(headers: Headers, input: Submitted1099Input, policy: PreparationFactsPolicy | undefined,
@@ -962,14 +979,15 @@ function withSubmitted1099<Result>(headers: Headers, input: Submitted1099Input, 
       await context.assertLive();
       const assignment = await assertPreparationFactAssignment(context, input.taxFilingCaseId, enrollment);
       if (assignment.assignmentId !== assignmentId) accessDenied();
-      await assertIntakeReviewGrant(context, [input.taxFilingCaseId]);
+      const [reviewGrant] = await assertIntakeReviewGrant(context, [input.taxFilingCaseId]);
+      if (reviewGrant.id !== completion.reviewGrantId) accessDenied();
       const preview = await readDocumentPreviewGrant(context.transaction, { taxFilingCaseId: input.taxFilingCaseId,
         versionId: document.versionId, userId: context.binding.userId, membershipRevision: enrollment.membershipRevision });
       if (preview.id !== previewGrantId) accessDenied();
       // Case and user locks protect the saved package/assignment across waits.
       // Native policy and the real expiry of safety and preview are sampled
       // together in the final statement. The handler repeats it after byte I/O.
-      return sql<boolean>`${assignedIntakePackagePredicate(context, input.taxFilingCaseId, enrollment, assignmentId)}
+      return sql<boolean>`${assignedIntakePackagePredicate(context, input.taxFilingCaseId, enrollment, assignmentId, undefined, completion.reviewGrantId)}
         AND ${documentSafetyPredicate(input.taxFilingCaseId, document, safety)}
         AND ${documentPreviewGrantPredicate(previewGrantId, { taxFilingCaseId: input.taxFilingCaseId,
           versionId: document.versionId, userId: context.binding.userId, membershipRevision: enrollment.membershipRevision })}`;
@@ -986,7 +1004,9 @@ export async function readSubmitted1099(headers: Headers, value: unknown, policy
   return withSubmitted1099(headers, input, policy, async (context, access) => ({
     viewer: { userId: context.binding.userId, sessionId: context.binding.sessionId },
     taxFilingCaseId: input.taxFilingCaseId, submissionId: input.submissionId, sourceId: input.sourceId,
-    documentVersionId: input.documentVersionId, safety: access.safety, authorityToken: access.authorityToken,
+    documentVersionId: input.documentVersionId, safety: access.safety,
+    // The client invalidates its open page on either an access or a source change.
+    authorityToken: hash({ access: previewAuthority(context.binding, access, access.previewGrantId), source: access.sourceToken }),
   }));
 }
 
@@ -998,7 +1018,8 @@ export async function readSubmitted1099PreviewMetadata(headers: Headers, value: 
   return withSubmitted1099(headers, input, policy, async (context, access) => {
     if (access.safety.preview?.id !== previewId || page > access.safety.preview.pageCount) accessDenied();
     const derivative = await readDocumentDerivative(context.transaction, input.taxFilingCaseId, access.document, access.safety, page);
-    return { derivative, sourceToken: access.sourceToken, authorityToken: access.authorityToken };
+    return { derivative, sourceToken: access.sourceToken, ...previewProof(context.binding, input, access,
+      access.previewGrantId, { document: access.document, previewId, page }) };
   });
 }
 
@@ -1031,7 +1052,6 @@ function businessAttachments(submitted: AssignedIntakeReview): readonly Preparat
 type AttachmentAccess = Awaited<ReturnType<typeof readCurrentAssignedPackage>> & Readonly<{
   saved: readonly (PreparationAttachment | Readonly<{ tag: 'w2'; document: GuidedDocumentReceipt }>)[];
   requested: Awaited<ReturnType<ReadRequestedAttachments>>;
-  reviewGrantId?: string;
   filing?: Awaited<ReturnType<typeof lockTaxFilingCase>>;
 }>;
 type PreparationAttachmentsPolicy = PreparationFactsPolicy
@@ -1066,6 +1086,29 @@ function ordinaryW2Attachments(submitted: AssignedIntakeReview): AttachmentAcces
   return files.map(document => ({ tag: 'w2', document }));
 }
 
+function ordinaryReplacementParent(input: AssignedPackageInput, policy: OrdinaryPreparationPickupPolicy,
+  replacement: JointReplacementRuntime) {
+  return !!policy.approvalId && policy.approvalId === replacement.approvalId
+    && (policy.developmentCaseId === undefined || policy.developmentCaseId === input.taxFilingCaseId)
+    && input.taxFilingCaseId === replacement.scope.taxFilingCaseId && input.submissionId === replacement.scope.submissionId;
+}
+
+function ordinaryReplacementPage(review: AssignedIntakeReview, files: AttachmentAccess['saved'],
+  { documentVersionId, sourceId }: JointReplacementRuntime['scope']) {
+  const document = files[0]?.document;
+  if (review.answers.filingStatus === 'marriedFilingJointly' && review.answers.residenceState === 'TX'
+    && files.length === 1 && files[0].tag === 'w2' && document?.part === 'whole'
+    && document.versionId === documentVersionId && document.source?.id === sourceId) return document;
+}
+
+// The shared assignment check also admits pilot self-review. A founder on an
+// ordinary case must be named on the delegated case and its original release.
+function ordinaryFounderAssignment(caseId: string, enrollment: PreparationFactEnrollment) {
+  if (enrollment.kind === 'admitted-admin') return sql<boolean>`EXISTS (
+    SELECT 1 FROM ${preparationCase} WHERE ${preparationCase.caseId} = ${caseId}
+      AND ${ordinaryPreparationCaseScope(enrollment)})`;
+}
+
 /** A joint correction is limited to the approved primary's single original
  * W-2. The saved Review token identifies the immutable parent package. */
 export function requestOrdinaryPreparationReplacement(headers: Headers, value: unknown, policy: OrdinaryPreparationPickupPolicy,
@@ -1074,8 +1117,7 @@ export function requestOrdinaryPreparationReplacement(headers: Headers, value: u
   const { input, expectedSourceToken, pageDocumentVersionId } = command;
   const { taxFilingCaseId, submissionId, sourceId, documentVersionId } = input;
   const { scope } = replacement;
-  if (!policy.approvalId || policy.approvalId !== replacement.approvalId || taxFilingCaseId !== scope.taxFilingCaseId
-    || submissionId !== scope.submissionId || sourceId !== scope.sourceId || input.formNumber !== undefined
+  if (!ordinaryReplacementParent(input, policy, replacement) || sourceId !== scope.sourceId || input.formNumber !== undefined
     || documentVersionId !== scope.documentVersionId || pageDocumentVersionId !== documentVersionId) accessDenied();
   let completion: SQL<boolean> | undefined;
   return withWorkspaceActor(headers, { write: true,
@@ -1086,7 +1128,6 @@ export function requestOrdinaryPreparationReplacement(headers: Headers, value: u
     },
   }, async context => {
     const enrollment = await readPreparationFactEnrollment(context);
-    if (enrollment.kind !== 'enrolled-senior') accessDenied();
     const { transaction } = context;
     const filing = await lockTaxFilingCase(transaction, taxFilingCaseId, true);
     const { workflowState } = filing;
@@ -1095,18 +1136,16 @@ export function requestOrdinaryPreparationReplacement(headers: Headers, value: u
     const { submission: { review }, reviewGrantId } = await readPreparationIntakeSubmissionInTransaction(context,
       taxFilingCaseId, submissionId, { ordinaryCaseId: taxFilingCaseId, assignmentId });
     const grant = await formGrant(context, input, 'requestReplacement', enrollment, true);
-    const files = ordinaryW2Attachments(review);
-    const document = files[0]?.document;
-    if (review.answers.filingStatus !== 'marriedFilingJointly' || review.answers.residenceState !== 'TX'
-      || files.length !== 1 || document?.part !== 'whole' || document.versionId !== documentVersionId
-      || document.source?.id !== sourceId) accessDenied();
+    const document = ordinaryReplacementPage(review, ordinaryW2Attachments(review), scope);
+    if (!document) accessDenied();
     if (review.reviewToken !== expectedSourceToken) changed('PREPARATION_SOURCE_CHANGED');
     const [safety] = await readDocumentSafety(transaction, taxFilingCaseId, [document]);
     if (!safety?.current || safety.status !== 'safe' || safety.preview?.pageCount !== 1) accessDenied();
     const previewScope = { taxFilingCaseId, versionId: documentVersionId, userId: context.binding.userId,
       membershipRevision: enrollment.membershipRevision };
     const preview = await readDocumentPreviewGrant(transaction, previewScope);
-    const permissions = and(currentFormGrantPredicate(context, input, enrollment, grant.id, 'requestReplacement'),
+    const permissions = and(ordinaryFounderAssignment(taxFilingCaseId, enrollment),
+      currentFormGrantPredicate(context, input, enrollment, grant.id, 'requestReplacement'),
       documentSafetyPredicate(taxFilingCaseId, document, safety), documentPreviewGrantPredicate(preview.id, previewScope));
     const assignment = (state: 'PREP_IN_PROGRESS' | 'CLIENT_ACTION_REQUIRED') =>
       assignedIntakePackagePredicate(context, taxFilingCaseId, enrollment, assignmentId, state, reviewGrantId);
@@ -1133,6 +1172,7 @@ function withPreparationAttachments<Result>(headers: Headers, input: AssignedPac
   const { taxFilingCaseId, submissionId } = input;
   const ordinary = policy && 'currentCaseAuthority' in policy ? policy : undefined;
   const practice = policy && 'mockCaseIds' in policy ? snapshotPolicy(policy) : undefined;
+  if (ordinary?.developmentCaseId !== undefined && ordinary.developmentCaseId !== taxFilingCaseId) accessDenied();
   if (!ordinary && !practice?.mockCaseIds.includes(taxFilingCaseId)) accessDenied();
   let completion: SQL<boolean> | undefined;
   return withWorkspaceActor(headers, {
@@ -1144,16 +1184,17 @@ function withPreparationAttachments<Result>(headers: Headers, input: AssignedPac
   }, async context => {
     if (ordinary) {
       const enrollment = await readGuardedPreparationFactEnrollment(context);
-      if (enrollment.kind !== 'enrolled-senior') accessDenied();
       const filing = await lockTaxFilingCase(context.transaction, taxFilingCaseId, write);
       const { assignmentId } = await assertPreparationFactAssignment(context, taxFilingCaseId, enrollment);
+      const founder = ordinaryFounderAssignment(taxFilingCaseId, enrollment);
       const replacement = !write && ordinary.jointReplacement;
       const child = replacement && replacement.scope.taxFilingCaseId === taxFilingCaseId
         && replacement.scope.submissionId !== submissionId;
       if (child && (!ordinary.approvalId || ordinary.approvalId !== replacement.approvalId)) accessDenied();
-      const currentAuthority = child ? replacement.authority('sent', undefined, submissionId)
+      const packageAuthority = child ? replacement.authority('sent', undefined, submissionId)
         : ordinary.currentCaseAuthority(context.transaction, taxFilingCaseId, submissionId);
-      if (write || child) {
+      const currentAuthority = founder ? sql<boolean>`(${packageAuthority}) AND ${founder}` : packageAuthority;
+      if (write || child || founder) {
         const [admission] = (await context.transaction.execute(sql`SELECT ${currentAuthority} AS admitted`)).rows;
         if (admission?.admitted !== true) accessDenied();
       }
@@ -1175,7 +1216,8 @@ function withPreparationAttachments<Result>(headers: Headers, input: AssignedPac
       assignmentId: access.assignmentId }) ?? null;
     if (requested && !requested.request && requested.attachments.length) accessDenied();
     const { result, proofs } = await work(context, { ...access, saved: businessAttachments(access.submitted), requested });
-    completion = sql<boolean>`${and(assignedIntakePackagePredicate(context, taxFilingCaseId, access.enrollment, access.assignmentId), ...proofs)}`;
+    completion = sql<boolean>`${and(assignedIntakePackagePredicate(context, taxFilingCaseId, access.enrollment,
+      access.assignmentId, undefined, access.reviewGrantId), ...proofs)}`;
     return result;
   });
 }
@@ -1217,39 +1259,55 @@ function ordinaryCompletenessState(caseId: string, revision: number, state: 'STA
 }
 
 type StartReadiness = Readonly<{ canStart: false } | { canStart: true; quote: PreparationQuoteReference }>;
-type ReadStartOffer = (context: WorkspaceContext, input: CommonInput, assignmentId: string, completenessRequestId: string) =>
-  Promise<Readonly<{ quote: PreparationQuoteReference | null; proof: SQL<boolean> }>>;
+type ReadStartOffer = (context: WorkspaceContext, input: CommonInput, assignmentId: string, completenessRequestId: string,
+  started?: { expectedCaseRevision: number; reviewToken: string; requestedVersions: readonly string[] }) =>
+  Promise<Readonly<{ quote: PreparationQuoteReference | null; proof: SQL<boolean>; startReceipt?: PreparationStartReceipt }>>;
 
 export function readOrdinaryPreparationEligibility(headers: Headers, value: unknown, policy: OrdinaryPreparationPickupPolicy,
   readStartOffer?: ReadStartOffer) {
   const input = parseCommon(commonEnvelope(value));
   const { taxFilingCaseId, submissionId, sourceId, documentVersionId } = input;
   return withPreparationAttachments(headers, input, policy, async (context, access) => {
-    const { filing, viewer, assignmentId, reviewToken, proofs } = await ordinaryCompletenessEvidence(context, input, access);
-    const complete = filing.workflowState === 'READY_FOR_MANUAL_PREP';
+    const started = !!readStartOffer && access.filing?.workflowState === 'PREP_IN_PROGRESS';
+    const { filing, viewer, assignmentId, reviewToken, proofs } = await ordinaryCompletenessEvidence(context, input, access, started);
+    const complete = started || filing.workflowState === 'READY_FOR_MANUAL_PREP';
+    let startReceipt: PreparationStartReceipt | undefined;
     let startReadiness: StartReadiness = { canStart: false };
     if (complete) {
       const receipts = await readOrdinaryCompletenessReceipts(context, input, assignmentId);
       if (!receipts.length) accessDenied();
-      if (readStartOffer && filing.revision < 2_147_483_647) {
+      if (readStartOffer && (started || filing.revision < 2_147_483_647)) {
         if (receipts.length !== 1) accessDenied();
         const [receipt] = receipts;
+        const expectedCaseRevision = started ? filing.revision - 1 : filing.revision;
         assertOrdinaryCompletenessReceipt(receipt, { input, expectedAssignmentId: assignmentId,
-          expectedCaseRevision: filing.revision, expectedReviewToken: reviewToken });
-        const { quote, proof } = await readStartOffer(context, input, assignmentId, receipt.requestId);
-        proofs.push(proof);
-        if (quote) {
+          expectedCaseRevision, expectedReviewToken: reviewToken });
+        if (started) {
           const requested = await ordinaryStartFiles(context.transaction, input, access, policy);
-          proofs.push(...requested.proofs);
-          if (requested.ready) startReadiness = { canStart: true, quote };
+          if (!requested.ready) accessDenied();
+          const saved = await readStartOffer(context, input, assignmentId, receipt.requestId,
+            { expectedCaseRevision, reviewToken, requestedVersions: requested.versions });
+          if (!saved.startReceipt) accessDenied();
+          startReceipt = saved.startReceipt;
+          proofs.push(saved.proof, ...requested.proofs);
+        } else {
+          const { quote, proof } = await readStartOffer(context, input, assignmentId, receipt.requestId);
+          proofs.push(proof);
+          if (quote) {
+            const requested = await ordinaryStartFiles(context.transaction, input, access, policy);
+            proofs.push(...requested.proofs);
+            if (requested.ready) startReadiness = { canStart: true, quote };
+          }
         }
       }
     }
     return { result: { mode: 'ordinary' as const, viewer, taxFilingCaseId, submissionId, sourceId, documentVersionId,
       assignmentId, canAdmit: false as const, caseRevision: filing.revision, reviewToken,
       ...(readStartOffer ? { startReadiness } : {}),
-      status: complete ? 'human-review-complete' as const : 'human-review-required' as const },
-      proofs: [...proofs, ordinaryCompletenessState(taxFilingCaseId, filing.revision, complete ? 'READY_FOR_MANUAL_PREP' : 'STAFF_REVIEW')] };
+      ...(startReceipt ? { status: 'preparation-started' as const, startReceipt }
+        : { status: complete ? 'human-review-complete' as const : 'human-review-required' as const }) },
+      proofs: [...proofs, ordinaryCompletenessState(taxFilingCaseId, filing.revision,
+        started ? 'PREP_IN_PROGRESS' : complete ? 'READY_FOR_MANUAL_PREP' : 'STAFF_REVIEW')] };
   });
 }
 
@@ -1377,6 +1435,33 @@ export function withOrdinaryPreparationStart<Result>(headers: Headers, value: un
   }, true);
 }
 
+/** Preview alone never offers a correction. Missing replacement permission
+ * leaves the admitted checked page readable. */
+async function ordinaryReplacementOffer(context: WorkspaceContext, input: AssignedPackageInput,
+  policy: PreparationAttachmentsPolicy | undefined, access: AttachmentAccess,
+  safetyByVersion: ReadonlyMap<string, IntakeDocumentSafety>, previewGrants: ReadonlyMap<string, string>) {
+  const { enrollment, submitted, saved, filing } = access;
+  if (!policy || !('currentCaseAuthority' in policy) || !policy.jointReplacement
+    || !ordinaryReplacementParent(input, policy, policy.jointReplacement) || filing?.workflowState !== 'PREP_IN_PROGRESS') return;
+  const { scope } = policy.jointReplacement;
+  const { taxFilingCaseId, submissionId, sourceId, documentVersionId } = scope;
+  const safety = safetyByVersion.get(documentVersionId);
+  if (!ordinaryReplacementPage(submitted, saved, scope) || !previewGrants.has(documentVersionId)
+    || !safety?.current || safety.status !== 'safe' || safety.preview?.pageCount !== 1) return;
+
+  const form = { ...input, sourceId, documentVersionId };
+  const available = sql<boolean>`NOT EXISTS (SELECT 1 FROM ${taxFilingCaseIntakePageRequest}
+    WHERE ${openPageRequest(taxFilingCaseId)})`;
+  const [grant, other] = await context.transaction.select({ id: preparationFactReviewGrant.id,
+    allowed: preparationFactReviewGrant.canRequestReplacement }).from(preparationFactReviewGrant)
+    .where(and(formGrantScope(context, form, enrollment), available)).limit(2);
+  if (!grant?.allowed || other) return;
+  return { offer: { taxFilingCaseId, submissionId, sourceId, documentVersionId, expectedSourceToken: submitted.reviewToken,
+    formNumber: 1, part: 'whole', page: 1 } as const, proofs: [available,
+      ordinaryCompletenessState(taxFilingCaseId, filing.revision, 'PREP_IN_PROGRESS'),
+      currentFormGrantPredicate(context, form, enrollment, grant.id, 'requestReplacement')] };
+}
+
 export async function listPreparationAttachments(headers: Headers, value: unknown, policy?: PreparationAttachmentsPolicy) {
   const { input } = attachmentInput(value);
   const { taxFilingCaseId, submissionId } = input;
@@ -1394,14 +1479,16 @@ export async function listPreparationAttachments(headers: Headers, value: unknow
     const grantScope = { taxFilingCaseId, userId: viewer.userId, membershipRevision: access.enrollment.membershipRevision };
     const grants = await readDocumentPreviewGrantIds(context.transaction, { ...grantScope,
       versionIds: safetyRows.filter(safety => safety.status === 'safe' && safety.current).map(safety => safety.versionId) });
-    const proofs: SQL<boolean>[] = [];
+    const replacement = await ordinaryReplacementOffer(context, input, policy, access, byVersion, grants);
+    const proofs: SQL<boolean>[] = replacement?.proofs ?? [];
     const attachments = candidates.map(({ tag, document }) => {
       const versionId = document.versionId, safety = byVersion.get(versionId);
       if (!safety || !safety.current) accessDenied();
       const grantId = grants.get(versionId);
       if (grantId) proofs.push(documentSafetyPredicate(taxFilingCaseId, document, safety),
         documentPreviewGrantPredicate(grantId, { ...grantScope, versionId }));
-      return { versionId, tag, safety, canPreview: grantId !== undefined };
+      return { versionId, tag, safety, canPreview: grantId !== undefined,
+        ...(replacement?.offer.documentVersionId === versionId ? { replacement: replacement.offer } : {}) };
     });
     return { result: { viewer, taxFilingCaseId, submissionId, attachments,
       ...(access.requested?.request ? { request: access.requested.request } : {}),
@@ -1420,16 +1507,14 @@ export async function readPreparationAttachmentPreviewMetadata(headers: Headers,
     const candidates = [...access.saved, ...requested].filter(({ document }) => document.versionId === versionId);
     if (candidates.length !== 1) accessDenied();
     const { document, tag } = candidates[0];
-    const viewer = { userId: context.binding.userId, sessionId: context.binding.sessionId };
-    const grantScope = { taxFilingCaseId, userId: viewer.userId, membershipRevision: access.enrollment.membershipRevision, versionId };
+    const grantScope = { taxFilingCaseId, userId: context.binding.userId, membershipRevision: access.enrollment.membershipRevision, versionId };
     const evidence = await readPreparationDocumentPreviewEvidence(context.transaction, taxFilingCaseId, [document],
       { ...grantScope, previewId, page });
     const [safety] = evidence.safety;
     const { derivative, previewGrantId } = evidence.readPreview();
     const sourceToken = hash({ taxFilingCaseId, submissionId, reviewToken: access.submitted.reviewToken, requestId, tag, document, safety });
-    const authorityToken = hash({ viewer, enrollment: access.enrollment, assignmentId: access.assignmentId,
-      ...(access.reviewGrantId ? { reviewGrantId: access.reviewGrantId } : {}), previewGrantId, sourceToken });
-    return { result: { derivative, sourceToken, authorityToken }, proofs: [documentSafetyPredicate(taxFilingCaseId, document, safety),
+    const proof = previewProof(context.binding, input, access, previewGrantId, { document, previewId, page, requestId, tag });
+    return { result: { derivative, sourceToken, ...proof }, proofs: [documentSafetyPredicate(taxFilingCaseId, document, safety),
       documentPreviewGrantPredicate(previewGrantId, grantScope)] };
   });
 }

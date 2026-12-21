@@ -49,9 +49,10 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
   return <header className='account-masthead'>
     <div className='account-masthead-inner client-account-masthead-inner'>
       <Logo locale={locale} homeLabel={preferences.home} />
-      {sessionToolbar ? <div className='client-account-navigation-row'>
+      {sessionToolbar ? <div className='client-account-navigation-row' data-dashboard-tools=''>
         {navigation}
-        <div className='client-account-navigation-session' data-intake-session-in-navigation>{sessionToolbar}</div>
+        <div data-dashboard-photo-control='' />
+        <div className='client-account-navigation-session' data-intake-session-in-navigation={filing || undefined}>{sessionToolbar}</div>
       </div> : navigation}
       <div className='account-preferences'>
         <LanguageSelector currentLocale={locale} label={preferences.language} className='account-locale-select'

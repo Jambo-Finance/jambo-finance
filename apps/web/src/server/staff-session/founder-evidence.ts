@@ -1,11 +1,11 @@
 import 'server-only';
 
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, type SQL } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit-events';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 
 /** Controlled bootstrap provenance only. Current eligibility/admission is separate. */
-export function retainedFounderEvidencePredicate(userId: string) {
+export function retainedFounderEvidencePredicate(userId: string | SQL<string>) {
   return and(
     eq(auditEvent.subjectUserId, userId), eq(auditEvent.action, 'staff.bootstrap'), eq(auditEvent.actorKind, 'bootstrap'),
     isNull(auditEvent.actorUserId), isNull(auditEvent.actorSessionId), isNull(auditEvent.taxFilingCaseId),

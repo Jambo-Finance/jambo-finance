@@ -19,7 +19,7 @@ import { submissionFilesMatchDraft } from './document-model';
 import { lockTaxFilingCase } from './transactions';
 import { canonicalGuidedJson, hasOrdinaryIntakeAuthority, projectIntakeHandoffConfirmation, projectIntakeReviewVersions,
   projectOrdinaryIntakeHandoffConfirmation } from './intake-guided';
-import { currentSeniorPreparationQualification } from './preparation-pickup';
+import { currentSeniorPreparationQualification, ordinaryFounderCaseScope } from './preparation-pickup';
 import { assertSelectedIntakeAnswers, projectApprovedIntakeRuleSelection, projectIntakeRuleSelection,
   selectLatestIntakeRuleSelection, type ApprovedIntakeRuleSelection, type IntakeRuleSelection } from './intake-versions';
 
@@ -58,7 +58,7 @@ type SubmissionCases = ReturnType<typeof configuredCases>;
  * intake-review grant. This grants no preparation, download or signing rights. */
 function staffScope(context: Pick<WorkspaceContext, 'binding' | 'membership'>): SQL<boolean> {
   const { binding, membership } = context;
-  if (!membership || membership.state !== 'active') forbidden();
+  if (!membership || membership.userId !== binding.userId || membership.state !== 'active') forbidden();
   const userId = binding.userId;
   return sql<boolean>`EXISTS (
     SELECT 1 FROM ${taxFilingCaseIntakeReviewGrant}
@@ -78,17 +78,22 @@ function staffSubmissionScope(context: Pick<WorkspaceContext, 'binding' | 'membe
   const mock = cases.mockCaseIds.length
     ? and(inArray(taxFilingCase.id, cases.mockCaseIds), sql`NOT (${ordinaryMarker})`) : undefined;
   if (!cases.ordinaryAuthority && !cases.ordinaryCaseIds.length && !cases.ordinaryScopeKeys.length) return and(grant, mock)!;
-  const fixture = cases.ordinaryCaseIds.length ? inArray(taxFilingCase.id, cases.ordinaryCaseIds) : undefined;
-  const qualified = cases.ordinaryAuthority && context.membership!.role === 'staff'
-    ? currentSeniorPreparationQualification(context.binding.userId, context.membership!.revision, sql`${preparationCase.scopeKey}`)
-    : cases.ordinaryAuthority ? sql<boolean>`false` : undefined;
-  const release = cases.ordinaryAuthority || cases.ordinaryScopeKeys.length ? sql<boolean>`EXISTS (SELECT 1 FROM ${preparationCase}
+  // The native membership lock checks retained founder evidence. Even callers
+  // pinning an exact assignment must also match the case's named approvers.
+  const founder = context.membership!.role === 'admin';
+  const qualified = founder ? ordinaryFounderCaseScope(context.binding.userId)
+    : cases.ordinaryAuthority
+      ? currentSeniorPreparationQualification(context.binding.userId, context.membership!.revision, sql`${preparationCase.scopeKey}`)
+      : undefined;
+  const release = sql<boolean>`EXISTS (SELECT 1 FROM ${preparationCase}
     WHERE ${preparationCase.caseId} = ${taxFilingCase.id}
       ${cases.ordinaryScopeKeys.length ? sql`AND ${inArray(preparationCase.scopeKey, cases.ordinaryScopeKeys)}` : sql``}
       ${qualified === undefined ? sql`` : sql`AND ${qualified}`}
-      AND ${preparationCase.consentCurrent} = true AND ${preparationCase.readinessCurrent} = true)` : undefined;
-  const releasedPackage = release && and(release,
-    cases.ordinaryAuthority?.(sql`${taxFilingCase.id}`, sql`${taxFilingCaseGuidedIntakeHandoff.id}`));
+      AND ${preparationCase.consentCurrent} = true AND ${preparationCase.readinessCurrent} = true)`;
+  const fixture = cases.ordinaryCaseIds.length
+    ? and(inArray(taxFilingCase.id, cases.ordinaryCaseIds), founder ? release : undefined) : undefined;
+  const releasedPackage = cases.ordinaryAuthority || cases.ordinaryScopeKeys.length ? and(release,
+    cases.ordinaryAuthority?.(sql`${taxFilingCase.id}`, sql`${taxFilingCaseGuidedIntakeHandoff.id}`)) : undefined;
   const ordinary = and(or(fixture, releasedPackage), ordinaryMarker,
     eq(taxFilingCaseGuidedIntakeHandoff.actorUserId, taxFilingCase.createdByUserId),
     eq(taxFilingCase.taxYear, 2026), eq(taxFilingCase.serviceCode, 'individual_return'),
@@ -231,7 +236,7 @@ async function projectStaffReplacementReceipt(context: Pick<WorkspaceContext, 't
 }
 
 type PreparationIntakeSubmission<Selection extends SubmissionSelection> = {
-  submission: StaffIntakeSubmissionDetail['submission']; selection: Selection;
+  submission: StaffIntakeSubmissionDetail['submission']; selection: Selection; reviewGrantId: string;
 };
 type OrdinaryPreparationIntakeScope = Readonly<{ ordinaryCaseId: string; assignmentId: string }>;
 
@@ -239,12 +244,12 @@ type OrdinaryPreparationIntakeScope = Readonly<{ ordinaryCaseId: string; assignm
  * The ordinary policy also pins the active assignment selected by the caller.
  * The submitted version is immutable; the caller checks today's full source. */
 export function readPreparationIntakeSubmissionInTransaction(context: WorkspaceContext, caseId: string, submissionId: string,
-  ordinary: OrdinaryPreparationIntakeScope): Promise<PreparationIntakeSubmission<ApprovedIntakeRuleSelection> & { reviewGrantId: string }>;
+  ordinary: OrdinaryPreparationIntakeScope): Promise<PreparationIntakeSubmission<ApprovedIntakeRuleSelection>>;
 export function readPreparationIntakeSubmissionInTransaction(context: WorkspaceContext, caseId: string, submissionId: string,
   ordinary?: undefined): Promise<PreparationIntakeSubmission<IntakeRuleSelection>>;
 export async function readPreparationIntakeSubmissionInTransaction(context: WorkspaceContext,
   caseId: string, submissionId: string, ordinary?: OrdinaryPreparationIntakeScope):
-  Promise<PreparationIntakeSubmission<SubmissionSelection> & { reviewGrantId?: string }> {
+  Promise<PreparationIntakeSubmission<SubmissionSelection>> {
   let scope: SQL | undefined;
   if (ordinary) {
     const ordinaryCaseId = uuid(ordinary.ordinaryCaseId);
@@ -258,11 +263,8 @@ export async function readPreparationIntakeSubmissionInTransaction(context: Work
   if (!row) forbidden();
   const selection = ordinary ? projectApprovedIntakeRuleSelection(row.selection) : projectIntakeRuleSelection(row.selection);
   const submission = projectSubmission(row, selection);
-  if (ordinary) {
-    await context.assertLive();
-    return { submission, selection, reviewGrantId: reviewGrant.id };
-  }
-  return { submission, selection };
+  if (ordinary) await context.assertLive();
+  return { submission, selection, reviewGrantId: reviewGrant.id };
 }
 
 /** The W-2 preview caller already holds the Case lock. The exact stored
@@ -278,6 +280,7 @@ export async function readPreparationPreviewSource(context: Pick<WorkspaceContex
       actorSessionId: latest.actorSessionId, requestId: latest.requestId, answerRevision: latest.answerRevision,
       snapshot: latest.snapshot, createdAt: latest.createdAt },
     assignmentId: authority.assignmentId, formGrantId: authority.formGrantId,
+    reviewGrantId: sql<string | null>`(SELECT min(id::text) FROM ${grants} HAVING count(*) = 1)`,
   }).from(taxFilingCaseGuidedIntakeHandoff)
     .innerJoin(taxFilingCaseIntakeSubmissionVersions,
       eq(taxFilingCaseIntakeSubmissionVersions.handoffId, taxFilingCaseGuidedIntakeHandoff.id))
@@ -287,12 +290,11 @@ export async function readPreparationPreviewSource(context: Pick<WorkspaceContex
     .leftJoin(taxFilingCaseIntake, eq(taxFilingCaseIntake.taxFilingCaseId, taxFilingCase.id))
     .leftJoin(taxFilingCaseGuidedIntake, eq(taxFilingCaseGuidedIntake.taxFilingCaseId, taxFilingCaseIntake.taxFilingCaseId))
     .leftJoinLateral(latest, sql`true`)
-    .where(and(eq(taxFilingCase.id, caseId), eq(taxFilingCaseGuidedIntakeHandoff.id, submissionId),
-      sql`(SELECT count(*) FROM ${grants}) = 1`)).limit(1);
-  if (!row || !row.assignmentId || !row.formGrantId) forbidden();
+    .where(and(eq(taxFilingCase.id, caseId), eq(taxFilingCaseGuidedIntakeHandoff.id, submissionId))).limit(1);
+  if (!row?.reviewGrantId || !row.assignmentId || !row.formGrantId) forbidden();
   return { submission: projectSubmission(row), selection: projectIntakeRuleSelection(row.selection),
     current: projectPreparationIntake(row), latestSelection: row.latestSelection,
-    assignmentId: row.assignmentId, formGrantId: row.formGrantId };
+    assignmentId: row.assignmentId, formGrantId: row.formGrantId, reviewGrantId: row.reviewGrantId };
 }
 
 /** The caller supplies explicit server policy. A case ID alone cannot grant a

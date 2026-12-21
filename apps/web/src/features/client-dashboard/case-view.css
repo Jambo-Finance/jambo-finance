@@ -1,12 +1,12 @@
 .dashboard-case-view {
   display: grid;
-  gap: 1.5rem;
+  gap: clamp(.875rem, 2.5cqi, 1.5rem);
   padding-block: .5rem 1.5rem;
 }
 
 .dashboard-case-view .dashboard-case-heading {
   display: grid;
-  gap: .875rem;
+  gap: .625rem;
   max-inline-size: 52rem;
 }
 
@@ -15,26 +15,28 @@
 }
 
 .dashboard-case-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(16rem, .48fr);
-  align-items: start;
-  gap: 1.5rem;
+  min-inline-size: 0;
 }
 
-.dashboard-case-view[data-return-state='replacement'] .dashboard-case-layout {
-  display: block;
-  max-inline-size: 28rem;
+.dashboard-case-layout:has(.dashboard-case-status-details:empty):not(:has(.dashboard-case-return-details)) {
+  display: none;
+}
+
+.dashboard-case-window:has(.dashboard-case-photo-skeleton) .dashboard-window-scene {
+  align-content: stretch;
+}
+
+.dashboard-case-photo-skeleton {
+  min-block-size: 2rem;
+  border-radius: .75rem;
 }
 
 .dashboard-case-next {
-  grid-column: 2;
-  grid-row: 1;
   display: grid;
   align-content: start;
-  gap: .875rem;
-  padding: 1.5rem;
-  border-radius: 1.125rem;
-  background: var(--dashboard-quiet);
+  gap: .625rem;
+  padding-block-start: .875rem;
+  border-block-start: 1px solid var(--border);
 }
 
 .dashboard-case-next > p:not(.dashboard-case-next-title) {
@@ -42,7 +44,7 @@
   line-height: 1.5;
 }
 
-.dashboard-case-view h2 {
+.dashboard-case-view :is(h2, h3):not(.dashboard-title) {
   font-size: 1.125rem;
   font-weight: 620;
   line-height: 1.3;
@@ -62,7 +64,17 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .75rem;
+  gap: .5rem;
+}
+
+.dashboard-case-actions:empty,
+.dashboard-copy-actions:empty {
+  display: none;
+}
+
+.dashboard-case-actions > *,
+.dashboard-copy-actions > * {
+  max-inline-size: 100%;
 }
 
 .dashboard-correction-dialog {
@@ -78,21 +90,35 @@
 }
 
 .dashboard-case-main {
-  grid-column: 1;
-  grid-row: 1;
   display: grid;
-  gap: 1.5rem;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(.875rem, 2.5cqi, 1.5rem);
   min-inline-size: 0;
+}
+
+.dashboard-case-return-details,
+.dashboard-case-status-details {
+  display: grid;
+  gap: inherit;
+  min-inline-size: 0;
+}
+
+.dashboard-case-status-details:empty {
+  display: none;
 }
 
 .dashboard-return-summary,
 .dashboard-filing-updates {
   display: grid;
-  gap: 1.25rem;
-  padding: 1.5rem;
+  align-content: start;
+  gap: 1rem;
+  min-inline-size: 0;
+  padding: clamp(1rem, 2.5cqi, 1.5rem);
   border: 1px solid var(--border);
   border-radius: 1.125rem;
   background: var(--background);
+  overflow-wrap: anywhere;
 }
 
 .dashboard-practice-authorization {
@@ -130,15 +156,15 @@
 .dashboard-return-results {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
-  gap: 1.25rem;
+  gap: 1rem;
 }
 
 .dashboard-result {
   display: grid;
   align-content: start;
-  gap: .625rem;
+  gap: .5rem;
   min-inline-size: 0;
-  padding-block: .5rem .875rem;
+  padding-block: .25rem .75rem;
 }
 
 .dashboard-result > dt {
@@ -186,7 +212,7 @@
   display: grid;
   gap: .5rem;
   border-block-start: 1px solid var(--border);
-  padding-block-start: 1.25rem;
+  padding-block-start: 1rem;
 }
 
 .dashboard-preparation-fee dl,
@@ -224,7 +250,17 @@
 
 .dashboard-filing-list {
   display: grid;
-  gap: .875rem;
+  gap: .75rem;
+}
+
+.dashboard-filing-list > div {
+  flex-wrap: wrap;
+}
+
+.dashboard-filing-list dd {
+  min-inline-size: 0;
+  margin-inline-start: auto;
+  text-align: end;
 }
 
 .dashboard-filing-list [data-filing-status='rejected'] {
@@ -239,23 +275,17 @@
   line-height: 1.35;
 }
 
-@container client-dashboard (max-width: 48rem) {
-  .dashboard-case-layout {
-    grid-template-columns: minmax(0, 1fr);
+@container client-dashboard (min-width: 48rem) {
+  .dashboard-case-main:has(> .dashboard-case-return-details) {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
   }
 
-  .dashboard-case-next,
-  .dashboard-case-main {
-    grid-column: auto;
-    grid-row: auto;
+  .dashboard-case-status-details:only-child {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
   }
 }
 
 @container client-dashboard (max-width: 24rem) {
-  .dashboard-case-view :is(.dashboard-case-next, .dashboard-return-summary, .dashboard-filing-updates) {
-    padding: 1.125rem;
-  }
-
   .dashboard-case-actions > *,
   .dashboard-copy-actions > * {
     inline-size: 100%;

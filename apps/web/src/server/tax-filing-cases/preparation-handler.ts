@@ -99,29 +99,39 @@ export function createPreparationRequestHandler({ origin, getIntakeRuntime = get
       || getConfiguredIntakeMockCaseIds()?.includes(policy.caseId) === false)) return policy;
   }
   async function previewResponse(request: Request, admit: PreviewAdmission, getStorage: () => Promise<PreviewStorage | undefined>) {
-    const before = await measureProtectedFile('initial_admission', admit);
-    request.signal.throwIfAborted();
-    // No Case/Auth transaction is held during the bounded private byte read.
-    const loaded = await measureProtectedFile('private_file_read', async () => {
-      const storage = await getStorage();
-      request.signal.throwIfAborted();
-      return storage?.readDerivative(before.derivative.id);
-    });
-    if (!loaded) return failure('FORBIDDEN', 403);
+    let loaded: Awaited<ReturnType<PreviewStorage['readDerivative']>> | undefined;
     try {
+      const before = await measureProtectedFile('initial_admission', admit);
+      request.signal.throwIfAborted();
+      // No Case/Auth transaction is held during the bounded private byte read.
+      loaded = await measureProtectedFile('private_file_read', async () => {
+        const storage = await getStorage();
+        request.signal.throwIfAborted();
+        return storage?.readDerivative(before.derivative.id);
+      });
+      if (!loaded) return failure('FORBIDDEN', 403);
       request.signal.throwIfAborted();
       const after = await measureProtectedFile('final_admission', admit);
       const descriptor = canonicalGuidedJson(after.derivative);
-      if (after.sourceToken !== before.sourceToken || after.authorityToken !== before.authorityToken
+      if (!before.authorityToken || after.authorityToken !== before.authorityToken || after.documentToken !== before.documentToken
         || descriptor !== canonicalGuidedJson(before.derivative) || descriptor !== canonicalGuidedJson(loaded.receipt)
         || loaded.bytes.length !== after.derivative.sizeBytes
         || createHash('sha256').update(loaded.bytes).digest('hex') !== after.derivative.sha256) return failure('FORBIDDEN', 403);
       request.signal.throwIfAborted();
+      // Only two complete admissions of the same page can prove a source-only change.
+      if (!before.sourceToken || !after.sourceToken) return failure('FORBIDDEN', 403);
+      if (after.sourceToken !== before.sourceToken) {
+        return before.documentToken ? failure('PREPARATION_SOURCE_CHANGED', 409) : failure('FORBIDDEN', 403);
+      }
       const byteLength = String(loaded.bytes.length);
       return new Response(new Uint8Array(loaded.bytes), { headers: { ...headers,
         'Content-Type': 'image/png', 'Content-Length': byteLength, 'X-Jambo-Finance-Preview-Length': byteLength,
         'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'; sandbox" } });
-    } finally { loaded.bytes.fill(0); }
+    } catch (error) {
+      // An interrupted admission cannot prove the viewer still has the same authority.
+      if (isAPIError(error) && error.statusCode === 409) return failure('FORBIDDEN', 403);
+      throw error;
+    } finally { loaded?.bytes.fill(0); }
   }
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
