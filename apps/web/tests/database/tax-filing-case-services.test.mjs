@@ -16673,6 +16673,9 @@ describe('Document safety and preview', () => {
       assert.equal(args[2], verifier);
       assert.equal(options.shell, false);
       const command = args.at(-1), [option, file] = command.split('=');
+      const certs = join(options.cwd, '..', 'input', 'certificates');
+      assert.deepEqual(args.slice(args.indexOf('--') + 1), ['--cvdcertsdir=' + certs, command]);
+      assert.ok(args.includes(join(certs, certificate)));
       const name = path.basename(file, '.cvd');
       const version = versions[name];
       const signature = file.replace('.cvd', '-' + version + '.cvd.sign');

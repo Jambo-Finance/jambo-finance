@@ -503,8 +503,9 @@ export async function prepareLinuxScannerRefresh(input: ScannerImage & Readonly<
     const verifier = await inspectFile(path, maximumToolBytes, active);
     if (verifier.path !== path || verifier.sha256 !== pins.sigtoolSha256 || !(verifier.mode & 0o111)) fail('integrity');
     const sigtool = { ...clamscan, path, sha256: verifier.sha256 };
-    const run = async (...args: string[]) => {
-      const result = await command(sigtool, args, job.work, active);
+    // Both archive inspection and signature verification need the sandbox's pinned certificate.
+    const run = async (option: string) => {
+      const result = await command(sigtool, ['--cvdcertsdir=' + sigtool.execution.certificateDirectory, option], job.work, active);
       if (result.code !== 0 || result.stderr.trim()) fail('integrity');
       return result.stdout.trim();
     };
@@ -516,7 +517,7 @@ export async function prepareLinuxScannerRefresh(input: ScannerImage & Readonly<
       const build = /^Build time: (\d{1,2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2} [+-]\d{4})$/m.exec(info);
       if (!build || !Number.isFinite(Date.parse(build[1])) || Date.parse(build[1]) > Date.now()
         || !info.split('\n').includes('Verification OK.') || !info.split('\n').includes('Version: ' + versions[name])) fail('integrity');
-      const proof = await run('--cvdcertsdir=' + sigtool.execution.certificateDirectory, '--verify=' + archive);
+      const proof = await run('--verify=' + archive);
       if (proof !== `verify: Successfully verified file '${archive}' with signature '${detached}', signed by 'ClamAV_datafiles_release'`) fail('integrity');
       published[name] = new Date(build[1]).toISOString();
     }
