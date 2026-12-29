@@ -176,8 +176,14 @@ async function bounded<T>(work: Promise<T>, active: Budget): Promise<T> {
 function sandboxCommand(tool: PreparedTool, args: readonly string[]) {
   const execution = tool.execution;
   if (execution.path === '/usr/local/libexec/jambo-document-sandbox') {
+    // Only the page renderer needs to find fallback fonts. Landlock permits
+    // listing names here. Individual font reads still require their pinned hashes.
+    const reads = tool.path === '/usr/bin/pdftoppm' && args.includes('-png')
+      ? [...execution.readPaths.filter(path => path !== execution.databaseDirectory
+        && !path.startsWith(execution.databaseDirectory + sep)), '/usr/share/fonts']
+      : execution.readPaths;
     return ['--run', execution.workDirectory, tool.path, execution.loader,
-      String(execution.readPaths.length), ...execution.readPaths, '--', ...args];
+      String(reads.length), ...reads, '--', ...args];
   }
   const directory = execution.workDirectory;
   const environment: Readonly<Record<string, string>> = { NODE_ENV: 'production', PATH: '/usr/bin:/bin',
@@ -544,10 +550,13 @@ export async function prepareLinuxScannerRefresh(input: ScannerImage & Readonly<
 }
 
 async function scan(path: string, scanner: PreparedTool, database: string, scratch: string, active: Budget) {
+  // Linux caps each temporary file at 32 MiB. ClamAV warns on a higher
+  // scan budget. Keep the limit alert and reject any warning or partial result.
+  const scanLimit = scanner.execution.path === '/usr/local/libexec/jambo-document-sandbox' ? '32M' : '64M';
   const output = await command(scanner, ['--stdout', `--database=${database}`, `--tempdir=${scratch}`,
     `--cvdcertsdir=${scanner.execution.certificateDirectory}`,
     '--alert-exceeds-max=yes', '--alert-encrypted=yes', '--heuristic-alerts=yes', '--bytecode=yes', '--bytecode-unsigned=no',
-    '--scan-archive=yes', '--scan-pdf=yes', '--scan-image=yes', '--max-filesize=4M', '--max-scansize=64M',
+    '--scan-archive=yes', '--scan-pdf=yes', '--scan-image=yes', '--max-filesize=4M', '--max-scansize=' + scanLimit,
     '--max-recursion=8', '--max-dir-recursion=1', '--max-files=100', '--max-scantime=30000', path], scratch, active);
   const text = `${output.stdout}\n${output.stderr}`;
   if (/encrypted/i.test(text)) fail('encrypted');
@@ -632,6 +641,10 @@ export function createDocumentProcessor(profile: DocumentProcessorToolProfile | 
       if ((await inspectFile(input, maximumSourceBytes, active)).sha256 !== source.sha256) fail('integrity');
       let count = 1;
       if (source.contentType === 'application/pdf') {
+        // Fontconfig needs its own cache under this job's private XDG_CACHE_HOME.
+        if (pinned.executor.path === '/usr/local/libexec/jambo-document-sandbox') {
+          await mkdir(join(work, 'fontconfig'), { mode: 0o700 });
+        }
         const info = await command(prepared.tools.pdfinfo, [input], work, active);
         const text = `${info.stdout}\n${info.stderr}`;
         if (/^Encrypted:\s+yes\b/m.test(text)) fail('encrypted');
