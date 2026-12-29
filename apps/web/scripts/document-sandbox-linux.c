@@ -254,6 +254,13 @@ static int restrict_syscalls(void)
         EQ(__NR_prlimit64, 0, 10), LOAD_ARG(0), EQ(0, 1, 0), DENY,
         LOAD_ARG(2), EQ(0, 1, 0), DENY, LOAD_ARG_HIGH(2), EQ(0, 1, 0), DENY, ALLOW,
 
+        /* ClamAV reads a signed archive through a second handle to its open
+         * file. Exclude standard streams and reserved launcher descriptors.
+         * dup2 and dup3 (which can replace a chosen handle) stay denied. */
+        EQ(__NR_dup, 0, 9), LOAD_ARG_HIGH(0), EQ(0, 1, 0), DENY,
+        LOAD_ARG(0), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 3, 1, 0), DENY,
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, open_limit, 1, 0), ALLOW, DENY,
+
         EQ(__NR_fcntl, 0, 10), LOAD_ARG(1),
         EQ(F_GETFD, 0, 1), ALLOW, EQ(F_SETFD, 0, 1), ALLOW,
         EQ(F_GETFL, 0, 1), ALLOW, EQ(F_DUPFD_CLOEXEC, 0, 1), ALLOW, DENY,
@@ -313,7 +320,14 @@ static void check_files(const char *input, const char *outside)
 {
     char byte = 0;
     int allowed = open(input, O_RDONLY | O_NOFOLLOW);
-    if (allowed < 0 || read(allowed, &byte, 1) != 1 || byte != 'i' || close(allowed) != 0) refuse();
+    if (allowed < 3) refuse();
+    int reader = dup(allowed);
+    if (reader < 3 || reader >= open_limit || read(reader, &byte, 1) != 1 || byte != 'i'
+        || close(reader) != 0 || close(allowed) != 0) refuse();
+    if (dup(STDIN_FILENO) != -1 || errno != EPERM || dup(STDERR_FILENO) != -1 || errno != EPERM
+        || dup(open_limit) != -1 || errno != EPERM || dup(execution_fd) != -1 || errno != EPERM
+        || dup2(STDIN_FILENO, STDIN_FILENO) != -1 || errno != EPERM
+        || dup3(STDIN_FILENO, open_limit - 1, O_CLOEXEC) != -1 || errno != EPERM) refuse();
     int output = open("result", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (output < 0 || write(output, "o", 1) != 1 || close(output) != 0) refuse();
     if (!denied_fd(open(input, O_WRONLY | O_TRUNC)) || !denied_fd(open(outside, O_RDONLY))
