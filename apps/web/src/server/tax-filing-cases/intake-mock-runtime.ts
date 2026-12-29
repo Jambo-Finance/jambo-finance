@@ -4,10 +4,10 @@ import { eq, sql } from 'drizzle-orm';
 import { APIError } from 'better-auth/api';
 import { user } from '../../database/authentication';
 import { getAuthenticationOrigin, getLocalAuthenticationOrigin } from '../../configuration/authentication-access';
-import { isGuidedDocumentReceipts, type GuidedDocumentReceipt } from '../../features/client-account/intake-contracts';
+import { isGuidedDocumentReceipts, type GuidedDocumentReceipt, type IntakeRecord } from '../../features/client-account/intake-contracts';
 import { getGuidedDocumentRequirements, isGuidedDocumentRequested, resolveGuidedIntakeReview,
   type GuidedIntakeReviewChecks } from '../../features/client-account/intake-review-model';
-import { createMockQuestionsOnlyGuidedIntakeAdapter, projectIntakeDocumentState,
+import { canonicalGuidedJson, createMockQuestionsOnlyGuidedIntakeAdapter, projectIntakeDocumentState,
   type MockIntakeReviewContext, type MockQuestionsOnlyGuidedIntakeOptions } from './intake-guided';
 import { createIntakeMockStorage } from './intake-mock-storage';
 import type { TaxFilingCaseTransaction } from './transactions';
@@ -31,6 +31,9 @@ export type IntakeDocumentSafetyService = Pick<typeof import('./document-safety'
   | 'assertDocumentSubject' | 'readDocumentDerivative' | 'documentSafetyPredicate'>;
 type IntakeReviewReadiness = Pick<GuidedIntakeReviewChecks, 'identityApproved' | 'consentAccepted'>;
 type IntakeDocumentAuthority = Pick<MockQuestionsOnlyGuidedIntakeOptions, 'assertCase' | 'accessPredicate'> & {
+  developmentDraft?: MockQuestionsOnlyGuidedIntakeOptions['developmentDraft'];
+  hostedSpouseOnly?: true;
+  notifyDraftUpload?: (versionId: string, manual?: boolean) => Promise<boolean>;
   readReadiness?: (context: MockIntakeReviewContext) => Promise<IntakeReviewReadiness>;
 };
 
@@ -87,11 +90,44 @@ function sameReceipt(first: GuidedDocumentReceipt, second: GuidedDocumentReceipt
     && first.source?.personId === second.source?.personId;
 }
 
-export async function getIntakeMockRuntime(options: Readonly<{ documentSafety?: IntakeDocumentSafetyService }> = {}) {
+// Only the spouse's single current employer can request this hosted PDF.
+export function hostedSpouseW2(intake: IntakeRecord, file: Record<string, unknown>) {
+  const personId = intake.answers.guided?.joint?.spouseId;
+  const employers = getGuidedDocumentRequirements(intake.answers)
+    .filter(row => row.kind === 'w2' && row.source.personId === personId);
+  return Boolean(personId) && employers.length === 1 && file.owner === 'spouse' && file.kind === 'w2'
+    && file.contentType === 'application/pdf' && file.part === 'whole' && file.formNumber === 1 && file.caption === null
+    && file.source !== null && typeof file.source === 'object'
+    && canonicalGuidedJson(file.source) === canonicalGuidedJson(employers[0].source);
+}
+
+// Under the draft lock, admit only an acknowledged receipt. A pending file,
+// original or preview cannot be obtained through this read.
+export async function admittedHostedSpouseReceipt(transaction: TaxFilingCaseTransaction,
+  target: NonNullable<IntakeDocumentAuthority['developmentDraft']>, intake: IntakeRecord,
+  invitation?: { id: string; personBindingHash: string }) {
+  const { hostedSpouseStoreId, spouseUserId, taxFilingCaseId } = target;
+  const files = intake.documentReceipts?.filter(file => file.owner === 'spouse');
+  if (!hostedSpouseStoreId || intake.taxFilingCaseId !== taxFilingCaseId || files?.length !== 1
+    || files[0].uploadedBy !== 'spouse' || !hostedSpouseW2(intake, files[0])) unavailable();
+  const { developmentDocumentAccess, currentDevelopmentInvitation } = await import('./intake-spouse-invitations');
+  // The spouse's request already holds withDevelopmentSpouseDocuments.
+  // The primary has to establish that same invitation independently.
+  const access = invitation ? { personBindingHash: invitation.personBindingHash,
+    predicate: currentDevelopmentInvitation(target, invitation.id) }
+    : await developmentDocumentAccess(transaction, target, 'spouse');
+  if (mockSpousePersonBinding(intake)?.personBindingHash !== access.personBindingHash) unavailable();
+  const { readHostedSpouseReceipt } = await import('./document-safety');
+  return readHostedSpouseReceipt(transaction, taxFilingCaseId, files[0], { hostedSpouseStoreId, spouseUserId }, access);
+}
+
+export async function getIntakeMockRuntime(options: Readonly<{ documentSafety?: IntakeDocumentSafetyService }
+  & Pick<IntakeDocumentAuthority, 'developmentDraft' | 'notifyDraftUpload'>> = {}) {
   const configuration = getIntakeMockConfiguration();
   if (!configuration) return undefined;
   const storage = await createIntakeMockStorage(configuration.root);
   return createIntakeCaseRuntime(configuration, storage, {
+    developmentDraft: options.developmentDraft, notifyDraftUpload: options.notifyDraftUpload,
     async assertCase({ taxFilingCaseId, userId, transaction }) {
       const clientEmail = configuredClientEmail(configuration, taxFilingCaseId);
       if (!clientEmail) forbidden();
@@ -112,14 +148,48 @@ export async function getIntakeMockRuntime(options: Readonly<{ documentSafety?: 
  * server compositions. The caller supplies its exact Case and readiness policy. */
 export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>(
   configuration: Config, storage: Awaited<ReturnType<typeof createIntakeMockStorage>>,
-  { assertCase, accessPredicate, readReadiness }: IntakeDocumentAuthority, documentSafety?: IntakeDocumentSafetyService) {
+  { assertCase, accessPredicate, readReadiness, developmentDraft, notifyDraftUpload, hostedSpouseOnly }: IntakeDocumentAuthority,
+  documentSafety?: IntakeDocumentSafetyService) {
+  if (developmentDraft && (!configuration.caseIds.includes(developmentDraft.taxFilingCaseId)
+    || !documentSafety || storage.cloudCustody && !hostedSpouseOnly)) unavailable();
+  if (hostedSpouseOnly) {
+    if (hostedSpouseOnly !== true || !developmentDraft || !documentSafety || !storage.cloudCustody
+      || configuration.caseIds.length !== 1 || !storage.usesCloudCustody(developmentDraft.taxFilingCaseId)
+      || !developmentDraft.hostedSpouseStoreId || !/^s3-intake-[0-9a-f]{64}$/.test(developmentDraft.hostedSpouseStoreId)
+      || storage.processingStoreId !== developmentDraft.hostedSpouseStoreId
+      || !developmentDraft.primaryUserId || !developmentDraft.spouseUserId || developmentDraft.spouseUserId === developmentDraft.primaryUserId
+      || configuration.ruleSetVersionId || configuration.taxSlayerMappingVersionId || configuration.replacementReceipts
+      || configuration.secondPractice || readReadiness || notifyDraftUpload) unavailable();
+    // recordDevelopmentSpouseUpload needs the selected draft and safety
+    // predicate. The invitation check is its only admission path.
+    const deny = async () => forbidden();
+    const guided = createMockQuestionsOnlyGuidedIntakeAdapter({
+      developmentDraft, documentSafetyPredicate: documentSafety.documentSafetyPredicate,
+      assertCase: deny, accessPredicate: () => sql<boolean>`false`, resolveCompletedUpload: deny, resolveReview: deny,
+    });
+    return { configuration, storage, guided, documentSafety, listAdmittedStorage: deny, developmentDraft,
+      hostedSpouseOnly, notifyDraftUpload: undefined };
+  }
   const initialVersions = configuration.ruleSetVersionId && configuration.taxSlayerMappingVersionId && readReadiness
     ? { ruleSetVersionId: configuration.ruleSetVersionId, taxSlayerMappingVersionId: configuration.taxSlayerMappingVersionId }
     : undefined;
   async function listAdmittedStorage({ intake, userId, transaction }: {
     intake: Parameters<typeof projectIntakeDocumentState>[0]['intake']; userId: string; transaction: TaxFilingCaseTransaction;
   }) {
-    const stored = await storage.listCase({ taxFilingCaseId: intake.taxFilingCaseId, userId });
+    const stored = await storage.listCase({ taxFilingCaseId: intake.taxFilingCaseId, userId }, intake.documentReceipts ?? []);
+    if (developmentDraft?.taxFilingCaseId === intake.taxFilingCaseId && userId === developmentDraft.primaryUserId
+      && intake.documentReceipts?.some(file => file.uploadedBy === 'spouse')) {
+      // The primary only sees acknowledged receipt metadata. A spouse's private
+      // pending files can only be recovered in that spouse's session.
+      const acknowledged = new Set(intake.documentReceipts.filter(file => file.owner === 'spouse'
+        && file.uploadedBy === 'spouse').map(file => file.versionId));
+      const spouse = await storage.listCase({ taxFilingCaseId: intake.taxFilingCaseId, userId: developmentDraft.spouseUserId });
+      const local = spouse.filter(row => acknowledged.has(row.documentReceipt.versionId));
+      if (developmentDraft.hostedSpouseStoreId && local.length < acknowledged.size) {
+        local.push(await admittedHostedSpouseReceipt(transaction, developmentDraft, intake));
+      }
+      return [...stored, ...local];
+    }
     if (!storage.cloudCustody || !documentSafety) return stored;
     // Two cloud stages can finish before either reacquires Case UPDATE.
     // Retain their quarantine objects and local intent history, but never
@@ -141,7 +211,7 @@ export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>
     return admitted;
   }
   const guided = createMockQuestionsOnlyGuidedIntakeAdapter({
-    assertCase, accessPredicate,
+    assertCase, accessPredicate, developmentDraft,
     documentSafetyPredicate: documentSafety?.documentSafetyPredicate,
     ...(initialVersions ? { initialVersions } : {}),
     resolveCompletedUpload: async ({ taxFilingCaseId, userId, uploadRequestId, intake, transaction }) => {
@@ -151,7 +221,7 @@ export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>
       if (saved.documentReceipt.owner === 'spouse') {
         if (!saved.documentReceipt.source?.personId || !saved.spousePersonBindingHash) unavailable();
         await assertMockSpouseUploadPermission(transaction, intake, userId, {
-          spousePersonId: saved.documentReceipt.source.personId, personBindingHash: saved.spousePersonBindingHash });
+          spousePersonId: saved.documentReceipt.source.personId, personBindingHash: saved.spousePersonBindingHash }, developmentDraft);
       }
       if (documentSafety) await documentSafety.registerDocumentVersion(transaction, { taxFilingCaseId, uploaderUserId: userId, uploadRequestId,
         documentReceipt: saved.documentReceipt,
@@ -170,18 +240,18 @@ export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>
         || getGuidedDocumentRequirements(intake.answers).some(requirement => Boolean(requirement.source.personId));
       const state = projectIntakeDocumentState({ intake, userId,
         stored,
-        onBehalfAllowed: needsSpousePermission && await hasMockSpouseUploadPermission(transaction, intake, userId),
+        onBehalfAllowed: needsSpousePermission && await hasMockSpouseUploadPermission(transaction, intake, userId, developmentDraft),
         spouseBinding: mockSpousePersonBinding(intake) });
       if (!context.scopeChecked) await assertCase(caseContext);
       if (!state.complete) return undefined;
       return documentSafety ? { ...state.snapshot,
-        safety: await documentSafety.readDocumentSafety(transaction, intake.taxFilingCaseId, state.snapshot.items) } : state.snapshot;
+        safety: await documentSafety.readDocumentSafety(transaction, intake.taxFilingCaseId, state.snapshot.items, developmentDraft) } : state.snapshot;
     },
     ...(documentSafety ? { assertStaffReadPrintedDetailsSubject: async ({ intake, userId, transaction, document }) => {
       // A current-version pointer alone does not bind the represented spouse.
       // Reuse the recorded subject and current on-behalf grant, including the
       // current name-binding hash, without hiding old receipt history.
-      const spouse = document.owner === 'spouse' ? await readMockSpouseUploadAuthority(transaction, intake, userId) : null;
+      const spouse = document.owner === 'spouse' ? await readMockSpouseUploadAuthority(transaction, intake, userId, developmentDraft) : null;
       if (document.owner === 'spouse' && !spouse) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
       await documentSafety.assertDocumentSubject(transaction, { taxFilingCaseId: intake.taxFilingCaseId, userId, document,
         spousePersonBindingHash: spouse?.personBindingHash ?? null });
@@ -197,7 +267,8 @@ export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>
       const stored = await listAdmittedStorage({ intake, userId, transaction });
       const spouseBinding = mockSpousePersonBinding(intake);
       if (!isGuidedDocumentReceipts(files)) unavailable();
-      const safety = documentSafety ? await documentSafety.readDocumentSafety(transaction, intake.taxFilingCaseId, files) : undefined;
+      const safety = documentSafety ? await documentSafety.readDocumentSafety(transaction, intake.taxFilingCaseId, files, developmentDraft) : undefined;
+      const selectedDraft = developmentDraft?.taxFilingCaseId === intake.taxFilingCaseId;
       const selectedDocuments = new Set(safety?.filter(file => file.current === true).map(file => file.documentId));
       const inactiveVersionIds = [...stored.filter(row => row.documentReceipt.owner === 'spouse'
         && (!spouseBinding || row.documentReceipt.source?.personId !== spouseBinding.spousePersonId
@@ -215,16 +286,31 @@ export function createIntakeCaseRuntime<Config extends CaseRuntimeConfiguration>
       const needsSpousePermission = stored.some(row => row.documentReceipt.owner === 'spouse')
         || getGuidedDocumentRequirements(intake.answers).some(requirement => Boolean(requirement.source.personId));
       const readiness = await readReadiness(context);
+      const selfUpload = selectedDraft
+        && userId === developmentDraft.primaryUserId && intake.answers.guided?.joint?.uploadChoice === 'spouse';
+      const spouseUploadAllowed = needsSpousePermission && (selfUpload
+        ? Boolean(await (await import('./intake-spouse-invitations')).developmentDocumentAccess(transaction, developmentDraft, 'spouse'))
+        : await hasMockSpouseUploadPermission(transaction, intake, userId, developmentDraft));
+      if (selectedDraft && documentSafety) {
+        for (const file of files.filter(file => file.owner === 'spouse')) {
+          if (!spouseUploadAllowed || !spouseBinding || file.uploadedBy !== (selfUpload ? 'spouse' : 'primary')) forbidden();
+          await documentSafety.assertDocumentSubject(transaction, { taxFilingCaseId: intake.taxFilingCaseId,
+            userId: selfUpload ? developmentDraft.spouseUserId : userId, document: file,
+            spousePersonBindingHash: spouseBinding.personBindingHash });
+        }
+      }
       // The absent service preserves the existing rehearsal. Only explicit
       // server composition may replace its simulated checks with real evidence.
       return resolveGuidedIntakeReview({ intake, files, checks: { identityApproved: readiness.identityApproved,
         consentAccepted: readiness.consentAccepted,
-        failedUpload: pendingActiveUpload, spouseUploadAllowed: needsSpousePermission && await hasMockSpouseUploadPermission(transaction, intake, userId),
+        failedUpload: pendingActiveUpload, spouseUploadAllowed,
         inactiveVersionIds, ...(safety ? { currentVersionIds: safety.filter(file => file.current).map(file => file.versionId) } : {}),
         fileChecks: safety ? Object.fromEntries(safety.map(file => [file.versionId,
-          file.status === 'safe' ? 'safe' : file.status === 'blocked' ? 'blocked' : 'pending']))
+          file.status === 'safe' ? 'safe'
+            : file.status === 'blocked' || (selectedDraft && file.status === 'failed') ? 'blocked' : 'pending']))
           : Object.fromEntries(files.map(file => [file.versionId, 'simulated-safe'])) } });
     },
   });
-  return { configuration, storage, guided, documentSafety, listAdmittedStorage };
+  return { configuration, storage, guided, documentSafety, listAdmittedStorage, developmentDraft, notifyDraftUpload,
+    hostedSpouseOnly };
 }

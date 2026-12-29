@@ -67,7 +67,7 @@ export function validateDocumentSource(source, kind, subject, formNumber) {
 // custody intents. Actual submissions and byte reads still use the full check.
 function validateSubmission(input, metadataOnly = false) {
   const { requestId, caseId, userId, sessionId, fileData, sizeBytes, sha256, contentType, section, boxOne,
-    boxOneSource, subject, kind, caption, formNumber, part, source, spousePersonBindingHash, replacesVersionId, replacementDocumentId } = input ?? {};
+    boxOneSource, subject, kind, caption, formNumber, part, source, spousePersonBindingHash, spouseSelfUpload, replacesVersionId, replacementDocumentId } = input ?? {};
   const signature = fileSignatures.get(contentType);
   if (!isOpaqueId(userId) || !isOpaqueId(sessionId)
     || (metadataOnly ? fileData !== undefined : typeof fileData !== 'string' || fileData.length > maximumBase64Length)
@@ -100,6 +100,9 @@ function validateSubmission(input, metadataOnly = false) {
     throw errorWithStatus(400, 'Invalid private replacement document binding.');
   }
   const documentSource = validateDocumentSource(source, kind, subject, formNumber);
+  if (spouseSelfUpload !== undefined && (spouseSelfUpload !== true || !spousePersonBindingHash)) {
+    throw errorWithStatus(400, 'Invalid private spouse upload.');
+  }
   if (spousePersonBindingHash !== undefined && (subject !== 'spouse' || !documentSource?.personId
     || typeof spousePersonBindingHash !== 'string' || !/^[0-9a-f]{64}$/.test(spousePersonBindingHash))) {
     throw errorWithStatus(400, 'Invalid private spouse document binding.');
@@ -115,6 +118,7 @@ function validateSubmission(input, metadataOnly = false) {
       ...(boxOneSource !== undefined ? { boxOneSource } : {}), ...(joint ? { subject, kind, caption } : {}),
       ...(grouped ? { formNumber, part } : {}), ...(documentSource ? { source: documentSource } : {}),
       ...(spousePersonBindingHash !== undefined ? { spousePersonBindingHash } : {}),
+      ...(spouseSelfUpload ? { spouseSelfUpload: true } : {}),
       ...(replacesVersionId !== undefined ? { replacesVersionId: normalizedUuid(replacesVersionId) } : {}),
       ...(replacementDocumentId !== undefined ? { replacementDocumentId } : {}) },
     bytes,
@@ -166,6 +170,7 @@ function readShape({ input, receipt, bytes }) {
     ...(boxOneSource !== undefined ? { boxOneSource } : {}),
     ...(kind ? { subject, kind, caption } : {}), ...(formNumber !== undefined ? { formNumber, part } : {}),
     ...(source ? { source: { ...source } } : {}), ...(spousePersonBindingHash !== undefined ? { spousePersonBindingHash } : {}),
+    ...(input.spouseSelfUpload ? { spouseSelfUpload: true } : {}),
     ...(input.replacesVersionId !== undefined ? { replacesVersionId: input.replacesVersionId } : {}),
     ...(input.replacementDocumentId !== undefined ? { replacementDocumentId: input.replacementDocumentId } : {}) };
 }

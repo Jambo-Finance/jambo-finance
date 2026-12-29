@@ -61,7 +61,9 @@ export function JointCaseDocumentsProvider({ caseId, content, children }: JointD
   return <JointDocumentsContext value={{ caseId, content }}>{children}</JointDocumentsContext>;
 }
 
-export function CaseIntakeContent({ caseId, spouseEnabled = false }: { caseId: string; spouseEnabled?: boolean }) {
+export function CaseIntakeContent({ caseId, spouseEnabled = false, developmentSpouseInvitation = false }: {
+  caseId: string; spouseEnabled?: boolean; developmentSpouseInvitation?: boolean;
+}) {
   const documents = useContext(JointDocumentsContext);
   const guidedDocuments = useContext(GuidedDocumentsContext);
   const intakeDocuments = useContext(IntakeDocumentsContext);
@@ -70,12 +72,13 @@ export function CaseIntakeContent({ caseId, spouseEnabled = false }: { caseId: s
   const profile = state.profile;
   if (parameters.has('participant')) {
     const destination = spouseIntakeContinuation(caseId);
-    if (!spouseEnabled || !destination || authenticationContinuationForLocation(clientCaseIntakePath(caseId), parameters) !== destination) {
+    if (!spouseEnabled || !destination || authenticationContinuationForLocation(clientCaseIntakePath(caseId), parameters) !== destination
+      || developmentSpouseInvitation && (state.reauthenticationKey !== null || state.recoveryFallback)) {
       return <p role='alert' className='account-status'>{intakeLabels.Documents.denied}</p>;
     }
     return state.phase === 'active' && profile && <SpouseIntake
-      key={JSON.stringify([destination, profile.viewer.userId, profile.viewer.sessionId, profile.session.signInId])}
-      caseId={caseId.toLowerCase()} viewer={profile.viewer} destination={destination} />;
+      key={JSON.stringify([destination, profile.viewer.userId, profile.viewer.sessionId, profile.session.signInId, developmentSpouseInvitation])}
+      caseId={caseId.toLowerCase()} viewer={profile.viewer} destination={destination} documentsOnly={developmentSpouseInvitation} />;
   }
   const receipt = readIntakeReceiptSelection(parameters);
   const replacement = readReplacementSelection(parameters);

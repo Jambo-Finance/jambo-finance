@@ -343,8 +343,15 @@ test('Intake document release config uses the mounted runtime parser without ope
   const development = { ...env, DATABASE_URL: env.DATABASE_URL.replace('fixture_runtime:', 'jambo_web:'),
     JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true', JAMBO_CUSTOMER_RELEASE_TARGET: undefined,
     JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ taxFilingCaseId, databaseRole: 'jambo_web' }) };
+  const spouse = { taxFilingCaseId, databaseRole: 'jambo_web', primaryUserId: 'one', spouseUserId: 'two',
+    invitationId: randomUUID(), hostedSpouseStoreId: 's3-intake-' + '1'.repeat(64) };
   for (const [name, change, allowed] of [
     ['one draft', {}, true],
+    ['one invited spouse', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget(spouse) }, true],
+    ['same account', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ ...spouse, spouseUserId: 'one' }) }, false],
+    ['wrong store', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ ...spouse, hostedSpouseStoreId: 'local' }) }, false],
+    ['Mac page login', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget(spouse),
+      JAMBO_DEVELOPMENT_SPOUSE_PAGE_STORAGE: 'local' }, false],
     ['scanner only', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ databaseRole: 'jambo_web', scannerOnly: true }) }, true],
     ['mixed', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ databaseRole: 'jambo_web', scannerOnly: true, taxFilingCaseId }) }, false],
     ['invalid scanner setting', { JAMBO_DEVELOPMENT_UPLOAD_TARGET: customerReleaseTarget({ databaseRole: 'jambo_web', scannerOnly: 'true' }) }, false],
@@ -360,6 +367,7 @@ test('Intake document release config uses the mounted runtime parser without ope
     const result = runPackaged('config', { ...development, ...change });
     assert.equal(result.status, allowed ? 0 : 1, name);
     const { ok, checks } = JSON.parse(result.stdout);
+    assert.equal(checks.developmentSpouseOnly, name === 'one invited spouse' ? true : undefined, name);
     assert.equal(ok, allowed, name);
     if (allowed) {
       for (const key of ['developmentUploadTarget', 'developmentRegistrationRestricted', 'intakeDocumentConfig', 'documentWakeConfig']) {
@@ -370,7 +378,7 @@ test('Intake document release config uses the mounted runtime parser without ope
     assert.equal(checks.developmentScannerOnly === true, name === 'scanner only');
     const { readDevelopmentUploadTargetSettings } = await import('../../apps/web/scripts/customer-release-target.mjs');
     const target = readDevelopmentUploadTargetSettings({ ...development, ...change }, development.BETTER_AUTH_URL);
-    assert.equal(target?.taxFilingCaseId, allowed && name !== 'scanner only' ? taxFilingCaseId : undefined);
+    assert.equal(target?.taxFilingCaseId, allowed && name !== 'scanner only' && name !== 'one invited spouse' ? taxFilingCaseId : undefined);
     assert.ok(!(result.stdout + result.stderr).includes(taxFilingCaseId));
     assert.doesNotMatch(result.stdout + result.stderr, /fixture-release-intake|ep-fixture|123456789012|DISPOSABLE_PRIVATE/);
   }

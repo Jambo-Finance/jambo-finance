@@ -8,13 +8,13 @@ import { isUuidV4 } from '../../lib/route-identifiers';
 import { resolveCurrentSession } from '../authentication/current-session';
 import { privateJson } from '../authentication/session-policy-handler';
 import type { IntakeCaseDocumentRuntime, JointReplacementRuntime } from './intake-document-runtime';
-import { getIntakeMockRuntime } from './intake-mock-runtime';
+import { admittedHostedSpouseReceipt, getIntakeMockRuntime, hostedSpouseW2 } from './intake-mock-runtime';
 import { getGuidedDocumentRequirements, isGuidedDocumentRequested } from '../../features/client-account/intake-review-model';
-import { assertCurrentUploadSource, recordOwnIntakeUpload, withOwnIntakeRead, recordOwnIntakeReplacement, withOwnIntakeReplacementUpload, withOwnIntakeReplacementPreview } from './intake';
+import { assertCurrentUploadSource, recordDevelopmentSpouseUpload, recordOwnIntakeUpload, withOwnIntakeRead, recordOwnIntakeReplacement, withOwnIntakeReplacementUpload, withOwnIntakeReplacementPreview } from './intake';
 import { canonicalGuidedJson, projectIntakeDocumentState } from './intake-guided';
 import { hasMockSpouseUploadPermission, mockSpousePersonBinding, readMockSpouseUploadAuthority, readOwnMockSpousePermission } from './intake-spouse-permissions';
 import { readRequestBody } from './request';
-import type { GuidedDocumentReceipt } from '../../features/client-account/intake-contracts';
+import type { GuidedDocumentReceipt, IntakeDocumentSafety, IntakeRecord } from '../../features/client-account/intake-contracts';
 import type { DocumentDerivative } from './document-model';
 import type { IntakeMockUploadReference } from './intake-document-storage';
 import type { GetOrdinaryRequestedFileStorage, OrdinaryPrivateFileRequestPolicy } from './private-file-requests';
@@ -22,9 +22,10 @@ import type { GetOrdinaryRequestedFileStorage, OrdinaryPrivateFileRequestPolicy 
 const fail = (code: string, status: number) => privateJson({ code }, status);
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 type PracticeDocumentRuntime = (caseId: string) => ReturnType<typeof getIntakeMockRuntime>;
+type HostedSpouseRuntime = (caseId: string, invitationId: string) => Promise<IntakeCaseDocumentRuntime | undefined>;
 type OwnDraftDocumentRuntime = (headers: Headers, caseId: string, signal: AbortSignal) => Promise<
-  { runtime: IntakeCaseDocumentRuntime } | null | undefined>;
-type DocumentWake = (reason: 'saved' | 'pending', source?: 'joint-replacement', documentWakeSocketPath?: string) => void;
+  { runtime: IntakeCaseDocumentRuntime; developmentSocket?: string } | null | undefined>;
+type DocumentWake = (reason: 'saved' | 'pending', source?: 'joint-replacement' | 'development', documentWakeSocketPath?: string) => void;
 type OrdinaryFileRequest = (origin: string, caseId: string) => Promise<Readonly<{
   policy: OrdinaryPrivateFileRequestPolicy;
   getStorage: GetOrdinaryRequestedFileStorage;
@@ -46,7 +47,7 @@ async function readCheckedPreview(signal: AbortSignal, select: () => Promise<Che
   signal.throwIfAborted();
   const initialDescriptor = canonicalGuidedJson(before.derivative);
   // Neither admission transaction holds a lock during the private byte read.
-  const loaded = await storage.readDerivative(before.derivative.id);
+  const loaded = await storage.readDerivative(before.derivative.id, before.derivative);
   try {
     signal.throwIfAborted();
     const after = await select();
@@ -70,16 +71,17 @@ function unfinishedUpload(file: { uploadRequestId: string; documentReceipt: Guid
 /** Normal Auth and case ownership apply to every request. A preview reads only
  * an exact authorized inactive derivative; original downloads are not exposed. */
 export function createIntakeDocumentsHandler({ getRuntime = () => getIntakeMockRuntime(), forOwnDraft,
-  forOrdinaryFileRequest, wakeAfterUpload, jointReplacement, resolveJointReplacement }: Readonly<{
+  forOrdinaryFileRequest, wakeAfterUpload, jointReplacement, resolveJointReplacement, getHostedSpouseRuntime }: Readonly<{
   jointReplacement?: JointReplacementRuntime;
   resolveJointReplacement?: JointReplacement;
   getRuntime?: PracticeDocumentRuntime;
+  getHostedSpouseRuntime?: HostedSpouseRuntime;
   forOwnDraft?: OwnDraftDocumentRuntime;
   forOrdinaryFileRequest?: OrdinaryFileRequest;
   wakeAfterUpload?: DocumentWake;
 }> = {}) {
   return (request: Request) => handleIntakeDocumentsRequest(request, getRuntime, forOwnDraft, forOrdinaryFileRequest, wakeAfterUpload,
-    jointReplacement, resolveJointReplacement);
+    jointReplacement, resolveJointReplacement, getHostedSpouseRuntime);
 }
 
 /** Default composition preserves the existing receipt-only rehearsal. */
@@ -290,19 +292,255 @@ async function handleRequestedDocument(admitted: Request, runtime: IntakeCaseDoc
   return privateJson({ replacementRequestId, receipt: acknowledgement.documentReceipt.receipt, receiptAcknowledgement: acknowledgement });
 }
 
+async function readDocumentInput(admitted: Request) {
+  if (admitted.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
+    || (admitted.headers.get('content-encoding') ?? 'identity') !== 'identity') return fail('INVALID_REQUEST', 415);
+  const length = admitted.headers.get('content-length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > 360_000)) return fail('INVALID_REQUEST', 413);
+  const input = await readRequestBody(admitted, 360_000);
+  if (!object(input)) return fail('INVALID_REQUEST', 400);
+  return input;
+}
+
+function validPreview(input: Record<string, unknown>) {
+  if (Object.keys(input).sort().join(',') !== 'operation,page,previewId,versionId'
+    || typeof input.versionId !== 'string' || !isUuidV4(input.versionId)
+    || typeof input.previewId !== 'string' || !isUuidV4(input.previewId)
+    || typeof input.page !== 'number' || !Number.isInteger(input.page) || input.page < 1 || input.page > 20) {
+    return false;
+  }
+  return true;
+}
+
+function validatedUpload(input: Record<string, unknown>, documentSafety: boolean) {
+  if (typeof input.requestId !== 'string' || !isUuidV4(input.requestId)) return fail('INVALID_REQUEST', 400);
+  let upload: Record<string, unknown> | undefined;
+  if (input.operation === 'retry-upload') {
+    if (Object.keys(input).sort().join(',') !== 'operation,requestId') return fail('INVALID_REQUEST', 400);
+  } else if (input.operation === 'upload') {
+    const keys = ['operation','requestId','kind','owner','caption','formNumber','part','contentType','sizeBytes','sha256','fileData'];
+    if (Object.hasOwn(input, 'source')) keys.push('source');
+    if (Object.hasOwn(input, 'replacesVersionId')) {
+      if (!documentSafety) return fail('INVALID_REQUEST', 400);
+      keys.push('replacesVersionId');
+    }
+    if (Object.keys(input).length !== keys.length || keys.some(key => !Object.hasOwn(input, key))
+      || !['primary', 'spouse'].includes(input.owner as string)) return fail('INVALID_REQUEST', 400);
+    upload = Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'operation'));
+  } else return fail('INVALID_REQUEST', 400);
+  const requestId = input.requestId;
+  return { requestId, upload };
+}
+
+// Reading status is passive. An explicit recovery request is limited to a
+// pending version on the admitted file list, even while the helper runs.
+async function requestDraftCheck(runtime: IntakeCaseDocumentRuntime, input: Record<string, unknown>,
+  snapshot: { items: readonly GuidedDocumentReceipt[]; safety?: readonly IntakeDocumentSafety[] }) {
+  const { versionId } = input;
+  if (Object.keys(input).length !== 2 || typeof versionId !== 'string' || !isUuidV4(versionId)) return fail('INVALID_REQUEST', 400);
+  if (!runtime.developmentDraft || !runtime.notifyDraftUpload) return fail('FORBIDDEN', 403);
+  if (runtime.developmentDraft.hostedSpouseStoreId
+    && snapshot.items.some(file => file.versionId === versionId && file.uploadedBy === 'spouse')) return fail('FORBIDDEN', 403);
+  const file = snapshot.safety?.find(row => row.versionId === versionId);
+  if (!file?.current) return fail('FORBIDDEN', 403);
+  if (file.status !== 'pending') return fail('INTAKE_CHANGED', 409);
+  if (!await runtime.notifyDraftUpload(versionId, true)) return fail('INTAKE_UNAVAILABLE', 503);
+  return privateJson({ requested: true }, 202);
+}
+
+/** The selected spouse uses their own invitation, session and file namespace.
+ * This entry point neither requires nor grants access to the primary's draft. */
+async function handleDevelopmentSpouseDocuments(admitted: Request, runtime: IntakeCaseDocumentRuntime,
+  taxFilingCaseId: string, invitationId: string, hosted = false, wakeAfterUpload?: DocumentWake) {
+  const target = runtime.developmentDraft, service = runtime.documentSafety;
+  const storage = runtime.storage;
+  if (!target || target.taxFilingCaseId !== taxFilingCaseId || !service || storage.cloudCustody !== hosted
+    || hosted && (runtime.hostedSpouseOnly !== true || !storage.usesCloudCustody(taxFilingCaseId)
+      || !storage.processingStoreId?.startsWith('s3-intake-') || storage.processingStoreId !== target.hostedSpouseStoreId)) {
+    return fail('FORBIDDEN', 403);
+  }
+  const { withDevelopmentSpouseDocuments } = await import('./intake-spouse-invitations');
+  const headers = new Headers(admitted.headers);
+  const hostedRead = !hosted && Boolean(target.hostedSpouseStoreId);
+  const own = (file: GuidedDocumentReceipt, personId?: string) => file.owner === 'spouse' && file.uploadedBy === 'spouse'
+    && Boolean(personId) && file.source?.personId === personId;
+  const matchingStore = (file: IntakeMockUploadReference) => !file.replacesVersionId
+    && file.custody?.provider === 's3-intake' && file.custody.storeId === storage.processingStoreId;
+  const snapshot = () => withDevelopmentSpouseDocuments(headers, target, invitationId, false,
+    async ({ transaction, viewer, intake, personBindingHash }) => {
+      admitted.signal.throwIfAborted();
+      const personId = intake.answers.guided?.joint?.spouseId;
+      const items = (intake.documentReceipts ?? []).filter(file => own(file, personId));
+      if (hosted && (items.length > 1 || items.some(file => !hostedSpouseW2(intake, file)))) {
+        throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+      }
+      const stored = (await runtime.storage.listCase({ taxFilingCaseId, userId: viewer.userId }, items))
+        .filter(row => own(row.documentReceipt, personId) && row.spousePersonBindingHash === personBindingHash
+          && (!hosted || matchingStore(row) && hostedSpouseW2(intake, row.documentReceipt)));
+      if (hostedRead && items.some(file => !stored.some(row => row.documentReceipt.versionId === file.versionId))) {
+        stored.push(await admittedHostedSpouseReceipt(transaction, target, intake, { id: invitationId, personBindingHash }));
+      }
+      const indexed = new Map(stored.map(row => [row.documentReceipt.versionId, row]));
+      for (const document of items) {
+        const row = indexed.get(document.versionId);
+        if (!row || canonicalGuidedJson(row.documentReceipt) !== canonicalGuidedJson(document)) {
+          throw new APIError('SERVICE_UNAVAILABLE', { code: 'INTAKE_UNAVAILABLE' });
+        }
+        indexed.delete(document.versionId);
+      }
+      const pending = hosted && items.length ? undefined : [...indexed.values()].find(row => isGuidedDocumentRequested(intake, row.documentReceipt));
+      const safety = await service.readDocumentSafety(transaction, taxFilingCaseId, items, target);
+      admitted.signal.throwIfAborted();
+      return { actor: 'spouse', onBehalfAllowed: false, items, safety,
+        failedUpload: pending ? unfinishedUpload(pending) : null, receiptAcknowledgements: [] };
+    });
+  if (admitted.method === 'GET') return privateJson(await snapshot());
+  const input = await readDocumentInput(admitted);
+  if (input instanceof Response) return input;
+  if (input.operation === 'request-file-check') return await requestDraftCheck(runtime, input, await snapshot());
+  if (input.operation === 'preview') {
+    if (!validPreview(input)) return fail('INVALID_REQUEST', 400);
+    let completion: SQL<boolean> = sql<boolean>`false`;
+    const select = () => withDevelopmentSpouseDocuments(headers, target, invitationId, false,
+      async ({ transaction, viewer, intake, personBindingHash }) => {
+        admitted.signal.throwIfAborted();
+        const document = intake.documentReceipts?.find(file => file.versionId === input.versionId);
+        if (!document || !own(document, intake.answers.guided?.joint?.spouseId) || !isGuidedDocumentRequested(intake, document)
+          || hosted && !hostedSpouseW2(intake, document)) {
+          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        }
+        await service.assertDocumentSubject(transaction, { taxFilingCaseId, userId: viewer.userId, document,
+          spousePersonBindingHash: personBindingHash });
+        const [safety] = await service.readDocumentSafety(transaction, taxFilingCaseId, [document]);
+        if (!safety || safety.status !== 'safe' || safety.current !== true || safety.preview?.id !== input.previewId) {
+          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        }
+        const derivative = await service.readDocumentDerivative(transaction, taxFilingCaseId, document, safety, input.page as number);
+        if (hosted || derivative.custody) {
+          if (!hostedSpouseW2(intake, document) || derivative.custody?.provider !== 's3-intake'
+            || derivative.custody.storeId !== target.hostedSpouseStoreId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+          if (hostedRead) await admittedHostedSpouseReceipt(transaction, target, intake, { id: invitationId, personBindingHash });
+        }
+        completion = service.documentSafetyPredicate(taxFilingCaseId, document, safety);
+        return { derivative, selection: canonicalGuidedJson({ revision: intake.revision, document, safety }),
+          authority: canonicalGuidedJson([viewer, invitationId, personBindingHash]) };
+      }, () => completion);
+    return readCheckedPreview(admitted.signal, select, runtime.storage);
+  }
+  if (hostedRead) return fail('FORBIDDEN', 403);
+  const action = validatedUpload(input, true);
+  if (action instanceof Response) return action;
+  const { requestId, upload } = action;
+  const hostedSlot = (intake: IntakeRecord, saved?: GuidedDocumentReceipt) => {
+    const existing = (intake.documentReceipts ?? []).filter(file => file.owner === 'spouse');
+    if (existing.length && (existing.length !== 1 || !saved
+      || canonicalGuidedJson(existing[0]) !== canonicalGuidedJson(saved))) {
+      throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+    }
+    return existing[0]?.versionId;
+  };
+  const stageHosted = async () => {
+    // Only local intent metadata is read while the invitation is locked.
+    const before = await withDevelopmentSpouseDocuments(headers, target, invitationId, false,
+      async ({ transaction, viewer, intake, personBindingHash }) => {
+        admitted.signal.throwIfAborted();
+        const native = { taxFilingCaseId, userId: viewer.userId };
+        if (upload && (Object.hasOwn(upload, 'replacesVersionId') || !hostedSpouseW2(intake, upload))) {
+          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        }
+        const previous = await storage.readIntent(requestId, native).catch(error => {
+          if (object(error) && error.code === 'ENOENT') return undefined;
+          throw error;
+        });
+        if (previous && (previous.replacesVersionId || previous.spousePersonBindingHash !== personBindingHash
+          || previous.documentReceipt.uploadedBy !== 'spouse' || !hostedSpouseW2(intake, previous.documentReceipt)
+          || !previous.pendingCustody && !matchingStore(previous))) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        const expected = hostedSlot(intake, previous?.documentReceipt);
+        const originalSessionId = previous?.originalSessionId ?? viewer.sessionId;
+        const candidate = upload ? { ...upload, ...native, sessionId: originalSessionId,
+          spousePersonBindingHash: personBindingHash, spouseSelfUpload: true } : undefined;
+        const documentId = candidate ? storage.validateReceive(candidate) : previous?.documentReceipt.receipt.documentId;
+        if (!documentId) throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+        if (previous && upload && (documentId !== previous.documentReceipt.receipt.documentId
+          || previous.documentReceipt.receipt.sha256 !== String(upload.sha256).toLowerCase()
+          || previous.documentReceipt.receipt.sizeBytes !== upload.sizeBytes)) throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+        await service.assertDocumentWriteSlot(transaction, taxFilingCaseId, documentId, expected);
+        return { viewer, originalSessionId, personBindingHash, native, candidate, documentId };
+      });
+    admitted.signal.throwIfAborted();
+    const sealed = before.candidate ? await storage.stageReceive(before.candidate) : await storage.stageRetry(requestId, before.native);
+    admitted.signal.throwIfAborted();
+    return { ...before, sealed };
+  };
+  const staged = hosted ? await stageHosted() : undefined;
+  const receiptAcknowledgement = await recordDevelopmentSpouseUpload(headers, runtime.guided, taxFilingCaseId,
+    invitationId, requestId, async ({ transaction, viewer, intake, personBindingHash }) => {
+      admitted.signal.throwIfAborted();
+      const native = { taxFilingCaseId, userId: viewer.userId };
+      const personId = intake.answers.guided?.joint?.spouseId;
+      if (staged) {
+        if (viewer.userId !== staged.viewer.userId || viewer.sessionId !== staged.viewer.sessionId
+          || staged.personBindingHash !== personBindingHash) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      } else if (upload) {
+        if (!personId || upload.owner !== 'spouse' || !object(upload.source) || upload.source.personId !== personId) {
+          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        }
+        const predecessor = typeof upload.replacesVersionId === 'string' ? upload.replacesVersionId : undefined;
+        const replacement = predecessor ? await service.readReplacementDocument(transaction, { ...native, versionId: predecessor }) : undefined;
+        if (replacement && !own(replacement, personId)) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        await runtime.storage.receive({ ...upload, ...native, sessionId: viewer.sessionId,
+          spousePersonBindingHash: personBindingHash, spouseSelfUpload: true }, replacement, async documentId => {
+          assertCurrentUploadSource(intake, { kind: upload.kind, source: upload.source } as Pick<GuidedDocumentReceipt, 'kind' | 'source'>);
+          await service.assertDocumentWriteSlot(transaction, taxFilingCaseId, documentId, predecessor);
+        });
+      }
+      const saved = await runtime.storage.readMetadata(requestId, native);
+      if (!own(saved.documentReceipt, personId) || saved.spousePersonBindingHash !== personBindingHash) {
+        throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      }
+      if (staged) {
+        const { sealed } = staged;
+        if (!matchingStore(sealed) || !matchingStore(saved) || saved.originalSessionId !== staged.originalSessionId
+          || saved.uploadRequestId !== requestId || sealed.uploadRequestId !== requestId
+          || !hostedSpouseW2(intake, saved.documentReceipt) || sealed.spousePersonBindingHash !== personBindingHash
+          || saved.documentReceipt.receipt.documentId !== staged.documentId
+          || canonicalGuidedJson(saved.documentReceipt) !== canonicalGuidedJson(sealed.documentReceipt)
+          || canonicalGuidedJson(saved.custody) !== canonicalGuidedJson(sealed.custody)
+          || upload && (saved.documentReceipt.receipt.sha256 !== String(upload.sha256).toLowerCase()
+            || saved.documentReceipt.receipt.sizeBytes !== upload.sizeBytes)) {
+          throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' });
+        }
+        await service.assertDocumentWriteSlot(transaction, taxFilingCaseId, staged.documentId, hostedSlot(intake, saved.documentReceipt));
+      }
+      assertCurrentUploadSource(intake, saved.documentReceipt);
+      admitted.signal.throwIfAborted();
+      await service.registerDocumentVersion(transaction, { taxFilingCaseId, uploaderUserId: viewer.userId,
+        uploadRequestId: requestId, documentReceipt: saved.documentReceipt, spousePersonBindingHash: personBindingHash,
+        ...(staged ? { custody: saved.custody } : {}),
+        ...(saved.replacesVersionId ? { replacesVersionId: saved.replacesVersionId } : {}) });
+      return saved.documentReceipt;
+    });
+  if (hosted) wakeAfterUpload?.('saved');
+  else runtime.notifyDraftUpload?.(receiptAcknowledgement.documentReceipt.versionId);
+  admitted.signal.throwIfAborted();
+  return privateJson({ ...await snapshot(), receipt: receiptAcknowledgement.documentReceipt.receipt, receiptAcknowledgement });
+}
+
 async function handleIntakeDocumentsRequest(request: Request, getRuntime: PracticeDocumentRuntime,
   forOwnDraft?: OwnDraftDocumentRuntime, forOrdinaryFileRequest?: OrdinaryFileRequest, wakeAfterUpload?: DocumentWake,
-  jointReplacement?: JointReplacementRuntime, resolveJointReplacement?: JointReplacement): Promise<Response> {
+  jointReplacement?: JointReplacementRuntime, resolveJointReplacement?: JointReplacement,
+  getHostedSpouseRuntime?: HostedSpouseRuntime): Promise<Response> {
   if (!['GET', 'POST'].includes(request.method)) return fail('INVALID_REQUEST', 405);
   const admitted = validateResourceRequest(request);
   if (!admitted) return fail('FORBIDDEN', 403);
   const url = new URL(admitted.url), caseIds = url.searchParams.getAll('caseId');
   const replacementIds = url.searchParams.getAll('replacementRequestId');
   const fileRequestIds = url.searchParams.getAll('fileRequestId');
+  const spouseIds = url.searchParams.getAll('spouseInvitationId');
   if (url.pathname !== '/api/account/intake/documents' || url.hash || caseIds.length !== 1
-    || replacementIds.length + fileRequestIds.length > 1
-    || [...replacementIds, ...fileRequestIds].some(id => !isUuidV4(id))
-    || [...url.searchParams.keys()].some(key => key !== 'caseId' && key !== 'replacementRequestId' && key !== 'fileRequestId')
+    || replacementIds.length + fileRequestIds.length + spouseIds.length > 1
+    || [...replacementIds, ...fileRequestIds, ...spouseIds].some(id => !isUuidV4(id))
+    || [...url.searchParams.keys()].some(key => key !== 'caseId' && key !== 'replacementRequestId' && key !== 'fileRequestId' && key !== 'spouseInvitationId')
     || !isUuidV4(caseIds[0])) return fail('INVALID_REQUEST', 400);
   try {
     admitted.signal.throwIfAborted();
@@ -316,6 +554,13 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
     }
     const configured = await getRuntime(taxFilingCaseId);
     const practice = configured?.configuration.caseIds.includes(taxFilingCaseId) ? configured : undefined;
+    if (spouseIds.length === 1) {
+      if (practice) return await handleDevelopmentSpouseDocuments(admitted, practice, taxFilingCaseId, spouseIds[0]);
+      const hosted = await getHostedSpouseRuntime?.(taxFilingCaseId, spouseIds[0]);
+      admitted.signal.throwIfAborted();
+      if (!hosted?.configuration.caseIds.includes(taxFilingCaseId)) return fail('FORBIDDEN', 403);
+      return await handleDevelopmentSpouseDocuments(admitted, hosted, taxFilingCaseId, spouseIds[0], true, wakeAfterUpload);
+    }
     if (fileRequestIds.length === 1) {
       const [requestId] = fileRequestIds;
       if (practice) {
@@ -333,34 +578,38 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
       if (practice?.configuration.replacementReceipts !== true) return fail('FORBIDDEN', 403);
       return await handleRequestedDocument(admitted, practice, taxFilingCaseId, replacementIds[0]);
     }
-    const runtime = practice ?? (await forOwnDraft?.(headers, taxFilingCaseId, admitted.signal))?.runtime;
+    const draft = practice ? undefined : await forOwnDraft?.(headers, taxFilingCaseId, admitted.signal);
+    const runtime = practice ?? draft?.runtime;
     admitted.signal.throwIfAborted();
     if (!runtime || !runtime.configuration.caseIds.includes(taxFilingCaseId)
       || !practice && !runtime.documentSafety) return fail('FORBIDDEN', 403);
-    const policy = { guided: runtime.guided };
+    const developmentDraft = practice?.developmentDraft?.taxFilingCaseId === taxFilingCaseId ? practice.developmentDraft : undefined;
+    if (developmentDraft && !('operatorUserId' in developmentDraft)) return fail('FORBIDDEN', 403);
+    const policy = { guided: runtime.guided, developmentDraft };
     const documentSafety = runtime.documentSafety;
     let wakeScheduled = false;
     const wakeOrdinaryWorker = (reason: 'saved' | 'pending' = 'saved') => {
       if (!practice && !wakeScheduled) {
         wakeScheduled = true;
-        wakeAfterUpload?.(reason);
+        if (draft?.developmentSocket) wakeAfterUpload?.(reason, 'development', draft.developmentSocket);
+        else wakeAfterUpload?.(reason);
       }
     };
     if (request.method === 'GET') {
       const readState = () => withOwnIntakeRead(headers, taxFilingCaseId, policy, async ({ transaction, intake, userId }) => {
         admitted.signal.throwIfAborted();
-        const stored = runtime.storage.cloudCustody
+        const stored = runtime.storage.cloudCustody || developmentDraft
           ? await runtime.listAdmittedStorage({ intake, userId, transaction })
-          : await runtime.storage.listCase({ taxFilingCaseId, userId });
+          : await runtime.storage.listCase({ taxFilingCaseId, userId }, intake.documentReceipts ?? []);
         const state = projectIntakeDocumentState({ intake, userId, stored,
-          onBehalfAllowed: await hasMockSpouseUploadPermission(transaction, intake, userId),
+          onBehalfAllowed: await hasMockSpouseUploadPermission(transaction, intake, userId, developmentDraft),
           spouseBinding: mockSpousePersonBinding(intake) });
         return { ...state, completedUploads: documentSafety && state.complete
-          ? stored.filter(row => isGuidedDocumentRequested(intake, row.documentReceipt)
+          ? stored.filter(row => row.documentReceipt.uploadedBy === 'primary' && isGuidedDocumentRequested(intake, row.documentReceipt)
             && state.snapshot.items.some(file => file.versionId === row.documentReceipt.versionId))
             .map(row => ({ uploadRequestId: row.uploadRequestId, documentReceipt: row.documentReceipt })) : [],
           snapshot: { ...state.snapshot, ...(documentSafety ? {
-            safety: await documentSafety.readDocumentSafety(transaction, taxFilingCaseId, state.snapshot.items) } : {}) } };
+            safety: await documentSafety.readDocumentSafety(transaction, taxFilingCaseId, state.snapshot.items, developmentDraft) } : {}) } };
       });
       let state = await readState();
       const receiptAcknowledgements = [];
@@ -375,6 +624,7 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
         try {
           receiptAcknowledgements.push(await recordOwnIntakeUpload(headers, { taxFilingCaseId,
             uploadRequestId: file.uploadRequestId, requestId: file.uploadRequestId }, policy));
+          if (developmentDraft) runtime.notifyDraftUpload?.(file.documentReceipt.versionId);
           wakeOrdinaryWorker();
         } catch (error) {
           if (isAPIError(error) && error.statusCode === 503) interrupted.add(file.uploadRequestId);
@@ -399,6 +649,7 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
           try {
             await recordOwnIntakeUpload(headers, { taxFilingCaseId,
               uploadRequestId: file.uploadRequestId, requestId: file.uploadRequestId }, policy);
+            if (developmentDraft) runtime.notifyDraftUpload?.(file.documentReceipt.versionId);
             wakeOrdinaryWorker();
             recovered = true;
           } catch (error) {
@@ -429,9 +680,13 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
         && requirement.source.type === source.type && requirement.source.id === source.id && requirement.source.record === source.record);
     const snapshot = async (failedUpload: unknown = null) => {
       const state = await readOwnMockSpousePermission(headers, taxFilingCaseId, policy);
-      const items = (await runtime.storage.listCase(context)).map(row => row.documentReceipt).filter(file => recorded.has(file.versionId));
+      const rows = developmentDraft ? await withOwnIntakeRead(headers, taxFilingCaseId, policy,
+        ({ transaction, intake, userId }) => runtime.listAdmittedStorage({ transaction, intake, userId }))
+        : await runtime.storage.listCase(context, state.intake.documentReceipts ?? []);
+      const items = rows
+        .map(row => row.documentReceipt).filter(file => recorded.has(file.versionId));
       const safety = documentSafety ? await withOwnIntakeRead(headers, taxFilingCaseId, policy,
-        ({ transaction }) => documentSafety.readDocumentSafety(transaction, taxFilingCaseId, items)) : undefined;
+        ({ transaction }) => documentSafety.readDocumentSafety(transaction, taxFilingCaseId, items, developmentDraft)) : undefined;
       return { actor: 'primary', onBehalfAllowed: state.onBehalfAllowed, items, ...(safety ? { safety } : {}), failedUpload };
     };
     const response = async (value: Record<string, unknown>, status = 200) => {
@@ -441,20 +696,15 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
       admitted.signal.throwIfAborted();
       return privateJson({ ...value, onBehalfAllowed: final.onBehalfAllowed }, status);
     };
-    if (admitted.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
-      || (admitted.headers.get('content-encoding') ?? 'identity') !== 'identity') return fail('INVALID_REQUEST', 415);
-    const length = admitted.headers.get('content-length');
-    if (length !== null && (!/^\d+$/.test(length) || Number(length) > 360_000)) return fail('INVALID_REQUEST', 413);
-    const input = await readRequestBody(admitted, 360_000);
-    if (!object(input)) return fail('INVALID_REQUEST', 400);
+    const input = await readDocumentInput(admitted);
+    if (input instanceof Response) return input;
+    if (input.operation === 'request-file-check') {
+      if (!developmentDraft || binding.userId !== developmentDraft.primaryUserId) return fail('FORBIDDEN', 403);
+      return await requestDraftCheck(runtime, input, await snapshot());
+    }
     if (input.operation === 'preview') {
       if (!documentSafety) return fail('FORBIDDEN', 403);
-      if (Object.keys(input).sort().join(',') !== 'operation,page,previewId,versionId'
-        || typeof input.versionId !== 'string' || !isUuidV4(input.versionId)
-        || typeof input.previewId !== 'string' || !isUuidV4(input.previewId)
-        || typeof input.page !== 'number' || !Number.isInteger(input.page) || input.page < 1 || input.page > 20) {
-        return fail('INVALID_REQUEST', 400);
-      }
+      if (!validPreview(input)) return fail('INVALID_REQUEST', 400);
       let completion: SQL<boolean> = sql<boolean>`false`;
       const select = () => withOwnIntakeRead(headers, taxFilingCaseId, policy, async ({ transaction, intake, userId }) => {
         admitted.signal.throwIfAborted();
@@ -462,11 +712,12 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
         const files = (intake.documentReceipts ?? []).filter(file => file.versionId === input.versionId);
         if (files.length !== 1) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         const document = files[0];
+        if (document.uploadedBy !== 'primary') throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         if (document.source && !getGuidedDocumentRequirements(intake.answers).some(requirement =>
           canonicalGuidedJson(requirement.source) === canonicalGuidedJson(document.source))) {
           throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         }
-        const spouse = document.owner === 'spouse' ? await readMockSpouseUploadAuthority(transaction, intake, userId) : null;
+        const spouse = document.owner === 'spouse' ? await readMockSpouseUploadAuthority(transaction, intake, userId, developmentDraft) : null;
         if (document.owner === 'spouse' && !spouse) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         await documentSafety.assertDocumentSubject(transaction, { taxFilingCaseId, userId, document,
           spousePersonBindingHash: spouse?.personBindingHash ?? null });
@@ -482,22 +733,9 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
       }, () => completion);
       return await readCheckedPreview(admitted.signal, select, runtime.storage);
     }
-    if (typeof input.requestId !== 'string' || !isUuidV4(input.requestId)) return fail('INVALID_REQUEST', 400);
-    let upload: Record<string, unknown> | undefined;
-    if (input.operation === 'retry-upload') {
-      if (Object.keys(input).sort().join(',') !== 'operation,requestId') return fail('INVALID_REQUEST', 400);
-    } else if (input.operation === 'upload') {
-      const keys = ['operation','requestId','kind','owner','caption','formNumber','part','contentType','sizeBytes','sha256','fileData'];
-      if (Object.hasOwn(input, 'source')) keys.push('source');
-      if (Object.hasOwn(input, 'replacesVersionId')) {
-        if (!documentSafety) return fail('INVALID_REQUEST', 400);
-        keys.push('replacesVersionId');
-      }
-      if (Object.keys(input).length !== keys.length || keys.some(key => !Object.hasOwn(input, key))
-        || !['primary', 'spouse'].includes(input.owner as string)) return fail('INVALID_REQUEST', 400);
-      upload = Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'operation'));
-    } else return fail('INVALID_REQUEST', 400);
-    const requestId = input.requestId;
+    const action = validatedUpload(input, Boolean(documentSafety));
+    if (action instanceof Response) return action;
+    const { requestId, upload } = action;
     const custody: { completed?: IntakeMockUploadReference } = {};
     try {
       if (runtime.storage.usesCloudCustody(taxFilingCaseId)) {
@@ -510,7 +748,7 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
           if (userId !== binding.userId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
           const native = { taxFilingCaseId, userId };
           const state = { viewerUserId: userId, intake, binding: mockSpousePersonBinding(intake),
-            onBehalfAllowed: await hasMockSpouseUploadPermission(transaction, intake, userId) };
+            onBehalfAllowed: await hasMockSpouseUploadPermission(transaction, intake, userId, developmentDraft) };
           const previous = await runtime.storage.readIntent(requestId, native).catch(error => {
             if (object(error) && error.code === 'ENOENT') return null;
             throw error;
@@ -555,7 +793,7 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
         const state = { viewerUserId: userId, intake, binding: mockSpousePersonBinding(intake),
           onBehalfAllowed: false };
         const admitSpouse = async (source: unknown, retainedHash?: string) => {
-          state.onBehalfAllowed = await hasMockSpouseUploadPermission(transaction, intake, userId);
+          state.onBehalfAllowed = await hasMockSpouseUploadPermission(transaction, intake, userId, developmentDraft);
           if (!spouseAllowed(state, source, retainedHash)) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
         };
         try {
@@ -610,6 +848,7 @@ async function handleIntakeDocumentsRequest(request: Request, getRuntime: Practi
       });
       // The receipt and its queue job have committed, even if the connection
       // closes before the response or this exact upload is a replay.
+      if (developmentDraft) runtime.notifyDraftUpload?.(receiptAcknowledgement.documentReceipt.versionId);
       wakeOrdinaryWorker();
       const completed = custody.completed;
       if (!completed) throw new APIError('SERVICE_UNAVAILABLE', { code: 'INTAKE_UNAVAILABLE' });

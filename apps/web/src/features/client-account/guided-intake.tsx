@@ -158,8 +158,10 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const [sourcePending, setSourcePending] = useState(false);
   useEffect(() => { sourceAlive.current = true; return () => { sourceAlive.current = false; pendingSource.current = null; }; }, []);
   const hasHouseholdConfirmation = questionsOnly && !spouseEditor && intake.householdConfirmationEnabled === true;
+  const spouseDocumentsOnly = Boolean(spouseEditor && documents);
   const questionSteps = (currentAnswers: IntakeAnswers, year: number) => {
     const steps = intakeSteps(currentAnswers, year, hasHouseholdConfirmation);
+    if (spouseDocumentsOnly) return steps.filter(step => step === 'documents');
     return spouseEditor ? steps.filter(step => step.startsWith('spouse-')) : steps;
   };
   const rawSteps = questionSteps(answers, intake.taxYear);
@@ -1110,7 +1112,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
       {(earlyDocuments ? [['filing', copy.sections.filing], ['household', copy.sections.household], ['income', copy.sections.income],
         ['followups', copy.sections.followups], ['review', copy.sections.review]] : Object.entries(copy.sections).filter(([key]) => key !== 'followups')).map(([key, label]) => <li key={key} aria-current={key === section ? 'step' : undefined}>{label}</li>)}
       </ol>}
-      <Dialog open={stepPickerOpen} onOpenChange={setStepPickerOpen}>
+      {!spouseDocumentsOnly && <Dialog open={stepPickerOpen} onOpenChange={setStepPickerOpen}>
         <DialogTrigger asChild><Button type='button' variant='secondary' data-guided-step-picker-trigger disabled={pickerBlocked}>
           {copy.steps} <ChevronDown size={16} aria-hidden='true' />
         </Button></DialogTrigger>
@@ -1144,7 +1146,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             })}
           </ol>
         </DialogContent>}
-      </Dialog>
+      </Dialog>}
     </div>
     <h2 id='guided-intake-question' ref={heading} tabIndex={-1}>{title}</h2>
     {spouseStep && !spouseEditor && <p className='account-status'>{copy.joint.spouseIncome}{joint?.spouseName ? ` · ${joint.spouseName}` : ''}</p>}
@@ -1199,7 +1201,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
           viewerUserId={state.viewerUserId!} locale={locale} onEdit={() => move('filing')}
           onDocuments={() => move('documents')} practiceChecks={practiceChecks} /> : step === 'documents' ? <>
           <div className='guided-intake-content' data-intake-scroll role='region' aria-labelledby='guided-intake-question'>
-          {(intake.answers.filingStatus === 'marriedFilingJointly' || intake.answers.filingStatus === 'headOfHousehold' || dependentChoice(answers) !== 'no'
+          {!spouseEditor && (intake.answers.filingStatus === 'marriedFilingJointly' || intake.answers.filingStatus === 'headOfHousehold' || dependentChoice(answers) !== 'no'
             || guided.business === 'unsure' || guided.has1099Forms && guided.has1099Forms !== 'no') && <IntakeDisclosure className='guided-intake-notes' data-guided-review-notes>
           <summary><span>{labels.Review.questions}</span><IntakeDisclosureAction locale={locale} /></summary>
           {intake.answers.filingStatus === 'marriedFilingJointly' && <p className='account-status'>{copy.joint.reviewNotice}</p>}
@@ -1214,10 +1216,10 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
               {guided.has1099Forms === 'unsure' ? copy.forms1099Unsure : copy.forms1099Review}
             </p>}
           </IntakeDisclosure>}
-          <Button type='button' variant='secondary' data-guided-edit onClick={() => move('filing')}>{copy.edit}</Button>
+          {!spouseEditor && <Button type='button' variant='secondary' data-guided-edit onClick={() => move('filing')}>{copy.edit}</Button>}
           {documents ?? (questionsOnly ? <IntakeQuestionsDocuments intake={intake} locale={locale} /> : null)}
           </div>
-          {(questionsOnly || reviewClient) && <footer className='guided-intake-actions'>
+          {!spouseEditor && (questionsOnly || reviewClient) && <footer className='guided-intake-actions'>
             <Button type='button' variant='secondary' disabled={blocked} onClick={() => move(documentReturnStep() ?? steps[index - 1])}>{copy.back}</Button>
             <Button type='button' data-guided-review disabled={state.busy || conflict || state.dirty
               || uncertain && state.pendingOperation !== 'upgrade'}

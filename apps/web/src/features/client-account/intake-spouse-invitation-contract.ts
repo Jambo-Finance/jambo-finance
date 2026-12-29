@@ -1,4 +1,4 @@
-import type { GuidedIncomeAnswers } from './intake-contracts';
+import type { GuidedIncomeAnswers, GuidedJointAnswers } from './intake-contracts';
 
 export type SpouseIntakeViewer = Readonly<{ userId: string; sessionId: string }>;
 
@@ -38,4 +38,5 @@ export type SpouseIntakeSection = Readonly<{
   revision: number;
   updatedAt: string;
   spouseIncome: GuidedIncomeAnswers;
+  uploadChoice?: GuidedJointAnswers['uploadChoice'];
 }>;

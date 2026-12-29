@@ -93,10 +93,14 @@ export type GuidedJointAnswers = Readonly<{
   spouseIncome?: GuidedIncomeAnswers;
 }>;
 
+export const refundTransferChoices = ['decline', 'interested', 'undecided'] as const;
+
 /** Versioned draft answers. Hidden branches retain their earlier facts. */
 export type GuidedIntakeAnswers = GuidedIncomeAnswers & Readonly<{
   /** Omitted versions identify original history; editable drafts adopt compatible updates on opening. */
   questionnaireVersion?: 1 | 2 | 3;
+  /** A question for the preparer. Never consent to share data or enroll. */
+  refundTransferInterest?: typeof refundTransferChoices[number];
   hasDependents?: GuidedChoice;
   /** Retained draft people stay hidden when No or Not sure is selected. */
   dependents?: readonly GuidedDependent[];
@@ -236,11 +240,15 @@ export type IntakeDocumentSafety = Readonly<{
   status: 'pending' | 'processing' | 'safe' | 'blocked' | 'failed';
   reason: null | 'unsupported' | 'encrypted' | 'malware' | 'timeout' | 'unavailable' | 'integrity';
   checkedAt: string | null;
+  /** Selected practice only. The client can hide an expired preview and request fresh status. */
+  validUntil?: string;
   preview: null | Readonly<{ id: string; pageCount: number; contentType: 'image/png' }>;
 }>;
 
 export type IntakeRecord = Omit<IntakeDraftSummary, 'answeredCount'> & {
   answers: IntakeAnswers;
+  /** Set only by the accepted spouse editor. Never part of an answer or a shared link. */
+  spouseInvitationId?: string;
   /** Current editing admission for the checked-file controls. Document requests still verify access. */
   checkedDocumentsEnabled?: true;
   /** Presentation hint from the selected draft's server-owned Review policy. */
@@ -535,6 +543,7 @@ export function isGuidedIntakeAnswers(value: unknown): value is GuidedIntakeAnsw
   const version = value.questionnaireVersion === 3 ? 3 : value.questionnaireVersion === 2 ? 2 : 1;
   return Object.entries(value).every(([key, answer]) => {
     if (key === 'questionnaireVersion') return answer === 1 || answer === 2 || answer === 3;
+    if (key === 'refundTransferInterest') return version === 3 && refundTransferChoices.some(choice => choice === answer);
     if (key === 'joint') return version === 3 && guidedJoint(answer);
     if (key === 'dependents') return guidedDependents(answer);
     if (key === 'householdConfirmation') return guidedHouseholdConfirmation(answer);
@@ -584,11 +593,14 @@ export function isIntakeDocumentSafety(value: unknown,
   const keys = ['versionId', 'documentId', 'sha256', 'sizeBytes', 'status', 'reason', 'checkedAt', 'preview'];
   const receipts = new Map(files.map(file => [file.versionId, file.receipt]));
   const valid = value.every(row => {
-    if (!guidedRecord(row) || Object.keys(row).some(key => !keys.includes(key) && key !== 'current')
+    if (!guidedRecord(row) || Object.keys(row).some(key => !keys.includes(key) && key !== 'current' && key !== 'validUntil')
       || keys.some(key => !Object.hasOwn(row, key)) || Object.hasOwn(row, 'current') && typeof row.current !== 'boolean') return false;
     const receipt = typeof row.versionId === 'string' ? receipts.get(row.versionId) : undefined;
     if (!receipt || row.documentId !== receipt.documentId || row.sha256 !== receipt.sha256 || row.sizeBytes !== receipt.sizeBytes) return false;
     if (!['pending', 'processing', 'safe', 'blocked', 'failed'].includes(row.status as string)) return false;
+    if (Object.hasOwn(row, 'validUntil') && (row.status !== 'safe' || typeof row.validUntil !== 'string'
+      || typeof row.checkedAt !== 'string' || !(Date.parse(row.validUntil) > Date.parse(row.checkedAt))
+      || new Date(row.validUntil).toISOString() !== row.validUntil)) return false;
     if (row.status === 'pending' || row.status === 'processing') {
       return row.reason === null && row.checkedAt === null && row.preview === null;
     }

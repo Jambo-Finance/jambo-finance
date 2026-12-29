@@ -16,8 +16,13 @@ async function wakeDocumentWorker(socketPath: string) {
 
 const handleIntakeDocuments = createIntakeDocumentsHandler({
   getRuntime: caseId => process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET === undefined
-    && (!process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT || getConfiguredIntakeMockCaseIds()?.includes(caseId))
+    && (getConfiguredIntakeMockCaseIds()?.includes(caseId)
+      || !process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT && !process.env.JAMBO_DEVELOPMENT_PRACTICE_TARGET)
     ? getIntakeDocumentRuntime() : Promise.resolve(undefined),
+  async getHostedSpouseRuntime(caseId, invitationId) {
+    const { getHostedSpouseRuntime } = await import('@/server/tax-filing-cases/intake-document-runtime');
+    return getHostedSpouseRuntime(getAuthenticationOrigin(), caseId, invitationId);
+  },
   async forOwnDraft(headers, caseId, signal) {
     const origin = getAuthenticationOrigin();
     if (!origin) return;
@@ -36,16 +41,18 @@ const handleIntakeDocuments = createIntakeDocumentsHandler({
     signal.throwIfAborted();
     return getLocalJointReplacementRuntime(origin, caseId);
   },
-  wakeAfterUpload(reason, source, fixtureSocketPath) {
+  wakeAfterUpload(reason, source, localSocketPath) {
     if (source === 'joint-replacement') {
-      if (fixtureSocketPath) after(() => wakeDocumentWorker(fixtureSocketPath));
+      if (localSocketPath) after(() => wakeDocumentWorker(localSocketPath));
       return;
     }
+    const socket = source === 'development' ? localSocketPath : documentWakeSocketPath;
+    if (!socket) return;
     after(async () => {
       const now = performance.now();
       if (reason === 'pending' && now - lastDocumentWake < 5000) return;
       lastDocumentWake = now;
-      await wakeDocumentWorker(documentWakeSocketPath);
+      await wakeDocumentWorker(socket);
     });
   },
 });

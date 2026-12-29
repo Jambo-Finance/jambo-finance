@@ -110,8 +110,8 @@ export const taxFilingCaseDocumentCurrent = pgTable('tax_filing_case_document_cu
   check('document_current_time_ck', sql`isfinite(${t.updatedAt})`),
 ]);
 
-// An acknowledged INSERT consumes one numbered attempt. No lease renewal,
-// reset or UPDATE path exists; later retry creates the next bounded attempt.
+// Attempt numbers preserve the complete history of this version. Migration
+// 0053 allows numbers above three only after an expired clean result.
 export const taxFilingCaseDocumentProcessingAttempt = pgTable('tax_filing_case_document_processing_attempt', {
   id: uuid('id').primaryKey(),
   versionId: uuid('version_id').notNull(),
@@ -131,7 +131,7 @@ export const taxFilingCaseDocumentProcessingAttempt = pgTable('tax_filing_case_d
   uniqueIndex('document_attempt_lease_uq').on(t.leaseToken),
   uniqueIndex('document_attempt_exact_uq').on(t.id, t.versionId, t.sourceSha256,
     t.sourceBindingSha256, t.policySha256, t.processorId, t.leaseToken),
-  check('document_attempt_number_ck', sql`${t.attemptNumber} BETWEEN 1 AND 3`),
+  check('document_attempt_number_ck', sql`${t.attemptNumber} > 0`),
   check('document_attempt_hashes_ck', sql`${t.sourceSha256} ~ '^[0-9a-f]{64}$'
     AND ${t.sourceBindingSha256} ~ '^[0-9a-f]{64}$' AND ${t.policySha256} ~ '^[0-9a-f]{64}$'`),
   check('document_attempt_processor_ck', sql`octet_length(${t.processorId}) BETWEEN 1 AND 128

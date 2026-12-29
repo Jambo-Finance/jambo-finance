@@ -248,6 +248,40 @@ export async function createOrdinaryDraftDocumentRuntime({ processorProfilePath,
 let deployedDocuments: { settings: string; hostedDraftId?: string;
   runtime: ReturnType<typeof createOrdinaryDraftDocumentRuntime> } | undefined;
 
+// Share only the client for this one storage configuration. Every request
+// checks the signed profile, current invitation and viewer separately.
+let spouseStorage: { settings: string; pending: ReturnType<typeof import('./intake-document-storage').createHostedReleaseIntakeDocumentStorage> } | undefined;
+
+// The existing invitation is the only entry. Never hand this runtime to
+// the owner, ordinary file-request, preparation or submission handlers.
+export async function getHostedSpouseRuntime(origin: string | undefined, caseId: string, invitationId: string) {
+  const { readHostedSpouseTarget } = await import('../../configuration/customer-release');
+  const target = readHostedSpouseTarget(origin);
+  if (!target || target.taxFilingCaseId !== caseId || target.invitationId !== invitationId) return;
+  const { readIntakeDocumentDeployment, documentWakeSocketPath } = await import('../../configuration/intake-document-deployment');
+  const settings = process.env.JAMBO_INTAKE_DOCUMENT_DEPLOYMENT;
+  if (!settings) return;
+  const profile = readIntakeDocumentDeployment(settings);
+  if (!profile?.processorProfileSha256 || profile.root !== '/var/lib/jambo-finance-intake'
+    || profile.processorProfilePath !== '/run/jambo-scanner-check/profile.json'
+    || !profile.storage.bucket.startsWith('jambo-finance-leaseweb-test-')
+    || !profile.storage.workloadRoleArn.endsWith(':role/jambo-finance-leaseweb-test-web')
+    || process.env.JAMBO_DOCUMENT_WAKE_SOCKET_PATH !== documentWakeSocketPath
+    || process.env.MAIL_WAKE_SOCKET_PATH === documentWakeSocketPath) unavailable();
+  await assertPinnedProcessorProfile(profile.processorProfilePath, profile.processorProfileSha256);
+  const { createHostedReleaseIntakeDocumentStorage } = await import('./intake-document-storage');
+  if (spouseStorage?.settings !== settings) {
+    const pending = createHostedReleaseIntakeDocumentStorage(profile.root, profile.storage);
+    spouseStorage = { settings, pending };
+    void pending.catch(() => { if (spouseStorage?.pending === pending) spouseStorage = undefined; });
+  }
+  const storage = await spouseStorage.pending;
+  if (storage.processingStoreId !== target.hostedSpouseStoreId) unavailable();
+  return createIntakeCaseRuntime({ root: profile.root, caseIds: [caseId] }, storage,
+    { hostedSpouseOnly: true, developmentDraft: target, async assertCase() { forbidden(); } },
+    createIntakeDocumentSafetyService({ wakeAfterCommit: true, processingStoreId: target.hostedSpouseStoreId }));
+}
+
 /** Release origin and database selection precede any provider construction.
  * The development website also requires its exact selected draft. */
 export async function getOrdinaryIntakeDocumentRuntime(origin: string, caseId?: string) {

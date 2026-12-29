@@ -129,6 +129,11 @@ export async function startDocumentWorker(environment: NodeJS.ProcessEnv, log = 
   if (Boolean(configured.release) !== (queueName === 'case-document-processing-hosted')) {
     throw new Error('Document storage and worker queue do not match.');
   }
+  const hosted = configured.release;
+  const hostedSpouseSignatures = process.platform === 'linux' && hosted?.processorProfileSha256
+    && hosted.storage.bucket.startsWith('jambo-finance-leaseweb-test-')
+    && hosted.storage.workloadRoleArn.endsWith(':role/jambo-finance-leaseweb-test-scanner')
+    ? profile.signatures : undefined;
   const processor = createDocumentProcessor(profile, storage);
   const pool = new Pool({ connectionString: configured.domain, enableChannelBinding: true, max: 1,
     idleTimeoutMillis: 5000, connectionTimeoutMillis: 5000,
@@ -139,7 +144,7 @@ export async function startDocumentWorker(environment: NodeJS.ProcessEnv, log = 
   pool.on('error', () => { log({ event: 'document.database-unavailable' }); });
   try {
     const database = createDocumentProcessingDatabase(pool);
-    const ports = createDocumentProcessingPorts({ database, storage, processor, processorId,
+    const ports = createDocumentProcessingPorts({ database, storage, processor, processorId, hostedSpouseSignatures,
       // Reconciliation already runs inside an active document drain.
       enqueue: (transaction, task) => enqueueDocumentProcessing(transaction, task, { wakeMailWorker: false, processingStoreId }) });
     const documentProcessing = { ports, policy: { ...policy, queueName },

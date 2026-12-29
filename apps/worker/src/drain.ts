@@ -330,7 +330,7 @@ export async function drainMail(options: DrainOptions) {
   };
 
   const drainUntilIdle = async () => {
-    let queueStarted = false;
+    let queueStarted = false, renewalChecked = false;
     while (!signal.aborted) {
       const generation = options.generation();
       // Legacy producers signal inside their transaction and need the commit
@@ -423,6 +423,19 @@ export async function drainMail(options: DrainOptions) {
         continue;
       }
       if (moreReferences || (referenceJobs || documentJobs) && processedInRound >= roundLimit) continue;
+      // Initial uploads have priority. Announce a successful empty fetch before
+      // using the hosted slot for at most one renewal, then refresh the clock.
+      if (!renewalChecked && dedicatedDocumentSocket && documentReady && documentJobs
+        && options.documentProcessing?.ports.renewExpired && documentEmptyGeneration === generation
+        && generation === options.generation() && !nextDueAt && !documentSignal.aborted) {
+        renewalChecked = true;
+        try {
+          if (await documentJobs.reconcile(documentSignal, true)) continue;
+        } catch {
+          if (!documentSignal.aborted) unavailableDocument();
+          continue;
+        }
+      }
       // Another worker can hold both database slots while a pending version is
       // already due. Do not keep rebuilding the idle drain until a slot opens.
       if (documentConcurrency === 2 && documentEmptyGeneration === generation && nextDueAt && nextDueAt <= observation.observedAt) {

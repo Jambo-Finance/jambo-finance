@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
-import { isDevelopmentScannerOnly, readCustomerReleaseTargetStatus, readDevelopmentUploadTargetSettings } from './customer-release-target.mjs';
+import { isDevelopmentScannerOnly, readHostedSpouseTargetSettings, readCustomerReleaseTargetStatus, readDevelopmentUploadTargetSettings } from './customer-release-target.mjs';
 
 const canonicalOrigin = 'https://jambofinance.com';
 const caseNoticeReaderPath = '/run/jambo-finance-case-notice/reader.sock';
@@ -162,8 +162,10 @@ export function validateRuntime(env) {
   }
   if (env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined) {
     const scannerOnly = isDevelopmentScannerOnly(env, canonicalOrigin);
+    const spouse = readHostedSpouseTargetSettings(env, canonicalOrigin);
+    if (spouse) checks.developmentSpouseOnly = true;
     checks.developmentUploadTarget = check('DEVELOPMENT_UPLOAD_TARGET_INVALID',
-      scannerOnly || Boolean(readDevelopmentUploadTargetSettings(env, canonicalOrigin)));
+      scannerOnly || Boolean(spouse) || Boolean(readDevelopmentUploadTargetSettings(env, canonicalOrigin)));
     if (scannerOnly) checks.developmentScannerOnly = true;
     checks.developmentRegistrationRestricted = check('DEVELOPMENT_REGISTRATION_REQUIRED',
       env.JAMBO_CUSTOMER_RELEASE_TARGET === undefined && (registration === undefined || registration === 'false'));

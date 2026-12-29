@@ -27,7 +27,9 @@ async function createIntakeResponse(admitted: Request): Promise<Response> {
   const localRehearsal = mock && rehearsalCaseId && getLocalAuthenticationOrigin() === origin
     && mock.configuration.caseIds.includes(rehearsalCaseId)
     ? { taxFilingCaseId: rehearsalCaseId, guided: mock.guided } : undefined;
-  const spouseCaseIds = process.env.NODE_ENV === 'development' && process.env.JAMBO_INTAKE_SPOUSE_INVITATIONS_ENABLED === 'true'
+  const hostedSpouse = process.env.JAMBO_DEVELOPMENT_UPLOAD_TARGET !== undefined
+    ? (await import('@/configuration/customer-release')).readHostedSpouseTarget(origin) : undefined;
+  const spouseCaseIds = hostedSpouse ? [hostedSpouse.taxFilingCaseId] : process.env.NODE_ENV === 'development' && process.env.JAMBO_INTAKE_SPOUSE_INVITATIONS_ENABLED === 'true'
     && mock && getLocalAuthenticationOrigin() === origin
     ? (await import('@/server/tax-filing-cases/intake-spouse-configuration'))
       .configuredSpouseIntakeCaseIds(process.env, mock.configuration.caseIds) : [];
@@ -60,10 +62,10 @@ async function createIntakeResponse(admitted: Request): Promise<Response> {
       },
     } : {}),
     ...(householdConfirmationCaseIds ? { householdConfirmationCaseIds } : {}),
-    ...(spouseCaseIds.length ? { spouseInvitations: { caseIds: spouseCaseIds } } : {}),
+    ...(spouseCaseIds.length ? { spouseInvitations: { caseIds: spouseCaseIds, developmentDraft: hostedSpouse } } : {}),
     ...(mock ? { mockCaseIds: mock.configuration.caseIds, fallbackGuided, localRehearsal,
       replacementReceipts: mock.configuration.replacementReceipts }
-      : { suspendedGuidedCaseIds: mockRuntime?.getConfiguredIntakeMockCaseIds() }) })(admitted);
+      : { suspendedGuidedCaseIds: hostedSpouse ? [hostedSpouse.taxFilingCaseId] : mockRuntime?.getConfiguredIntakeMockCaseIds() }) })(admitted);
 }
 
 async function handleRequest(request: Request): Promise<Response> {

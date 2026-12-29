@@ -22,6 +22,7 @@ export type IntakeMockReceiveInput = IntakeMockStorageContext & Readonly<{
   owner: 'primary' | 'spouse';
   /** Server-derived only; never accepted from the browser transport. */
   spousePersonBindingHash?: string;
+  spouseSelfUpload?: true;
   formNumber: number;
   part: GuidedDocumentReceipt['part'];
   caption: string | null;
@@ -67,7 +68,8 @@ function receiveInput(value: unknown): IntakeMockReceiveInput {
   const required = ['taxFilingCaseId', 'userId', 'sessionId', 'requestId', 'kind', 'owner', 'formNumber', 'part',
     'caption', 'contentType', 'sizeBytes', 'sha256', 'fileData'];
   if (!object(value) || !required.every(key => Object.hasOwn(value, key))
-    || Object.keys(value).some(key => !required.includes(key) && !['source', 'spousePersonBindingHash', 'replacesVersionId'].includes(key))
+    || Object.keys(value).some(key => !required.includes(key) && !['source', 'spousePersonBindingHash', 'spouseSelfUpload', 'replacesVersionId'].includes(key))
+    || value.spouseSelfUpload !== undefined && (value.spouseSelfUpload !== true || value.owner !== 'spouse')
     || value.replacesVersionId !== undefined && (typeof value.replacesVersionId !== 'string' || !identifier.test(value.replacesVersionId))
     || !['primary', 'spouse'].includes(value.owner as string)
     || value.owner === 'primary' && value.spousePersonBindingHash !== undefined
@@ -90,6 +92,7 @@ function submission(value: IntakeMockReceiveInput, replacement?: GuidedDocumentR
     sha256: value.sha256, fileData: value.fileData, section: null, boxOne: null,
     ...(value.source !== undefined ? { source: value.source } : {}),
     ...(value.spousePersonBindingHash !== undefined ? { spousePersonBindingHash: value.spousePersonBindingHash } : {}),
+    ...(value.spouseSelfUpload ? { spouseSelfUpload: true } : {}),
     ...(value.replacesVersionId !== undefined ? { replacesVersionId: value.replacesVersionId } : {}),
     ...(value.kind === 'support' && replacement ? { replacementDocumentId: replacement.receipt.documentId } : {}) }).input;
 }
@@ -97,7 +100,7 @@ function sameFile(first: ReturnType<typeof submission>, second: ReturnType<typeo
   const identity = (row: ReturnType<typeof submission>) => [row.requestId, row.caseId, row.userId,
     row.subject, row.kind, row.caption, row.formNumber, row.part, row.contentType, row.sizeBytes, row.sha256,
     row.fileData, row.section, row.boxOne, row.boxOneSource ?? null, row.source ?? null, row.spousePersonBindingHash ?? null,
-    row.replacesVersionId ?? null, row.replacementDocumentId ?? null];
+    row.replacesVersionId ?? null, row.replacementDocumentId ?? null, row.spouseSelfUpload ?? false];
   return JSON.stringify(identity(first)) === JSON.stringify(identity(second));
 }
 type StoredRecord = Awaited<ReturnType<Awaited<ReturnType<typeof createDocumentRecordStorage>>['read']>>;
@@ -108,7 +111,7 @@ function reference(file: Omit<StoredRecord, 'bytes'>): StoredMetadata {
     fail(503, 'MOCK_DOCUMENT_BINDING_UNAVAILABLE');
   }
   const documentReceipt = { versionId: file.receipt.versionId, receipt: { ...file.receipt }, kind: file.kind,
-    owner: file.subject, uploadedBy: 'primary', formNumber: file.formNumber, part: file.part, caption: file.caption,
+    owner: file.subject, uploadedBy: file.spouseSelfUpload ? 'spouse' : 'primary', formNumber: file.formNumber, part: file.part, caption: file.caption,
     contentType: file.contentType, ...(file.source ? { source: { ...file.source } } : {}) };
   if (!isGuidedDocumentReceipts([documentReceipt])) fail(503, 'MOCK_DOCUMENT_RECEIPT_UNAVAILABLE');
   return { uploadRequestId: file.requestId, taxFilingCaseId: file.caseId, userId: file.userId,
@@ -230,6 +233,7 @@ export async function createIntakeDocumentStorage(root: string, custody?: Docume
           sha256: previous.documentReceipt.receipt.sha256,
           fileData: 'bytes' in previous ? (previous.bytes as Buffer).toString('base64') : input.fileData,
           source: previous.documentReceipt.source, spousePersonBindingHash: previous.spousePersonBindingHash,
+          spouseSelfUpload: previous.documentReceipt.uploadedBy === 'spouse' ? true : undefined,
           replacesVersionId: previous.replacesVersionId }, replacement);
         if (!sameFile(incoming, retained)) fail(409, 'MOCK_DOCUMENT_REQUEST_REUSED');
         return project(previous);
@@ -282,7 +286,8 @@ export async function createIntakeDocumentStorage(root: string, custody?: Docume
     },
     /** Internal derivative access only. The service must admit the exact
      * server-owned page mapping before and after this bounded private read. */
-    async readDerivative(id: string) {
+    async readDerivative(id: string, checked?: DocumentDerivative) {
+      if (checked && checked.id !== id) fail(503, 'MOCK_DOCUMENT_DERIVATIVE_UNAVAILABLE');
       await ready();
       const derivative = await store.readDerivative(id);
       await ready();
@@ -306,7 +311,8 @@ export async function createIntakeDocumentStorage(root: string, custody?: Docume
       return { id: derivative.id, page: derivative.page, sha256: derivative.sha256,
         sizeBytes: derivative.sizeBytes, contentType: 'image/png', ...(derivative.custody ? { custody: derivative.custody as CustodyLocator } : {}) };
     },
-    async listCase(value: IntakeMockStorageContext): Promise<readonly IntakeMockUploadReference[]> {
+    async listCase(value: IntakeMockStorageContext, expectedReceipts?: readonly GuidedDocumentReceipt[]): Promise<readonly IntakeMockUploadReference[]> {
+      if (expectedReceipts && !isGuidedDocumentReceipts(expectedReceipts)) fail(503, 'MOCK_DOCUMENT_RECEIPT_UNAVAILABLE');
       const allowed = context(value), uploads: IntakeMockUploadReference[] = [];
       await ready();
       for (const id of await store.requestIds()) {

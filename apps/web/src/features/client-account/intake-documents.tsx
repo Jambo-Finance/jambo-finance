@@ -15,7 +15,8 @@ import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from 
 import type { Locale } from '@/localization/routing';
 import { intakeLabels } from './labels';
 import { useIntakeFilePicker, type IntakeFilePickerSelection } from './context';
-import { fetchIntakeDocumentPreview, IntakeRequestError, isIntakeUploadReceiptResult, type IntakeFileRequestPreviewScope } from './intake-client';
+import { fetchIntakeDocumentPreview, IntakeRequestError, isIntakeUploadReceiptResult, practiceFileStatusDelay,
+  readPracticeFileStatus, type IntakeFileRequestPreviewScope } from './intake-client';
 import { PracticeW2PhotoPreview } from './practice-w-2-preview';
 import { DocumentCamera, type DocumentPageCorners } from './document-camera';
 import { W2PhoneHandoff } from './w2-phone-handoff';
@@ -51,6 +52,7 @@ type Walkthrough = {
   handoff: { id: string; caseId: string; versionId: string } | null;
 };
 type WalkthroughAccess = { apiPath: string; caseId: string };
+type SpouseFileAccess = Readonly<{ invitationId: string; personId: string; userId: string; employerId: string }>;
 type Snapshot = { actor: Person; onBehalfAllowed: boolean; items: Item[]; safety?: readonly IntakeDocumentSafety[]; failedUpload: FailedUpload | null; walkthrough?: Walkthrough; receiptAcknowledgement?: IntakeUploadReceiptResult; receiptAcknowledgements?: IntakeUploadReceiptResult[] };
 type SelectionSource = 'file' | 'camera' | 'sample';
 type Selection = { file: File; requestId: string; url: string; source: SelectionSource; corners?: DocumentPageCorners };
@@ -287,7 +289,7 @@ function canSendFile(snapshot: Snapshot, kind: Kind, owner: Person, spouseRecord
   return owner === snapshot.actor || ((kind === 'w2' || spouseRecords) && snapshot.actor === 'primary' && snapshot.onBehalfAllowed);
 }
 
-function documentSnapshot(value: unknown, strict: boolean): Snapshot {
+function documentSnapshot(value: unknown, strict: boolean, spouse?: SpouseFileAccess): Snapshot {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Document state is unconfirmed');
   const result = value as Record<string, unknown>;
   if (!people.includes(result.actor as Person) || typeof result.onBehalfAllowed !== 'boolean'
@@ -298,13 +300,34 @@ function documentSnapshot(value: unknown, strict: boolean): Snapshot {
   if (strict && !isGuidedDocumentReceipts(result.items)) throw new Error('Received documents are unconfirmed');
   if (result.safety !== undefined && (!isGuidedDocumentReceipts(result.items)
     || !isIntakeDocumentSafety(result.safety, result.items))) throw new Error('File checks are unconfirmed');
-  return result as Snapshot;
+  const snapshot = result as Snapshot;
+  if (spouse) {
+    const ownFile = (file: FileTarget) => file.owner === 'spouse' && file.kind === 'w2' && file.formNumber === 1
+      && file.part === 'whole' && file.source?.personId === spouse.personId && file.source.id === spouse.employerId;
+    if (snapshot.actor !== 'spouse' || snapshot.onBehalfAllowed || snapshot.walkthrough || !snapshot.safety || snapshot.items.length > 1
+      || snapshot.items.some(file => file.uploadedBy !== 'spouse' || !ownFile(file))
+      || snapshot.failedUpload && !ownFile(snapshot.failedUpload)
+      || [snapshot.receiptAcknowledgement, ...(snapshot.receiptAcknowledgements ?? [])].some(receipt =>
+        receipt && (receipt.viewerUserId !== spouse.userId || !ownFile(receipt.documentReceipt)))) {
+      throw new IntakeRequestError('FORBIDDEN', 403);
+    }
+  }
+  return snapshot;
 }
 
 function fileSafety(snapshot: Snapshot, file: Item): IntakeDocumentSafety | undefined {
   return snapshot.safety?.find(check => check.versionId === file.versionId
     && check.documentId === file.receipt.documentId && check.sha256 === file.receipt.sha256
     && check.sizeBytes === file.receipt.sizeBytes);
+}
+
+// Time can withdraw a preview, never grant one. A current server read owns
+// the next decision, including any final hold after an expired check.
+function expireChecks(snapshot: Snapshot, now: number): Snapshot {
+  if (!snapshot.safety?.some(row => row.validUntil && Date.parse(row.validUntil) <= now)) return snapshot;
+  return { ...snapshot, safety: snapshot.safety.map(row => row.status === 'safe' && row.validUntil
+    && Date.parse(row.validUntil) <= now
+    ? { ...row, status: 'pending', checkedAt: null, preview: null, validUntil: undefined } : row) };
 }
 
 function sameFileTarget(file: FileTarget, target: FileTarget) {
@@ -342,8 +365,9 @@ function currentReplacement(snapshot: Snapshot, target: FileTarget, explicit: st
   return explicit;
 }
 
-export function CheckedDocumentPreview({ caseId, replacementRequestId, fileRequest, safety, labels, title, host, returnFocus, onClose, onDenied }: {
+export function CheckedDocumentPreview({ caseId, replacementRequestId, fileRequest, spouseInvitationId, safety, labels, title, host, returnFocus, onClose, onDenied }: {
   caseId: string; replacementRequestId?: string; fileRequest?: IntakeFileRequestPreviewScope;
+  spouseInvitationId?: string;
   safety: IntakeDocumentSafety; labels: Labels; title: string; host: HTMLElement;
   returnFocus: DialogFocusReturn;
   onClose: () => void; onDenied: () => void;
@@ -373,6 +397,7 @@ export function CheckedDocumentPreview({ caseId, replacementRequestId, fileReque
     void Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return fetchIntakeDocumentPreview({ caseId, replacementRequestId, versionId: safety.versionId, previewId: preview.id, page,
+        ...(spouseInvitationId ? { spouseInvitationId } : {}),
         ...(hasFileRequest ? { fileRequest: { requestId: requestId ?? '', slotId: slotId ?? '' } } : {}) }, controller.signal);
     })
       .then(blob => {
@@ -390,7 +415,7 @@ export function CheckedDocumentPreview({ caseId, replacementRequestId, fileReque
       document.removeEventListener('visibilitychange', conceal);
       if (url) URL.revokeObjectURL(url);
     };
-  }, [caseId, replacementRequestId, hasFileRequest, requestId, slotId, safety.versionId, preview.id, page]);
+  }, [caseId, replacementRequestId, spouseInvitationId, hasFileRequest, requestId, slotId, safety.versionId, preview.id, page]);
   const url = asset?.page === page && failedPage !== page ? asset.url : undefined;
   const pageLabel = labels.Safety.page.replace('{page}', String(page)).replace('{count}', String(preview.pageCount));
   function turnPage(next: number) {
@@ -425,14 +450,14 @@ export function CheckedDocumentPreview({ caseId, replacementRequestId, fileReque
   </Dialog>;
 }
 
-async function readJointSnapshot(apiPath: string, signal: AbortSignal, strict = false): Promise<Snapshot> {
+async function readJointSnapshot(apiPath: string, signal: AbortSignal, strict = false, spouse?: SpouseFileAccess): Promise<Snapshot> {
   const response = await fetch(apiPath, { signal, cache: 'no-store' });
   if ([401, 403].includes(response.status)) {
     void response.body?.cancel().catch(() => {});
     throw new IntakeRequestError(response.status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', response.status);
   }
   if (!response.ok) throw new Error('Practice case could not load');
-  const snapshot = documentSnapshot(await response.json(), strict);
+  const snapshot = documentSnapshot(await response.json(), strict, spouse);
   signal.throwIfAborted();
   return snapshot;
 }
@@ -496,7 +521,8 @@ function JointPhotoTips({ locale }: { locale: Locale }) {
 
 export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBound = false, walkthroughAccess, taxYear, w2Requested,
   businessRequested = false, business1099, employers, businesses, forms1099, intakeAnswers, practiceControls = false, onReceiptSaved,
-  initialSnapshot, onInitialSnapshotUsed, phoneHandoff, questionUpload, printed1099, onBusinessRecordVersions }: {
+  initialSnapshot, onInitialSnapshotUsed, phoneHandoff, questionUpload, printed1099, onBusinessRecordVersions, spouseAccess }: {
+  spouseAccess?: SpouseFileAccess;
   questionUpload?: { source: GuidedDocumentSource; close(): void };
   phoneHandoff?: { origin: string; caseId: string; selection?: ClientW2Selection; cameraBinding?: string };
   apiPath: string; locale: Locale; standalone?: boolean; sessionBound?: boolean; walkthroughAccess?: WalkthroughAccess;
@@ -574,6 +600,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
   const [validation, setValidation] = useState<ValidationError | null>(null);
   const [recentW2, setRecentW2] = useState<FileTarget | null>(null);
   const [busy, setBusy] = useState<Operation['operation'] | 'handoff' | null>(null);
+  const [delayedChecks, setDelayedChecks] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [error, setError] = useState<FixtureError | null>(null);
   const [kind, setKind] = useState<Kind>('w2');
@@ -595,7 +622,9 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
   const previewCaseId = new URL(apiPath, 'http://localhost').searchParams.get('caseId');
   // The admitted app supplies its exact case. Rehearsal pages share this
   // component but use their own guided exercise. Server authority is unchanged.
-  const configuredEntry = normalDocuments && phoneHandoff?.caseId === previewCaseId && Boolean(previewCaseId);
+  const configuredEntry = normalDocuments && (phoneHandoff?.caseId === previewCaseId || Boolean(spouseAccess)) && Boolean(previewCaseId);
+  const selectedChecks = configuredEntry && spouseAccess && snapshot?.actor === 'spouse'
+    && apiPath === `/api/account/intake/documents?caseId=${previewCaseId}&spouseInvitationId=${spouseAccess.invitationId}`;
   const directW2 = configuredEntry && kind === 'w2' && documentSource?.type === 'employer';
   const resumedHandoff = useRef<string | undefined>(undefined);
   const target: FileTarget = { kind, owner, formNumber: kind === 'w2' && (owner === 'primary' || directW2) ? formNumber : 1,
@@ -610,7 +639,9 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
   const walkthroughTarget = snapshot?.walkthrough?.target;
   const jointWalkthrough = walkthroughTarget !== undefined;
   const groups = snapshot ? checklistGroups(snapshot, w2Requested, employers, businessRequested ? businesses : [], forms1099, intakeAnswers)
-    .filter(group => !hasWalkthrough || walkthroughTarget || group.owner === 'primary') : [];
+    .filter(group => spouseAccess ? group.kind === 'w2' && group.owner === 'spouse' && group.formNumber === 1
+      && group.source?.personId === spouseAccess.personId && group.requested
+      : !hasWalkthrough || walkthroughTarget || group.owner === 'primary') : [];
   const offeredParts = hasWalkthrough && !walkthroughTarget ? [parts[0]]
     : walkthroughTarget && owner === 'spouse' && walkthrough?.currentVersionId ? [parts[1]] : parts;
   const reviewPage = walkthroughTarget?.kind === target.kind && walkthroughTarget.owner === target.owner
@@ -647,6 +678,10 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
 
   const pickerTargetAllowed = useCallback((choice: IntakeFilePickerSelection, fresh: Snapshot) => {
     const context = choice.context, requested = context.target;
+    if (spouseAccess && (context.spouseInvitationId !== spouseAccess.invitationId || context.purpose !== 'upload'
+      || context.replacesVersionId !== null || requested.kind !== 'w2' || requested.owner !== 'spouse'
+      || requested.formNumber !== 1 || requested.part !== 'whole' || requested.source?.personId !== spouseAccess.personId
+      || requested.source.id !== spouseAccess.employerId)) return false;
     const scoped = questionScope.current;
     if (scoped && (!requested.source || sourceKey(requested.source) !== sourceKey(scoped.source))) return false;
     const currentGroups = checklistGroups(fresh, w2Requested, employers, businessRequested ? businesses : [], forms1099, intakeAnswers);
@@ -670,7 +705,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     let validReplacement = true;
     try { currentReplacement(fresh, requested, context.replacesVersionId); } catch { validReplacement = false; }
     return allowedTarget && !currentW2Slot && validReplacement && canSendFile(fresh, requested.kind, requested.owner, spouseRecords);
-  }, [businessRequested, businesses, employers, forms1099, intakeAnswers, spouseRecords, w2Requested]);
+  }, [businessRequested, businesses, employers, forms1099, intakeAnswers, spouseAccess, spouseRecords, w2Requested]);
 
   const restoreNativePicker = useCallback((choice: IntakeFilePickerSelection | null, fresh: Snapshot | null) => {
     if (!nativePicker || !normalDocuments || !choice?.file || !fresh || restoredPicker.current === choice.id) return;
@@ -681,7 +716,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
       nativePicker.clear(choice.id); setError('filesChanged'); return;
     }
     const parsed = (context.photoOnly ? validationSchemas.photo : validationSchemas.file).safeParse(choice.file);
-    if (!parsed.success) {
+    if (!parsed.success || context.spouseInvitationId && choice.file.type !== 'application/pdf') {
       nativePicker.clear(choice.id);
       setValidation(context.photoOnly ? 'badPhoto' : 'badFile');
       return;
@@ -739,7 +774,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     const controller = new AbortController();
     async function load() {
       try {
-        const next = await readJointSnapshot(apiPath, controller.signal, normalDocuments);
+        const next = await readJointSnapshot(apiPath, controller.signal, normalDocuments, spouseAccess);
         controller.signal.throwIfAborted();
         for (const receipt of next.receiptAcknowledgements ?? []) {
           if (!isIntakeUploadReceiptResult(receipt)) throw new Error('Upload receipt is unconfirmed');
@@ -760,7 +795,76 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     }
     queueMicrotask(() => { if (!controller.signal.aborted) void load(); });
     return () => { controller.abort(); pending.current?.abort(); };
-  }, [apiPath, loadAttempt, walkthroughCaseId, onReceiptSaved, onInitialSnapshotUsed, normalDocuments, returnedPickerId]);
+  }, [apiPath, loadAttempt, walkthroughCaseId, onReceiptSaved, onInitialSnapshotUsed, normalDocuments, returnedPickerId, spouseAccess]);
+
+  const nextExpiry = selectedChecks ? Math.min(...(snapshot?.safety ?? []).flatMap(row =>
+    row.current && row.status === 'safe' && row.validUntil ? [Date.parse(row.validUntil)] : [])) : Infinity;
+  const previewExpiry = checkedSafety?.validUntil ? Date.parse(checkedSafety.validUntil) : Infinity;
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => {
+      const now = Math.max(Date.now(), nextExpiry);
+      if (previewExpiry <= now) setCheckedVersion(null);
+      setSnapshot(previous => previous && expireChecks(previous, now));
+    }, Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextExpiry, previewExpiry]);
+
+  // One timer covers every current file. Unchanged replies and the transition
+  // from pending to processing never restart the observation window.
+  const waitingChecks = selectedChecks && snapshot?.safety ? snapshot.safety.filter(row =>
+    row.current && (row.status === 'pending' || row.status === 'processing')).map(row => row.versionId).sort().join(',') : '';
+  const statusUnavailable = Boolean(waitingChecks && waitingChecks === delayedChecks);
+  const watchChecks = Boolean(waitingChecks && !questionUpload
+    && step === 'review' && !error && !busy && !returnedPickerId);
+  useEffect(() => {
+    if (!watchChecks || !previewCaseId || !spouseAccess || document.visibilityState !== 'visible') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const caseId = previewCaseId, { invitationId } = spouseAccess;
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout>;
+    let errors = 0;
+    const stop = () => { clearTimeout(timer); controller.abort(); };
+    const concealed = () => { if (document.visibilityState !== 'visible') stop(); };
+    const current = () => !signal.aborted && document.visibilityState === 'visible' && !pending.current;
+    function schedule() {
+      const delay = errors >= 3 ? 30_000 : practiceFileStatusDelay(Date.now() - started);
+      timer = setTimeout(() => { void read(); }, delay);
+    }
+    async function read() {
+      if (!current()) return;
+      try {
+        const value = await readPracticeFileStatus({ caseId, spouseInvitationId: invitationId }, signal);
+        if (!current()) return;
+        const next = documentSnapshot(value, true, spouseAccess);
+        if (!next.safety) {
+          throw new IntakeRequestError('FORBIDDEN', 403);
+        }
+        const updated = expireChecks(next, Date.now());
+        setCheckedVersion(open => open && updated.safety?.some(row => row.current && row.status === 'safe'
+          && row.versionId === open.versionId && row.preview?.id === open.previewId) ? open : null);
+        setSnapshot(updated);
+        setDelayedChecks('');
+        errors = 0;
+      } catch (failure) {
+        if (!current()) return;
+        if (failure instanceof IntakeRequestError && [401, 403].includes(failure.statusCode)) {
+          setCheckedVersion(null); setSnapshot(null); setError('denied');
+          return;
+        }
+        if (!(failure instanceof IntakeRequestError) || failure.statusCode < 500) {
+          setCheckedVersion(null); setSnapshot(null); setError('loadError');
+          return;
+        }
+        if (++errors >= 3) { setCheckedVersion(null); setDelayedChecks(waitingChecks); }
+      }
+      schedule();
+    }
+    schedule();
+    document.addEventListener('visibilitychange', concealed);
+    return () => { document.removeEventListener('visibilitychange', concealed); stop(); };
+  }, [previewCaseId, spouseAccess, waitingChecks, watchChecks]);
 
   useEffect(() => {
     if (!hasWalkthrough || !walkthroughApiPath || !walkthroughCaseId || step !== 'review') return;
@@ -947,6 +1051,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
   function chooseNativeFile() {
     if (configuredEntry && nativePicker && previewCaseId) {
       nativePicker.open({ caseId: previewCaseId, apiPath, target: { ...target }, caption, fromChecklist,
+        ...(spouseAccess ? { spouseInvitationId: spouseAccess.invitationId } : {}),
         replacesVersionId: replacementVersionId, step: 'confirm',
         accept: (part === 'whole' ? acceptedTypes : photoTypes).join(','), photoOnly: directW2 && part !== 'whole' });
       return;
@@ -1067,6 +1172,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
 
   function refreshFileStatus() {
     setCheckedVersion(null);
+    setDelayedChecks('');
     // Old status cannot authorize another preview while a new read is pending.
     setSnapshot(current => current?.safety === undefined ? current : { ...current, safety: [] });
     setLoadAttempt(attempt => attempt + 1);
@@ -1138,7 +1244,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(operation) });
       if (response.status === 403) {
         if (sessionBound && operation.operation === 'retry-upload') {
-          const updated = await readJointSnapshot(apiPath, controller.signal, normalDocuments).catch(() => null);
+          const updated = await readJointSnapshot(apiPath, controller.signal, normalDocuments, spouseAccess).catch(() => null);
           controller.signal.throwIfAborted();
           if (updated) {
             if (!updated.failedUpload) stepHeading.current?.focus({ preventScroll: true });
@@ -1156,7 +1262,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
       const receiptPending = response.status === 503 && (operation.operation === 'upload'
         || normalDocuments && operation.operation === 'retry-upload');
       if (!response.ok && !receiptPending) throw new Error('Practice action is unconfirmed');
-      const next = documentSnapshot(await response.json(), normalDocuments);
+      const next = documentSnapshot(await response.json(), normalDocuments, spouseAccess);
       controller.signal.throwIfAborted();
       if (receiptPending && next.failedUpload?.requestId !== operation.requestId) {
         throw new Error('Practice upload is unconfirmed');
@@ -1239,7 +1345,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     const reading = new AbortController(); pending.current = reading; setBusy('upload');
     setDirectUpload({ requestId: choice.id, target: choice.context.target, state: 'uploading' });
     try {
-      const fresh = await readJointSnapshot(apiPath, reading.signal, normalDocuments);
+      const fresh = await readJointSnapshot(apiPath, reading.signal, normalDocuments, spouseAccess);
       reading.signal.throwIfAborted();
       if (!nativePicker.isCurrent(choice)) return;
       const received = fresh.failedUpload?.requestId === choice.id
@@ -1358,8 +1464,9 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     const selected = rowFileTarget(group, number);
     clearFile(); addOpener.current = button;
     nativePicker.open({ caseId: previewCaseId, apiPath, target: selected, caption: rowFileCaption(selected),
+      ...(spouseAccess ? { spouseInvitationId: spouseAccess.invitationId } : {}),
       fromChecklist: 'upload', replacesVersionId: null, step: 'confirm', purpose: 'upload',
-      accept: (selected.kind === 'w2' && selected.part !== 'whole' ? photoTypes : acceptedTypes).join(','),
+      accept: spouseAccess ? 'application/pdf' : (selected.kind === 'w2' && selected.part !== 'whole' ? photoTypes : acceptedTypes).join(','),
       photoOnly: selected.kind === 'w2' && selected.part !== 'whole' });
   }
   function startCameraForTarget(selected: FileTarget, fileCaption: string, predecessor: string | null = null) {
@@ -1396,7 +1503,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     const person = spouse?.spouseName ? `${spouse.spouseName} · ` : '';
     if (source.type === 'employer') {
       const index = records?.employers?.findIndex(employer => employer.id === source.id) ?? -1;
-      if (index < 0) return `${person}${spouse ? labels.spouseW2 : labels.yourW2}`;
+      if (index < 0) return `${person}${spouse && !spouseAccess ? labels.spouseW2 : labels.yourW2}`;
       const name = records?.employers?.[index].name?.trim() || intakeLabels[locale].guided.employerNumber.replace('{number}', String(index + 1));
       return `${person}W-2 · ${name}`;
     }
@@ -1547,6 +1654,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
   }
 
   const receivedGroups = guided ? groups.filter(group => {
+    if (selectedChecks && group.requested) return false;
     if (configuredEntry && group.requested && (isRecentGroup(group) || directStateForGroup(group)
       || group.files.some(file => 'versionId' in file && file.versionId === recentDirectVersion))) return false;
     if (group.files.some(file => 'requestId' in file)) return false;
@@ -1565,7 +1673,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
     const historical = group.source ? !group.requested
       : (employers !== undefined || w2Requested === false) && group.kind === 'w2';
     const allowed = canSendFile(snapshot, group.kind, group.owner, spouseRecords);
-    const canAdd = canStartOrdinaryUpload(group.owner);
+    const canAdd = canStartOrdinaryUpload(group.owner) && (!spouseAccess || Boolean(nativePicker) && !group.files.length);
     const needsOtherFiler = !allowed && (!jointWalkthrough || canAdd || replacementFile?.owner === group.owner);
     const hasReceipt = group.files.some(file => 'versionId' in file);
     const receivedFiles = group.files.filter(file => 'versionId' in file);
@@ -1627,19 +1735,21 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
           <p>{labels.uploadedBy} · {labels.people[file.uploadedBy]}</p>
           <p data-joint-safety-state={hasDocumentSafety ? fileSafety(snapshot, file)?.status ?? 'pending' : undefined}
             role={hasDocumentSafety ? 'status' : undefined}>{hasDocumentSafety
-              ? fileSafety(snapshot, file)?.current === false ? labels.Safety.earlier : labels.Safety[fileSafety(snapshot, file)?.status ?? 'pending']
+              ? fileSafety(snapshot, file)?.current === false ? labels.Safety.earlier
+                : labels.Safety[fileSafety(snapshot, file)?.status ?? 'pending']
               : guided ? labels.reviewFileStatus : walkthrough?.versions.find(version => version.versionId === file.versionId)?.safety === 'simulated-safe'
             ? labels.walkthrough.safetyComplete : walkthroughTarget && file.versionId !== walkthrough?.currentVersionId
               ? labels.walkthrough.received : labels.safety}</p>
-          {hasDocumentSafety && <Button type='button' variant='secondary' data-joint-refresh-safety={file.versionId}
+          {hasDocumentSafety && !selectedChecks && <Button type='button' variant='secondary' data-joint-refresh-safety={file.versionId}
             disabled={busy !== null} onClick={refreshFileStatus}>{labels.Safety.refresh}</Button>}
-          {hasDocumentSafety && !historical && !error && fileSafety(snapshot, file)?.status === 'safe'
+          {hasDocumentSafety && !historical && !error && !statusUnavailable
+            && fileSafety(snapshot, file)?.status === 'safe'
             && fileSafety(snapshot, file)?.current === true && fileSafety(snapshot, file)?.preview && <Button
               type='button' variant='secondary' data-joint-view-checked={file.versionId} disabled={busy !== null}
               onClick={event => setCheckedVersion({ versionId: file.versionId, previewId: fileSafety(snapshot, file)!.preview!.id,
                 opener: event.currentTarget })}>
               {labels.Safety.preview}</Button>}
-          {hasDocumentSafety && !historical && allowed && fileSafety(snapshot, file)?.current === true && <>
+          {hasDocumentSafety && !spouseAccess && !historical && allowed && fileSafety(snapshot, file)?.current === true && <>
             <Button type='button' variant='secondary' data-joint-replace-current={file.versionId}
               data-w2-form={inline ? file.formNumber : undefined} data-w2-part={inline ? file.part : undefined}
               {...(inline && addTriggerProps(file.versionId, true))}
@@ -1710,7 +1820,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
               onClick={event => startRowFile(group, event.currentTarget, directTarget.formNumber)}>
               {labels.uploadFile}
             </Button>
-            {phone && <Button type='button' variant='secondary' data-joint-scan-page data-w2-scan={group.kind === 'w2' ? '' : undefined}
+            {phone && !spouseAccess && <Button type='button' variant='secondary' data-joint-scan-page data-w2-scan={group.kind === 'w2' ? '' : undefined}
               disabled={busy !== null} aria-label={`${labels.scanPage} · ${title}`} aria-describedby={titleId}
               onClick={event => startRowCamera(group, event.currentTarget, directTarget.formNumber)}>
               <Camera aria-hidden='true' className='size-4' />{labels.scanPage}
@@ -1782,8 +1892,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
           disabled={busy !== null} aria-describedby={titleId} onClick={() => void retryDirectFile()}>{intakeLabels[locale].retry}</Button>}
       </div>}
       {needsOtherFiler && <p data-joint-unavailable={group.owner} className='text-sm text-muted-foreground'>
-        {spouseRecords ? intakeAnswers?.guided?.joint?.uploadChoice === 'spouse'
-          ? intakeLabels[locale].guided.joint.selfUploadPending : labels.spousePermissionPending
+        {spouseRecords ? permissionHelp(group.kind)
           : group.kind === 'w2' && snapshot.actor === 'primary' ? labels.spouseCanSend : labels.spouseMustSend}
       </p>}
       {group.source?.type === 'business' && group.requested && group.source.record === 'income' && <>
@@ -1792,7 +1901,9 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
           && <p data-guided-business-no-1099 className='text-sm text-muted-foreground'>{labels.noBusiness1099}</p>}
       </>}
       {guided ? <>
-        {hasReceipt && <>
+        {hasReceipt && selectedChecks && !historical
+          ? <ul className='grid min-w-0 list-none gap-2'>{receivedFiles.map(renderFile)}</ul>
+          : hasReceipt && <>
           <IntakeDisclosure data-joint-receipt-details className='guided-document-receipts group/receipts min-w-0'>
             <summary data-joint-receipt-details-toggle aria-label={`${labels.receiptDetails} · ${title}`}
               className='flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden'>
@@ -1833,6 +1944,11 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
         </DialogContent>
       </Dialog>}
     {!questionUpload && step !== 'confirm' && operationError}
+    {!questionUpload && step === 'review' && selectedChecks && (statusUnavailable || error === 'loadError') && <div className='grid justify-items-start gap-2'>
+      {statusUnavailable && <p className='account-status' role='status'>{labels.Safety.delayed}</p>}
+      <Button type='button' variant='secondary' data-joint-refresh-safety
+        disabled={busy !== null} onClick={refreshFileStatus}>{labels.Safety.refresh}</Button>
+    </div>}
     {step === 'review' && validation && <p id={validationId} data-joint-validation role='alert' className='account-status' data-tone='error'>{labels.validation[validation]}</p>}
     {!questionUpload && !snapshot && (error
       ? <Button variant='secondary' onClick={() => { setError(null); setLoadAttempt(attempt => attempt + 1); }}>{labels.reload}</Button>
@@ -2086,7 +2202,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
           <div data-joint-review-layout={standalone && step !== 'camera' ? '' : undefined} className='min-w-0'>
             <div data-joint-checklist-column={standalone ? '' : undefined} className='grid min-w-0 gap-2'>
               {standalone && <h2 data-joint-checklist-heading className='font-semibold'>{labels.documents.checklist}</h2>}
-              {configuredEntry && nativePicker && <p id={`${checklistTitleId}-upload-hint`}
+              {configuredEntry && nativePicker && (!spouseAccess || snapshot.items.length === 0) && <p id={`${checklistTitleId}-upload-hint`}
                 className='text-sm text-muted-foreground'>{labels.uploadFileHint}</p>}
               <ul id='practice-joint-checklist' className={guided ? 'guided-document-cards grid min-w-0 gap-3' : 'grid gap-2'}>
                 {visibleGroups.map(renderGroup)}
@@ -2125,7 +2241,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
               </section>}
               <div className='account-action-row' data-joint-checklist-footer={standalone ? '' : undefined}>
                 {standalone && <p data-joint-sample-only className='text-sm text-muted-foreground'>{labels.sampleOnly}</p>}
-                {!hasWalkthrough && <Button data-joint-add-document variant='secondary' disabled={busy !== null}
+                {!hasWalkthrough && !spouseAccess && <Button data-joint-add-document variant='secondary' disabled={busy !== null}
                   {...addTriggerProps('another-document')} onClick={event => {
                   if (!recordAddOpener('another-document', event.currentTarget)) return;
                   resetDocument(guided ? 'primary' : snapshot.actor);
@@ -2177,6 +2293,7 @@ export function IntakeDocuments({ apiPath, locale, standalone = false, sessionBo
       {dialogHost && previewCaseId && checkedVersion && checkedFile && checkedSafety?.status === 'safe' && checkedSafety.current === true
         && checkedSafety.preview?.id === checkedVersion.previewId && <CheckedDocumentPreview
           key={`${checkedVersion.versionId}:${checkedVersion.previewId}`} caseId={previewCaseId} safety={checkedSafety}
+          spouseInvitationId={spouseAccess?.invitationId}
           labels={labels} title={checkedFile.source?.type === 'employer'
             ? [sourceTitle(checkedFile.source), labels.formNumber.replace('{number}', String(checkedFile.formNumber)),
               w2FileLabel(labels, checkedFile.part, checkedFile.contentType)].join(' · ')

@@ -639,6 +639,7 @@
       }
     },
     "Safety": {
+      "delayed": "Hatukuweza kupata taarifa za hivi karibuni za ukaguzi wa faili. Tutajaribu tena kiotomatiki.",
       "pending": "Faili linasubiri ukaguzi.",
       "processing": "Tunakagua faili hili…",
       "safe": "Ukaguzi wa faili umekamilika.",

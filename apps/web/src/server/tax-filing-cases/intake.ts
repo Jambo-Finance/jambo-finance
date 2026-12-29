@@ -62,6 +62,7 @@ export type IntakePolicy = TaxFilingCaseOperationPolicy & {
   ordinaryReview?: OrdinaryIntakeReviewAdapter;
   jointReplacement?: JointReplacementRuntime;
   publishStaffHandoff?: PublishOrdinaryStaffHandoff;
+  developmentDraft?: import('./preparation-pickup').DevelopmentDraftTarget;
   /** Server-configured retained cases cannot fall back to the basic editor. */
   suspendedGuidedCaseIds?: readonly string[];
   /** Exact local setup for the verified pilot account's first draft. */
@@ -794,7 +795,8 @@ async function replay(actor: IntakeActor, requestId: string, operation: CommandR
     { actorUserId: actor.actor.userId, requestId }, { required: questionsOnly && command.payloadHash === payloadHash }) : frozen;
   return { viewerUserId: actor.actor.userId, intake: questionsOnly ? questionsOnlyIntakeEligible(intake) ? projectQuestionsOnlyIntake(intake) : frozen : intake };
 }
-async function receipt(context: IntakeContext, requestId: string, operation: CommandRow['operation'], payloadHash: string, intake: IntakeRecord,
+type ReceiptContext = Pick<IntakeContext, 'transaction' | 'actor' | 'guided'>;
+async function receipt(context: ReceiptContext, requestId: string, operation: CommandRow['operation'], payloadHash: string, intake: IntakeRecord,
   audit?: typeof auditEvent.$inferInsert) {
   const command = context.transaction.insert(taxFilingCaseIntakeCommand).values({ actorUserId: context.actor.userId, requestId,
     operation, payloadHash, taxFilingCaseId: intake.taxFilingCaseId, resultRevision: intake.revision,
@@ -1325,6 +1327,56 @@ export function assertCurrentUploadSource(intake: IntakeRecord, document: Pick<G
     && requirement.source.personId === source.personId)) changed();
 }
 
+async function commitUploadReceipt(context: ReceiptContext, intake: IntakeRecord, documentReceipt: GuidedDocumentReceipt,
+  requestId: string, payloadHash: string) {
+  const retained = intake.documentReceipts ?? [];
+  const existing = retained.find(document => document.versionId === documentReceipt.versionId);
+  if (existing && canonicalGuidedJson(existing) !== canonicalGuidedJson(documentReceipt)) changed();
+  const next: IntakeRecord = { ...intake, documentReceipts: existing ? retained : [...retained, documentReceipt] };
+  if (!isGuidedDocumentReceipts(next.documentReceipts)
+    || Buffer.byteLength(canonicalGuidedJson(next), 'utf8') > guidedIntakeMaximumBytes - 2_048) {
+    fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  }
+  await saveGuidedIntake(context.transaction, next);
+  // Keep the actual actor and session even when the represented person is the other adult.
+  await context.transaction.insert(auditEvent).values({ actorKind: 'user', actorUserId: context.actor.userId,
+    actorSessionId: context.actor.sessionId, subjectUserId: context.actor.userId, taxFilingCaseId: intake.taxFilingCaseId,
+    resourceId: documentReceipt.versionId, action: 'intake.saved', requestId,
+    previousRevision: intake.revision, revision: intake.revision });
+  await receipt(context, requestId, 'save', payloadHash, next);
+}
+
+/** Spouse-only admission retains the lock through the write. A retry can return
+ * its own receipt but never the primary's saved command snapshot or answers. */
+export async function recordDevelopmentSpouseUpload(headers: Headers, guided: GuidedIntakeAdapter,
+  caseId: string, invitationId: string, requestId: string,
+  receive: (context: { transaction: TaxFilingCaseTransaction; intake: IntakeRecord; viewer: ActorContext['actor'];
+    personBindingHash: string }) => Promise<GuidedDocumentReceipt>): Promise<IntakeUploadReceiptResult> {
+  const mock = mockIntakeReview(guided), target = mock?.developmentDraft;
+  if (!target || target.taxFilingCaseId !== caseId || !mock?.documentSafetyPredicate) forbidden();
+  const { withDevelopmentSpouseDocuments } = await import('./intake-spouse-invitations');
+  return withDevelopmentSpouseDocuments(headers, target, identifier(invitationId), true, async context => {
+    const { transaction, intake, viewer } = context;
+    const documentReceipt = await receive(context);
+    if (!isGuidedDocumentReceipts([documentReceipt]) || documentReceipt.owner !== 'spouse'
+      || documentReceipt.uploadedBy !== 'spouse' || !documentReceipt.source?.personId
+      || documentReceipt.source.personId !== intake.answers.guided?.joint?.spouseId) forbidden();
+    assertCurrentUploadSource(intake, documentReceipt);
+    const payloadHash = digest(['record-upload', caseId, requestId, canonicalGuidedJson(documentReceipt)]);
+    const [previous] = await transaction.select({ hash: taxFilingCaseIntakeCommand.payloadHash,
+      operation: taxFilingCaseIntakeCommand.operation, caseId: taxFilingCaseIntakeCommand.taxFilingCaseId })
+      .from(taxFilingCaseIntakeCommand).where(and(eq(taxFilingCaseIntakeCommand.actorUserId, viewer.userId),
+        eq(taxFilingCaseIntakeCommand.requestId, identifier(requestId))));
+    if (previous) {
+      if (previous.caseId !== caseId || previous.operation !== 'save' || previous.hash !== payloadHash
+        || !intake.documentReceipts?.some(file => canonicalGuidedJson(file) === canonicalGuidedJson(documentReceipt))) changed();
+    } else {
+      await commitUploadReceipt({ transaction, actor: viewer, guided }, intake, documentReceipt, requestId, payloadHash);
+    }
+    return { viewerUserId: viewer.userId, taxFilingCaseId: caseId, documentReceipt };
+  });
+}
+
 /** Records one verified completed mock upload independently of answer Save.
  * The native answer revision and every earlier receipt remain unchanged. */
 export async function recordOwnIntakeUpload(headers: Headers, value: unknown,
@@ -1366,23 +1418,7 @@ export async function recordOwnIntakeUpload(headers: Headers, value: unknown,
       const retained = previous.intake.documentReceipts?.find(document => document.versionId === documentReceipt.versionId);
       if (!retained || canonicalGuidedJson(retained) !== serializedReceipt) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
     } else {
-      const retained = intake.documentReceipts ?? [];
-      const existing = retained.find(document => document.versionId === documentReceipt.versionId);
-      if (existing && canonicalGuidedJson(existing) !== serializedReceipt) changed();
-      const next: IntakeRecord = { ...intake,
-        documentReceipts: existing ? retained : [...retained, documentReceipt] };
-      if (!isGuidedDocumentReceipts(next.documentReceipts)
-        || Buffer.byteLength(canonicalGuidedJson(next), 'utf8') > guidedIntakeMaximumBytes - 2_048) {
-        fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
-      }
-      await saveGuidedIntake(actor.transaction, next);
-      // Existing schema keeps the established intake.saved action. The file
-      // version and namespaced command distinguish this receipt-only event.
-      await actor.transaction.insert(auditEvent).values({ actorKind: 'user', actorUserId: actor.actor.userId,
-        actorSessionId: actor.actor.sessionId, subjectUserId: actor.actor.userId, taxFilingCaseId,
-        resourceId: documentReceipt.versionId, action: 'intake.saved', requestId,
-        previousRevision: intake.revision, revision: intake.revision });
-      await receipt(context, requestId, 'save', payloadHash, next);
+      await commitUploadReceipt(context, intake, documentReceipt, requestId, payloadHash);
     }
     // The independent mock file store must recheck its current grant and exact
     // bytes at completion; a formerly allowed upload is not an authorization.

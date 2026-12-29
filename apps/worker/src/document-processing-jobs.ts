@@ -5,6 +5,7 @@ import { Client, type Pool, type PoolClient } from 'pg';
 export type DocumentProcessingTask = Readonly<{ caseId: string; versionId: string; attemptId: string }>;
 export type DocumentProcessingPorts = Readonly<{
   reconcile(signal: AbortSignal): Promise<boolean>;
+  renewExpired?(signal: AbortSignal): Promise<boolean>;
   process(task: DocumentProcessingTask, claim: Readonly<{ jobId: string; retryCount: number }>,
     remainingMilliseconds: number, signal: AbortSignal): Promise<void>;
 }>;
@@ -128,6 +129,8 @@ export function createDocumentProcessingJobs(options: Readonly<{
   const { queueName } = options.policy;
   const concurrency = options.concurrency ?? 1;
   const owner = Symbol();
+  const renewExpired = options.ports.renewExpired?.bind(options.ports);
+  if (renewExpired && queueName !== hostedQueueName) throw unavailable();
   const reconcile = options.ports.reconcile.bind(options.ports), processTask = options.ports.process.bind(options.ports);
 
   const activeAttemptIds = () => [...activeCallbacks.values()].filter((id): id is string => id !== null);
@@ -237,14 +240,16 @@ export function createDocumentProcessingJobs(options: Readonly<{
         if (job) requireCallbackSlot(job.data.versionId, job.id);
       });
     },
-    async reconcile(signal: AbortSignal): Promise<boolean> {
+    async reconcile(signal: AbortSignal, idle = false): Promise<boolean> {
       active(signal);
+      const work = idle ? renewExpired : reconcile;
+      if (!work) return false;
       const release = enterCallback(null);
       const stop = new AbortController();
       const timer = setTimeout(() => stop.abort(), fixed.processorBudgetMilliseconds);
       const child = AbortSignal.any([signal, stop.signal]);
       let settled = false;
-      const pending = Promise.resolve().then(() => { active(child); return reconcile(child); })
+      const pending = Promise.resolve().then(() => { active(child); return work(child); })
         .then(value => { settled = true; return value; }, () => { settled = true; throw unavailable(); });
       try {
         const result = await bounded(pending, child); active(child);

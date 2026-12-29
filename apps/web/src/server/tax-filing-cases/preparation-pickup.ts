@@ -18,6 +18,16 @@ import { accessDenied, accountId, changed, inputObject, lockTaxFilingCase, uuid 
 
 export const preparationOperations = ['pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign'] as const;
 export type PreparationOperation = typeof preparationOperations[number];
+export type DevelopmentDraftTarget = Readonly<{
+  hostedSpouseStoreId?: string;
+  taxFilingCaseId: string;
+  primaryUserId: string;
+  spouseUserId: string;
+  operatorUserId: string;
+  operatorMembershipRevision: number;
+  officerUserId: string;
+  officerMembershipRevision: number;
+}>;
 export type OrdinaryPreparationPickupPolicy = Readonly<{
   approvalId?: string;
   developmentCaseId?: string;

@@ -447,7 +447,18 @@ describe('Document processing jobs', () => {
 
     for (const [index, fixture] of [local, hosted].entries()) {
       selected = [policy, hostedPolicy][index];
-      await drain(fixture.ports);
+      const before = drains.length;
+      let renewals = 0;
+      const renewExpired = async signal => {
+        signal.throwIfAborted();
+        assert.ok(drains.slice(before).some(Boolean), 'Report readiness after an empty fetch before renewing');
+        assert.ok(operations.some(([action]) => action === 'claim'));
+        renewals++;
+        return true;
+      };
+      if (!index) assert.throws(() => local.create({ ports: { ...fixture.ports, renewExpired } }), /unavailable/);
+      await drain(index ? { ...fixture.ports, renewExpired } : fixture.ports);
+      assert.equal(renewals, index);
       assert.ok(operations.some(([action]) => action === 'claim'));
       assert.ok(operations.some(([action]) => action === 'supervise'));
       assert.ok(operations.some(([action]) => action === 'observe'));

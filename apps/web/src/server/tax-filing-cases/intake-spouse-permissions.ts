@@ -13,6 +13,7 @@ import { getGuidedDocumentRequirements, getJointSpouseBinding } from '../../feat
 import { withWorkspaceActor, type WorkspaceContext } from '../staff-workspace/access';
 import { object, revision, text, uuid } from '../staff-workspace/validation';
 import { withOwnIntakeRead, type IntakePolicy } from './intake';
+import type { DevelopmentDraft } from './intake-spouse-invitations';
 import { readGuidedIntake } from './intake-guided';
 import { assertIntakeReviewGrant } from './intake-submissions';
 import { lockTaxFilingCase, type TaxFilingCaseTransaction } from './transactions';
@@ -54,15 +55,28 @@ function project(row: PermissionRow | undefined, binding: NonNullable<ReturnType
 
 /** Call only with the owning case row locked. Append/revoke writers take its
  * UPDATE lock, so a current SHARE/UPDATE read remains valid through completion. */
-export async function hasMockSpouseUploadPermission(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string): Promise<boolean> {
-  return (await readMockSpouseUploadAuthority(transaction, intake, userId)) !== null;
+export async function hasMockSpouseUploadPermission(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string,
+  target?: DevelopmentDraft): Promise<boolean> {
+  return (await readMockSpouseUploadAuthority(transaction, intake, userId, target)) !== null;
 }
 /** Captures one current append-only authority revision for a protected read.
  * A revoked/replaced grant cannot be silently adopted after an off-transaction wait. */
-export async function readMockSpouseUploadAuthority(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string) {
+export async function readMockSpouseUploadAuthority(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string,
+  target?: DevelopmentDraft) {
   const binding = mockSpousePersonBinding(intake);
   if (!binding || !primaryChannel(intake)) return null; // v1/v2 never need the new table.
   const row = await latest(transaction, intake.taxFilingCaseId, binding.spousePersonId, userId);
+  if (target?.taxFilingCaseId === intake.taxFilingCaseId) {
+    if (userId !== target.primaryUserId || row && !project(row, binding, true)?.active) return null;
+    const { developmentDocumentAccess } = await import('./intake-spouse-invitations');
+    try {
+      const access = await developmentDocumentAccess(transaction, target, 'primary');
+      return access.personBindingHash === binding.personBindingHash ? access : null;
+    } catch (error) {
+      if (error instanceof APIError && error.statusCode === 403) return null;
+      throw error;
+    }
+  }
   if (!row || project(row, binding, true)?.active !== true) return null;
   return { id: row.id, sequence: row.sequence, personBindingHash: binding.personBindingHash,
     predicate: sql<boolean>`EXISTS (SELECT 1 FROM ${permission} WHERE ${permission.id} = ${row.id}
@@ -74,17 +88,17 @@ export async function readMockSpouseUploadAuthority(transaction: TaxFilingCaseTr
           AND newer.grantee_user_id = ${userId} AND newer.sequence > ${row.sequence}))` };
 }
 export async function assertMockSpouseUploadPermission(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string,
-  stored: { spousePersonId: string; personBindingHash?: string }): Promise<void> {
+  stored: { spousePersonId: string; personBindingHash?: string }, target?: DevelopmentDraft): Promise<void> {
   const binding = mockSpousePersonBinding(intake);
   if (!binding || stored.spousePersonId !== binding.spousePersonId
     || stored.personBindingHash !== undefined && stored.personBindingHash !== binding.personBindingHash
-    || !await hasMockSpouseUploadPermission(transaction, intake, userId)) forbidden();
+    || !await hasMockSpouseUploadPermission(transaction, intake, userId, target)) forbidden();
 }
 export function readOwnMockSpousePermission(headers: Headers, taxFilingCaseId: string, policy: IntakePolicy) {
   return withOwnIntakeRead(headers, taxFilingCaseId, policy, async ({ transaction, intake, userId }) => {
     const binding = mockSpousePersonBinding(intake);
     return { viewerUserId: userId, intake, binding,
-      onBehalfAllowed: binding ? await hasMockSpouseUploadPermission(transaction, intake, userId) : false };
+      onBehalfAllowed: binding ? await hasMockSpouseUploadPermission(transaction, intake, userId, policy.developmentDraft) : false };
   });
 }
 

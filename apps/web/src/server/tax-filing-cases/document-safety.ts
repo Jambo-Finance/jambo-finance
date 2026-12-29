@@ -71,21 +71,30 @@ export async function registerDocumentVersion(transaction: TaxFilingCaseTransact
   }
 }
 
-function projection(file: GuidedDocumentReceipt, source: Version, saved: Result | null,
-  active: boolean, processing: boolean, selected: boolean, run: Attempt | null): IntakeDocumentSafety {
+function projection(file: GuidedDocumentReceipt, row: DocumentSafetyRow): IntakeDocumentSafety {
+  const { source, outcome: saved, run, draftExpired } = row;
+  const selected = row.selectedVersion === file.versionId;
   const fallback = { ...pending(file), current: selected };
-  if (!saved) return processing ? { ...fallback, status: 'processing' } : run
+  if (!saved) return row.processing === true ? { ...fallback, status: 'processing' } : run
     ? { ...fallback, status: 'failed', reason: 'timeout', checkedAt: run.deadlineAt.toISOString() } : fallback;
   const checkedAt = saved.checkedAt.toISOString();
   if (saved.outcome === 'safe') {
     const pages = derivatives(saved.derivativeManifest);
-    if (!selected || !active || !pages || !evidence(saved.provenance, source, pages)
+    if (!selected || (row.active !== true && draftExpired !== true) || !pages || !evidence(saved.provenance, source, pages)
       || Date.parse(saved.provenance.scanner.signatureVerifiedAt) > saved.checkedAt.getTime()
       || Date.parse(saved.provenance.scanner.signaturePublishedAt) > saved.checkedAt.getTime()
       || saved.checkedAt.getTime() - Date.parse(saved.provenance.scanner.signaturePublishedAt) > 86_400_000) {
       return { ...fallback, status: 'failed', reason: 'unavailable', checkedAt };
     }
-    return { ...fallback, status: 'safe', checkedAt, preview: { id: saved.attemptId, pageCount: pages.length, contentType: 'image/png' } };
+    // Only the selected Mac helper renews expired clean results. Its worker
+    // checks the attempt chain and newer signed definitions before a new scan.
+    if (draftExpired === true) {
+      if (saved.reason === 'clean' && run && Number.isSafeInteger(run.attemptNumber) && run.attemptNumber > 0
+        && object(source.sourceMetadata) && source.sourceMetadata.custody === undefined) return fallback;
+      return { ...fallback, status: 'failed', reason: 'unavailable', checkedAt };
+    }
+    return { ...fallback, status: 'safe', checkedAt, ...(draftExpired === false ? { validUntil: saved.validUntil.toISOString() } : {}),
+      preview: { id: saved.attemptId, pageCount: pages.length, contentType: 'image/png' } };
   }
   const reason = saved.reason;
   return saved.outcome === 'blocked' && ['unsupported', 'encrypted', 'malware'].includes(reason)
@@ -99,25 +108,30 @@ function selectDocumentSafetyRows<Extra extends Record<string, SQL>>(transaction
     active: sql<boolean>`${result.validUntil} > clock_timestamp() AND ${result.checkedAt} <= clock_timestamp()`,
     processing: sql<boolean>`${attempt.deadlineAt} > clock_timestamp()`, ...extra })
     .from(version).leftJoin(current, and(eq(current.taxFilingCaseId, version.taxFilingCaseId), eq(current.documentId, version.documentId)))
-    .leftJoin(attempt, eq(attempt.versionId, version.id)).leftJoin(result, eq(result.attemptId, attempt.id))
+    // Look up the newest attempt using the unique version/number index.
+    // Select it before joining results so an unfinished scan hides old pages.
+    .leftJoin(attempt, and(eq(attempt.versionId, version.id), eq(attempt.attemptNumber, sql<number>`(
+      SELECT newest.attempt_number FROM tax_filing_case_document_processing_attempt newest
+      WHERE newest.version_id = ${version.id} ORDER BY newest.attempt_number DESC LIMIT 1)`)))
+    .leftJoin(result, eq(result.attemptId, attempt.id))
     .where(and(eq(version.taxFilingCaseId, uuid(caseId)), inArray(version.id, files.map(file => file.versionId))))
     .orderBy(desc(attempt.attemptNumber));
 }
 
 type DocumentSafetyRow = Readonly<{ source: Version; run: Attempt | null; outcome: Result | null;
-  selectedVersion: string | null; active: boolean; processing: boolean }>;
+  selectedVersion: string | null; active: boolean; processing: boolean; draftExpired?: boolean }>;
 
 function projectDocumentSafety(caseId: string, files: readonly GuidedDocumentReceipt[],
   rows: readonly DocumentSafetyRow[]): readonly IntakeDocumentSafety[] {
   const states = files.map(file => {
-    // The query puts the latest attempt first, including attempts without a result.
+    // The latest attempt may not yet have a result.
     const row = rows.find(candidate => candidate.source.id === file.versionId);
     if (!row) return pending(file);
     if (!sameVersion(row.source, caseId, file)) unavailable();
     const saved = row.outcome;
     if (saved && (saved.policySha256 !== documentSafetyPolicySha256 || saved.sourceSha256 !== file.receipt.sha256
       || saved.sourceBindingSha256 !== row.source.sourceBindingSha256)) unavailable();
-    return projection(file, row.source, saved, row.active === true, row.processing === true, row.selectedVersion === file.versionId, row.run);
+    return projection(file, row);
   });
   if (!isIntakeDocumentSafety(states, files)) unavailable();
   return states;
@@ -127,10 +141,84 @@ function projectDocumentSafety(caseId: string, files: readonly GuidedDocumentRec
  * A later attempt dominates an earlier result: failed/restarted processing never
  * falls back to an older safe row. Historical receipt JSON stays untouched. */
 export async function readDocumentSafety(transaction: TaxFilingCaseTransaction, caseId: string,
-  files: readonly GuidedDocumentReceipt[]): Promise<readonly IntakeDocumentSafety[]> {
+  files: readonly GuidedDocumentReceipt[],
+  developmentDraft?: Pick<import('./preparation-pickup').DevelopmentDraftTarget, 'taxFilingCaseId'>): Promise<readonly IntakeDocumentSafety[]> {
   if (!isGuidedDocumentReceipts(files)) invalidInput();
   if (!files.length) return [];
-  return projectDocumentSafety(caseId, files, await selectDocumentSafetyRows(transaction, caseId, files, {}));
+  const rows = developmentDraft?.taxFilingCaseId === caseId
+    ? await selectDocumentSafetyRows(transaction, caseId, files, { draftExpired: sql<boolean>`${result.validUntil} <= clock_timestamp()` })
+    : await selectDocumentSafetyRows(transaction, caseId, files, {});
+  return projectDocumentSafety(caseId, files, rows);
+}
+
+type HostedSpouse = Readonly<{ hostedSpouseStoreId: string; spouseUserId: string }>;
+type SubmittedSpouse = Readonly<{ hostedSpouseStoreId?: string; spouseUserId: string;
+  spousePersonId: string; personBindingHash: string }>;
+
+/** The rehearsal admits only the spouse's own, first whole W-2 from this
+ * store. A matching filename or a receipt supplied by the browser is insufficient. */
+function hostedSpouseSource(source: Version, caseId: string, file: GuidedDocumentReceipt, target: HostedSpouse) {
+  const metadata = source.sourceMetadata;
+  if (!sameVersion(source, caseId, file) || source.storageReference !== source.uploadRequestId
+    || source.uploaderUserId !== target.spouseUserId || file.kind !== 'w2' || file.owner !== 'spouse'
+    || file.uploadedBy !== 'spouse' || file.contentType !== 'application/pdf' || file.part !== 'whole'
+    || file.formNumber !== 1 || file.source?.type !== 'employer' || file.source.record !== 'w2'
+    || !file.source.personId || !object(metadata) || metadata.replacesVersionId !== null
+    || typeof metadata.spousePersonBindingHash !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.spousePersonBindingHash)
+    || !object(metadata.custody) || metadata.custody.provider !== 's3-intake'
+    || metadata.custody.storeId !== target.hostedSpouseStoreId) unavailable();
+  return metadata.spousePersonBindingHash;
+}
+
+// After Send, both completeness and direct preview use the submitted spouse
+// identity. The invitation may have expired since the spouse uploaded the file.
+function assertSubmittedSpouseFile(source: Version, caseId: string, file: GuidedDocumentReceipt,
+  pages: readonly DocumentDerivative[], spouse?: SubmittedSpouse) {
+  if (!spouse?.hostedSpouseStoreId || file.source?.personId !== spouse.spousePersonId
+    || pages.some(page => page.custody?.provider !== 's3-intake' || page.custody.storeId !== spouse.hostedSpouseStoreId)
+    || hostedSpouseSource(source, caseId, file, { hostedSpouseStoreId: spouse.hostedSpouseStoreId,
+      spouseUserId: spouse.spouseUserId }) !== spouse.personBindingHash) unavailable();
+}
+
+/** Called under the admitted draft lock. Verify the accepted invitation again
+ * in the same read as the current version. Never return a storage locator. */
+export async function readHostedSpouseReceipt(transaction: TaxFilingCaseTransaction, caseId: string,
+  receipt: GuidedDocumentReceipt, target: HostedSpouse, access: { personBindingHash: string; predicate: SQL<boolean> }) {
+  const file = checkedFile(receipt);
+  const [row] = await transaction.select({ source: version }).from(version)
+    .innerJoin(current, and(eq(current.taxFilingCaseId, version.taxFilingCaseId),
+      eq(current.documentId, version.documentId), eq(current.versionId, version.id)))
+    .where(and(eq(version.taxFilingCaseId, uuid(caseId)), eq(version.id, file.versionId),
+      eq(version.uploaderUserId, target.spouseUserId), access.predicate));
+  if (!row || hostedSpouseSource(row.source, caseId, file, target) !== access.personBindingHash) unavailable();
+  return { uploadRequestId: row.source.uploadRequestId, documentReceipt: file, spousePersonBindingHash: access.personBindingHash };
+}
+
+// A renewed scan has a new attempt ID. The selected practice completeness
+// receipt must still bind every original and every displayed page. The caller
+// independently rechecks the latest attempt, time and grants at completion.
+export async function readDevelopmentReviewSafety(transaction: TaxFilingCaseTransaction, caseId: string,
+  files: readonly GuidedDocumentReceipt[], spouse?: SubmittedSpouse) {
+  if (!files.length || !isGuidedDocumentReceipts(files)) invalidInput();
+  const rows = await selectDocumentSafetyRows(transaction, caseId, files, {});
+  const safety = projectDocumentSafety(caseId, files, rows);
+  let hostedSeen = false;
+  const checkedPages = safety.map((state, index) => {
+    const current = rows.find(row => row.source.id === state.versionId);
+    if (!current?.outcome || !state.current || state.status !== 'safe' || !state.preview
+      || current.outcome.attemptId !== state.preview.id || !object(current.source.sourceMetadata)) unavailable();
+    const pages = derivatives(current.outcome.derivativeManifest);
+    if (!pages || pages.length !== state.preview.pageCount) unavailable();
+    if (current.source.sourceMetadata.custody !== undefined) {
+      if (hostedSeen) unavailable();
+      assertSubmittedSpouseFile(current.source, caseId, files[index], pages, spouse);
+      hostedSeen = true;
+    }
+    return { versionId: state.versionId, source: current.outcome.sourceBindingSha256,
+      sha256: state.sha256, policy: current.outcome.policySha256,
+      pages: pages.map(({ page, sha256, sizeBytes, contentType }) => ({ page, sha256, sizeBytes, contentType })) };
+  });
+  return { safety, checkedPages };
 }
 
 /** Group the candidate safety rows and selected page's live grant. After the
@@ -139,6 +227,7 @@ export async function readDocumentSafety(transaction: TaxFilingCaseTransaction, 
 export async function readPreparationDocumentPreviewEvidence(transaction: TaxFilingCaseTransaction, caseId: string,
   files: readonly GuidedDocumentReceipt[], input: Readonly<{
     versionId: string; previewId: string; page: number; userId: string; membershipRevision: number;
+    developmentSpouse?: SubmittedSpouse;
   }>): Promise<{ safety: readonly IntakeDocumentSafety[]; readPreview(): { derivative: DocumentDerivative; previewGrantId: string } }> {
   if (!isGuidedDocumentReceipts(files)) invalidInput();
   if (!files.length) return { safety: [], readPreview: unavailable };
@@ -156,7 +245,13 @@ export async function readPreparationDocumentPreviewEvidence(transaction: TaxFil
     if (!latest?.outcome || selected?.status !== 'safe' || selected.preview?.id !== input.previewId
       || latest.previewGrantIds.length !== 1) unavailable();
     if (!Number.isInteger(input.page) || input.page < 1 || input.page > documentSafetyPolicy.maximumPages) invalidInput();
-    return { derivative: projectDocumentDerivative(latest.source, latest.outcome, input.page), previewGrantId: latest.previewGrantIds[0] };
+    const derivative = projectDocumentDerivative(latest.source, latest.outcome, input.page);
+    if (input.developmentSpouse && derivative.custody) {
+      const file = files.find(item => item.versionId === input.versionId);
+      if (!file) unavailable();
+      assertSubmittedSpouseFile(latest.source, caseId, file, [derivative], input.developmentSpouse);
+    }
+    return { derivative, previewGrantId: latest.previewGrantIds[0] };
   } };
 }
 
@@ -281,8 +376,8 @@ export function documentPreviewGrantPredicate(grantId: string, input: Readonly<{
 
 /** Server-owned application composition. Upload receipts cannot supply or
  * select this service. No worker credentials, processing or byte release here. */
-export function createIntakeDocumentSafetyService({ wakeAfterCommit = false, processingStoreId }: {
-  wakeAfterCommit?: boolean; processingStoreId?: string;
+export function createIntakeDocumentSafetyService({ wakeAfterCommit = false, processingStoreId, developmentDraftCaseId }: {
+  wakeAfterCommit?: boolean; processingStoreId?: string; developmentDraftCaseId?: string;
 } = {}) {
   return Object.freeze({
     async registerDocumentVersion(transaction: TaxFilingCaseTransaction,
@@ -290,7 +385,9 @@ export function createIntakeDocumentSafetyService({ wakeAfterCommit = false, pro
       await registerDocumentVersion(transaction, input);
       await enqueueDocumentProcessing(transaction, { caseId: input.taxFilingCaseId,
         versionId: input.documentReceipt.versionId, attemptId: input.documentReceipt.versionId },
-      { wakeMailWorker: !wakeAfterCommit, processingStoreId });
+      // Only the selected draft has its own post-commit scanner notification.
+      // Other cases in the same runtime still use the regular worker.
+      { wakeMailWorker: !wakeAfterCommit && input.taxFilingCaseId !== developmentDraftCaseId, processingStoreId });
     },
     readDocumentSafety, readReplacementDocument, assertDocumentWriteSlot, assertDocumentSubject,
     readDocumentDerivative, documentSafetyPredicate,

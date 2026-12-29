@@ -40,6 +40,7 @@ export type IntakeFilePickerContext = {
   purpose?: 'upload';
   /** Presentation binding only. The caller must re-read this exact native request before using a File. */
   replacementRequestId?: string;
+  spouseInvitationId?: string;
   fileRequest?: Readonly<{ requestId: string; slotId: string }>;
 };
 export type IntakeFilePickerSelection = {
@@ -114,6 +115,19 @@ export function createIntakeFilePicker(controller: ClientAccountController) {
       && routing.locales.some(locale => window.location.pathname === `/${locale}${path}`);
   }
 
+  function spouseUploadMatchesAddress(context: IntakeFilePickerContext) {
+    const { caseId, spouseInvitationId, target } = context;
+    if (!spouseInvitationId || !isUuidV4(spouseInvitationId) || !isUuidV4(caseId)
+      || context.fileRequest || context.replacementRequestId !== undefined || target.owner !== 'spouse'
+      || context.purpose !== 'upload' || context.replacesVersionId !== null || context.accept !== 'application/pdf'
+      || target.kind !== 'w2' || target.part !== 'whole' || target.formNumber !== 1 || target.source?.type !== 'employer'
+      || !target.source.personId || !isUuidV4(target.source.personId) || !isUuidV4(target.source.id)) return false;
+    const path = clientCaseIntakePath(caseId);
+    return context.apiPath === `/api/account/intake/documents?caseId=${caseId}&spouseInvitationId=${spouseInvitationId}`
+      && window.location.search === '?participant=spouse' && !window.location.hash
+      && routing.locales.some(locale => window.location.pathname === `/${locale}${path}`);
+  }
+
   function admitted(context: IntakeFilePickerContext) {
     if (typeof window === 'undefined' || !active || document.visibilityState !== 'visible') return null;
     const account = controller.getSnapshot(), session = controller.session.getSnapshot(), draft = controller.intake.getSnapshot();
@@ -122,7 +136,11 @@ export function createIntakeFilePicker(controller: ClientAccountController) {
       || !['ready', 'warning'].includes(session.phase) || !status || !['active', 'warning'].includes(status.state)
       || status.reason !== null || !status.signInId || profile.session.signInId !== status.signInId
       || profile.session.policy !== status.policy) return null;
-    if (context.fileRequest) {
+    // The accepted spouse has a separate question editor, never the primary's draft.
+    // The document reader rechecks the named grant and current file slot on return.
+    if (context.spouseInvitationId !== undefined) {
+      if (!spouseUploadMatchesAddress(context)) return null;
+    } else if (context.fileRequest) {
       if (!fileRequestMatchesAddress(context)) return null;
     } else if (context.replacementRequestId !== undefined) {
       if (!replacementContextMatchesAddress(context)) return null;
@@ -143,6 +161,7 @@ export function createIntakeFilePicker(controller: ClientAccountController) {
       || retained.context.replacesVersionId !== choice.context.replacesVersionId || retained.context.accept !== choice.context.accept
       || retained.context.photoOnly !== choice.context.photoOnly || retained.context.purpose !== choice.context.purpose
       || retained.context.replacementRequestId !== choice.context.replacementRequestId
+      || retained.context.spouseInvitationId !== choice.context.spouseInvitationId
       || retained.context.fileRequest?.requestId !== choice.context.fileRequest?.requestId
       || retained.context.fileRequest?.slotId !== choice.context.fileRequest?.slotId
       || Date.now() >= choice.expiresAt || typeof window === 'undefined'
@@ -187,6 +206,7 @@ export function createIntakeFilePicker(controller: ClientAccountController) {
       || profile.session.policy !== identity.policy)
       || status && (status.signInId !== identity.signInId || status.policy !== identity.policy)
       || retained.context.replacementRequestId === undefined && retained.context.fileRequest === undefined
+        && retained.context.spouseInvitationId === undefined
         && (draft.viewerUserId !== null && draft.viewerUserId !== identity.userId
         || draft.phase === 'editing' && draft.intake?.taxFilingCaseId !== retained.context.caseId));
     if (terminal || changedIdentity || Date.now() >= retained.expiresAt || window.location.href !== retained.address) {
@@ -202,6 +222,7 @@ export function createIntakeFilePicker(controller: ClientAccountController) {
     const currentHost = host;
     const api = new URL(context.apiPath, window.location.href);
     if (api.origin !== window.location.origin || api.hash || api.username || api.password
+      || context.spouseInvitationId === undefined && api.searchParams.has('spouseInvitationId')
       || context.replacementRequestId === undefined && api.searchParams.has('replacementRequestId')
       || context.fileRequest === undefined && api.searchParams.has('fileRequestId')) return null;
     const frozenContext: IntakeFilePickerContext = Object.freeze({ ...context,

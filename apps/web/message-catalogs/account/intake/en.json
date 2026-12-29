@@ -639,6 +639,7 @@
       }
     },
     "Safety": {
+      "delayed": "We couldn’t get the latest file status. We’ll try again automatically.",
       "pending": "Waiting for file checks.",
       "processing": "Checking this file…",
       "safe": "File checks complete.",

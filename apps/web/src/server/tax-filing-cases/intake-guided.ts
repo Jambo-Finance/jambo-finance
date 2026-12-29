@@ -44,6 +44,8 @@ type MockIntakeReadContext = { intake: IntakeRecord; userId: string; transaction
 export type MockIntakeReviewContext = MockIntakeReadContext & {
   files: readonly GuidedDocumentReceipt[]; selection: IntakeRuleSelection; selectedPackage?: true };
 export type MockQuestionsOnlyGuidedIntakeOptions = Readonly<{
+  developmentDraft?: import('./preparation-pickup').DevelopmentDraftTarget |
+    (import('./intake-spouse-invitations').DevelopmentDraft & Readonly<{ invitationId: string; hostedSpouseStoreId: string }>);
   initialVersions?: Readonly<{ ruleSetVersionId: string; taxSlayerMappingVersionId: string }>;
   assertCase: (context: DocumentContext & { transaction: TaxFilingCaseTransaction }) => Promise<void>;
   /** Trusted server SQL only; undefined leaves ordinary non-mock cases alone. */
@@ -55,6 +57,7 @@ export type MockQuestionsOnlyGuidedIntakeOptions = Readonly<{
   documentSafetyPredicate?: (caseId: string, file: GuidedDocumentReceipt, proof: IntakeDocumentSafety) => SQL<boolean>;
 }>;
 type MockIntakeReview = Readonly<{ mode: 'mock-development';
+  developmentDraft?: MockQuestionsOnlyGuidedIntakeOptions['developmentDraft'];
   initialVersions?: MockQuestionsOnlyGuidedIntakeOptions['initialVersions'];
   assertCase: MockQuestionsOnlyGuidedIntakeOptions['assertCase'];
   accessPredicate?: MockQuestionsOnlyGuidedIntakeOptions['accessPredicate'];
@@ -165,6 +168,7 @@ export function createMockQuestionsOnlyGuidedIntakeAdapter(options: MockQuestion
         return receipt;
       } }),
     mockReview: Object.freeze({ mode: 'mock-development' as const,
+      ...(options.developmentDraft ? { developmentDraft: options.developmentDraft } : {}),
       ...(options.initialVersions ? { initialVersions: Object.freeze({ ...options.initialVersions }) } : {}),
       assertCase: options.assertCase, resolveReview: options.resolveReview,
       ...(options.documentSafetyPredicate ? { documentSafetyPredicate: options.documentSafetyPredicate } : {}),
@@ -330,10 +334,20 @@ export async function readCheckedIntakeReviewFiles(adapter: MockIntakeReview, co
   const currentDocuments = new Set(documents.safety.filter(check => check.current).map(check => check.documentId));
   const proof: SQL<boolean>[] = [];
   if (!files || files.length !== ids.length) selectionChanged();
+  const selectedSpouse = adapter.developmentDraft;
+  const channel = intake.answers.guided?.joint?.uploadChoice;
+  const selfUpload = selectedSpouse?.taxFilingCaseId === intake.taxFilingCaseId
+    && selectedSpouse.primaryUserId === userId && channel === 'spouse';
+  if (selectedSpouse?.taxFilingCaseId === intake.taxFilingCaseId && files.some(file => file.owner === 'spouse')) {
+    if (selectedSpouse.primaryUserId !== userId || (channel !== 'primary' && channel !== 'spouse')) selectionChanged();
+    const { developmentDocumentAccess } = await import('./intake-spouse-invitations');
+    proof.push((await developmentDocumentAccess(context.transaction, selectedSpouse, channel)).invitationPredicate);
+  }
   for (const [index, file] of files.entries()) {
     const check = checks.get(file.versionId);
-    if (ids[index] !== file.versionId || file.uploadedBy !== documents.actor
-      || file.owner !== documents.actor && !documents.onBehalfAllowed
+    const allowed = file.owner === 'spouse' && selfUpload ? file.uploadedBy === 'spouse'
+      : file.uploadedBy === documents.actor && (file.owner === documents.actor || documents.onBehalfAllowed);
+    if (ids[index] !== file.versionId || !allowed
       || !isGuidedDocumentRequested(intake, file) || check?.current !== true || check.status !== 'safe') selectionChanged();
     proof.push(adapter.documentSafetyPredicate(intake.taxFilingCaseId, file, check));
     if (file.kind !== 'w2') continue;

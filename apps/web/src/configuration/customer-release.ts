@@ -1,11 +1,27 @@
 import 'server-only';
 
-import { readCustomerReleaseTargetStatus, readDevelopmentUploadTargetSettings } from '../../scripts/customer-release-target.mjs';
+import { readHostedSpouseTargetSettings, readCustomerReleaseTargetStatus, readDevelopmentDraftTargetSettings, readDevelopmentPracticeTargetSettings,
+  readDevelopmentUploadTargetSettings } from '../../scripts/customer-release-target.mjs';
 import { getAuthenticationOrigin } from './authentication-access';
 
 /** Opt in only after the operator has verified the separate customer database. */
 export function readCustomerReleaseStatus(): 'not-selected' | 'ready' | 'unavailable' {
   return readCustomerReleaseTargetStatus(process.env, getAuthenticationOrigin());
+}
+
+export function readDevelopmentPracticeTarget(origin: string | undefined) {
+  if (!origin || origin !== getAuthenticationOrigin()) return undefined;
+  return readDevelopmentPracticeTargetSettings(process.env, origin);
+}
+
+export function readDevelopmentDraftTarget(origin: string | undefined) {
+  if (!origin || origin !== getAuthenticationOrigin()) return undefined;
+  return readDevelopmentDraftTargetSettings(process.env, origin);
+}
+
+export function readHostedSpouseTarget(origin: string | undefined) {
+  if (!origin || origin !== getAuthenticationOrigin()) return;
+  return readHostedSpouseTargetSettings(process.env, origin);
 }
 
 export function readDevelopmentUploadTarget(origin: string) {

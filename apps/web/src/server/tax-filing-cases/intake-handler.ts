@@ -20,6 +20,7 @@ const operations = { list: listOwnIntakeDrafts, admit: admitOwnIntake, open: ope
 const conflictCodes: readonly IntakeErrorCode[] = ['INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED'];
 const failure = (code: IntakeErrorCode, status: number) => privateJson({ code }, status);
 const spouseOperations = {
+  'read-spouse-invitation': 'readRecipientSpouseInvitation',
   'issue-spouse-invitation': 'issueSpouseInvitation',
   'spouse-invitation-status': 'readSpouseInvitationStatus',
   'accept-spouse-invitation': 'acceptSpouseInvitation',
@@ -48,7 +49,7 @@ export function createIntakeRequestHandler(options: { origin: string; guided?: G
   const location = new URL(options.origin);
   if (location.origin !== options.origin || !['http:', 'https:'].includes(location.protocol)) throw new Error('An exact origin is required.');
   const spouseInvitations = options.spouseInvitations?.caseIds.length
-    ? { caseIds: [...options.spouseInvitations.caseIds] } : undefined;
+    ? { ...options.spouseInvitations, caseIds: [...options.spouseInvitations.caseIds] } : undefined;
   const maximumBodyBytes = options.guided || options.forOwnReview || options.suspendedGuidedCaseIds?.length || spouseInvitations
     ? guidedIntakeMaximumBytes : 2_048;
   const reviewOperations = options.forOwnReview
@@ -103,6 +104,8 @@ export function createIntakeRequestHandler(options: { origin: string; guided?: G
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
       if (spouseInvitations && Object.hasOwn(spouseOperations, payload.operation)) {
+        if (spouseInvitations.developmentDraft?.invitationId && !['read-spouse-invitation',
+          'read-spouse-intake'].includes(payload.operation)) return failure('FORBIDDEN', 403);
         const service = await import('./intake-spouse-invitations');
         const operation = spouseOperations[payload.operation as keyof typeof spouseOperations];
         const result = await service[operation](headers, payload.input, spouseInvitations);

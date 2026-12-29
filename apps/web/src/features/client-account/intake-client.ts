@@ -196,7 +196,7 @@ async function during<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 /** Shared JSON response reader for Intake data and exact document acknowledgements. */
 async function requestIntakeJson(endpoint: string, body: string | undefined, parent: AbortSignal, timeout: number,
-  maximumResponseBytes: number): Promise<unknown> {
+  maximumResponseBytes: number, expectedStatus?: number): Promise<unknown> {
   if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
   let response: Response;
@@ -217,7 +217,8 @@ async function requestIntakeJson(endpoint: string, body: string | undefined, par
     void response.body?.cancel().catch(() => {});
     throw new IntakeRequestError(fallback(response.status), response.status);
   }
-  if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
+  if (response.redirected || response.ok && expectedStatus !== undefined && response.status !== expectedStatus
+    || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
     void response.body?.cancel().catch(() => {});
     throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
   }
@@ -278,18 +279,22 @@ export function requestSpouseIntake(operation: SpouseIntakeOperation, input: obj
 }
 
 /** Adapt only the spouse projection to the existing revision-safe question editor. */
-export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeViewer): IntakeClient {
+export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeViewer, selectedDraft = false): IntakeClient {
   let grant: { invitationId: string; spousePersonId: string } | undefined;
   const denied = () => new IntakeRequestError('FORBIDDEN', 403);
   const unsupported = async () => { throw denied(); };
 
   function readSection(data: unknown, expectedRevision?: number): IntakeResult {
-    if (!exact(data, ['viewer', 'taxFilingCaseId', 'spousePersonId', 'invitationId', 'revision', 'updatedAt', 'spouseIncome'])
+    const hasChoice = selectedDraft && record(data) && Object.hasOwn(data, 'uploadChoice');
+    if (!exact(data, ['viewer', 'taxFilingCaseId', 'spousePersonId', 'invitationId', 'revision', 'updatedAt', 'spouseIncome',
+      ...(hasChoice ? ['uploadChoice'] : [])])
       || !exact(data.viewer, ['userId', 'sessionId'])
       || data.viewer.userId !== viewer.userId || data.viewer.sessionId !== viewer.sessionId
       || data.taxFilingCaseId !== caseId || !identifier(data.spousePersonId) || !identifier(data.invitationId)) throw denied();
     if (grant && (grant.invitationId !== data.invitationId || grant.spousePersonId !== data.spousePersonId)) throw denied();
-    const { revision: savedRevision, updatedAt, spouseIncome } = data;
+    const { revision: savedRevision, updatedAt, spouseIncome, uploadChoice } = data;
+    if (hasChoice && uploadChoice !== 'primary' && uploadChoice !== 'spouse' && uploadChoice !== 'unsure') throw denied();
+    const choice = uploadChoice === 'primary' || uploadChoice === 'spouse' || uploadChoice === 'unsure' ? uploadChoice : undefined;
     if (typeof savedRevision !== 'number' || !revision(savedRevision) || typeof updatedAt !== 'string' || !instant(updatedAt)
       || expectedRevision !== undefined && savedRevision !== expectedRevision + 1
       || !isGuidedIntakeAnswers({ questionnaireVersion: 3, joint: { spouseId: data.spousePersonId, spouseIncome } })) {
@@ -298,9 +303,11 @@ export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeVie
     grant = { invitationId: data.invitationId, spousePersonId: data.spousePersonId };
     return { viewerUserId: viewer.userId, intake: {
       taxFilingCaseId: caseId, taxYear: 2026, revision: savedRevision, updatedAt,
+      ...(choice === 'spouse' ? { spouseInvitationId: grant.invitationId } : {}),
       questionnaireMode: 'questions-only', answers: {
         filingStatus: 'marriedFilingJointly', residenceState: null, dependentCount: null,
-        guided: { questionnaireVersion: 3, joint: { spouseId: grant.spousePersonId, agreement: 'yes', spouseIncome: spouseIncome as GuidedIncomeAnswers } },
+        guided: { questionnaireVersion: 3, joint: { spouseId: grant.spousePersonId, agreement: 'yes',
+          ...(choice ? { uploadChoice: choice } : {}), spouseIncome: spouseIncome as GuidedIncomeAnswers } },
       },
     } };
   }
@@ -318,7 +325,7 @@ export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeVie
     },
     async save({ taxFilingCaseId, expectedRevision, requestId, answers, householdConfirmation }, signal) {
       const joint = answers.guided?.joint;
-      if (householdConfirmation || taxFilingCaseId !== caseId || !grant
+      if (selectedDraft || householdConfirmation || taxFilingCaseId !== caseId || !grant
         || joint?.spouseId !== grant.spousePersonId || !joint.spouseIncome) throw denied();
       return readSection(await requestSpouseIntake('save-spouse-intake', { taxFilingCaseId, expectedRevision, requestId,
         spousePersonId: grant.spousePersonId, expectedInvitationId: grant.invitationId, spouseIncome: joint.spouseIncome }, signal), expectedRevision);
@@ -330,18 +337,41 @@ function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError
 
 export type IntakeFileRequestPreviewScope = Readonly<{ requestId: string; slotId: string }>;
 
+/** The same cadence in Documents and Review, one read at a time per visible list. */
+export function practiceFileStatusDelay(elapsedMs: number): number {
+  if (elapsedMs < 8_000) return 1_000;
+  if (elapsedMs < 30_000) return 2_500;
+  if (elapsedMs < 60_000) return 5_000;
+  return elapsedMs < 180_000 ? 10_000 : 30_000;
+}
+
+/** One read for the whole admitted list. The scanner alone schedules its work. */
+export async function readPracticeFileStatus(input: {
+  caseId: string; spouseInvitationId?: string;
+}, signal: AbortSignal): Promise<unknown> {
+  const spouse = record(input) && Object.hasOwn(input, 'spouseInvitationId');
+  requireInput(exact(input, ['caseId', ...(spouse ? ['spouseInvitationId'] : [])])
+    && identifier(input.caseId) && (!spouse || identifier(input.spouseInvitationId)));
+  const endpoint = `/api/account/intake/documents?caseId=${input.caseId}`
+    + (spouse ? `&spouseInvitationId=${input.spouseInvitationId}` : '');
+  return requestIntakeJson(endpoint, undefined, signal, 15_000, guidedIntakeMaximumBytes, 200);
+}
+
 /** Reads only the current-authorized PNG derivative, never original upload bytes. */
 export async function fetchIntakeDocumentPreview(input: {
   caseId: string; versionId: string; previewId: string; page: number; replacementRequestId?: string;
+  spouseInvitationId?: string;
   fileRequest?: IntakeFileRequestPreviewScope;
 }, parent: AbortSignal): Promise<Blob> {
   if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
   const hasReplacement = record(input) && Object.hasOwn(input, 'replacementRequestId');
   const hasFileRequest = record(input) && Object.hasOwn(input, 'fileRequest');
+  const hasSpouse = record(input) && Object.hasOwn(input, 'spouseInvitationId');
   const replacement = input?.replacementRequestId;
   const requested = input?.fileRequest;
   requireInput(exact(input, ['caseId', 'versionId', 'previewId', 'page', ...(hasReplacement ? ['replacementRequestId'] : []),
-    ...(hasFileRequest ? ['fileRequest'] : [])])
+    ...(hasFileRequest ? ['fileRequest'] : []), ...(hasSpouse ? ['spouseInvitationId'] : [])])
+    && (!hasSpouse || !hasFileRequest && replacement === undefined && identifier(input.spouseInvitationId))
     && (replacement === undefined || identifier(replacement))
     && (!hasFileRequest || replacement === undefined && exact(requested, ['requestId', 'slotId'])
       && identifier(requested.requestId) && identifier(requested.slotId))
@@ -354,6 +384,7 @@ export async function fetchIntakeDocumentPreview(input: {
   let outgoing: Promise<Response> | undefined;
   try {
     const endpoint = `/api/account/intake/documents?caseId=${input.caseId}`
+      + (hasSpouse ? `&spouseInvitationId=${input.spouseInvitationId}` : '')
       + (requested ? `&fileRequestId=${requested.requestId}` : replacement ? `&replacementRequestId=${replacement}` : '');
     const operation = requested ? { operation: 'preview-requested-file', slotId: requested.slotId }
       : replacement ? { operation: 'preview-replacement', replacementRequestId: replacement } : { operation: 'preview' };
