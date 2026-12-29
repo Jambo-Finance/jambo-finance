@@ -67,6 +67,17 @@ export function readCustomerReleaseTargetStatus(env, authOrigin) {
  * @returns {Readonly<{taxFilingCaseId: string}> | undefined}
  */
 export function readDevelopmentUploadTargetSettings(env, authOrigin) {
+  const target = developmentDocumentTarget(env, authOrigin, false);
+  if (target) return Object.freeze({ taxFilingCaseId: target.taxFilingCaseId });
+}
+
+// Only the runtime checker accepts a scanner without a selected draft.
+// The website's reader above always requires the original case identifier.
+export function isDevelopmentScannerOnly(env, authOrigin) {
+  return developmentDocumentTarget(env, authOrigin, true)?.scannerOnly === true;
+}
+
+function developmentDocumentTarget(env, authOrigin, scannerOnly) {
   const selected = env.JAMBO_DEVELOPMENT_UPLOAD_TARGET;
   if (!selected || selected.length > 2048 || env.NODE_ENV !== 'production'
     || authOrigin !== 'https://jambofinance.com' || authOrigin !== env.BETTER_AUTH_URL
@@ -82,15 +93,16 @@ export function readDevelopmentUploadTargetSettings(env, authOrigin) {
   if (incompatible.some(key => env[key] !== undefined)
     || Object.keys(env).some(key => /^JAMBO_(?:LOCAL_|INTAKE_(?:MOCK_|S3_|SECOND_PRACTICE_))/.test(key))) return;
   try {
-    const fields = [...targetFields, 'taxFilingCaseId'];
+    const fields = [...targetFields, scannerOnly ? 'scannerOnly' : 'taxFilingCaseId'];
     const target = selectedTarget(selected, fields);
     if (!target || selected.match(/"(?=\s*:)/g)?.length !== fields.length
       || target.databaseRole !== 'jambo_web' || target.databasePort !== 5432
       || typeof target.databaseHost !== 'string'
       || !/^ep-[a-z0-9-]+-pooler(?:\.c-[0-9]+)?\.[a-z0-9-]+\.(?:aws|azure)\.neon\.tech$/.test(target.databaseHost)
-      || typeof target.taxFilingCaseId !== 'string'
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(target.taxFilingCaseId)
       || !matchesDatabaseTarget(env, authOrigin, target)) return;
-    return Object.freeze({ taxFilingCaseId: target.taxFilingCaseId });
+    if (scannerOnly) return target.scannerOnly === true ? target : undefined;
+    if (typeof target.taxFilingCaseId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(target.taxFilingCaseId)) return;
+    return target;
   } catch { return undefined; }
 }

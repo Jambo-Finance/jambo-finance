@@ -368,6 +368,12 @@ export async function createReleaseIntakeDocumentStorage(root: string, profile: 
 }
 
 export async function createHostedReleaseIntakeDocumentStorage(root: string, profile: IntakeS3ReleaseProfile) {
+  return createIntakeDocumentStorage(root, await createHostedReleaseIntakeCustody(profile));
+}
+
+// An isolated release check needs the same versioned storage client without
+// opening an intake folder, creating a receipt or selecting a client's case.
+export async function createHostedReleaseIntakeCustody(profile: IntakeS3ReleaseProfile): Promise<DocumentCustody> {
   if (['AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE',
     'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_WEB_IDENTITY_TOKEN_FILE',
     'AWS_CONTAINER_CREDENTIALS_FULL_URI', 'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI']
@@ -395,7 +401,8 @@ export async function createHostedReleaseIntakeDocumentStorage(root: string, pro
         sessionToken: session.SessionToken, expiration: new Date(session.Expiration) };
     } finally { await file.close(); }
   };
-  return createReleaseIntakeDocumentStorage(root, profile, {
+  const { createReleaseIntakeS3Custody } = await import('./intake-s3-custody.ts');
+  return createReleaseIntakeS3Custody(profile, {
     credentials,
     async identify(region, verified, signal) {
       const sts = new STSClient({ region, credentials: verified, ignoreConfiguredEndpointUrls: true, maxAttempts: 2 });
