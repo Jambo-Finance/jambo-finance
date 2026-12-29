@@ -405,11 +405,12 @@ export async function createHostedReleaseIntakeCustody(profile: IntakeS3ReleaseP
   return createReleaseIntakeS3Custody(profile, {
     credentials,
     async identify(region, verified, signal) {
-      const sts = new STSClient({ region, credentials: verified, ignoreConfiguredEndpointUrls: true, maxAttempts: 2 });
+      // AWS adds source labels. Give each client its own copy, including the expiry date.
+      const sts = new STSClient({ region, credentials: structuredClone(verified), ignoreConfiguredEndpointUrls: true, maxAttempts: 2 });
       try { return await sts.send(new GetCallerIdentityCommand({}), { abortSignal: signal }); }
       finally { sts.destroy(); }
     },
-    createClient: (region, checkedCredentials) => new S3Client({ region, credentials: checkedCredentials,
+    createClient: (region, checkedCredentials) => new S3Client({ region, credentials: async () => structuredClone(await checkedCredentials()),
       ignoreConfiguredEndpointUrls: true, maxAttempts: 2, responseChecksumValidation: 'WHEN_REQUIRED' }),
   });
 }

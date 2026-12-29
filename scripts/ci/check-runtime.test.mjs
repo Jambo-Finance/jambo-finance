@@ -1906,14 +1906,30 @@ assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner
   });
   test('Document worker release refreshes only its mounted AWS session and checks the store identity', documentRelease, t => {
     const state = fixture(t), profile = intakeDocumentProfile();
-    // One isolated process with real file replacement. Simulate the container's
-    // ownership and the two AWS clients. No account, socket or host file is used.
+    // Exercise signing in the installed AWS clients with in-memory responses.
+    // Simulate the container's file ownership. No account or network is used.
     async function check(directory, web, worker) {
       const { default: assert } = await import('node:assert/strict');
       const { registerHooks } = await import('node:module');
+      const { Readable } = await import('node:stream');
+      const { STSClient, GetCallerIdentityCommand } = await import('@aws-sdk/client-sts');
+      const { S3Client, ListObjectVersionsCommand } = await import('@aws-sdk/client-s3');
       const { open, rename, symlink, unlink, writeFile } = await import('node:fs/promises');
       const file = directory + '/credentials.json';
-      let refresh, role = web, owner = 0, calls = 0;
+      let refresh, role = web, owner = 0, calls = 0, stsCredentials;
+      const requestHandler = {
+        async handle(request) {
+          assert.equal(request.hostname, 'sts.us-east-2.amazonaws.com');
+          assert.match(request.headers.authorization, /^AWS4-HMAC-SHA256 /);
+          assert.ok(request.headers['x-amz-security-token']);
+          calls++;
+          const arn = role.workloadRoleArn.replace(':iam:', ':sts:').replace(':role/', ':assumed-role/') + '/fixture';
+          const body = '<GetCallerIdentityResponse><GetCallerIdentityResult><Account>' + role.expectedBucketOwner +
+            '</Account><Arn>' + arn + '</Arn><UserId>' + role.workloadRoleId +
+            ':fixture</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>';
+          return { response: { statusCode: 200, headers: { 'content-type': 'text/xml' }, body: Readable.from([Buffer.from(body)]) } };
+        },
+      };
       globalThis.ports = {
         async open(path, flags) {
           assert.equal(path, '/run/jambo-finance-aws/credentials.json');
@@ -1921,13 +1937,12 @@ assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner
           return { async stat() { return Object.assign(await handle.stat(), { uid: owner, gid: 1000 }); },
             readFile: encoding => handle.readFile(encoding), close: () => handle.close() };
         },
-        STSClient: class {
-          async send() {
-            calls++;
-            return { Account: role.expectedBucketOwner, UserId: role.workloadRoleId + ':fixture',
-              Arn: role.workloadRoleArn.replace(':iam:', ':sts:').replace(':role/', ':assumed-role/') + '/fixture' };
+        GetCallerIdentityCommand,
+        STSClient: class extends STSClient {
+          constructor(options) {
+            stsCredentials = options.credentials;
+            super({ ...options, requestHandler });
           }
-          destroy() {}
         },
         S3Client: class {
           constructor(options) { refresh = options.credentials; }
@@ -1936,7 +1951,7 @@ assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner
       };
       const stub = source => ({ url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true });
       registerHooks({ resolve(name, context, next) {
-        if (name === '@aws-sdk/client-sts') return stub('export const { STSClient } = globalThis.ports; export class GetCallerIdentityCommand {}');
+        if (name === '@aws-sdk/client-sts') return stub('export const { STSClient, GetCallerIdentityCommand } = globalThis.ports;');
         if (name === '@aws-sdk/client-s3') return stub('export const { S3Client } = globalThis.ports; export class GetObjectCommand {} export class ListObjectVersionsCommand {} export class PutObjectCommand {}');
         if (name === 'node:fs/promises' && context.parentURL?.endsWith('/intake-document-storage.ts')) {
           return stub("export * from 'node:fs/promises'; export const { open } = globalThis.ports;");
@@ -1956,10 +1971,22 @@ assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner
       await replace();
       const original = await hosted(root, web);
       assert.match(original.processingStoreId, /^s3-intake-[a-f0-9]{64}$/);
-      assert.equal((await refresh()).sessionToken, 'fixture');
+      const first = await refresh();
+      assert.equal(first.sessionToken, 'fixture');
+      assert.ok(Object.isExtensible(first));
+      assert.notEqual(first.expiration, stsCredentials.expiration);
       assert.equal(calls, 1);
       await replace({ SessionToken: 'renewed' });
-      assert.equal((await refresh()).sessionToken, 'renewed');
+      const s3 = new S3Client({ region: web.region, credentials: refresh, maxAttempts: 1,
+        requestHandler: { async handle(request) {
+          assert.match(request.headers.authorization, /^AWS4-HMAC-SHA256 /);
+          assert.equal(request.headers['x-amz-security-token'], 'renewed');
+          return { response: { statusCode: 200, headers: {},
+            body: Readable.from([Buffer.from('<ListVersionsResult/>')]) } };
+        } } });
+      try { await s3.send(new ListObjectVersionsCommand({ Bucket: web.bucket })); }
+      finally { s3.destroy(); }
+      assert.equal(first.sessionToken, 'fixture');
       assert.equal(calls, 2);
       role = worker;
       await replace({ SessionToken: 'another-role' });
@@ -1986,7 +2013,8 @@ assert b'/installer/deploy.sh --refresh-scanner' in units['jambo-finance-scanner
     }
     const args = [state, profile.storage, scannerDeployment(profile).storage];
     const result = spawnSync(process.execPath, ['--experimental-transform-types', '--input-type=module'], {
-      cwd: join(dirname(script), '..'), encoding: 'utf8', timeout: 10000, env: { NODE_ENV: 'production' },
+      cwd: join(dirname(script), '..'), encoding: 'utf8', timeout: 10000,
+      env: { NODE_ENV: 'production', HOME: state, AWS_EC2_METADATA_DISABLED: 'true' },
       input: `await (${check.toString()})(...${JSON.stringify(args)});`,
     });
     assert.equal(result.status, 0, result.stderr);
