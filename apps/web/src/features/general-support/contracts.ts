@@ -1,7 +1,11 @@
+import type { GeneralSupportCategory } from '../../lib/general-support-topics';
+
 export type Viewer = { viewerUserId: string; viewerSessionId: string };
 export type StaffIdentity = { userId: string; fullName: string | null; role: 'admin' | 'staff';
   staffRevision: number; membershipRevision: number };
 export type Ticket = {
+  category?: GeneralSupportCategory | null;
+  issue?: 'lostAuthenticator';
   id: string; subject: string; status: 'open' | 'resolved'; revision: number;
   requester: { userId: string | null; fullName: string | null; role: 'requester' | 'guest' };
   assignee: StaffIdentity | null; createdAt: string; updatedAt: string; resolvedAt: string | null;

@@ -26,10 +26,11 @@ const [option, mode, ...args] = process.argv.slice(2);
 if (option === '--browser') {
   const browserModes = {
     'guest': runGuestSupportBrowser,
+    'recovery': runSupportRecoveryBrowser,
     'signed-in': runSignedInSupportBrowser,
     'phone-reopen': runPhoneReopenBrowser,
   };
-  assert.ok(Object.hasOwn(browserModes, mode), 'Select a support browser mode (guest, signed-in, phone-reopen).');
+  assert.ok(Object.hasOwn(browserModes, mode), 'Select a support browser mode (guest, recovery, signed-in, phone-reopen).');
   const { startWorkspaceHost } = await import('./workspace-host.mjs');
   await browserModes[mode](args, startWorkspaceHost);
 } else {
@@ -42,13 +43,30 @@ async function runSupportPageChecks() {
   const ts = require('typescript');
   const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
   const messageSequence = await import(new URL('../../src/lib/message-sequence.ts', import.meta.url));
+  const supportTopics = await import(new URL('../../src/lib/general-support-topics.ts', import.meta.url));
   function loadMessageSequence(specifier) {
+    if (specifier === '../../lib/general-support-topics') return supportTopics;
     assert.equal(specifier, '../../lib/message-sequence');
     return messageSequence;
   }
   async function compileSource(name) {
     const source = await readFile(new URL(`../../src/features/general-support/${name}.ts`, import.meta.url), 'utf8');
     return ts.transpileModule(source, { compilerOptions }).outputText;
+  }
+
+  async function loadSupportPresentation(name, imports, expose = '', environment = 'development') {
+    const source = await readFile(new URL(`../../src/features/general-support/${name}.tsx`, import.meta.url), 'utf8');
+    const compiledPresentation = ts.transpileModule(source + expose, { reportDiagnostics: true, compilerOptions: {
+      ...compilerOptions, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+    } });
+    assert.deepEqual((compiledPresentation.diagnostics ?? []).filter(item => item.category === ts.DiagnosticCategory.Error).map(item => ts.flattenDiagnosticMessageText(item.messageText, '\n')), [], name);
+    const entry = { exports: {} };
+    new Function('require', 'module', 'exports', 'process', compiledPresentation.outputText)(specifier => {
+      if (specifier === 'lucide-react') return require(specifier);
+      assert.ok(Object.hasOwn(imports, specifier), `Unexpected presentation dependency: ${specifier}`);
+      return imports[specifier];
+    }, entry, entry.exports, { env: { NODE_ENV: environment } });
+    return entry.exports;
   }
 
   describe('Guest support', () => {
@@ -65,6 +83,8 @@ async function runSupportPageChecks() {
       }
       const { createGuestSupportController } = load('guest-controller');
       const { GuestSupportRequestError } = load('guest-http-client');
+      const issueSubjects = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+        [locale, JSON.parse(await readFile(new URL(`../../message-catalogs/general-support/guest/${locale}.json`, import.meta.url), 'utf8'))])));
       const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
       const identifier = n => `cccccccc-cccc-4ccc-8ccc-${String(n).padStart(12, '0')}`;
       const clone = value => JSON.parse(JSON.stringify(value));
@@ -119,7 +139,7 @@ async function runSupportPageChecks() {
         }
         const port = { async request(operation, input, signal) { calls.push({ operation, input: clone(input), signal });
           return overrides[operation] ? overrides[operation](input, signal, server, result) : result(operation, input); } };
-        const controller = createGuestSupportController(port, { locale: 'sw', now: () => clock,
+        const controller = createGuestSupportController(port, { locale: 'sw', issueSubjects, now: () => clock,
           requestId: () => identifier(++sequence), ...options });
         function active(created = true) {
           server.binding = { viewerId: identifier(200), ticketId: id, revision: 1, expiresAt: date(1800000) }; server.created = created;
@@ -134,7 +154,405 @@ async function runSupportPageChecks() {
       function concealed(controller) {
         const value = controller.getSnapshot(); assert.equal(value.binding, null); assert.equal(value.view, null);
         assert.equal(value.email, ''); assert.equal(value.code, ''); assert.equal(value.body, ''); assert.equal(value.subject, '');
+        assert.equal(value.issue, null);
       }
+
+      test('lost password and authenticator lead to reset, account-email proof and review, with existing sign-in methods separate', async () => {
+        const React = require('react');
+        const { renderToStaticMarkup } = require('react-dom/server');
+        const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, props));
+        const recoveryWords = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+          [locale, JSON.parse(await readFile(new URL(`../../message-catalogs/general-support/recovery/${locale}.json`, import.meta.url), 'utf8'))])));
+        const unused = () => assert.fail('Sign-in guidance must not invoke a recovery or credential action.');
+        let selectAuthenticator;
+        const dependencies = {
+          react: React,
+          'react/jsx-runtime': require('react/jsx-runtime'),
+          'qrcode.react': { QRCodeSVG: unused },
+          '../../lib/general-support-topics': supportTopics,
+          '@/components/controls/button': { Button: ({ asChild, type, disabled, onClick, children }) => {
+            if (asChild) return children;
+            selectAuthenticator = onClick;
+            return React.createElement('button', { type, disabled }, children);
+          } },
+          '@/components/controls/password-field': { PasswordField: unused },
+          '@/components/controls/verification-code-field': { VerificationCodeField: unused },
+          '@/components/formatting/timestamp': { Timestamp: unused },
+          // Locale prefixing belongs to the existing navigation Link, not this offline check.
+          '@/localization/navigation': { Link: ({ prefetch, ...props }) => {
+            if (props.href === '/get-help-signing-in') assert.equal(prefetch, false);
+            return React.createElement('a', props);
+          } },
+          '../authentication/authentication-response': { readAuthenticationResponse: unused },
+          '../authentication/authenticator-replacement-client': { readReplacementAttempt: unused },
+          '../authentication/flow-store': { manualAuthenticatorKey: unused },
+          './guest-labels': { guestSupportLabels: issueSubjects },
+          '../../../message-catalogs/general-support/recovery/en.json': recoveryWords.en,
+          '../../../message-catalogs/general-support/recovery/sw.json': recoveryWords.sw,
+          './recovery-panel.css': {},
+        };
+        const loadHelp = (name, imports, environment) => loadSupportPresentation(name, imports,
+          name === 'guest-pages' ? '\nexport { IssueHelp, RequestForm };' : '', environment);
+        const recovery = await loadHelp('recovery-panel', dependencies);
+        const ordinary = await loadHelp('recovery-panel', dependencies, 'production');
+        const { IssueHelp, RequestForm } = await loadHelp('guest-pages', {
+          ...dependencies, './recovery-panel': recovery, './guest-controller': load('guest-controller'),
+          'next/image': unused, '@/components/controls/text-field': {}, '@/components/feedback/skeleton': {},
+          './message-field': await loadHelp('message-field', dependencies), '@/components/public/header': {}, '@/components/public/footer': {},
+          './guest-http-client': {}, './labels': {}, './support.css': {}, './guest-support.css': {},
+          './ticket-next-action': await loadHelp('ticket-next-action', dependencies),
+        });
+        for (const locale of ['en', 'sw']) {
+          const labels = issueSubjects[locale], words = labels.selfService;
+          const { controller, calls } = fixture({}, { locale });
+          const help = () => render(IssueHelp, { labels, controller, state: controller.getSnapshot(), disabled: false });
+          await controller.refresh();
+          controller.edit({ mode: 'signIn', issue: 'forgotPassword' });
+          const password = help();
+          assert.match(password, /href="\/forgot-password"/);
+          assert.ok(password.includes(`<button type="button">${labels.alsoLostAuthenticator}</button>`));
+          const topics = { open: false };
+          let focused = false;
+          selectAuthenticator({ currentTarget: { form: { querySelector: selector => {
+            assert.match(selector, /signInIssue.*lostAuthenticator/);
+            return { closest: () => topics, focus: () => { focused = true; } };
+          } } } });
+          assert.ok(topics.open && focused);
+          assert.equal(controller.getSnapshot().issue, 'lostAuthenticator');
+          const contact = help();
+          assert.ok(contact.includes(words.help) && words.help.includes(labels.signInHelp));
+          assert.deepEqual(calls.map(call => call.operation), ['status']);
+          controller.edit({ email: 'fictional@example.invalid' });
+          await controller.sendCode();
+          controller.edit({ code: '123456' });
+          await controller.verify();
+          const compose = help();
+          assert.ok(compose.includes(words.review) && compose.includes(words.founderReview) && !compose.includes(words.help));
+          const generalHelp = render(ordinary.SupportRecoverySignInHelp, { labels: words, stage: 'message' });
+          assert.ok(generalHelp.includes(words.review) && !generalHelp.includes(words.founderReview));
+          for (const html of [contact, compose]) {
+            assert.match(html, /href="\/forgot-password" target="_blank" rel="noopener noreferrer"/);
+            assert.ok(html.includes(words.forgot) && html.includes(words.resetFirst) && html.includes(words.scope));
+            assert.ok(html.indexOf(words.resetFirst) < html.indexOf(words.scope));
+            assert.equal((html.match(/href="\/sign-in"/g) ?? []).length, 1);
+            assert.equal((html.match(/<li>/g) ?? []).length, 3);
+            for (const method of [words.intro, words.passkey, words.savedCode, words.authenticator, words.signIn]) {
+              assert.ok(html.includes(render(React.Fragment, { children: method })));
+            }
+            assert.doesNotMatch(html, /<(?:input|form|button)\b|\?next=|\/api\//);
+          }
+          const draft = () => render(RequestForm, { labels, controller, state: controller.getSnapshot(), disabled: false,
+            onSubmit: unused, onUseAccountEmail: unused });
+          const suggestion = labels.authenticatorRequest;
+          assert.ok(suggestion && draft().includes(`>${suggestion}</textarea>`));
+          assert.ok(draft().includes(`<button type="submit">${labels.sendRequest}</button>`));
+          controller.edit({ issue: 'lostEmail' });
+          assert.equal(controller.getSnapshot().body, '');
+          controller.edit({ issue: 'lostAuthenticator' });
+          assert.equal(controller.getSnapshot().body, suggestion);
+          assert.deepEqual(calls.map(call => call.operation), ['status', 'challenge', 'verify']);
+          const { binding } = controller.getSnapshot();
+          await controller.create();
+          assert.equal(calls.at(-1).input.issue, 'lostAuthenticator');
+          assert.equal(calls.at(-1).input.subject, labels.lostAuthenticator);
+          assert.equal(calls.at(-1).input.body, suggestion);
+          await controller.refresh();
+          assert.equal(controller.getSnapshot().phase, 'ticket');
+          assert.equal(controller.getSnapshot().body, '');
+          const ticket = { status: 'open', requester: { role: 'guest' }, subject: labels.lostAuthenticator, revision: 1 };
+          const panel = issue => render(recovery.GuestRecoveryPanel, { locale, binding, ticket: { ...ticket, issue } });
+          assert.equal(panel(undefined), '');
+          const waiting = panel('lostAuthenticator');
+          assert.ok(recoveryWords[locale].safetyReply.includes(words.findMethod),
+            'The suggested founder reply must name the link on the waiting request.');
+          for (const html of [contact, compose, waiting]) {
+            const links = html.match(/<a\b[^>]*href="[^"]*get-help-signing-in[^"]*"[^>]*>.*?<\/a>/gs) ?? [];
+            assert.equal(links.length, 1);
+            assert.match(links[0], /href="\/get-help-signing-in"/);
+            assert.match(links[0], /target="_blank"/);
+            assert.match(links[0], /rel="noopener noreferrer"/);
+            assert.ok(links[0].includes(render(React.Fragment, { children: words.findMethod })));
+          }
+          const copy = recoveryWords[locale];
+          assert.ok(waiting.includes(copy.reset) && waiting.includes(copy.waiting) && waiting.includes(copy.check));
+          assert.ok(waiting.indexOf(copy.reset) < waiting.indexOf(copy.waiting));
+          assert.doesNotMatch(waiting, /<(?:input|form)\b/);
+        }
+        assert.match(issueSubjects.en.selfService.savedCode, /alone won’t give you access/);
+        assert.equal('originalPassword' in issueSubjects.en.selfService, false);
+        assert.match(issueSubjects.en.selfService.scope, /opens one request only.*does not sign you in/s);
+      });
+
+      test('next actions precede history and expose only existing requester, Staff and founder actions', async () => {
+        const React = require('react'), { renderToStaticMarkup } = require('react-dom/server');
+        const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, props));
+        const words = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+          [locale, JSON.parse(await readFile(new URL(`../../message-catalogs/general-support/${locale}.json`, import.meta.url), 'utf8'))])));
+        const recoveryWords = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+          [locale, JSON.parse(await readFile(new URL(`../../message-catalogs/general-support/recovery/${locale}.json`, import.meta.url), 'utf8'))])));
+        const unused = () => assert.fail('Rendering Support must not dispatch an action.');
+        const dependencies = {
+          react: React, 'react/jsx-runtime': require('react/jsx-runtime'),
+          '@/components/controls/button': { Button: ({ asChild, children, type = 'button', disabled }) => asChild ? children : React.createElement('button', { type, disabled }, children) },
+          '@/components/controls/text-field': { TextField: ({ label, ...props }) => React.createElement('label', null, label, React.createElement('input', props)) },
+          '@/components/controls/native-select': { NativeSelect: unused },
+          '@/components/controls/password-field': { PasswordField: unused },
+          '@/components/controls/verification-code-field': { VerificationCodeField: unused },
+          '@/components/formatting/timestamp': { Timestamp: ({ value }) => React.createElement('time', null, value) },
+          '@/components/feedback/skeleton': {},
+          '@/localization/navigation': { Link: ({ prefetch, ...props }) => {
+            if (props.href === '/get-help-signing-in') assert.equal(prefetch, false);
+            return React.createElement('a', props);
+          } },
+          '../../lib/general-support-topics': supportTopics,
+          './guest-labels': { guestSupportLabels: issueSubjects }, './labels': { generalSupportLabels: words },
+          './controller': {}, './http-client': {}, './boundary': {}, './history-position': {}, './customer-support-skeleton': {},
+          '../authentication/client-session-recovery': {}, '../staff-workspace/context': {}, '../client-account/context': {},
+          'qrcode.react': {}, '../authentication/authentication-response': {}, '../authentication/authenticator-replacement-client': {}, '../authentication/flow-store': {},
+          '../../../message-catalogs/general-support/recovery/en.json': recoveryWords.en,
+          '../../../message-catalogs/general-support/recovery/sw.json': recoveryWords.sw,
+          './recovery-panel.css': {}, './support.css': {}, './guest-support.css': {},
+          'next/image': unused, '@/components/public/header': {}, '@/components/public/footer': {},
+          './guest-controller': load('guest-controller'), './guest-http-client': {},
+        };
+        dependencies['./message-field'] = await loadSupportPresentation('message-field', dependencies);
+        dependencies['./ticket-next-action'] = await loadSupportPresentation('ticket-next-action', dependencies);
+        dependencies['./recovery-panel'] = await loadSupportPresentation('recovery-panel', dependencies);
+        const ordinaryRecovery = await loadSupportPresentation('recovery-panel', dependencies, '', 'production');
+        const { TicketDetail, CreateRequest } = await loadSupportPresentation('pages', dependencies, '\nexport { TicketDetail, CreateRequest };');
+        const { GuestThread } = await loadSupportPresentation('guest-pages', dependencies, '\nexport { GuestThread };');
+        const { GuestThread: OrdinaryGuestThread } = await loadSupportPresentation('guest-pages', {
+          ...dependencies, './recovery-panel': ordinaryRecovery,
+        }, '\nexport { GuestThread };', 'production');
+        const binding = { userId: 'fictional-admin', sessionId: 'fictional-session', mode: 'staff', manageAccess: true, generation: '1' };
+        const ticket = { id, subject: 'Fictional support', status: 'open', revision: 1, requester: { role: 'guest', userId: null, fullName: null },
+          assignee: null, createdAt: '2026-11-09T12:00:00.000Z', updatedAt: '2026-11-09T12:00:00.000Z', resolvedAt: null };
+        const { message } = fixture();
+        for (const locale of ['en', 'sw']) {
+          const labels = words[locale];
+          const state = { binding, body: '', subject: '', category: 'missingCode', claimStatus: 'ready', staff: [], staffOpen: false,
+            view: { ticket, messages: [], nextAfter: null, permissions: { assign: true, resolve: false, requester: false } } };
+          const props = { state, controller: {}, labels, locale, disabled: false, perform: unused, history: { current: null }, onRefresh: unused };
+          const admin = render(TicketDetail, props);
+          assert.ok(admin.indexOf('data-support-next-action') < admin.indexOf('class="support-history"'));
+          assert.ok(admin.includes(`<dd>${labels.nextAction.unclassified}</dd>`));
+          assert.ok(admin.includes(labels.claim.self) && admin.includes(labels.assign));
+          const staffState = { ...state, binding: { ...binding, manageAccess: false }, view: { ...state.view, permissions: { ...state.view.permissions, assign: false } } };
+          const staff = render(TicketDetail, { ...props, state: staffState });
+          const pickup = staff.split('data-support-next-action=""')[1].split('</section>')[0];
+          assert.ok(pickup.includes(labels.claim.request) && pickup.includes(labels.nextAction.unassigned));
+          assert.equal(staff.split(labels.claim.request).length, 2);
+          assert.ok(staff.includes('name="general-support-reply"'));
+          const unnamed = render(TicketDetail, { ...props, state: { ...staffState, view: { ...staffState.view, ticket: { ...ticket, assignee: { fullName: null, userId: 'fictional-staff', role: 'staff' } } } } });
+          assert.ok(unnamed.includes(`<dd>${labels.nameUnavailable}</dd>`));
+          assert.ok(!staff.includes(labels.claim.self) && !staff.includes(labels.assign));
+          const requesterState = { ...state, binding: { ...binding, mode: 'requester', manageAccess: false },
+            view: { ...state.view, ticket: { ...ticket, status: 'resolved' }, permissions: { requester: true, assign: false, resolve: false } } };
+          const requester = render(TicketDetail, { ...props, state: requesterState });
+          assert.ok(requester.indexOf(`>${labels.reopen}</button>`) < requester.indexOf('class="support-history"'));
+          const resolvedStaff = render(TicketDetail, { ...props, state: { ...staffState, view: { ...staffState.view, ticket: { ...ticket, status: 'resolved' } } } });
+          assert.ok(!resolvedStaff.includes(`>${labels.reopen}</button>`));
+          const preset = render(CreateRequest, { ...props, topicLabels: issueSubjects[locale], onCreate: unused });
+          const picker = render(CreateRequest, { ...props, state: { ...requesterState, category: null }, topicLabels: issueSubjects[locale], onCreate: unused });
+          assert.equal((picker.match(/name="requestMode"/g) ?? []).length, 4);
+          assert.ok(picker.includes(issueSubjects[locale].website) && picker.includes(issueSubjects[locale].fees));
+          assert.ok(!picker.includes('<textarea') && !picker.includes(' checked=""'));
+          assert.ok(!/<textarea[^>]*required/.test(preset));
+          assert.ok(preset.includes(issueSubjects[locale].detailsOptional));
+          const guestState = { binding: { viewerId: id, ticketId: id, revision: 1, expiresAt: ticket.updatedAt }, body: '',
+            view: { ticket: { ...ticket, requester: { fullName: null, role: 'guest' } }, messages: [], nextAfter: null } };
+          const guest = render(GuestThread, { state: guestState, controller: {}, labels: issueSubjects[locale], locale, disabled: false, perform: unused });
+          assert.match(guest, /guided-status.*data-support-next-action.*guided-conversation.*support-messages.*guest-support-reply/s);
+          assert.ok(guest.includes(`<dd>${labels.nextAction.unclassified}</dd>`));
+          assert.ok(!guest.includes(recoveryWords[locale].approve));
+          for (const subject of [issueSubjects[locale].lostEmail, ticket.subject]) {
+            const record = { ...guestState.view.ticket, category: 'lostEmail', subject };
+            const examples = [
+              render(GuestThread, { state: { ...guestState, view: { ...guestState.view, ticket: record } },
+                controller: {}, labels: issueSubjects[locale], locale, disabled: false, perform: unused }),
+              render(TicketDetail, { ...props, state: { ...staffState, view: { ...staffState.view, ticket: record } } }),
+            ];
+            for (const html of examples) {
+              const task = html.split('data-support-next-action=""')[1].split('</section>')[0];
+              assert.equal(task.includes(`<dt>${labels.nextAction.topic}</dt>`), subject !== issueSubjects[locale].lostEmail);
+              assert.ok(task.includes(`<dt>${labels.nextAction.who}</dt>`));
+              assert.ok(html.includes(`>${subject}</h2>`));
+            }
+          }
+          for (const [Component, practice] of [[GuestThread, true], [OrdinaryGuestThread, false]]) {
+            for (const [fields, detail, panel] of [
+              [{ issue: 'lostAuthenticator' }, practice ? labels.nextAction.waiting : labels.nextAction.recoveryReviewOnly, practice],
+              [{ category: 'lostAuthenticator' }, labels.nextAction.recoveryReviewOnly, false],
+              [{ issue: 'lostAuthenticator', status: 'resolved' }, labels.nextAction.resolved, false],
+              [{ category: 'lostEmail' }, labels.nextAction.reviewOnly, false],
+              [{ category: 'missingCode' }, labels.nextAction.waiting, false],
+            ]) {
+              const current = { ...guestState, view: { ...guestState.view, ticket: { ...guestState.view.ticket, ...fields } } };
+              const html = render(Component, { state: current, controller: {}, labels: issueSubjects[locale], locale, disabled: false, perform: unused });
+              const nextAction = html.split('data-support-next-action=""')[1]?.split('</section>')[0];
+              assert.ok(nextAction?.includes(`<p>${detail}</p>`));
+              assert.equal(html.includes(recoveryWords[locale].check), panel);
+              assert.equal(html.includes('data-support-self-service'), panel);
+              const help = fields.issue === 'lostAuthenticator' && fields.status !== 'resolved';
+              assert.equal(html.includes(issueSubjects[locale].selfService.findMethod), help);
+              if (help) assert.match(html, /href="\/get-help-signing-in" target="_blank" rel="noopener noreferrer"/);
+              assert.ok(!html.includes(recoveryWords[locale].approve));
+              assert.equal(html.includes(`>${issueSubjects[locale].reopen}</button>`), fields.status === 'resolved');
+            }
+            const replies = [
+              { ...message(1, 'Fictional question'), author: { fullName: null, role: 'guest' } },
+              { ...message(2, 'Fictional reply'), author: { fullName: 'Fictional Staff', role: 'staff' } },
+            ];
+            const renderNextAction = (ticketFields, messages) => {
+              const current = { ...guestState, view: { ...guestState.view, ticket: { ...guestState.view.ticket, ...ticketFields }, messages } };
+              const html = render(Component, { state: current, controller: {}, labels: issueSubjects[locale], locale, disabled: false, perform: unused });
+              return html.split('data-support-next-action=""')[1]?.split('</section>')[0];
+            };
+            const waiting = renderNextAction({}, replies.slice(0, 1));
+            assert.ok(waiting?.includes(labels.nextAction.waitingTitle) && waiting.includes(labels.nextAction.waiting));
+            const replied = renderNextAction({}, replies);
+            assert.ok(replied?.includes(labels.nextAction.replied) && replied.includes(labels.nextAction.repliedHint));
+            const recovery = renderNextAction({ issue: 'lostAuthenticator' }, replies);
+            assert.ok(recovery?.includes(labels.nextAction.title) && !recovery.includes(labels.nextAction.repliedHint));
+            assert.ok(recovery.includes(practice ? labels.nextAction.waiting : labels.nextAction.recoveryReviewOnly));
+          }
+          const recoveryTicket = { ...ticket, issue: 'lostAuthenticator', assignee: { userId: binding.userId, fullName: 'Fictional founder', role: 'admin', staffRevision: 1, membershipRevision: 1 } };
+          const founder = render(dependencies['./recovery-panel'].FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: false });
+          assert.ok(founder.includes(recoveryWords[locale].contactExample) && founder.includes(recoveryWords[locale].noContact));
+          assert.match(founder, /href="\/staff\/work\/general-support"/);
+          for (const ineligible of [{ ...binding, userId: 'other' }, { ...binding, manageAccess: false }]) {
+            assert.equal(render(dependencies['./recovery-panel'].FounderRecoveryPanel, {
+              binding: ineligible, ticket: recoveryTicket, locale, disabled: false, draftReply: unused,
+            }), '');
+          }
+          const blockedFounder = render(dependencies['./recovery-panel'].FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: true });
+          assert.match(blockedFounder, /href="\/staff\/work\/general-support"[^>]*aria-disabled="true"/);
+          assert.ok(founder.includes(`disabled="">${recoveryWords[locale].approve}</button>`));
+          assert.equal(render(dependencies['./recovery-panel'].FounderRecoveryPanel, { binding, ticket: { ...recoveryTicket, issue: undefined, category: 'lostAuthenticator' }, locale, disabled: false }), '');
+          assert.equal(render(ordinaryRecovery.FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: false }), '');
+        }
+      });
+
+      test('server categories use explicit presets, preserve details and never infer recovery from text', async () => {
+        const source = await readFile(new URL('../../src/server/general-support/validation.ts', import.meta.url), 'utf8');
+        const entry = { exports: {} };
+        const dependencies = {
+          'better-auth/api': require('better-auth/api'),
+          '../../lib/general-support-topics': supportTopics,
+          '../../../message-catalogs/general-support/guest/en.json': issueSubjects.en,
+          '../../../message-catalogs/general-support/guest/sw.json': issueSubjects.sw,
+        };
+        new Function('require', 'module', 'exports', ts.transpileModule(source, { compilerOptions: { ...compilerOptions, esModuleInterop: true } }).outputText)(specifier => {
+          assert.ok(Object.hasOwn(dependencies, specifier)); return dependencies[specifier];
+        }, entry, entry.exports);
+        const { ticketCreationFields } = entry.exports;
+        for (const locale of ['en', 'sw']) {
+          for (const category of ['lostAuthenticator', 'lostEmail', 'forgotPassword', 'missingCode', 'passkeyTrouble']) {
+            const preset = ticketCreationFields({ category }, locale);
+            assert.deepEqual(preset, { category, subject: issueSubjects[locale][category], body: issueSubjects[locale][category] });
+            const edited = ticketCreationFields({ category, subject: 'My own heading', body: 'My own details.' }, locale);
+            assert.equal(edited.subject, 'My own heading'); assert.equal(edited.body, 'My own details.');
+            assert.equal(Object.hasOwn(preset, 'issue'), false, 'A category grants no recovery marker.');
+          }
+          const ordinary = ticketCreationFields({ subject: issueSubjects[locale].lostAuthenticator, body: 'An ordinary question.' }, locale);
+          assert.equal(ordinary.category, null);
+          assert.equal(ticketCreationFields({ category: 'lostAuthenticator' }, locale, true).body, issueSubjects[locale].authenticatorRequest);
+          for (const category of [null, 'generalQuestion', 'otherAccount']) {
+            assert.throws(() => ticketCreationFields({ category, subject: 'Need help' }, locale));
+          }
+          for (const category of ['resetAccount', '', {}, 1]) assert.throws(() => ticketCreationFields({ category }, locale));
+          for (const body of ['bad\u0000details', 'x'.repeat(32769)]) assert.throws(() => ticketCreationFields({ category: 'missingCode', body }, locale));
+        }
+      });
+
+      test('guest presets keep details optional and retain deliberately edited text across topic changes', async () => {
+        for (const issue of ['lostEmail', 'missingCode', 'passkeyTrouble']) {
+          const f = fixture(); await f.verified();
+          f.controller.edit({ mode: 'signIn', issue });
+          assert.equal(f.controller.getSnapshot().body, '');
+          assert.ok(await f.controller.create());
+          assert.equal(f.calls.at(-1).input.category, issue);
+          assert.equal(Object.hasOwn(f.calls.at(-1).input, 'body'), false);
+          assert.equal(Object.hasOwn(f.calls.at(-1).input, 'issue'), false);
+        }
+        const f = fixture(); await f.verified();
+        f.controller.edit({ mode: 'signIn', issue: 'passkeyTrouble', body: 'Please keep my own details.' });
+        f.controller.edit({ issue: 'missingCode' });
+        assert.equal(f.controller.getSnapshot().body, 'Please keep my own details.');
+        await f.controller.create();
+        assert.equal(f.calls.at(-1).input.body, 'Please keep my own details.');
+        assert.equal(f.calls.at(-1).input.category, 'missingCode');
+        const ordinary = fixture(); await ordinary.verified();
+        ordinary.controller.edit({ subject: 'An ordinary question' });
+        assert.equal(await ordinary.controller.create(), null);
+      });
+
+      test('sign-in help retains only the selected issue for the same challenge and ticket, with no password-only ticket', async () => {
+        for (const locale of ['en', 'sw']) {
+          for (const issue of ['lostAuthenticator', 'lostEmail', 'missingCode', 'passkeyTrouble', 'otherAccount']) {
+            const f = fixture({}, { locale });
+            await f.controller.refresh();
+            f.controller.edit({ email: 'fictional@example.invalid', mode: 'signIn' });
+            await f.controller.sendCode();
+            f.controller.edit({ issue: 'forgotPassword' });
+            await f.controller.sendCode();
+            assert.deepEqual(f.calls.map(call => call.operation), ['status']);
+            f.controller.edit({ issue });
+            await f.controller.sendCode();
+            assert.deepEqual(Object.keys(f.calls.at(-1).input).sort(), ['email', 'locale', 'requestId']);
+            f.controller.conceal(); concealed(f.controller);
+            await f.controller.refresh();
+            assert.equal(f.controller.getSnapshot().issue, issue);
+            f.controller.edit({ code: '123456' });
+            await f.controller.verify();
+            assert.equal(f.controller.getSnapshot().phase, 'compose');
+            f.controller.conceal(); concealed(f.controller);
+            await f.controller.refresh();
+            assert.equal(f.controller.getSnapshot().issue, issue);
+            assert.equal(f.controller.getSnapshot().body, issue === 'lostAuthenticator' ? issueSubjects[locale].authenticatorRequest : '');
+            if (issue === 'lostAuthenticator') {
+              f.controller.edit({ body: '' });
+              f.controller.edit({ issue: 'lostEmail' });
+              f.controller.edit({ issue });
+              assert.equal(f.controller.getSnapshot().body, '');
+              assert.equal(await f.controller.create(), null);
+              assert.equal(f.calls.some(call => call.operation === 'create'), false);
+            }
+            f.controller.edit({ subject: 'My own question', body: 'Please help.', issue: 'forgotPassword' });
+            assert.equal(await f.controller.create(), null);
+            f.controller.edit({ issue });
+            await f.controller.create();
+            assert.equal(f.calls.at(-1).operation, 'create');
+            assert.equal(f.calls.at(-1).input.body, 'Please help.');
+            const subject = f.calls.at(-1).input.subject;
+            assert.equal(subject, issue === 'otherAccount' ? 'My own question' : issueSubjects[locale][issue]);
+            assert.equal(f.calls.at(-1).input.issue, issue === 'lostAuthenticator' ? issue : undefined);
+            assert.ok(Buffer.byteLength(subject) <= 512);
+          }
+          for (const mode of ['new', 'signIn']) {
+            const f = fixture({}, { locale });
+            await f.verified();
+            const subject = issueSubjects[locale === 'en' ? 'sw' : 'en'].lostAuthenticator;
+            f.controller.edit({ mode, issue: 'otherAccount', subject: ` ${subject} `, body: 'Please check this.' });
+            assert.equal(await f.controller.create(), null);
+            assert.equal(f.calls.some(call => call.operation === 'create'), false);
+            assert.equal(f.controller.getSnapshot().notice, 'chooseRecoveryTopic');
+            assert.equal(f.controller.getSnapshot().issue, null);
+            assert.equal(f.controller.getSnapshot().body, 'Please check this.');
+            f.controller.edit({ issue: 'lostAuthenticator' });
+            assert.equal(await f.controller.create(), null, 'Other contact proof cannot authorize an authenticator request.');
+            assert.equal(f.calls.some(call => call.operation === 'create'), false);
+          }
+        }
+        const crossed = fixture();
+        await crossed.controller.refresh();
+        crossed.controller.edit({ email: 'fictional@example.invalid', mode: 'signIn', issue: 'lostAuthenticator' });
+        await crossed.controller.sendCode();
+        crossed.controller.conceal();
+        crossed.server.challenge.id = otherId;
+        await crossed.controller.refresh();
+        assert.equal(crossed.controller.getSnapshot().issue, null);
+      });
 
       test('guest contact proof precedes ticket creation and every write binds one non-native context', async () => {
         const f = fixture(); await f.controller.create(); assert.equal(f.calls.length, 0);
@@ -208,6 +626,41 @@ async function runSupportPageChecks() {
         assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.controller.getSnapshot().code, '');
       });
 
+      test('a failed mail connection preserves the ticket and an earlier code without an automatic send', async () => {
+        for (const locale of ['en', 'sw']) {
+          let connected = false;
+          const f = fixture({ challenge(input, _signal, _server, result) {
+            if (!connected) throw failure('GENERAL_GUEST_CODE_NOT_QUEUED');
+            return result('challenge', input);
+          } }, { locale, ticketId: id });
+          const email = 'guest@example.invalid';
+          await f.controller.refresh();
+          f.controller.edit({ email });
+          await f.controller.sendCode();
+          const state = f.controller.getSnapshot();
+          assert.equal(state.notice, 'codeNotQueued');
+          assert.ok(issueSubjects[locale][state.notice].length > 0);
+          assert.equal(state.phase, 'required');
+          assert.equal(state.email, email);
+          assert.equal(state.reference, id);
+          assert.equal(state.uncertain, false);
+          assert.equal(state.busy, false);
+          assert.equal(state.pendingOperation, null);
+          assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge']);
+          connected = true;
+          await f.controller.sendCode();
+          assert.equal(f.calls.at(-1).input.ticketId, id);
+          const original = f.controller.getSnapshot().challenge.id;
+          f.advance(61_000);
+          connected = false;
+          await f.controller.sendCode();
+          assert.equal(f.controller.getSnapshot().notice, 'codeNotQueued');
+          assert.equal(f.controller.getSnapshot().challenge.id, original);
+          f.controller.edit({ code: '123456' });
+          await f.controller.verify();
+          assert.equal(f.calls.find(call => call.operation === 'verify').input.challengeId, original);
+        }
+      });
       test('a lost committed challenge response restores the original challenge without requesting another code', async () => {
         let committedRequestId, originalChallengeId;
         const f = fixture({
@@ -395,7 +848,7 @@ async function runSupportPageChecks() {
 
     describe('Guest HTTP client', { concurrency: false }, async () => {
       const loaded = { exports: {} };
-      new Function('module', 'exports', await compileSource('guest-http-client'))(loaded, loaded.exports);
+      new Function('require', 'module', 'exports', await compileSource('guest-http-client'))(loadMessageSequence, loaded, loaded.exports);
       const { createGuestSupportClient, validateGuestSupportResult, GuestSupportRequestError } = loaded.exports;
       const { AbortController, Response, ReadableStream, Headers } = globalThis;
       const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -417,6 +870,20 @@ async function runSupportPageChecks() {
       function fakeFetch(t, handler) {
         const original = globalThis.fetch; globalThis.fetch = handler; t.after(() => { globalThis.fetch = original; });
       }
+
+      test('guest ticket categories remain nullable for older tickets and reject unknown values', () => {
+        const ordinary = view();
+        validateGuestSupportResult('read', ordinary);
+        assert.equal(Object.hasOwn(ordinary.ticket, 'category'), false);
+        assert.equal(Object.hasOwn(ordinary.ticket, 'issue'), false);
+        // Retain decoder compatibility without claiming a category is stored.
+        for (const category of [undefined, null, ...supportTopics.generalSupportCategories]) {
+          const data = view(); if (category !== undefined) data.ticket.category = category;
+          validateGuestSupportResult('read', data);
+        }
+        const data = view(); data.ticket.category = 'resetAccount';
+        assert.throws(() => validateGuestSupportResult('read', data));
+      });
 
       test('guest results have a distinct scope, exact private boundary and no native identity fields', () => {
         for (const state of ['required', 'challenge', 'active']) validateGuestSupportResult('status', status(state));
@@ -568,6 +1035,34 @@ async function runSupportPageChecks() {
       assert.equal(value.binding, null); assert.equal(value.view, null); assert.deepEqual(value.tickets, []);
       assert.equal(value.body, ''); assert.equal(value.subject, ''); assert.equal(value.access, null);
     }
+
+    test('signed-in presets preserve drafts and freeze category with the exact creation retry', async () => {
+      let attempts = 0;
+      const f = fixture({ create: (input, _signal, _server, result) => {
+        const receipt = result('create', { ...input, body: input.body ?? 'A selected-topic summary.' });
+        if (++attempts === 1) throw fail(503); return receipt;
+      } });
+      await f.controller.open(binding());
+      f.controller.edit({ category: 'missingCode' });
+      assert.equal(await f.controller.create(), null);
+      assert.equal(f.controller.getSnapshot().uncertain, true);
+      f.controller.edit({ category: 'lostEmail', body: 'An attempted edit.' });
+      assert.ok(await f.controller.retry());
+      const sent = f.calls.filter(call => call.operation === 'create');
+      assert.deepEqual(sent[0].input, sent[1].input);
+      assert.equal(sent[0].input.category, 'missingCode');
+      assert.equal(Object.hasOwn(sent[0].input, 'body'), false);
+      const edited = fixture(); await edited.controller.open(binding());
+      edited.controller.edit({ subject: 'My heading', body: 'My own details.', category: 'passkeyTrouble' });
+      edited.controller.edit({ category: 'lostEmail' });
+      assert.equal(edited.controller.getSnapshot().subject, 'My heading');
+      assert.equal(edited.controller.getSnapshot().body, 'My own details.');
+      await edited.controller.create();
+      assert.equal(edited.calls.at(-1).input.body, 'My own details.');
+      const ordinary = fixture(); await ordinary.controller.open(binding());
+      ordinary.controller.edit({ category: 'generalQuestion', subject: 'A question' });
+      assert.equal(await ordinary.controller.create(), null);
+    });
 
     test('staff/customer routes use independent reads and requester mutations remain independent of Admin identity', async () => {
       const staff = fixture(); await staff.controller.open(binding('staff'), id);
@@ -1005,6 +1500,7 @@ async function runSupportPageChecks() {
     const contracts = { exports: {} };
     new Function('module', 'exports', await compileSource('contracts'))(contracts, contracts.exports);
     new Function('require', 'module', 'exports', output)(specifier => {
+      if (specifier === '../../lib/general-support-topics') return supportTopics;
       assert.equal(specifier, './contracts'); return contracts.exports;
     }, loaded, loaded.exports);
     const { createGeneralSupportClient, GeneralSupportRequestError } = loaded.exports;
@@ -1015,6 +1511,24 @@ async function runSupportPageChecks() {
       try { await work(); } finally { globalThis.fetch = previous; }
     }
     const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+
+    test('signed-in ticket categories are validated without trusting the subject', async () => {
+      const now = '2026-11-09T12:00:00.000Z';
+      const ticket = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', subject: 'I lost my authenticator', status: 'open', revision: 1,
+        requester: { userId: viewer.viewerUserId, fullName: 'Fictional requester', role: 'requester' }, assignee: null,
+        createdAt: now, updatedAt: now, resolvedAt: null };
+      for (const category of [undefined, null, ...supportTopics.generalSupportCategories]) {
+        const value = { ...ticket, ...(category !== undefined && { category }) };
+        await withFetch(async () => json({ data: { ...list(), tickets: [value] } }), async () => {
+          const result = await createGeneralSupportClient().request('listOwn', {});
+          assert.equal(result.tickets[0].issue, undefined);
+          if (category === undefined) assert.equal(Object.hasOwn(result.tickets[0], 'category'), false);
+        });
+      }
+      await withFetch(async () => json({ data: { ...list(), tickets: [{ ...ticket, category: 'resetAccount' }] } }), async () => {
+        await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
+      });
+    });
 
     test('support transport keeps cookies on an exact local endpoint and projects operation fields', async () => {
       for (const endpoint of ['https://example.invalid/api', '//example.invalid/api', '/api/../support', '/api/support?x=1', '/api/support#x']) {
@@ -1113,7 +1627,7 @@ async function runSupportHttpChecks() {
   const ts = requireApp('typescript');
   const { APIError, isAPIError } = requireApp('better-auth/api');
   const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, Response, ReadableStream, AbortController, TextEncoder } = globalThis;
-  const files = ['configuration/authentication-access', 'server/general-support/http-handler', 'server/tax-filing-cases/request',
+  const files = ['lib/general-support-topics', 'configuration/authentication-access', 'server/general-support/http-handler', 'server/tax-filing-cases/request',
     'server/general-support/route-handler', 'app/api/general-support/route',
     'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
     'app/api/general-support/guest/route', 'server/general-support/guest-proof',
@@ -1125,6 +1639,8 @@ async function runSupportHttpChecks() {
   for (const file of ['config', 'wake']) {
     sourcePaths.push([`mail/${file}`, new URL(`../../../../packages/mail/src/${file}.ts`, import.meta.url)]);
   }
+  const topicWords = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+    [locale, JSON.parse(await readFile(new URL(`../../message-catalogs/general-support/guest/${locale}.json`, import.meta.url), 'utf8'))])));
   const source = new Map(await Promise.all(sourcePaths.map(async ([name, file]) => [name,
     ts.transpileModule(await readFile(file, 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -1459,7 +1975,12 @@ async function runSupportHttpChecks() {
       const pushConfig = evaluate('server/general-support/staff-push-config', specifier => {
         assert.equal(specifier, '@jambo-finance/mail/config'); return mailConfig;
       });
+      const topicContract = evaluate('lib/general-support-topics', specifier => assert.fail(`Unexpected topic dependency ${specifier}`));
       const validation = evaluate('server/general-support/validation', specifier => {
+        if (specifier === '../../lib/general-support-topics') return topicContract;
+        for (const locale of ['en', 'sw']) {
+          if (specifier === `../../../message-catalogs/general-support/guest/${locale}.json`) return { default: topicWords[locale] };
+        }
         assert.equal(specifier, 'better-auth/api'); return { APIError, isAPIError };
       });
       let entered = 0;
@@ -1897,11 +2418,16 @@ async function runSupportHttpChecks() {
       const access = evaluate('server/staff-workspace/access', specifier => {
         switch (specifier) {
           case 'server-only': return {};
-          case 'better-auth/api': return { isAPIError };
+          case 'better-auth/api': return { APIError, isAPIError };
           case 'drizzle-orm': return { eq() {}, sql() {} };
           case '../../database/authentication': return { user };
           case '../../database/audit-events': return {};
           case '../../database/staff-workspace': return { workspaceMembership };
+          case '../../database/general-support':
+          case '../../database/session-references':
+          case '../../database/tax-filing-cases':
+          case '../tax-filing-cases/case-lists':
+          case '../tax-filing-cases/document-model':
           case '../../database/staff-access':
           case '../staff-session/policy-selection':
           case '../general-support/capabilities': return {};
@@ -2577,6 +3103,25 @@ async function runSupportDatabaseChecks() {
         assert.deepEqual(await services.createTicket(customer.headers, { ...input, subject: 'Retry', body: 'First\nmessage' }), a);
         await denied(() => services.createTicket(customer.headers, { ...input, body: 'Changed' }), 409, 'REQUEST_KEY_REUSED');
         assert.equal((await state(a.ticketId)).events, 1);
+        assert.equal(Object.hasOwn((await read(a.ticketId)).ticket, 'category'), false);
+        const preset = { category: 'lostAuthenticator', requestId: randomUUID() };
+        const topic = await services.createTicket(customer.headers, preset);
+        assert.deepEqual(await services.createTicket(customer.headers, preset), topic);
+        for (const person of [customer, staff, founder]) {
+          const { ticket } = await read(topic.ticketId, person);
+          assert.equal(Object.hasOwn(ticket, 'category'), false);
+          assert.equal(ticket.issue, undefined);
+        }
+        const storedId = (await owner.query('SELECT creation_request_id FROM general_support_ticket WHERE id=$1', [topic.ticketId])).rows[0].creation_request_id;
+        assert.equal(storedId, preset.requestId, 'A preset must not rewrite the creation identifier.');
+        const saved = await read(topic.ticketId);
+        assert.equal(saved.messages[0].body, topic.message.body);
+        assert.deepEqual(await services.createTicket(customer.headers, { ...preset, category: 'missingCode',
+          subject: saved.ticket.subject, body: topic.message.body }), topic,
+        'A creation-only preset is not a separate retained identity when the effective contents match.');
+        await denied(() => services.createTicket(customer.headers, { ...preset, category: 'lostEmail' }), 409, 'REQUEST_KEY_REUSED');
+        await denied(() => create(customer, { category: 'unsupported' }), 400);
+        assert.equal((await state(topic.ticketId)).events, 1);
       });
       await t.test('requester isolation and legacy case/founder powers grant no general inbox access', async () => {
         const ticket = await create();
@@ -2793,7 +3338,8 @@ async function runSupportDatabaseChecks() {
         assert.deepEqual(await state(ticket.ticketId), before);
       });
       await t.test('default guest entry stays closed; injected proof opens exactly one ticket', async () => {
-        const guest = await proof(), input = { subject: 'Guest support', body: 'Synthetic guest question', requestId: randomUUID() };
+        const guest = await proof(), subject = require('./message-catalogs/general-support/guest/en.json').lostAuthenticator;
+        const input = { subject, body: 'Synthetic guest question', requestId: randomUUID() };
         await denied(() => services.createGuestTicket(guest.headers, input), 403);
         const result = await guests.createGuestTicket(guest.headers, input);
         assert.equal(result.ticketId, guest.ticketId);
@@ -2805,6 +3351,10 @@ async function runSupportDatabaseChecks() {
         await denied(() => guests.createGuestTicket(guest.headers, { ...input, verified: true }), 400);
         const view = await guests.readGuestTicket(guest.headers, { ticketId: guest.ticketId });
         assert.equal(view.permissions.requester, true); assert.equal(view.permissions.assign, false);
+        assert.equal(Object.hasOwn(view.ticket, 'category'), false);
+        assert.equal(view.ticket.subject, subject);
+        assert.equal(view.ticket.issue, undefined, 'An ordinary ticket with the same subject must stay ordinary');
+        assert.equal((await owner.query('SELECT creation_request_id FROM general_support_ticket WHERE id=$1', [guest.ticketId])).rows[0].creation_request_id, input.requestId);
         const other = await proof(); await guests.createGuestTicket(other.headers, { ...input, requestId: randomUUID() });
         await denied(() => guests.readGuestTicket(guest.headers, { ticketId: other.ticketId }), 403);
         await denied(() => read(guest.ticketId), 403);
@@ -3485,7 +4035,7 @@ async function runSupportDatabaseChecks() {
     const ts = requireApp('typescript'), { drizzle } = requireApp('drizzle-orm/node-postgres');
     const { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
     const { Headers } = globalThis;
-    const names = ['database/authentication', 'database/staff-workspace', 'database/general-support', 'database/general-support-access',
+    const names = ['lib/general-support-topics', 'database/authentication', 'database/staff-workspace', 'database/general-support', 'database/general-support-access',
       'database/general-support-claims',
       'server/general-support/contracts', 'server/general-support/validation', 'server/general-support/capabilities',
       'server/general-support/transactions', 'server/general-support/tickets', 'server/general-support/guest-proof', 'server/general-support/guest-requests',
@@ -3502,6 +4052,10 @@ async function runSupportDatabaseChecks() {
       const forbiddenAccount = () => assert.fail('Guest proof must not call account/session/recovery services');
       const replacements = new Map([
         [sourcePath('server/database'), { getDatabase: () => database }],
+        [sourcePath('features/general-support/guest-labels'), { guestSupportLabels: {
+          en: requireApp('./message-catalogs/general-support/guest/en.json'),
+          sw: requireApp('./message-catalogs/general-support/guest/sw.json'),
+        } }],
         [sourcePath('server/authentication/current-session'), { resolveCurrentSession: forbiddenAccount, recheckCurrentSession: forbiddenAccount }],
         [sourcePath('server/authentication/session-access'), { recheckSessionAccess: forbiddenAccount }],
         [sourcePath('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: forbiddenAccount }],
@@ -3524,6 +4078,10 @@ async function runSupportDatabaseChecks() {
         const entry = { exports: {} }; modules.set(filename, entry);
         new Function('module', 'exports', 'require', compiled.get(filename))(entry, entry.exports, specifier => {
           if (specifier === 'server-only') return {};
+          if (specifier === '../../../message-catalogs/general-support/guest/en.json'
+            || specifier === '../../../message-catalogs/general-support/guest/sw.json') {
+            return requireApp(specifier.replace('../../../', './'));
+          }
           return specifier.startsWith('.') ? load(path.resolve(path.dirname(filename), `${specifier}.ts`)) : requireApp(specifier);
         });
         return entry.exports;
@@ -3602,8 +4160,29 @@ async function runSupportDatabaseChecks() {
         assert.equal(created.ticketCreated, true); assert.equal(created.ticketId, verified.state.binding.ticketId);
         assert.equal(retried.eventId, created.eventId); assert.equal(retried.message.id, created.message.id);
         const view = await call('read', agent, { ticketId: created.ticketId });
+        assert.equal(view.ticket.issue, undefined);
         const serialized = JSON.stringify(view);
         for (const forbidden of ['viewerUserId', 'viewerSessionId', 'guestId', 'proofId', 'userId', 'codeDigest', 'browserDigest']) assert.ok(!serialized.includes(`"${forbidden}"`));
+      });
+      await t.test('a verified guest returns to the same marked request after fresh proof without changing its history', async () => {
+        const original = browser(), first = await issue(original), verified = await verify(original, first);
+        const subject = requireApp('./message-catalogs/general-support/guest/en.json').lostAuthenticator;
+        const input = { expectedBinding: verified.state.binding, requestId: randomUUID(), subject,
+          issue: 'lostAuthenticator', category: 'lostAuthenticator', body: 'Edited request for help' };
+        await denied(() => call('create', original, { ...input, subject: 'Different topic' }), 'GENERAL_GUEST_INVALID_INPUT');
+        const { ticketId, eventId } = await call('create', original, input);
+        assert.equal((await call('create', original, input)).eventId, eventId);
+        const before = await call('read', original, { ticketId });
+        assert.equal(before.ticket.issue, 'lostAuthenticator');
+        assert.equal(before.ticket.status, 'open');
+        assert.equal(before.messages.length, 1);
+        assert.equal(before.messages[0].body, input.body);
+        const returning = browser(), challenge = await issue(returning, first.input.email, ticketId);
+        assert.equal('ticket' in await call('status', returning, { ticketId, includeThread: true }), false);
+        await verify(returning, challenge);
+        const after = await call('status', returning, { ticketId, includeThread: true });
+        assert.deepEqual(after.ticket, before.ticket);
+        assert.deepEqual(after.messages, before.messages);
       });
       await t.test('thread status returns one bounded page for the exact current browser ticket', async () => {
         const agent = browser(), issued = await issue(agent);
@@ -5681,6 +6260,60 @@ async function runSupportDatabaseChecks() {
   });
 }
 
+async function press(page, key, windowsVirtualKeyCode) {
+  for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', {
+    type, key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode,
+    ...(type === 'keyDown' && !['Tab','Escape'].includes(key) ? { text: key === 'Enter' ? '\r' : key } : {}),
+  });
+}
+
+// CSS pixels in the product frame. Use the same landmarks on guest, customer and Staff routes.
+function supportGeometry() {
+  function size(selector) {
+    const element = document.querySelector(selector);
+    if (!element || !element.getClientRects().length) return;
+    const { x, y, width, height } = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return [x, y, width, height, parseFloat(style.fontSize), parseFloat(style.borderTopLeftRadius)]
+      .map(value => Math.round(value * 100) / 100);
+  }
+  // Page width alone cannot detect text clipped inside a grid cell or a fixed-height control.
+  const overflow = [];
+  const labels = document.querySelectorAll('.general-support :is(h1,h2,h3,p,dt,dd,summary,button,a,.guided-choice,.support-message header)');
+  for (const node of labels) {
+    if (!node.checkVisibility() || node.clientWidth <= 1 || node.clientHeight <= 1) continue;
+    const clippedHeight = node.scrollHeight > node.clientHeight + 1 && getComputedStyle(node).overflowY !== 'visible';
+    if (node.scrollWidth > node.clientWidth + 1 || clippedHeight) {
+      overflow.push({ tag: node.tagName, text: node.innerText.slice(0, 60),
+        extraWidth: node.scrollWidth - node.clientWidth, extraHeight: node.scrollHeight - node.clientHeight });
+    }
+  }
+  const first = document.querySelector('[data-support-next-action] :is(button,a), .support-claims button');
+  let bottom = window.innerHeight;
+  for (let parent = first?.parentElement; parent; parent = parent.parentElement) {
+    if (getComputedStyle(parent).overflowY !== 'visible') bottom = Math.min(bottom, parent.getBoundingClientRect().bottom);
+  }
+  return {
+    overflow, firstActionSpace: first ? Math.floor(bottom - first.getBoundingClientRect().bottom) : null,
+    intro: size('.guided-intro'), form: size('.guided-workspace .guided-panel'),
+    lock: size('.account-masthead [data-client-session-lock], .workspace-session button[data-session-action]'),
+    masthead: size('.account-masthead, .workspace-chrome'),
+    privacy: size('.guided-workspace .guided-privacy'),
+    details: size('.support-work-meta .support-work-dates summary'),
+    status: size('.support-work-meta .support-status'),
+    draft: size('[data-support-draft-reply]'),
+    choice: size('.guided-choice'), queue: size('.support-request-nav, .support-case-queue'),
+    card: size('.support-request-summary, .support-work, .guided-status'),
+    title: size('.guided-intro h1, .support-request-summary h1, .support-work h2, .guided-status h2'),
+    conversation: size('.support-detail-grid, .guided-conversation'),
+    field: size('form[name$="-reply"] textarea'),
+    task: size('[data-support-next-action] :is(h2,h3)'),
+    // A closed Actions disclosure can precede the founder’s visible decision.
+    action: size('[data-support-next-action] :is(button,a)') ?? size('.support-ticket-actions button'),
+    submit: size('.guided-continue,form[name$="-reply"] button[type="submit"]'),
+  };
+}
+
 async function runGuestSupportBrowser(args, startWorkspaceHost) {
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
 
@@ -5693,6 +6326,8 @@ async function runGuestSupportBrowser(args, startWorkspaceHost) {
   const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
   const guestPath = '/en/support', ticketPath = `${guestPath}/${id}`;
+  const topicChoice = topic => `.guided-choices input[name="requestMode"][value="${topic}"]`;
+  const continueTopic = '.guided-continue';
   const contactEmail = 'form[name="general-support-guest-contact"] input[name="email"]';
   const codeField = 'form[name="general-support-guest-code"] input[name="code"]';
   const createForm = 'form[name="general-support-guest-create"]';
@@ -5704,10 +6339,11 @@ async function runGuestSupportBrowser(args, startWorkspaceHost) {
   const sourceFolders = ['src/features/general-support', 'src/components/public', 'src/components/controls', 'src/components/branding',
     'src/components/feedback', 'src/components/navigation', 'src/components/theme', 'src/localization', 'message-catalogs/general-support'];
   async function hashes() {
-    const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
+    const names = ['src/app/globals.css', 'src/lib/general-support-topics.ts', 'message-catalogs/en.json', 'message-catalogs/sw.json',
       'tests/browser/support.test.mjs', 'tests/browser/general-support-guest-fixture.tsx', 'tests/browser/workspace-host.mjs',
       'src/app/[locale]/(public)/support/page.tsx', 'src/app/[locale]/(public)/support/[ticketId]/page.tsx',
-      'src/features/authentication/route-content.tsx', 'src/features/authentication/layout.css', 'src/features/authentication/screens.css'];
+      'src/features/authentication/route-content.tsx', 'src/features/authentication/authentication-flow.tsx',
+      'src/features/authentication/screens.tsx', 'src/features/authentication/layout.css', 'src/features/authentication/screens.css'];
     for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
       if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
     }
@@ -5792,6 +6428,7 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
       if (operation === 'challenge') {
         if (!state.nonce) return fail('GENERAL_GUEST_BROWSER_REQUIRED', 403);
         if (state.binding) return fail('GENERAL_GUEST_CONTEXT_CHANGED', 409);
+        if (state.mailUnavailable) return fail('GENERAL_GUEST_CODE_NOT_QUEUED');
         state.challenge = { id: identifier(100 + ++sequence), expiresAt: date(600000), resendAt: date(60000) }; state.wrong = 0;
         const result = reply(status()); receipts.set(input.requestId, { fingerprint, result }); return result;
       }
@@ -5810,7 +6447,10 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
       }
       if (!state.binding || JSON.stringify(state.binding) !== JSON.stringify(input.expectedBinding)
         || (input.ticketId && input.ticketId !== state.binding.ticketId)) return fail('GENERAL_GUEST_CONTEXT_CHANGED', 409);
-      if (operation === 'create') { state.created = true; ticket.subject = input.subject; messages.length = 0; ticket.revision = 1; }
+      if (operation === 'create') {
+        state.created = true; ticket.subject = input.subject; messages.length = 0; ticket.revision = 1;
+        if (input.issue === 'lostAuthenticator') ticket.issue = input.issue;
+      }
       else ticket.revision++;
       ticket.updatedAt = date(0);
       let message;
@@ -5849,6 +6489,23 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
     await page.send('Input.insertText', { text: value });
     await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value });
   }
+  async function chooseTopic(page, topic) {
+    const selector = topicChoice(topic);
+    await waitFor(page, usable, selector);
+    await click(page, selector);
+    await waitFor(page, usable, continueTopic);
+    await click(page, continueTopic);
+  }
+  async function refreshGuestTicket(page, words) {
+    await click(page, '.guest-support-access > summary');
+    await clickText(page, words.refresh);
+  }
+  async function checkSignInHelp(page, locale) {
+    const links = await page.eval(() => [...document.querySelectorAll('[data-support-self-service] a[href*="get-help-signing-in"]')]
+      .filter(node => node.getClientRects().length)
+      .map(node => [node.getAttribute('href'), node.target, node.rel]));
+    assert.deepEqual(links, [[`/${locale}/get-help-signing-in`, '_blank', 'noopener noreferrer']]);
+  }
   function usable(selector) {
     const field = document.querySelector(selector);
     return document.visibilityState === 'visible' && !!field && !field.disabled
@@ -5866,8 +6523,8 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
       const box = document.querySelector(selector).getBoundingClientRect();
       return [box.x, box.y, box.width, box.height].map(Math.round);
     };
-    return { scroll: Math.round(globalThis.scrollY), heading: rect('.guest-support-heading'),
-      home: rect('.guest-support-flow > .support-back'), footer: rect('.public-footer') };
+    return { scroll: Math.round(globalThis.scrollY), heading: rect('#guest-support-title'),
+      home: rect('.guest-support-links > .support-back:last-child'), footer: rect('.public-footer') };
   }
   function recordGuestLayoutShifts() {
     const entries = [];
@@ -5953,8 +6610,9 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
         }
         try {
           await inScenario('required', async ({ page, navigate, measure }) => {
-            if (cache === 'warm') { await navigate(guestPath); await waitMeasured(page, usable, contactEmail); }
-            await measure('entry-to-contact', () => navigate(guestPath), usable, contactEmail, true);
+            if (cache === 'warm') { await navigate(guestPath); await waitMeasured(page, usable, topicChoice('new')); }
+            await measure('entry-to-topics', () => navigate(guestPath), usable, topicChoice('new'), true);
+            await measure('topic-to-contact', () => chooseTopic(page, 'new'), usable, contactEmail);
             await type(page, contactEmail, 'guest@example.invalid');
             await measure('code-request-to-prompt', () => click(page, 'form[name="general-support-guest-contact"] button[type="submit"]'), usable, codeField);
             await type(page, codeField, '123456');
@@ -6067,8 +6725,12 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
       }
       if (!timing) {
         const authSource = await readFile(path.join(app, 'src/features/authentication/route-content.tsx'), 'utf8');
-        assert.match(authSource, /\{pathname === '\/sign-in' && <GeneralSupportSignInEntry locale=\{locale\} \/>\}/,
-          'The presentational support entry remains limited to the exact sign-in route.');
+        assert.match(authSource, /const supportEntry = <GeneralSupportSignInEntry locale=\{locale\} \/>/);
+        assert.match(authSource, /recoveryHelp=\{supportEntry\} routedSignIn=\{pathname === '\/sign-in'\}/);
+        assert.match(await readFile(path.join(app, 'src/features/authentication/authentication-flow.tsx'), 'utf8'),
+          /const signInSupport = routedSignIn \? recoveryHelp : undefined/);
+        assert.match(await readFile(path.join(app, 'src/features/authentication/screens.tsx'), 'utf8'),
+          /\{showRecoveryGuidance && recoveryHelp\}/, 'The recovery-code step also offers the fixed support destination.');
         receipt.entryIntegration = { fixedSignInRoute: true, sourceHash: createHash('sha256').update(authSource).digest('hex') };
       }
       if (!timing) for (const locale of ['en', 'sw']) {
@@ -6085,7 +6747,7 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
           assert.equal(link.href, `/${locale}/support`); assert.equal(link.visible, true);
           assert.ok(link.prompt.includes(expected.prompt)); assert.ok(link.prompt.includes(expected.link));
           assert.doesNotMatch(link.href, /next|token|synthetic/); assert.equal(entry.model.calls.length, 0);
-          for (const type of ['keyDown', 'keyUp']) await entry.page.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await press(entry.page, 'Tab', 9);
           await waitFor(entry.page, () => document.activeElement?.matches('[data-guest-entry-only] a'));
           const focus = await entry.page.eval(() => {
             const node = document.activeElement, style = getComputedStyle(node), rect = node.parentElement.getBoundingClientRect();
@@ -6100,27 +6762,232 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
         } finally { await entry.close(); }
       }
       if (!timing && !args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
-        for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const screen of ['required', 'challenge', 'compose', 'ticket']) {
+        const { nextAction } = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support', locale + '.json'), 'utf8'));
+        for (const [width, height] of [[320,740], [390,844], [768,1024], [1024,768], [1440,900]]) for (const example of ['required', 'challenge', 'compose', 'ticket', 'lostAuthenticator', 'lostEmail']) {
+          const reviewOnly = example === 'lostAuthenticator' || example === 'lostEmail';
+          const screen = reviewOnly ? 'ticket' : example;
           const current = await scenario(screen, theme, width, height);
           try {
+            if (reviewOnly) {
+              // A category alone grants no access to the practice recovery panel.
+              const words = catalog[locale];
+              Object.assign(current.model.ticket, { subject: words[example], category: example });
+              current.model.messages.length = 1;
+              current.model.messages[0].body = example === 'lostAuthenticator' ? words.authenticatorRequest : words.lostEmail;
+            }
             await current.goto(`/${locale}/support${screen === 'ticket' ? '/' + id : ''}`);
             await waitFor(current.page, screen => document.querySelector('[data-guest-support-phase]')?.getAttribute('data-guest-support-phase') === screen, screen);
             await current.page.eval(async () => { await document.fonts.ready; await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
-            const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
-              theme: document.documentElement.dataset.theme, lang: document.documentElement.lang, title: document.title,
-              phase: document.querySelector('[data-guest-support-phase]')?.getAttribute('data-guest-support-phase'),
-              robots: document.querySelector('meta[name="robots"]')?.content, heading: document.querySelector('main h1')?.textContent,
-              privateStorage: [localStorage, sessionStorage].some(storage => Object.keys(storage).some(key =>
-                /guest@example.invalid|123456|The account settings|aaaaaaaa-aaaa-4aaa|cccccccc-cccc-4ccc/.test(storage.getItem(key) ?? ''))) }));
+            const metrics = await current.page.eval(() => {
+              const targets = [...document.querySelectorAll('button[data-guest-existing], .guest-support-workspace :is(button, summary, .guided-choices label, textarea, input:not([type="radio"]):not([type="hidden"]))')]
+                .filter(node => node.checkVisibility() && (!node.closest('details:not([open])') || node.matches('summary')))
+                .map(node => ({ label: node.name || node.textContent.trim(), box: node.getBoundingClientRect() }));
+              const issues = [];
+              for (const [index, { label, box }] of targets.entries()) {
+                if (box.width < 44 || box.height < 44 || box.left < -1 || box.right > innerWidth + 1) {
+                  issues.push({ label, box: box.toJSON() });
+                }
+                for (const other of targets.slice(index + 1)) {
+                  if (box.left < other.box.right && box.right > other.box.left && box.top < other.box.bottom && box.bottom > other.box.top) {
+                    issues.push({ overlap: [label, other.label] });
+                  }
+                }
+              }
+              return { controls: targets.length, issues, width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+                theme: document.documentElement.dataset.theme, lang: document.documentElement.lang, title: document.title,
+                phase: document.querySelector('[data-guest-support-phase]')?.getAttribute('data-guest-support-phase'),
+                robots: document.querySelector('meta[name="robots"]')?.content, heading: document.querySelector('main h1')?.textContent,
+                privateStorage: [localStorage, sessionStorage].some(storage => Object.keys(storage).some(key =>
+                  /guest@example.invalid|123456|The account settings|aaaaaaaa-aaaa-4aaa|cccccccc-cccc-4ccc/.test(storage.getItem(key) ?? ''))) };
+            });
+            assert.ok(metrics.controls && !metrics.issues.length, JSON.stringify(metrics));
             assert.ok(metrics.scrollWidth <= width + 1, JSON.stringify(metrics)); assert.equal(metrics.theme, theme);
             assert.equal(metrics.lang, locale === 'sw' ? 'sw-TZ' : 'en'); assert.equal(metrics.privateStorage, false); assert.equal(metrics.phase, screen);
             assert.equal(metrics.title, catalog[locale].Metadata.title); assert.match(metrics.robots, /noindex/);
-            const filename = `guest-${screen}-${locale}-${theme}-${width}.png`;
-            await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true }); receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics });
+            if (screen === 'required') assert.deepEqual(await current.page.eval(() =>
+              [...document.querySelectorAll('.guided-choices input[name="requestMode"]')].map(choice => choice.value).sort()),
+            ['fees', 'new', 'signIn', 'website']);
+            if (screen === 'ticket') assert.equal(await current.page.eval(() => {
+              const box = selector => document.querySelector(selector).getBoundingClientRect();
+              const status = box('.guided-status'), conversation = box('.guided-conversation');
+              return box('.guest-support-reply').top >= box('.support-messages').bottom
+                && (innerWidth < 768 ? status.bottom <= conversation.top
+                  : innerWidth >= 1440 ? status.right <= conversation.left
+                  : status.bottom <= conversation.top || status.right <= conversation.left);
+            }), true, 'Ticket status, history and reply remain separate at each width.');
+            if (reviewOnly) {
+              const explanation = example === 'lostEmail' ? nextAction.reviewOnly : nextAction.recoveryReviewOnly;
+              assert.equal(await current.page.eval(() => !document.querySelector('.support-recovery')
+                && document.querySelector('[data-support-next-action] > p')?.textContent), explanation);
+              assert.equal(current.model.bodies.length, 0);
+            }
+            const filename = `guest-${example}-${locale}-${theme}-${width}.png`;
+            await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
+            const layout = await current.page.eval(supportGeometry);
+            assert.deepEqual(layout.overflow, [], filename);
+            if (reviewOnly) assert.ok(layout.firstActionSpace !== null && layout.firstActionSpace >= 0, filename);
+            receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics, layout });
           } finally { await current.close(); }
         }
       }
       if (!timing && !args.includes('--screens-only')) {
+        for (const locale of ['en', 'sw']) for (const [width, height] of [[390, 844], [1440, 900]]) {
+          const failed = await scenario('required', width === 390 ? 'dark' : 'light', width, height);
+          try {
+            await failed.goto(`/${locale}/support/${id}`);
+            const { page, model } = failed;
+            const submit = 'form[name="general-support-guest-contact"] button[type="submit"]';
+            const ready = ({ email, text, id, submit }) => {
+              const notice = document.querySelector('form [role="alert"]');
+              return notice?.textContent === text && notice.nextElementSibling?.matches(submit)
+                && !document.querySelector(submit).disabled && document.querySelector('[name="email"]').value === email
+                && document.querySelector('[name="ticketReference"]').value === id
+                && document.querySelectorAll('main [role="alert"]').length === 1 && document.documentElement.scrollWidth <= innerWidth;
+            };
+            await waitFor(page, usable, contactEmail);
+            model.state.mailUnavailable = true;
+            const samples = [];
+            for (let index = 0; index < 20; index++) {
+              const email = `synthetic-${index}@example.invalid`;
+              await type(page, contactEmail, email);
+              const start = performance.now();
+              await click(page, submit);
+              await waitFor(page, ready, { email, text: catalog[locale].codeNotQueued, id, submit }, measurementTimeoutMs, 15);
+              samples.push(performance.now() - start);
+            }
+            assert.equal(model.calls.filter(call => call.operation === 'challenge').length, 20);
+            assert.equal(model.calls.filter(call => call.operation === 'status').length, 1);
+            model.state.mailUnavailable = false;
+            await click(page, submit);
+            await waitFor(page, usable, codeField);
+            assert.equal(model.calls.at(-1).input.ticketId, id);
+            samples.sort((a, b) => a - b);
+            receipt.flows.push({ name: 'mail unavailable before a code is queued, then retry from the same ticket',
+              locale, width, height, warmAttempts: samples.length, medianMs: (samples[9] + samples[10]) / 2, p95Ms: samples[18], maxMs: samples[19], failures: 0 });
+          } finally { await failed.close(); }
+          const current = await scenario('required', width === 390 ? 'dark' : 'light', width, height);
+          const { page, model } = current, words = catalog[locale];
+          try {
+            await current.goto(`/${locale}/support`);
+            await waitFor(page, usable, topicChoice('signIn'));
+            await page.eval(async () => { await document.fonts.ready; });
+            const lost = 'input[value="lostAuthenticator"]';
+            if (width === 390) {
+              const size = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+              await size(560, 989);
+              assert.equal(await page.eval(() => {
+                window.scrollTo({ top: 64, behavior: 'instant' });
+                return document.querySelector('.public-header').getBoundingClientRect().bottom
+                  <= document.querySelector('.guest-support-heading').getBoundingClientRect().top;
+              }), true, 'The public header clears the title even after a short scroll.');
+              await size(width, height);
+            }
+            assert.equal(await page.eval(() => !document.querySelector('.guided-choices input:checked')
+              && document.querySelector('.guided-continue')?.disabled && !document.querySelector('input[name="email"]')), true);
+            await chooseTopic(page, 'signIn'); await waitFor(page, usable, lost);
+            await waitFor(page, () => document.activeElement?.matches('input[name="signInIssue"]'));
+            await click(page, 'input[value="forgotPassword"]');
+            await waitFor(page, usable, `main a[href="/${locale}/forgot-password"]`);
+            assert.equal(await page.eval(selector => document.querySelector(selector) === null, contactEmail), true);
+            await click(page, 'input[value="lostEmail"]');
+            await waitFor(page, text => document.body.innerText.includes(text), words.lostEmailHint);
+            assert.equal(await page.eval(({ hint, privacy, width }) => document.body.innerText.includes(privacy)
+              && !document.body.innerText.includes(hint) && document.documentElement.scrollWidth <= width
+              && [...document.querySelectorAll('.guest-support-choice label')].every(label => label.getBoundingClientRect().height >= 44),
+            { hint: words.accountEmailHint, privacy: words.privacyHint, width }), true);
+            const timings = [];
+            for (let index = 0; index < 20; index++) {
+              const started = performance.now();
+              await click(page, lost);
+              await waitFor(page, ({ text, field }) => document.body.innerText.includes(text)
+                && !!document.querySelector(field)?.getClientRects().length, { text: words.accountEmailHint, field: contactEmail }, measurementTimeoutMs, 15);
+              timings.push(performance.now() - started);
+              if (index < 19) {
+                await click(page, 'input[value="lostEmail"]');
+                await waitFor(page, text => document.body.innerText.includes(text), words.lostEmailHint, measurementTimeoutMs, 15);
+              }
+            }
+            assert.deepEqual(model.calls.map(call => call.operation), ['status']);
+            if (width === 390) {
+              await click(page, 'input[value="lostEmail"]');
+              await type(page, contactEmail, 'alternate@example.invalid'); await clickText(page, words.sendCode);
+              await waitFor(page, usable, codeField);
+              await type(page, codeField, '123456'); await clickText(page, words.verify);
+              await waitFor(page, usable, '.guest-support-edit summary');
+              assert.equal(await page.eval(() => document.querySelector('.guest-support-edit').open), false);
+              await click(page, '.guest-support-edit summary');
+              await waitFor(page, usable, lost);
+              await click(page, lost);
+              await waitFor(page, text => document.body.innerText.includes(text), words.verifyAccountContact);
+              assert.equal(await page.eval(() => !!document.querySelector('form[name="general-support-guest-create"] button[type="submit"]')), false);
+              assert.equal(model.calls.some(call => call.operation === 'create'), false);
+              await clickText(page, words.useAccountEmail);
+              await waitFor(page, selector => document.querySelector(selector)?.checked, lost);
+              assert.equal(await page.eval(selector => document.querySelector(selector).value, contactEmail), '');
+              assert.equal(model.calls.filter(call => call.operation === 'close').length, 1);
+            }
+            await type(page, contactEmail, 'synthetic@example.invalid'); await clickText(page, words.sendCode);
+            await waitFor(page, usable, codeField);
+            const cover = await coverPage(browser, page);
+            await cover.close(); await page.send('Page.bringToFront');
+            await waitFor(page, usable, codeField);
+            await type(page, codeField, '123456'); await clickText(page, words.verify);
+            await waitFor(page, text => document.querySelector('[data-guest-issue]')?.textContent === text, words.lostAuthenticator);
+            await checkSignInHelp(page, locale);
+            assert.equal(await page.eval(selector => document.querySelector(selector).value, `${createForm} textarea`),
+              words.authenticatorRequest);
+            if (width === 390) {
+              await type(page, `${createForm} textarea`, 'I need help with sign-in.');
+              await click(page, '.guest-support-edit summary');
+              await click(page, 'input[name="requestMode"][value="new"]');
+              await type(page, 'input[name="subject"]', words.lostAuthenticator);
+              await clickText(page, words.sendRequest);
+              await waitFor(page, text => document.body.innerText.includes(text)
+                && document.activeElement?.matches('input[name="signInIssue"]:not(:checked)'), words.chooseRecoveryTopic);
+              assert.equal(model.calls.some(call => call.operation === 'create'), false);
+              await click(page, '.guest-support-edit summary');
+              assert.equal(await page.eval(text => !document.querySelector('.guest-support-edit').open
+                && document.querySelector('.guest-support-edit summary').textContent === text, words.chooseIssuePrompt), true);
+              await page.eval(() => document.querySelector('.guest-support-edit summary').focus());
+              await press(page, 'Enter', 13);
+              await waitFor(page, () => document.querySelector('.guest-support-edit').open, null, 1500);
+              assert.equal(await page.eval(() => document.querySelector('form[name="general-support-guest-create"] textarea').value),
+                'I need help with sign-in.');
+              await press(page, 'Tab', 9);
+              assert.equal(await page.eval(() => document.activeElement?.name), 'requestMode');
+              await press(page, 'Tab', 9);
+              assert.equal(await page.eval(() => document.activeElement?.name), 'signInIssue');
+              await press(page, ' ', 32);
+              await waitFor(page, selector => document.querySelector(selector)?.checked, lost, 1500);
+            }
+            await clickText(page, words.sendRequest);
+            await waitFor(page, text => document.querySelector('.support-ticket-heading h2')?.textContent === text
+              && !!document.querySelector('.support-recovery'), words.lostAuthenticator);
+            await checkSignInHelp(page, locale);
+            assert.equal(model.calls.filter(call => call.operation === 'create').length, 1);
+            assert.equal(model.calls.find(call => call.operation === 'create').input.issue, 'lostAuthenticator');
+            assert.equal(model.calls.find(call => call.operation === 'create').input.body,
+              width === 390 ? 'I need help with sign-in.' : words.authenticatorRequest);
+            assert.equal(await page.eval(() => document.querySelector('.guest-support-reply textarea').value), '');
+            assert.equal(await page.eval(() => document.documentElement.scrollWidth <= innerWidth), true);
+            assert.equal(await page.eval(() => {
+              const reply = document.querySelector('.guest-support-reply').getBoundingClientRect();
+              const recovery = document.querySelector('.support-recovery').getBoundingClientRect();
+              return innerWidth < 768 ? reply.top >= recovery.bottom : reply.left >= recovery.right;
+            }), true, 'The reply clears recovery actions in stacked and side-by-side layouts.');
+            if (width === 1440) {
+              await current.goto(`/${locale}/support/${id}`);
+              await waitFor(page, usable, '.support-recovery');
+              delete model.ticket.issue;
+              await refreshGuestTicket(page, words);
+              await waitFor(page, () => !!document.querySelector('.support-ticket-heading') && !document.querySelector('.support-recovery'));
+              assert.equal(model.calls.filter(call => call.operation === 'create').length, 1);
+            }
+            timings.sort((a, b) => a - b);
+            receipt.flows.push({ name: 'sign-in issue to the account email field, then return from reading email and submit the same preset',
+              locale, width, height, warmAttempts: timings.length, medianMs: (timings[9] + timings[10]) / 2, p95Ms: timings[18], maxMs: timings[19], failures: 0 });
+          } finally { await current.close(); }
+        }
         async function checkColdContact(current, locale, width, height) {
           const contactAdmission = deferred();
           current.model.state.statusGate = contactAdmission;
@@ -6133,26 +7000,57 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
             await current.page.eval(recordGuestLayoutShifts);
             const contactPending = await current.page.eval(guestAccessGeometry);
             current.model.state.statusGate = null; contactAdmission.resolve();
-            await waitFor(current.page, () => !!document.querySelector('form[name="general-support-guest-contact"]'));
+            await waitFor(current.page, usable, topicChoice('new'));
             const contactReady = await current.page.eval(guestAccessGeometry);
             const contactShifts = await current.page.eval(() => globalThis.fixtureGuestLayoutShifts());
             assert.deepEqual(contactReady, contactPending);
             assert.deepEqual(contactShifts, []);
-            receipt.flows.push({ name: 'held initial guest admission resolves to the contact form', locale, width, height,
+            receipt.flows.push({ name: 'held initial guest admission resolves to the topic choices', locale, width, height,
               layoutShifts: contactShifts });
           } finally { current.model.state.statusGate = null; contactAdmission.resolve(); }
         }
-        const desktopContact = await scenario('required', 'dark', 1440, 900);
-        try { await checkColdContact(desktopContact, 'sw', 1440, 900); }
-        finally { await desktopContact.close(); }
+        for (const [topic, locale, width, height] of [['fees', 'sw', 1440, 900], ['website', 'en', 768, 1024]]) {
+          const current = await scenario('required', 'dark', width, height);
+          const { page, model } = current, words = catalog[locale];
+          try {
+            await checkColdContact(current, locale, width, height);
+            await chooseTopic(page, topic);
+            await waitFor(page, usable, contactEmail);
+            await type(page, contactEmail, 'guest@example.invalid'); await clickText(page, words.sendCode);
+            await waitFor(page, usable, codeField);
+            await type(page, codeField, '123456'); await clickText(page, words.verify);
+            await waitFor(page, usable, `${createForm} textarea`);
+            assert.deepEqual(await page.eval(form => [document.querySelector(form + ' input[name="subject"]').value,
+              document.querySelector(form + ' textarea').value], createForm), [words[topic], words[topic + 'Message']]);
+            await type(page, `${createForm} textarea`, 'An edited draft.');
+            await click(page, '.guest-support-edit summary');
+            await click(page, '.guest-support-edit summary');
+            assert.equal(await page.eval(form => document.querySelector(form + ' textarea').value, createForm), 'An edited draft.');
+            assert.deepEqual(model.calls.map(call => call.operation), ['status', 'challenge', 'verify']);
+            receipt.flows.push({ name: 'editable guest topic draft after verification', topic, locale, width, height });
+          } finally { await current.close(); }
+        }
         const created = await scenario('required', 'light', 390, 844);
         try {
           await checkColdContact(created, 'en', 390, 844);
+          await created.page.eval(selector => document.querySelector(selector).focus(), topicChoice('new'));
+          await press(created.page, ' ', 32);
+          await waitFor(created.page, usable, continueTopic);
+          await press(created.page, 'Tab', 9);
+          assert.equal(await created.page.eval(selector => document.activeElement?.matches(selector), continueTopic), true);
+          await press(created.page, 'Enter', 13);
+          await waitFor(created.page, selector => document.activeElement?.matches(selector), contactEmail);
           await type(created.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(created.page, catalog.en.sendCode);
           await waitFor(created.page, () => document.activeElement?.matches('input[name="code"]'));
           assert.equal(await created.page.eval(text => [...document.querySelectorAll('button')].find(node => node.textContent.trim() === text)?.disabled, catalog.en.resend), true);
           await type(created.page, 'input[name="code"]', '000000'); await clickText(created.page, catalog.en.verify);
           await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.codeInvalid);
+          assert.equal(await created.page.eval(error => {
+            const field = document.querySelector('input[name="code"]');
+            return field === document.activeElement && !field.disabled && field.getAttribute('aria-invalid') === 'true'
+              && document.getElementById(field.getAttribute('aria-describedby'))?.textContent === error
+              && document.body.innerText.split(error).length === 2;
+          }, catalog.en.codeInvalid), true);
           await type(created.page, 'input[name="code"]', '123456'); await clickText(created.page, catalog.en.verify);
           await waitFor(created.page, () => !!document.querySelector('form[name="general-support-guest-create"]'));
           await type(created.page, 'input[name="subject"]', 'A guest account question');
@@ -6170,7 +7068,7 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
           await type(created.page, 'form[name="general-support-guest-reply"] textarea', 'Thank you for checking.'); await clickText(created.page, catalog.en.sendReply);
           await waitFor(created.page, () => document.body.innerText.includes('Thank you for checking.') && document.activeElement?.matches('[data-guest-focus="composer"]'));
           created.model.ticket.status = 'resolved'; created.model.ticket.resolvedAt = new Date().toISOString();
-          await clickText(created.page, catalog.en.refresh); await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
+          await refreshGuestTicket(created.page, catalog.en); await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
           await type(created.page, 'form[name="general-support-guest-reply"] textarea', 'A reply while resolved.'); await clickText(created.page, catalog.en.sendReply);
           await waitFor(created.page, () => document.body.innerText.includes('A reply while resolved.')); assert.equal(created.model.ticket.status, 'resolved');
           await clickText(created.page, catalog.en.reopen); await waitFor(created.page, () => !document.body.innerText.includes('This request is resolved.'));
@@ -6178,20 +7076,37 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
         } finally { await created.close(); }
         const exhausted = await scenario();
         try {
-          await exhausted.goto('/en/support'); await waitFor(exhausted.page, () => !!document.querySelector('input[name="email"]'));
+          await exhausted.goto('/en/support');
+          await chooseTopic(exhausted.page, 'new'); await waitFor(exhausted.page, usable, contactEmail);
           await type(exhausted.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(exhausted.page, catalog.en.sendCode);
           await waitFor(exhausted.page, () => { const field = document.querySelector('input[name="code"]'); return field && !field.disabled; });
           for (let attempt = 0; attempt < 5; attempt++) { await type(exhausted.page, 'input[name="code"]', '000000'); await clickText(exhausted.page, catalog.en.verify);
             await waitFor(exhausted.page, text => document.body.innerText.includes(text), attempt === 4 ? catalog.en.attemptsExhausted : catalog.en.codeInvalid); }
           assert.equal(await exhausted.page.eval(() => document.querySelector('input[name="code"]').disabled), true);
-          await clickText(exhausted.page, catalog.en.changeContact); await waitFor(exhausted.page, () => !!document.querySelector('input[name="email"]'));
+          assert.equal(await exhausted.page.eval(words => document.body.innerText.includes(words.resendAt)
+            && [...document.querySelectorAll('button')].some(button => button.textContent === words.changeContact && !button.disabled), catalog.en), true);
+          await clickText(exhausted.page, catalog.en.changeContact); await waitFor(exhausted.page, usable, topicChoice('new'));
+          await click(exhausted.page, 'button[data-guest-existing]');
+          await waitFor(exhausted.page, usable, contactEmail);
+          await waitFor(exhausted.page, () => document.activeElement?.matches('input[name="ticketReference"]'));
           assert.equal(exhausted.model.state.nonce, true); assert.equal(exhausted.model.calls.filter(call => call.operation === 'verify').length, 5);
           receipt.flows.push({ name: 'five rejected codes block verification; explicit close changes contact and bootstraps a fresh anonymous browser' });
         } finally { await exhausted.close(); }
+        const expiredCode = await scenario('challenge', 'dark', 390, 844);
+        try {
+          expiredCode.model.state.challenge.expiresAt = new Date(Date.now() + 2000).toISOString();
+          await expiredCode.goto('/sw/support');
+          await waitFor(expiredCode.page, usable, codeField);
+          await expiredCode.page.eval(text => [...document.querySelectorAll('button')].find(button => button.textContent === text).focus(), catalog.sw.changeContact);
+          await waitFor(expiredCode.page, text => document.body.innerText.includes(text), catalog.sw.codeExpired);
+          assert.equal(await expiredCode.page.eval(words => document.activeElement?.textContent === words.changeContact
+            && document.body.innerText.includes(words.getFreshCode), catalog.sw), true);
+          receipt.flows.push({ name: 'code expiry preserves focus and offers fresh contact verification', locale: 'sw' });
+        } finally { await expiredCode.close(); }
         const expiry = await scenario('ticket');
         try {
           await expiry.goto('/en/support/' + id); await waitFor(expiry.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
-          expiry.model.state.binding.expiresAt = new Date(Date.now() + 1200).toISOString(); await clickText(expiry.page, catalog.en.refresh);
+          expiry.model.state.binding.expiresAt = new Date(Date.now() + 1200).toISOString(); await refreshGuestTicket(expiry.page, catalog.en);
           await waitFor(expiry.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
           await waitFor(expiry.page, text => document.body.innerText.includes(text), catalog.en.expired);
           assert.equal(await expiry.page.eval(() => document.body.innerText.includes('The account settings page did not load.')), false);
@@ -6335,7 +7250,7 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
           });
           assert.equal(saved.model.calls.filter(call => call.operation === 'reply').length, 1);
           await saved.page.eval(() => document.querySelector('form[name="general-support-guest-reply"] textarea').focus());
-          for (const type of ['keyDown', 'keyUp']) await saved.page.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await press(saved.page, 'Tab', 9);
           assert.equal(await saved.page.eval(() => document.activeElement?.tagName), 'BUTTON');
           receipt.flows.push({ name: 'known reply success plus failed refresh remains confirmed; recovery reads without replay and native Tab reaches a usable control' });
         } finally { await saved.close(); }
@@ -6374,6 +7289,13 @@ async function runSignedInSupportBrowser(args, startWorkspaceHost) {
   const accountSupportPath = '/en/account/support';
   const createForm = 'form[name="general-support-create"]';
   const createSubject = `${createForm} input[name="subject"]`;
+  const customTopic = `${createForm} input[name="requestMode"][value="new"]`;
+  async function startQuestion(page) {
+    await waitFor(page, usable, customTopic);
+    await click(page, customTopic);
+    await click(page, `${createForm} button[type="submit"]`);
+    await waitFor(page, usable, createSubject);
+  }
   const createBody = `${createForm} textarea`;
   const replyBody = 'form[name="general-support-reply"] textarea';
   const historyLink = `.support-ticket-link[href$="/${ticketId}"]`;
@@ -6815,7 +7737,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
             await waitMeasured(page, ticketReady, { path: ticket });
           }
           await measure(() => navigate(help), [
-            ['help-to-compose', usable, createSubject],
+            ['help-to-topics', usable, customTopic],
             ['help-to-history', usable, historyLink],
           ]);
           await measure(() => navigate(ticket), [['ticket-to-thread', ticketReady, { path: ticket }]]);
@@ -6827,7 +7749,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
           }
           await measure(() => navigate(longTicket), [['long-ticket-to-thread', ticketReady, { path: longTicket, minimumMessages: 25 }]]);
           await navigate(help);
-          await waitMeasured(page, usable, createSubject);
+          await waitMeasured(page, usable, customTopic);
+          await measure(() => startQuestion(page), [['topic-to-compose', usable, createSubject]]);
           await waitMeasured(page, usable, historyLink);
           await type(page, createSubject, 'Synthetic request timing');
           await type(page, createBody, 'Synthetic request body for the browser timing fixture.');
@@ -6949,14 +7872,117 @@ export default async function Layout({children,params}:{children:ReactNode;param
         await collectPerformance({ browser, scenario, publicOrigin, measurements: receipt.performance });
         assert.equal(receipt.performance.failedSamples.length, 0, 'See failed browser timing samples in review.json.');
       }
+      // Desk uses the existing Staff dialog in portrait and docks navigation on rotation.
+      async function checkTabletMenu({ page, role, locale, theme }) {
+        const words = JSON.parse(await readFile(path.join(app, 'message-catalogs/staff-workspace', locale + '.json'), 'utf8'));
+        const menu = '.workspace-mobile-header button[aria-haspopup="dialog"]';
+        const inMenu = () => !!document.activeElement?.closest('.workspace-drawer');
+        const restored = selector => !document.querySelector('.workspace-drawer') && document.activeElement?.matches(selector);
+        const originalUrl = await page.eval(selector => {
+          const trigger = document.querySelector(selector);
+          trigger.focus();
+          return location.href;
+        }, menu);
+        await press(page, 'Enter', 13);
+        await waitFor(page, inMenu);
+        const drawer = await page.eval(() => {
+          const el = document.querySelector('.workspace-drawer');
+          return { current:el.querySelector('a[aria-current="page"]')?.textContent,
+            close:el.querySelector('.workspace-drawer-header button')?.textContent,
+            overflow:el.scrollWidth > el.clientWidth + 1, admin:!!el.querySelector('.workspace-nav-group') };
+        });
+        assert.deepEqual(drawer, {current:words.nav.work, close:words.common.closeMenu, overflow:false, admin:role === 'admin'});
+        const filename = 'menu-' + role + '-' + locale + '-' + theme + '-768.png';
+        await page.screenshot({path: join(output, filename), format:'png'});
+        await press(page, 'Tab', 9);
+        assert.ok(await page.eval(inMenu));
+        await press(page, 'Escape', 27);
+        await waitFor(page, restored, menu);
+        const samples = theme === 'light' ? 20 : 1;
+        const times = await page.eval(async ({menu, samples}) => {
+          const paint = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+          const durations = { open:[], close:[] };
+          async function measure(action, button, ready) {
+            const start = window.performance.now();
+            button.click();
+            do {
+              await paint();
+              if (window.performance.now() - start > 2000) throw Error('Menu did not finish ' + action);
+            } while (!ready());
+            await paint();
+            durations[action].push(window.performance.now() - start);
+          }
+          const opener = document.querySelector(menu);
+          for (let i=0; i<samples; i++) {
+            await measure('open', opener, () => document.activeElement.closest('.workspace-drawer'));
+            await measure('close', document.querySelector('.workspace-drawer-header button'), () => document.activeElement === opener);
+          }
+          return durations;
+        }, {menu,samples});
+        const point = await page.eval(selector => {
+          const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect();
+          return {x:x + width / 2, y:y + height / 2};
+        }, menu);
+        await page.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+        await page.send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:[point]});
+        await page.send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]});
+        await waitFor(page, inMenu);
+        await page.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await page.setViewport({width:1024,height:768});
+        await waitFor(page, restored, '#staff-content');
+        assert.ok(await page.eval(() => document.querySelector('.workspace-sidebar').checkVisibility()
+          && !document.querySelector('.workspace-mobile-header').checkVisibility()));
+        for (const [width,height] of [[1024,1366],[820,1180],[768,1024]]) {
+          await page.setViewport({width,height});
+          await waitFor(page, selector => !!document.querySelector(selector)?.checkVisibility(), menu);
+          const view = await page.eval(menu => ({
+            url: location.href, menuHeight: document.querySelector(menu).getBoundingClientRect().height,
+            drawer: !!document.querySelector('.workspace-drawer'), rail: document.querySelector('.workspace-sidebar').checkVisibility(),
+            desk: document.querySelector('.support-case-desk').getBoundingClientRect().width,
+            scrollWidth: document.documentElement.scrollWidth,
+          }), menu);
+          assert.equal(view.url, originalUrl);
+          assert.ok(!view.drawer && !view.rail && view.menuHeight >= 44 && Math.abs(view.desk - width * .884) < 1
+            && view.scrollWidth <= width + 1, JSON.stringify({width, view}));
+          if (role === 'admin' && theme === 'light' && width !== 768) {
+            await page.screenshot({path: join(output, 'portrait-' + locale + '-' + width + '.png'), format:'png'});
+          }
+        }
+        return {filename, ...times};
+      }
+      const roles = ['admin', 'client', 'staff'];
+      const onlyRole = args.find(option => option.startsWith('--role='))?.slice('--role='.length);
+      const tabletsOnly = args.includes('--tablets');
+      if (tabletsOnly) assert.ok(args.includes('--screens-only') && !args.includes('--flows-only'));
+      const tablets = [[768,1024], [1024,768]];
+      const viewports = tabletsOnly ? tablets : [...tablets, [320,740], [390,844], [1440,900]];
+      if (onlyRole !== undefined) assert.ok(roles.includes(onlyRole) && args.includes('--screens-only'));
       if (!timing && !args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
-        for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const surface of ['staff', 'account']) {
-          const current = await scenario({ role: surface === 'staff' ? 'admin' : 'client', theme, width, height });
+        for (const [width, height] of viewports) for (const role of onlyRole ? [onlyRole] : roles) {
+          const surface = role === 'client' ? 'account' : role === 'admin' ? 'staff' : 'advisor';
+          const current = await scenario({ role, theme, width, height });
           try {
-            const base = surface === 'staff' ? '/staff/work/general-support' : '/account/support';
-            for (const detail of [false, true]) {
+            const base = role === 'client' ? '/account/support' : '/staff/work/general-support';
+            const { model, page } = current;
+            const guest = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/guest', locale + '.json'), 'utf8'));
+            const record = model.tickets.get(ticketId);
+            const conversation = model.messages.get(ticketId);
+            if (role === 'staff') {
+              record.subject = locale === 'en' ? 'Page won’t load' : 'Ukurasa haufunguki';
+              record.requester.fullName = 'Noah R.';
+              conversation[0].author.fullName = record.requester.fullName;
+              conversation[0].body = guest.websiteMessage;
+            }
+            for (const detail of role === 'staff' ? [true] : [false, true]) {
               await current.goto(`/${locale}${base}${detail ? '/' + ticketId : ''}`);
               await waitFor(current.page, text => document.body.innerText.includes(text), current.model.tickets.get(ticketId).subject);
+              if (role === 'staff') {
+                const words = catalog[locale];
+                await waitFor(page, label => [...document.querySelectorAll('.support-claims button')].some(button =>
+                  button.textContent.trim() === label && !button.disabled && button.getClientRects().length), words.claim.request);
+                assert.equal(await page.eval(labels => [...document.querySelectorAll('button')]
+                  .some(button => labels.includes(button.textContent.trim())), [words.assign, words.claim.self, words.claim.approve]), false);
+              }
               await current.page.eval(async () => { await document.fonts.ready; await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
               const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
                 theme: document.documentElement.dataset.theme, lang: document.documentElement.lang,
@@ -6969,12 +7995,234 @@ export default async function Layout({children,params}:{children:ReactNode;param
               assert.ok(metrics.title.includes(catalog[locale].Metadata.title)); assert.match(metrics.robots, /noindex/);
               const filename = `${surface}-${detail ? 'detail' : 'list'}-${locale}-${theme}-${width}.png`;
               await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
-              receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics });
+              const layout = await current.page.eval(supportGeometry);
+              assert.deepEqual(layout.overflow, [], filename);
+              const { lock, masthead } = layout;
+              assert.ok(lock && lock[2] >= 44 && lock[3] >= 44 && lock[0] >= 0 && lock[0] + lock[2] <= width + 1
+                && lock[1] + lock[3] <= masthead[1] + masthead[3] + 1, JSON.stringify({ filename, lock, masthead }));
+              if (role === 'client' && !detail) {
+                assert.equal(await page.eval(() => document.querySelectorAll('.customer-support-layout .account-back-link').length), 0);
+                assert.ok(layout.submit[1] + layout.submit[3] <= height - 44, filename);
+                if (width <= 390) assert.ok(layout.privacy && layout.privacy[1] + layout.privacy[3] <= height + 1, filename);
+              }
+              if (role === 'staff' && detail) {
+                assert.ok(layout.details && layout.details[2] >= 44 && layout.details[3] >= 44, filename);
+                const [left, top, , detailHeight] = layout.details;
+                const [x, y, w, h] = layout.status;
+                assert.ok(left >= x + w + 8 && Math.abs(top + detailHeight / 2 - y - h / 2) < 1, filename);
+                const info = await current.page.eval(() => {
+                  const details = document.querySelector('.support-work-meta .support-work-dates');
+                  const summary = details.querySelector('summary');
+                  summary.click();
+                  const code = details.querySelector('code');
+                  const result = { visible: code.checkVisibility(), reference: code.textContent,
+                    fits: details.scrollWidth <= details.clientWidth + 1 };
+                  summary.click();
+                  return result;
+                });
+                assert.deepEqual(info, { visible: true, reference: ticketId, fits: true }, filename);
+              }
+              if (role !== 'client') {
+                const nav = await current.page.eval(() => ({
+                  menu: document.querySelector('.workspace-mobile-header').checkVisibility(),
+                  rail: document.querySelector('.workspace-sidebar').checkVisibility(),
+                  icon: document.querySelector('.workspace-desk-menu-icon')?.checkVisibility(),
+                }));
+                assert.deepEqual(nav, {menu:width <= 768, rail:width === 1024, icon:width === 768}, filename);
+              }
+              receipt.screenshots.push({ filename, role, locale, theme, width, height, ...metrics, layout });
+            }
+            // Match a complete two-message exchange from both sides without changing the access model.
+            const advisor = { userId: role === 'client' ? 'synthetic-staff' : model.state.viewer,
+              role: role === 'admin' ? 'admin' : 'staff', fullName: role === 'admin' ? 'Baraka Example' : role === 'staff' ? 'Asha Example' : 'Asha M.',
+              staffRevision: 1, membershipRevision: 1 };
+            Object.assign(record, { subject: guest.fees, assignee: advisor, revision: 2 });
+            record.requester.fullName = 'Maya N.';
+            conversation[0].body = guest.feesMessage;
+            conversation[0].author.fullName = record.requester.fullName;
+            conversation.push({ id: identifier(2), number: '2', createdAt: record.updatedAt,
+              body: locale === 'en' ? 'We base the fee on the work your return needs. You’ll see the services, total and terms together before preparation starts.'
+                : 'Ada hutegemea kazi inayohitajika kuandaa ritani yako. Utaona huduma, gharama yote na masharti kabla ya kuanza kuandaa ritani.',
+              author: { role: advisor.role, userId: advisor.userId, fullName: advisor.fullName } });
+            for (const variant of role === 'client' ? ['answered'] : role === 'admin' ? ['assigned', 'founder'] : ['assigned', 'lostEmail']) {
+              if (variant === 'lostEmail') {
+                Object.assign(record, { subject: guest.lostEmail, category: 'lostEmail',
+                  requester: { role: 'guest', userId: null, fullName: null }, revision: 1 });
+                conversation.length = 1;
+                Object.assign(conversation[0], { body: guest.lostEmail, author: record.requester });
+              } else if (variant === 'founder') {
+                Object.assign(record, { subject: guest.lostAuthenticator, issue: 'lostAuthenticator', category: 'lostAuthenticator',
+                  requester: { role: 'guest', userId: null, fullName: null }, revision: 1 });
+                conversation.length = 1;
+                Object.assign(conversation[0], { body: guest.authenticatorRequest, author: record.requester });
+              }
+              const pathname = '/' + locale + base + '/' + ticketId;
+              await current.goto(pathname);
+              await waitFor(page, ticketReady, {path:pathname});
+              await waitFor(page, title => !!document.querySelector('.support-detail') && document.body.innerText.includes(title),
+                variant === 'founder' ? guest.authenticatorRequest : record.subject);
+              await page.eval(async () => { await document.fonts.ready; });
+              const layout = await page.eval(supportGeometry);
+              const result = await page.eval(() => ({
+                scrollWidth: document.documentElement.scrollWidth, messages: document.querySelectorAll('.support-message').length,
+                focus: document.querySelector('[data-support-next-action] :is(h2,h3)')?.textContent,
+                draft: !!document.querySelector('[data-support-draft-reply]'),
+              }));
+              assert.ok(result.scrollWidth <= width + 1 && layout.card && layout.conversation, JSON.stringify(result));
+              const filename = [surface, variant, locale, theme, width].join('-') + '.png';
+              if (width === 1024 && role !== 'client') {
+                const [left, , panelWidth] = layout.card;
+                assert.ok(Math.abs(width - left - panelWidth - width * .043) < 1, filename);
+              }
+              assert.equal(result.messages, conversation.length);
+              assert.equal(result.draft, variant === 'founder');
+              if (variant === 'lostEmail') {
+                assert.equal(await page.eval(() => document.querySelector('.support-desk-reply')
+                  && document.querySelector('[data-support-next-action] > p')?.textContent), catalog[locale].nextAction.reviewOnly);
+              } else if (variant !== 'founder') assert.equal(result.focus, catalog[locale].nextAction.replied);
+              assert.equal(model.writeBodies.length, 0);
+              await page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
+              assert.deepEqual(layout.overflow, [], filename);
+              if (variant === 'answered') {
+                const [left, , fieldWidth, fieldHeight] = layout.field;
+                const [panelLeft, , panelWidth] = layout.conversation;
+                assert.ok(fieldHeight >= 64 && fieldWidth >= panelWidth - 64
+                  && Math.abs(left - panelLeft - (panelWidth - fieldWidth) / 2) < 2, filename);
+                assert.ok(layout.submit[1] + layout.submit[3] <= height + 1, JSON.stringify({ filename, send: layout.submit }));
+              }
+              if (variant === 'founder') {
+                assert.ok(layout.action && layout.action[3] >= 44 && layout.firstActionSpace !== null && layout.firstActionSpace >= 0, filename);
+                const [x, y, w, h] = layout.action;
+                const [left, top, , draftHeight] = layout.draft;
+                assert.ok(draftHeight >= 44 && (left >= x + w || top >= y + h), filename);
+                if (width <= 390) assert.ok(top >= y + h, filename);
+                assert.equal(await page.eval(() => document.querySelector('.support-work-dates .support-request-reference code')?.textContent), ticketId);
+              }
+              // Check the full reply and draft control after capturing the initial reading position.
+              if (variant === 'answered' || variant === 'founder') {
+                const reach = await page.eval(founder => {
+                  const target = document.querySelector(founder ? '[data-support-draft-reply]' : '[data-support-message-number="2"] .support-message-body');
+                  const frame = target.closest(founder ? '.support-detail' : '.support-history');
+                  const bounds = () => {
+                    const rect = target.getBoundingClientRect(), panel = frame.getBoundingClientRect();
+                    return { top: Math.round(rect.top - Math.max(0, panel.top)),
+                      bottom: Math.round(Math.min(window.innerHeight, panel.bottom) - rect.bottom) };
+                  };
+                  const initial = bounds();
+                  target.scrollIntoView({ block: 'end', behavior: 'instant' });
+                  return { initial, after: bounds() };
+                }, variant === 'founder');
+                assert.ok(reach.after.bottom >= -1, JSON.stringify({ filename, reach }));
+                if (variant === 'founder') assert.ok(reach.after.top >= -1, filename);
+                layout.reach = reach;
+              }
+              if (width === 768 && role !== 'client') {
+                assert.equal(Math.round(layout.card[2]), 679, filename);
+                if (variant === 'assigned') {
+                  layout.menu = await checkTabletMenu({ page, role, locale, theme });
+                  assert.equal(model.writeBodies.length, 0);
+                }
+              }
+              receipt.screenshots.push({ filename, role, locale, theme, width, height, layout, ...result });
             }
           } finally { await current.close(); }
         }
       }
       if (!timing && !args.includes('--screens-only')) {
+        for (const [locale, width, height] of [['sw',320,740], ['en',390,844], ['sw',768,1024], ['en',1440,900]]) {
+          const current = await scenario({ role: 'client', width, height, theme: locale === 'en' ? 'light' : 'dark' });
+          const { page } = current;
+          try {
+            await current.goto('/'+locale+'/account/support');
+            await waitFor(page, usable, customTopic);
+            await waitFor(page, usable, historyLink);
+            const words = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/guest', locale+'.json'), 'utf8'));
+            const timings = await page.eval(async ({subject,body}) => {
+              const times = [], picker = document.forms.namedItem('general-support-create');
+              const paint = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+              picker.querySelector('input[value="fees"]').click();
+              await paint();
+              for (let index = 0; index < 20; index++) {
+                const start = window.performance.now();
+                picker.querySelector('button[type=submit]').click();
+                await paint();
+                const field = picker.querySelector('input[name=subject]');
+                if (!field || field !== document.activeElement || field.value !== subject || field.disabled
+                  || picker.querySelector('textarea').value !== body) throw new Error('Fee draft unavailable');
+                times.push(window.performance.now()-start);
+                picker.querySelector('button[type=button]').click();
+                await paint();
+              }
+              return times.sort((a,b) => a-b);
+            }, {subject:words.fees, body:words.feesMessage});
+            assert.equal(current.model.writeBodies.length, 0);
+            const ticket = '/'+locale+'/account/support/'+ticketId;
+            await current.goto(ticket);
+            await waitFor(page, ticketReady, {path:ticket});
+            const visible = await page.eval(() => {
+              const history = document.querySelector('.support-history').getBoundingClientRect();
+              const message = document.querySelector('.support-message-body').getBoundingClientRect();
+              const send = document.querySelector('form[name=general-support-reply] button[type=submit]').getBoundingClientRect();
+              return { history: history.height, messageBottom:message.bottom, historyBottom:history.bottom, sendBottom:send.bottom };
+            });
+            if (visible.messageBottom > visible.historyBottom + 1 || visible.sendBottom > height + 1)
+              await page.screenshot({ path: path.join(output, 'first-reply-' + width + '.png'), format: 'png' });
+            assert.ok(visible.history >= 80 && visible.messageBottom <= visible.historyBottom + 1
+              && visible.sendBottom <= height + 1, JSON.stringify({ locale, width, visible }));
+            receipt.flows.push({ name:'Customer fee draft ready for editing and first reply in view', locale, width, height, visible,
+              warmAttempts: timings.length, medianMs: (timings[9] + timings[10])/2, p95Ms: timings[18], maxMs: timings[19], failures: 0 });
+          } finally { await current.close(); }
+        }
+        // Use the actual assigned ticket and composer. A draft can never be an approval or a write.
+        for (const [locale, width, height] of [['en',390,844], ['sw',768,1024], ['sw',1440,900]]) {
+          const current = await scenario({ role: 'admin', width, height, theme: locale === 'en' ? 'light' : 'dark' });
+          const { page, model } = current;
+          const words = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/recovery', locale+'.json'), 'utf8'));
+          const request = model.tickets.get(ticketId);
+          const guest = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/guest', locale+'.json'), 'utf8'));
+          Object.assign(model.messages.get(ticketId)[0], { body: guest.authenticatorRequest,
+            author: { role: 'guest', fullName: null, userId: null } });
+          Object.assign(request, { subject: guest.lostAuthenticator, issue: 'lostAuthenticator', category: 'lostAuthenticator',
+            requester: { role: 'guest', userId: null, fullName: null },
+            assignee: { role: 'admin', userId: model.state.viewer, fullName: 'Baraka Example', membershipRevision: 1, staffRevision: 1 } });
+          const draft = '[data-support-draft-reply]', reply = 'form[name="general-support-reply"] textarea';
+          try {
+            await current.goto('/'+locale+'/staff/work/general-support/'+ticketId);
+            await waitFor(page, usable, draft);
+            await page.eval(async () => { await document.fonts.ready; });
+            const filename = 'founder-'+locale+'-'+width+'.png';
+            await page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
+            receipt.flowScreenshots.push(filename);
+            const timings = await page.eval(async () => {
+              const times = [], details = document.querySelector('.support-work-dates');
+              for (let i = 0; i < 20; i++) {
+                const start = window.performance.now();
+                details.querySelector('summary').click();
+                await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+                if (!details.open || !details.querySelector('button')?.checkVisibility()) throw new Error('Actions unavailable');
+                times.push(window.performance.now() - start);
+                details.querySelector('summary').click();
+                await new Promise(resolve => window.requestAnimationFrame(resolve));
+              }
+              return times.sort((a,b) => a-b);
+            });
+            await click(page, '.support-recovery-evidence summary');
+            await click(page, '.support-recovery-evidence input[type=checkbox]');
+            await waitFor(page, usable, '.support-recovery-evidence button[type=submit]');
+            await click(page, draft);
+            await waitFor(page, ({ reply, body }) => document.activeElement === document.querySelector(reply)
+              && document.activeElement.value === body, { reply, body: words.safetyReply });
+            assert.equal(await page.eval(() => !document.querySelector('.support-recovery-evidence').open
+              && !document.querySelector('.support-recovery-evidence input').checked
+              && document.querySelector('.support-recovery-evidence button[type=submit]').disabled), true);
+            await type(page, reply, 'Edited fictional reply');
+            assert.equal(await page.eval(selector => document.querySelector(selector).disabled, draft), true);
+            assert.equal(await page.eval(selector => document.querySelector(selector).value, reply), 'Edited fictional reply');
+            assert.equal(model.writeBodies.length, 0);
+            assert.equal(request.status, 'open');
+            receipt.flows.push({ name: 'Assigned founder keeps request open, drafts without sending or carrying evidence, keeps edited text', locale, width, action: 'Open ticket actions', warmAttempts: timings.length, medianMs: (timings[9] + timings[10]) / 2, p95Ms: timings[18], maxMs: timings[19], failures: 0 });
+          } finally { await current.close(); }
+        }
         for (const [width, height, theme] of [[1440, 900, 'light'], [390, 844, 'dark']]) {
           const desk = await scenario({ width, height, theme, caseConversations: true });
           const surface = '[data-workspace-work-surface]';
@@ -7123,7 +8371,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
         try {
           pendingHistory.model.state.listGate = deferred();
           await pendingHistory.goto(accountSupportPath);
-          await waitFor(pendingHistory.page, usable, createSubject);
+          await startQuestion(pendingHistory.page);
           assert.equal(await pendingHistory.page.eval(selector => !!document.querySelector(selector), historyLink), false);
           assert.equal(pendingHistory.model.calls.filter(call => call.operation === 'listOwn').length, 1);
           await type(pendingHistory.page, createSubject, 'A request while history is pending');
@@ -7146,7 +8394,17 @@ export default async function Layout({children,params}:{children:ReactNode;param
         try {
           await customer.goto('/en/account/support');
           await waitFor(customer.page, () => !!document.querySelector('form[name="general-support-create"]'));
-          await type(customer.page, 'form[name="general-support-create"] input', 'A new account help request');
+          await waitFor(customer.page, usable, customTopic);
+          await click(customer.page, `${createForm} input[value="signIn"]`);
+          await click(customer.page, `${createForm} button[type="submit"]`);
+          assert.equal(await customer.page.eval(() => document.querySelectorAll('input[name="supportCategory"]').length), 6);
+          await click(customer.page, 'input[name="supportCategory"][value="missingCode"]');
+          await click(customer.page, `${createForm} button[type="submit"]`);
+          assert.equal(await customer.page.eval(selector => document.querySelector(selector).required, createBody), false);
+          await click(customer.page, `${createForm} button[type="button"]`);
+          await click(customer.page, `${createForm} button[type="button"]`);
+          await startQuestion(customer.page);
+          await type(customer.page, createSubject, 'A new account help request');
           await type(customer.page, 'form[name="general-support-create"] textarea', 'Please help me find my account settings.');
           customer.model.state.nextWrite = 'commit-unconfirmed';
           await clickText(customer.page, catalog.en.sendRequest);
@@ -7169,6 +8427,10 @@ export default async function Layout({children,params}:{children:ReactNode;param
           customer.model.tickets.get(createdTicketId).status = 'resolved';
           await clickText(customer.page, catalog.en.refresh);
           await waitFor(customer.page, text => document.body.innerText.includes(text), catalog.en.reopen);
+          await type(customer.page, 'form[name="general-support-reply"] textarea', 'This is a reply only.');
+          await clickText(customer.page, catalog.en.sendReply);
+          await waitFor(customer.page, () => [...document.querySelectorAll('.support-message-body')].some(node => node.textContent === 'This is a reply only.'));
+          assert.equal(customer.model.tickets.get(createdTicketId).status, 'resolved');
           await clickText(customer.page, catalog.en.reopen);
           await waitFor(customer.page, () => ![...document.querySelectorAll('button')].some(node => node.textContent.trim() === 'Reopen request'));
           assert.equal(customer.model.tickets.get(createdTicketId).status, 'open');
@@ -7186,6 +8448,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
             const field = document.querySelector('form[name="general-support-reply"] textarea');
             return field && !field.disabled && document.activeElement === field;
           });
+          await click(staff.page, '.support-work-dates summary');
           await clickText(staff.page, catalog.en.assign);
           await waitFor(staff.page, () => !!document.querySelector('form[name="general-support-assignment"] select'));
           await choose(staff.page, 'form[name="general-support-assignment"] select', 'synthetic-staff');
@@ -7193,6 +8456,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
           await waitFor(staff.page, () => [...document.querySelectorAll('.support-facts dd')]
             .some(node => node.textContent.trim() === 'Asha Example'));
           assert.equal(staff.model.tickets.get(ticketId).assignee?.userId, 'synthetic-staff');
+          if (!await staff.page.eval(() => document.querySelector('.support-work-dates').open))
+            await click(staff.page, '.support-work-dates summary');
           await clickText(staff.page, catalog.en.resolve);
           await waitFor(staff.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
           assert.equal(staff.model.tickets.get(ticketId).status, 'resolved');
@@ -7239,6 +8504,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
             history.scrollTop = 0;
             return result;
           });
+          await longThread.page.screenshot({ path: path.join(output, 'customer-short-phone.png'), format: 'png' });
+          receipt.flowScreenshots.push('customer-short-phone.png');
           assert.deepEqual(layout, { fits: true, scrolled: true, outerStill: true, usesSlot: true });
           await longThread.page.setViewport({ width: 1440, height: 900 });
           await type(longThread.page, 'form[name="general-support-reply"] textarea', 'My new reply remains visible on a long thread.');
@@ -7303,6 +8570,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
           await clickText(decisions.page, catalog.en.claim.self);
           await waitFor(decisions.page, () => [...document.querySelectorAll('.support-facts dd')].some(node => node.textContent === 'Baraka Example'));
           assert.equal(decisions.model.tickets.get(ticketId).assignee.userId, 'synthetic-admin');
+          await click(decisions.page, '.support-filter-menu summary');
           await clickText(decisions.page, catalog.en.queue.myWork);
           await waitFor(decisions.page, () => !!document.querySelector('.support-case-queue [aria-current="page"]'));
           receipt.flows.push({ name: 'Admin declines without assigning, self-claims and finds the confirmed assignment in My work' });
@@ -7341,6 +8609,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
           ordinary.model.tickets.get(ticketId).assignee = ordinary.model.staffRows()[0];
           await clickText(ordinary.page, catalog.en.refresh);
           await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.claim.approved);
+          await click(ordinary.page, '.support-work-dates summary');
           await clickText(ordinary.page, catalog.en.resolve);
           await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
           ordinary.model.state.generalSupport = false;
@@ -7975,4 +9244,164 @@ async function runPhoneReopenBrowser(args, startWorkspaceHost) {
     process.stdout.write(JSON.stringify({ status: receipt.status, receipt: receiptPath, cleanup: receipt.cleanup }) + '\n');
   }
   assert.equal(receipt.status, 'passed-phone-reopen', 'See the saved phone reopening receipt and actual cleanup.');
+}
+
+async function runSupportRecoveryBrowser(_args, startWorkspaceHost) {
+  const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const folder = path.resolve(app, '../../docs/output/.tmp/support-browser/recovery');
+  const fixtureFile = fileURLToPath(new URL('./general-support-guest-fixture.tsx', import.meta.url));
+  await mkdir(folder, { recursive: true });
+  const output = await mkdtemp(join(folder, 'run-'));
+  const results = { profiles: [], requests: 0, external: 0, scope: 'Actual panels with fictional responses and a comparison layout. No account, mail or enrollment.' };
+  async function prepare({ appDirectory }) {
+    // Synthetic shell only. The comparison styling never reaches a customer route.
+    await writeFile(join(appDirectory, 'page.tsx'), `'use client';
+import { useEffect, useState } from 'react';
+import { NextIntlClientProvider } from 'next-intl';
+import { GuestRecoveryPanel, FounderRecoveryPanel } from '@/features/general-support/recovery-panel';
+import { guestSupportLabels } from '@/features/general-support/guest-labels';
+import '@/features/general-support/support.css';
+import './options.css';
+const ticketId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const admin = { sessionId:'example', userId:'founder', generation:'example', mode:'staff', manageAccess:true };
+const guest = { viewerId:'example',ticketId,revision:1,expiresAt:'2030-01-01T00:00:00Z' };
+export default function Demo(){
+ const [profile,set] = useState(null);
+ useEffect(()=>{const p = new URLSearchParams(location.search); set({locale:p.get('language'),founder:p.has('founder')});},[]);
+ if(!profile) return null;
+ const {locale,founder} = profile;
+ const ticket = {id:ticketId, issue:'lostAuthenticator', subject:guestSupportLabels[locale].lostAuthenticator, status:'open', revision:3,
+   requester:{role:'guest',fullName:null,userId:null},assignee:{userId:'founder',role:'admin',staffRevision:1,membershipRevision:1}};
+ return <NextIntlClientProvider locale={locale} messages={null} timeZone="UTC"><main className="general-support">
+  <header><b>Jambo Finance</b><span>{founder?'Staff':'Support'}</span></header>
+  <div className="context"><small>{founder?'Support request':'Account access'}</small><h1>{ticket.subject}</h1></div>
+  {founder?<FounderRecoveryPanel ticket={ticket} binding={admin} locale={locale} disabled={false}/>:
+   <GuestRecoveryPanel ticket={ticket} binding={guest} locale={locale} disabled={false}/>}
+ </main></NextIntlClientProvider>
+}`);
+    await writeFile(join(appDirectory, 'options.css'), `
+body {padding:0 1.5rem 2rem;background:var(--background);color:var(--foreground)}
+main.general-support {display:grid;grid-template-columns:minmax(0,1fr);max-width:38rem;margin:auto;gap:1.5rem}
+main header {display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-block:1.25rem}
+header b {font-size:1.25rem;letter-spacing:-.025em}
+main header span, .context small {color:var(--muted-foreground);font-size:.9375rem}
+main.general-support h1 {font-size:1.5rem;max-width:30ch;margin-top:.375rem;font-weight:550}
+main .support-recovery-pair svg {visibility:hidden}
+.support-recovery-pair {position:relative}
+.support-recovery-pair::before {content:'QR preview';box-sizing:border-box;position:absolute;left:0;top:0;
+ display:grid;place-items:center;height:184px;width:184px;color:#2e2443;
+ background:repeating-linear-gradient(135deg,#e4dfef 0 3px,#f8f6ff 3px 7px);border:10px solid white;border-radius:10px;font-weight:600}
+body.compare {background:#f7f5fb;color:#211b2c}
+body.compare .context {display:none}
+body.compare main header {border:none}
+body.compare main header span {color:#53288b}
+body.compare .support-recovery {background:white;padding:1.75rem;gap:1.25rem;border:0;box-shadow:0 12px 40px #280d4c0a;border-radius:1.375rem}
+body.compare .support-recovery h3 {font-size:1.7rem;letter-spacing:-.025em;max-width:21ch;line-height:1.16}
+body.compare .support-recovery form {gap:1.25rem}
+body.compare .support-recovery-context {border-radius:.5rem;background:#f0ebf7;justify-self:start;padding:.25rem .7rem}
+body.compare .support-check {padding:1rem;border:0;border-radius:.75rem;background:#f5f2fa}
+body.compare .support-recovery button[type=submit] {border-radius:2rem}
+body.compare .support-recovery-pair {background:#f5f2fa;padding:1rem;border-radius:.75rem}
+body.compare .support-recovery-pair::before {left:1rem;top:1rem}
+@media(max-width:400px){body{padding-inline:.75rem}}
+`);
+  }
+  async function onReady({ publicOrigin, child }) {
+    const browser = await Browser.launch();
+    try {
+      for (const locale of ['en', 'sw']) for (const width of [560, 390, 320, 768, 1024, 1440]) for (const role of ['founder', 'requester']) {
+        const page = await browser.newPage({ width, height: width === 560 ? 989 : 844 });
+        await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+        const commands = [];
+        const off = browser.on(page.sessionId, 'Fetch.requestPaused', async event => {
+          const url = new URL(event.request.url);
+          const requestId = event.requestId;
+          if (url.origin !== publicOrigin) {
+            results.external++;
+            return page.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+          }
+          if (!url.pathname.startsWith('/api/')) return page.send('Fetch.continueRequest', { requestId });
+          assert.equal(url.pathname, '/api/general-support/account-recovery');
+          const input = JSON.parse(event.request.postData);
+          assert.equal(input.locale, locale);
+          commands.push(input.action);
+          if (input.action === 'approve') assert.equal(input.verifiedIndependently, true);
+          const body = input.action === 'begin'
+            ? {state:'setup',attemptId:randomUUID(),totpURI:'otpauth://totp/Example?secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+              expiresAt:new Date(Date.now()+9*60_000).toISOString()}
+            : {state:input.action === 'confirm' ? 'completed':'approved'};
+          await page.send('Fetch.fulfillRequest', { requestId, responseCode:200,
+            responseHeaders:[{name:'content-type',value:'application/json'}],body:Buffer.from(JSON.stringify(body)).toString('base64') });
+        });
+        async function wait(selector) {
+          const end = Date.now()+15000;
+          while (Date.now()<end) {
+            if (await page.eval(s => !!document.querySelector(s), selector)) return;
+            await delay(50);
+          }
+          throw new Error('Missing '+selector+' on '+role+' '+JSON.stringify(page.consoleErrors).slice(0,300));
+        }
+        async function capture(name) {
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth <= innerWidth), true);
+          await page.eval(async () => { await document.fonts.ready; });
+          const { overflow } = await page.eval(supportGeometry);
+          assert.deepEqual(overflow, [], [role, name, locale, width].join('-'));
+          if (locale !== 'en' || width !== 560) return;
+          for (const style of ['a','b']) {
+            await page.eval(async option => {
+              document.body.classList.toggle('compare', option==='b');
+              document.documentElement.dataset.theme = option==='b'?'light':'dark';
+              await document.fonts.ready;
+            }, style);
+            await delay(200);
+            await page.screenshot({ path: join(output,name+'-'+style+'.png'),format:'png',fullPage:true });
+          }
+        }
+        try {
+          await page.goto(publicOrigin+'/?language='+locale+(role==='founder'?'&founder':''), {timeoutMs:60000,settleMs:200});
+          await wait('.support-recovery button');
+          if (role==='founder') {
+            assert.equal(await page.eval(()=>document.querySelector('button[type=submit]').disabled),true);
+            await capture('review');
+            await page.eval(() => document.querySelector('.support-recovery-evidence > summary').click());
+            await wait('.support-recovery-evidence[open]');
+            const samples=await page.eval(async()=>{
+              const times=[], box=document.querySelector('input[type=checkbox]'), action=document.querySelector('button[type=submit]');
+              for(let i=0;i<20;i++) {
+                const start=window.performance.now();box.click();
+                await new Promise(resolve=>window.requestAnimationFrame(()=>window.requestAnimationFrame(resolve)));
+                if(action.disabled===box.checked) throw new Error('Confirmation unavailable');
+                times.push(window.performance.now()-start);
+              }
+              box.click();
+              return times;
+            });
+            results.profiles.push({locale,width,count:samples.length,p95:samples.sort((a,b)=>a-b)[18],action:'check and uncheck to next paint'});
+            await page.eval(()=>document.querySelector('button[type=submit]').click());
+            await wait('.support-recovery:not(:has(form)) [role=status]');
+            assert.deepEqual(commands,['approve']);
+          } else {
+            await capture('request');
+            await page.eval(()=>document.querySelector('.support-recovery button').click());
+            await wait('input[name=password]');
+            await capture('password');
+            await page.eval(()=>{ const field=document.querySelector('input[name=password]');field.value='fictional';field.form.requestSubmit(); });
+            await wait('input[name=code]');
+            await capture('authenticator');
+            await page.eval(()=>{const field=document.querySelector('input[name=code]');field.value='000000';field.form.requestSubmit();});
+            await wait('.support-recovery a[href$="/sign-in"]');
+            await capture('confirmed');
+            assert.deepEqual(commands,['status','begin','confirm']);
+          }
+          results.requests+=commands.length;
+          assert.deepEqual(page.consoleErrors, []);
+        } finally { off(); await page.close(); }
+      }
+    } finally { await browser.close(); child.kill('SIGTERM'); }
+  }
+  await startWorkspaceHost({fixtureFile,prepare,onReady});
+  assert.equal(results.external,0);
+  await writeFile(join(output,'review.json'),JSON.stringify(results,null,2)+'\n');
+  process.stdout.write(output+'\n'+JSON.stringify(results)+'\n');
 }

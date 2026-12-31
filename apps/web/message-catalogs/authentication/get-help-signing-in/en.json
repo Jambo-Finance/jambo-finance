@@ -1,11 +1,33 @@
 {
   "Metadata": {
     "title": "Get help signing in | Jambo Finance",
-    "description": "Find out how to contact Support if you can’t use any of your sign-in methods."
+    "description": "Find a saved sign-in method or get help with an existing request."
   },
   "heading": "Get help signing in",
-  "description": "If you can’t use a passkey, your authenticator app or any recovery code, contact Support for help with your account.",
-  "supportMessage": "Use an email address you can check so Support can reply. Keep passwords, codes and identity documents out of your support message.",
+  "description": "Check for a passkey or your original authenticator app. If you already contacted Support, keep your request open.",
+  "methods": {
+    "savedCode": {
+      "title": "Find a saved recovery code",
+      "find": "Search Downloads for jambo-recovery-codes.txt or check your password manager. Files marked “preview” contain examples.",
+      "next": "A recovery code alone won’t give you access to your account. Keep it private. You still need a passkey or your password and a code from your authenticator app."
+    },
+    "authenticator": {
+      "title": "Check an old phone or restore my app",
+      "find": "Check your old phone for JamboFinance or the name you gave it. If you turned on sync or backups, restore the original entry in your authenticator app.",
+      "next": "Sign in with your current password and the six-digit code from that entry. Installing an empty app won’t restore your codes."
+    },
+    "passkey": {
+      "title": "Use a passkey I saved earlier",
+      "find": "Use the site where you saved the passkey. Check the device or password manager you used then.",
+      "next": "Choose “Sign in with a passkey”. If it’s on a nearby device, choose “Use another device” when available."
+    },
+    "noMethod": {
+      "title": "I only have email and a reset password",
+      "find": "Anyone with access to your inbox could reset your password. Support needs a separate way to verify ownership that was on file before you lost access.",
+      "next": "If you already asked for help, choose “Open an existing request” in Support. Keep it open. Without independent proof, Support can’t replace your authenticator. Another email code won’t change this."
+    }
+  },
+  "supportMessage": "Never send Support a password, code, recovery file or ID photo.",
   "getSupport": "Get support",
   "backToSignIn": "Back to sign in"
 }

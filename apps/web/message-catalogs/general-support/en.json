@@ -12,6 +12,7 @@
   "message": "Message",
   "sendRequest": "Send request",
   "reply": "Reply",
+  "replyPlaceholder": "Write a reply…",
   "sendReply": "Send reply",
   "refresh": "Refresh",
   "loading": "Loading…",
@@ -62,5 +63,29 @@
   "member": "Staff member",
   "actions": "Actions",
   "queue": {"active": "Open requests", "filter": "Filter support requests", "all": "All requests", "available": "Unassigned", "needsApproval": "Needs approval", "myRequests": "My pending claims", "myWork": "My work", "empty": "No requests in this view."},
-  "claim": {"title": "Claim requests", "self": "Claim for myself", "request": "Request to take this", "approve": "Approve", "decline": "Decline", "pending": "Pending approval", "approved": "Your claim was approved", "declined": "Your claim was declined", "superseded": "Your assignment request is no longer pending.", "noLongerEligible": "This staff member can no longer take this request.", "empty": "No pending claims.", "unavailable": "We could not load claim requests."}
+  "claim": {"title": "Claim requests", "self": "Claim for myself", "request": "Request to take this", "approve": "Approve", "decline": "Decline", "pending": "Pending approval", "approved": "Your claim was approved", "declined": "Your claim was declined", "superseded": "Your assignment request is no longer pending.", "noLongerEligible": "This staff member can no longer take this request.", "empty": "No pending claims.", "unavailable": "We could not load claim requests."},
+  "conversation": "Conversation",
+  "guided": {"profile": "My account", "intro": "We’ll start a message for you. Change it or add details before you send it.", "account": "I have another account problem"},
+  "chooseTopic": "What do you need help with?",
+  "nextAction": {
+    "title": "What happens next",
+    "topic": "Topic",
+    "unclassified": "General request",
+    "who": "Who acts next",
+    "team": "Support team",
+    "admin": "Admin",
+    "you": "You",
+    "replied": "Support replied",
+    "repliedHint": "Read the answer below. Reply here if you have another question.",
+    "waitingTitle": "Waiting for support",
+    "waiting": "Our team can help here. You can add details below.",
+    "staff": "Use the available actions or reply below.",
+    "unassigned": "An Admin can claim or assign this request. Staff can request approval to take it.",
+    "resolved": "Reopen this request if you still need help. A reply alone does not reopen it.",
+    "reviewOnly": "This request needs review. It cannot change an email address or grant account access.",
+    "openReply": "Add a reply",
+    "requester": "Requester",
+    "staffResolved": "The requester can reopen this request if more help is needed. Staff cannot reopen it.",
+    "recoveryReviewOnly": "Our team can review your request and suggest ways to regain access. This request cannot replace your authenticator or grant account access."
+  }
 }

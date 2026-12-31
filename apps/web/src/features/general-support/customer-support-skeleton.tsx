@@ -2,17 +2,11 @@ import type { ReactNode } from 'react';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { Link } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
-import { dashboardLabels } from '../client-dashboard/labels';
 import { generalSupportLabels } from './labels';
 import './support.css';
 
-export function CustomerSupportLayout({ locale, children }: { locale: Locale; children: ReactNode }) {
-  return <div className='customer-support-layout'>
-    <Link href='/dashboard' className='account-back-link' prefetch={false}>
-      {dashboardLabels[locale].navigation.backToDashboard}
-    </Link>
-    {children}
-  </div>;
+export function CustomerSupportLayout({ children }: { children: ReactNode }) {
+  return <div className='customer-support-layout'>{children}</div>;
 }
 
 export function CustomerSupportHeading({ locale, ticket }: { locale: Locale; ticket: boolean }) {
@@ -110,7 +104,7 @@ export function GeneralSupportBodySkeleton({ locale, ticket, mode = 'requester' 
 }
 
 export function CustomerSupportSkeleton({ locale, ticket = false }: { locale: Locale; ticket?: boolean }) {
-  return <CustomerSupportLayout locale={locale}>
+  return <CustomerSupportLayout>
     <section className='general-support' aria-busy='true'>
       <CustomerSupportHeading locale={locale} ticket={ticket} />
       <GeneralSupportBodySkeleton locale={locale} ticket={ticket} />

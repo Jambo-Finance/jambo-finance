@@ -1,4 +1,5 @@
 import { staffNoticeKinds, type Operation, type StaffNotice, type SupportClient, type Viewer } from './contracts';
+import { isGeneralSupportCategory } from '../../lib/general-support-topics';
 
 export class GeneralSupportRequestError extends Error {
   constructor(public readonly code: string, public readonly statusCode: number) {
@@ -30,6 +31,8 @@ const message = (value: unknown) => record(value) && text(value.id, 512) && sequ
   && value.number !== '0' && text(value.body, 32768) && date(value.createdAt)
   && identity(value.author, ['admin', 'staff', 'requester', 'guest']);
 const ticket = (value: unknown) => record(value) && text(value.id, 512) && text(value.subject, 512)
+  && (!Object.hasOwn(value, 'category') || value.category === null || isGeneralSupportCategory(value.category))
+  && (!Object.hasOwn(value, 'issue') || value.issue === 'lostAuthenticator')
   && ['open', 'resolved'].includes(String(value.status)) && revision(value.revision)
   && identity(value.requester, ['requester', 'guest']) && (value.assignee === null || staff(value.assignee))
   && date(value.createdAt) && date(value.updatedAt) && nullableDate(value.resolvedAt);
@@ -93,7 +96,7 @@ export function validateGeneralSupportResult(operation: Operation, value: unknow
 }
 
 const fields: Record<Operation, readonly string[]> = {
-  create: ['subject', 'body', 'requestId', 'expectedViewerUserId'],
+  create: ['subject', 'body', 'category', 'requestId', 'expectedViewerUserId'],
   listOwn: ['afterId', 'limit'], listStaff: ['afterId', 'limit', 'queue'],
   read: ['ticketId', 'after', 'limit'], readStaff: ['ticketId', 'after', 'limit'],
   replyRequester: ['ticketId', 'body', 'requestId', 'expectedViewerUserId'],

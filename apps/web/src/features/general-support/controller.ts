@@ -1,4 +1,5 @@
 import { contiguousMessageEnd, mergeMessages } from '../../lib/message-sequence';
+import { isGeneralSupportCategory, supportCategoryRequiresDetails, type GeneralSupportCategory } from '../../lib/general-support-topics';
 import type { AccessMember, AccessPage, AccessReceipt, Binding, Claim, ClaimDecisionReceipt, ClaimPage, ClaimRequestReceipt, Operation, Receipt,
   Message, StaffIdentity, StaffPage, StaffQueue, SupportClient, Ticket, TicketList, TicketView, Viewer } from './contracts';
 
@@ -14,13 +15,13 @@ export type SupportSnapshot = Readonly<{
   history: 'loading' | 'ready' | 'unavailable' | null;
   view: TicketView | null; staff: StaffIdentity[]; nextStaff: string | null; staffOpen: boolean;
   access: AccessPage | null; accessOpen: boolean;
-  subject: string; body: string; selectedStaff: string;
+  subject: string; body: string; category: GeneralSupportCategory | null; selectedStaff: string;
   busy: boolean; loadingMore: boolean; uncertain: boolean; refreshRequired: boolean; notice: SupportNotice | null;
 }>;
 const initial = (): SupportSnapshot => ({ phase: 'idle', binding: null, ticketId: null, tickets: [], nextAfterId: null, history: null,
   queue: 'all', queueStatus: null, claims: null, claimStatus: null,
   view: null, staff: [], nextStaff: null, staffOpen: false, access: null, accessOpen: false,
-  subject: '', body: '', selectedStaff: '', busy: false, loadingMore: false, uncertain: false, refreshRequired: false, notice: null });
+  subject: '', body: '', category: null, selectedStaff: '', busy: false, loadingMore: false, uncertain: false, refreshRequired: false, notice: null });
 const canonical = (value: string, maximum: number): string | null => {
   const result = value.replace(/\r\n?/g, '\n').trim();
   return result && !result.includes('\u0000') && result === result.toWellFormed()
@@ -310,18 +311,22 @@ export function createGeneralSupportController(port: SupportClient, options: {
           invalidate('unavailable'); return null;
         }
       } else {
+        const generatedPresetBody = command.operation === 'create' && command.input.body === undefined
+          && isGeneralSupportCategory(command.input.category) && !supportCategoryRequiresDetails(command.input.category);
         const expectedAction = command.operation === 'create' ? 'ticket.created'
           : ['assign', 'claimForSelf'].includes(command.operation) ? 'ticket.assigned' : command.operation === 'resolve' ? 'ticket.resolved'
             : command.operation === 'reopen' ? 'ticket.reopened' : 'message.created';
         if (!('ticketId' in result) || !uuid(result.ticketId) || !('action' in result) || result.action !== expectedAction
           || (command.operation !== 'create' && result.ticketId !== command.input.ticketId)
           || (['create', 'replyRequester', 'replyStaff'].includes(command.operation)
-            && (!('message' in result) || !result.message || result.message.body !== command.input.body))) { invalidate('unavailable'); return null; }
+            && (!('message' in result) || !result.message || (generatedPresetBody
+              ? !canonical(result.message.body, 32768) : result.message.body !== command.input.body)))) { invalidate('unavailable'); return null; }
       }
       const created = command.operation === 'create' && 'ticketId' in result ? result.ticketId : null;
       pending = null;
       const wroteText = ['create', 'replyRequester', 'replyStaff'].includes(command.operation);
-      update({ busy: false, uncertain: false, ...(wroteText && { body: '', subject: '' }), selectedStaff: '', notice: 'saved' });
+      update({ busy: false, uncertain: false, ...(wroteText && { body: '', subject: '' }),
+        ...(created && { category: null }), selectedStaff: '', notice: 'saved' });
       if (!active('write', request) || state.phase !== 'ready' || state.binding !== originalBinding) return null;
       if (created) return created;
       if (['replyRequester', 'replyStaff'].includes(command.operation) && state.view && 'message' in result && result.message) {
@@ -342,15 +347,23 @@ export function createGeneralSupportController(port: SupportClient, options: {
     open, conceal, invalidate, refresh, loadStaff, loadAccess, showQueue, changeQueue, loadClaims,
     moreTickets: () => state.phase === 'ready' && !state.busy && !pending && !state.loadingMore && state.queueStatus !== 'loading' ? list(true) : Promise.resolve(),
     moreMessages: () => state.phase === 'ready' && !state.busy && !pending && !state.loadingMore && !state.refreshRequired ? read(true) : Promise.resolve(),
-    edit(fields: Partial<Pick<SupportSnapshot, 'subject' | 'body' | 'selectedStaff'>>) {
-      if (readyToWrite()) update({ ...fields, notice: null });
+    edit(fields: Partial<Pick<SupportSnapshot, 'subject' | 'body' | 'category' | 'selectedStaff'>>) {
+      if (!readyToWrite()) return;
+      const { category, ...draft } = fields;
+      if (category !== undefined && (state.binding!.mode !== 'requester' || state.ticketId
+        || (category !== null && !isGeneralSupportCategory(category)))) return;
+      // A topic changes classification only. Keep the customer's deliberate wording intact.
+      update({ ...draft, ...(category !== undefined && { category }), notice: null });
     },
     closeAccess() { if (!state.busy && !pending) { requests.get('access')?.abort.abort(); update({ accessOpen: false, access: null, loadingMore: false }); } },
     async create() {
       if (!readyToWrite() || state.binding!.mode !== 'requester' || state.ticketId) return null;
-      const subject = canonical(state.subject, 512), body = canonical(state.body, 32768);
-      if (!subject || !body) { update({ notice: 'invalid' }); return null; }
-      return command('create', { ...actorInput(), subject, body });
+      const subject = canonical(state.subject, 512), body = canonical(state.body, 32768), category = state.category;
+      if ((state.subject.trim() && !subject) || (state.body.trim() && !body)
+        || ((!category || supportCategoryRequiresDetails(category)) && (!subject || !body))) {
+        update({ notice: 'invalid' }); return null;
+      }
+      return command('create', { ...actorInput(), ...(category && { category }), ...(subject && { subject }), ...(body && { body }) });
     },
     async reply() {
       if (!readyToWrite() || !state.view) return;

@@ -1,6 +1,6 @@
 'use client';
 
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Menu } from 'lucide-react';
 import { useSearchParams } from 'next/navigation';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
@@ -101,6 +101,11 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const detailLayout = detailId !== undefined && isUuid(detailId);
   const detailSlot = allowed && detailLayout;
   const intakeDetail = pathname.startsWith('/staff/work/intake/');
+  const supportDesk = pathname === '/staff/work/general-support' || pathname.startsWith('/staff/work/general-support/');
+  const returnToMenuQuery = supportDesk
+    ? '(max-width: 44rem), (max-width: 64rem) and (orientation: portrait)'
+    : '(max-width: 44rem)';
+  const drawerQuery = intakeDetail ? '(max-width: 64rem)' : returnToMenuQuery;
   const folio = pathname === '/staff' || pathname === '/staff/work' || pathname === preparationPath
     || pathname === '/staff/work/intake' || pathname.startsWith('/staff/administration/');
   const workSurface = pathname === '/staff' || pathname === '/staff/work' || pathname.startsWith('/staff/work/');
@@ -125,12 +130,12 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   }, [openDesktopMenu]);
   useEffect(() => {
     if (!drawerOpen) return;
-    const phone = window.matchMedia(intakeDetail ? '(max-width: 64rem)' : '(max-width: 44rem)');
-    const closeOnWiderScreen = () => { if (!phone.matches) setDrawerEpoch(null); };
-    closeOnWiderScreen();
-    phone.addEventListener('change', closeOnWiderScreen);
-    return () => phone.removeEventListener('change', closeOnWiderScreen);
-  }, [drawerOpen, intakeDetail]);
+    const drawerLayout = window.matchMedia(drawerQuery);
+    const closeIfDocked = () => { if (!drawerLayout.matches) setDrawerEpoch(null); };
+    closeIfDocked();
+    drawerLayout.addEventListener('change', closeIfDocked);
+    return () => drawerLayout.removeEventListener('change', closeIfDocked);
+  }, [drawerOpen, drawerQuery]);
   useSessionRedirect({ controller: controller.session, continuation, disabled: logoutPending || reauthenticationKey !== null,
     onReauthenticate: () => controller.reauthenticate('dialog') });
   const admission = allowed ? state.admission : null;
@@ -267,6 +272,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   return <Dialog open={drawerOpen}
     onOpenChange={open => setDrawerEpoch(open && allowed ? state.epoch : null)}>
     <div className='staff-workspace' data-admitted={allowed} data-access-pending={accessPending || undefined}
+      data-staff-support-desk={supportDesk || undefined}
       data-staff-folio={folio || undefined}
       data-staff-intake-detail={intakeDetail || undefined}
       onFocusCapture={event => { focusedContent.current = !!content.current?.contains(event.target); }}>
@@ -306,6 +312,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     </header>
       <header className='workspace-mobile-header'>
         {allowed && <DialogTrigger asChild><Button variant='secondary' aria-label={labels.common.menu}>
+          {supportDesk && <Menu className='workspace-desk-menu-icon' size={19} aria-hidden />}
           {labels.common.menu}</Button></DialogTrigger>}
         {!allowed && <div className='relative' aria-hidden='true'>
           <Button variant='secondary' disabled className='invisible'>{labels.common.menu}</Button>
@@ -375,7 +382,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
       onOpenAutoFocus={() => { drawerOpenedEpoch.current = state.epoch; }} onCloseAutoFocus={event => {
       const current = controller.getSnapshot();
       if (current.phase !== 'active' || current.epoch !== drawerOpenedEpoch.current) event.preventDefault();
-      else if (!window.matchMedia('(max-width: 44rem)').matches) {
+      else if (!window.matchMedia(returnToMenuQuery).matches) {
         event.preventDefault();
         main.current?.focus({ preventScroll: true });
       }

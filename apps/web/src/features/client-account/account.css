@@ -23,6 +23,12 @@
 .account-settings-section.account-intake-entry p{margin:.625rem 0 1rem;font-size:1rem;line-height:1.6;color:var(--muted-foreground);max-width:62ch}
 .account-session{margin-bottom:1.25rem}
 .account-session .staff-session-panel{max-width:none}
+/* Support shares the navigation lock but has no slideshow. Keep the auto margin before Lock. */
+.client-account[data-account-support] [data-dashboard-photo-control] { flex-basis: 0; }
+@media (max-width: 22rem) {
+  /* Match the narrow ticket gutters so the brand and preferences can share one line. */
+  .client-account[data-account-support] .account-masthead-inner { padding-inline: .625rem; }
+}
 .account-content{display:flow-root;position:relative}
 .account-content:is([data-reserve-height],:has([data-client-resource-pending],[data-account-settings-pending])){min-block-size:var(--account-content-height,0px)}
 .account-content [data-account-settings-pending]{min-block-size:var(--account-passkeys-height,0px)}

@@ -9,6 +9,7 @@ const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const appRequire = createRequire(path.join(appDirectory, 'package.json'));
 const typescript = appRequire('typescript');
 const sourceNames = [
+  'lib/general-support-topics',
   'database/authentication', 'database/session-references', 'database/staff-access', 'database/general-support', 'database/staff-workspace', 'database/audit-events', 'database/tax-filing-cases',
   'database/general-support-claims', 'database/general-support-staff-notices',
   'database/staff-push-subscriptions', 'server/staff-session/policy-selection',
@@ -58,6 +59,12 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
       [sourcePath('server/tax-filing-cases/conversations'), runtime],
       [sourcePath('server/tax-filing-cases/staff-notices'), runtime],
     ]);
+    if (mail) {
+      replacements.set(sourcePath('features/general-support/guest-labels'), { guestSupportLabels: {
+        en: appRequire('./message-catalogs/general-support/guest/en.json'),
+        sw: appRequire('./message-catalogs/general-support/guest/sw.json'),
+      } });
+    }
     // Legacy G1b service tests deliberately isolate mail intent. Full G1c tests
     // opt into the actual writer, actual delivery tables and actual queue.
     if (!mail) replacements.set(sourcePath('server/general-support/notifications'), {
@@ -72,6 +79,10 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
       modules.set(filename, entry);
       function requireSource(specifier) {
         if (specifier === 'server-only') return {};
+        if (specifier === '../../../message-catalogs/general-support/guest/en.json'
+          || specifier === '../../../message-catalogs/general-support/guest/sw.json') {
+          return appRequire(specifier.replace('../../../', './'));
+        }
         if (!specifier.startsWith('.')) return appRequire(specifier);
         return load(path.resolve(path.dirname(filename), specifier.endsWith('.ts') ? specifier : `${specifier}.ts`));
       }

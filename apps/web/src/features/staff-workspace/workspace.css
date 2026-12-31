@@ -225,6 +225,14 @@ button.workspace-directory-back{display:none}
  .workspace-mobile-header{align-items:center;gap:.8rem;padding:.75rem 1rem;background:var(--muted);border-bottom:1px solid var(--border)}
  .workspace-mobile-header .workspace-brand{margin-inline-start:auto}
 }
+/* Keep the Desk drawer in sync with WorkspaceFrame when a tablet rotates. */
+.workspace-mobile-header .workspace-desk-menu-icon{display:none}
+@media(44rem < width <= 64rem) and (orientation:portrait){
+ .staff-workspace[data-staff-support-desk]{display:block}
+ .staff-workspace[data-staff-support-desk] .workspace-sidebar{display:none}
+ .staff-workspace[data-staff-support-desk] .workspace-mobile-header{display:flex}
+ .workspace-mobile-header .workspace-desk-menu-icon{display:block}
+}
 @media(max-width:44rem){
  .staff-workspace{display:block}
  .workspace-sidebar{display:none}
@@ -269,6 +277,37 @@ button.workspace-directory-back{display:none}
 }
 .staff-workspace .staff-session-panel{--workspace-glass-surface:var(--background)}
 @media(prefers-reduced-motion:reduce){:is(.staff-workspace,.workspace-dialog,.workspace-drawer) *{scroll-behavior:auto;transition:none!important}}
+
+/* Desk uses one quiet masthead. Keep the session panel at full width for warnings. */
+.staff-workspace[data-staff-support-desk] {
+ .workspace-backdrop::after{background:color-mix(in srgb,var(--background) 94%,transparent)}
+ .workspace-content-body[data-workspace-work-surface]:has(.support-staff-heading)::before{content:none}
+ /* In landscape the sidebar takes the queue's two shares plus its gap.
+    Center the five-share ticket in the rest, leaving 4.3vw on each side. */
+ @media(950px < width <= 64rem) and (orientation:landscape){
+  grid-template-columns:calc((91.4vw - 1.5rem) * 2 / 7 + 1.5rem) minmax(0,1fr);
+ }
+ .workspace-chrome{background:var(--muted);border-block-end:1px solid var(--border)}
+ :is(.workspace-desktop-header,.workspace-mobile-header){background:none;backdrop-filter:none;border:0}
+ .workspace-slideshow-controls{backdrop-filter:none}
+ .workspace-session{padding-block:.25rem;flex-wrap:wrap}
+ .workspace-session .staff-session-toolbar{padding:0;flex:1 0 auto}
+ @media(min-width:80rem){
+  .workspace-chrome:not(:has(.staff-session-panel)){
+   display:grid;
+   grid-template-columns:minmax(0,1fr) auto;
+   align-items:center;
+  }
+  .workspace-desktop-masthead{gap:1rem;padding-inline-end:1rem}
+  .workspace-nav-top{flex-wrap:wrap}
+  .workspace-session:not(:has(.staff-session-panel)){padding-inline-start:0;gap:1rem}
+ }
+ @media(max-width:44rem){
+  .workspace-mobile-header{padding-block:.5rem}
+  .workspace-mobile-header .workspace-brand>p{display:none}
+  .workspace-session{padding-block:0 .375rem}
+ }
+}
 
 /* Paint stays on the persistent shell so loading and content share one surface.
    Keep the filter off the container so fixed dialogs remain viewport-relative. */

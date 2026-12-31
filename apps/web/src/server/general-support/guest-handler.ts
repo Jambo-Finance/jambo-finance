@@ -67,6 +67,10 @@ export function createGuestRequestHandler(options: { origin: string; services: G
       if (!result.data || result.data.scope !== 'general-support-guest') throw new Error('Invalid guest result');
       return response({ data: result.data }, 200, result.cookie);
     } catch (error) {
+      if (envelope.operation === 'challenge' && isAPIError(error) && error.statusCode === 503
+        && error.body?.code === 'GENERAL_GUEST_CODE_NOT_QUEUED') {
+        return failure(503, 'GENERAL_GUEST_CODE_NOT_QUEUED');
+      }
       if (isAPIError(error) && [400, 403, 409, 429].includes(error.statusCode)) {
         const code = typeof error.body?.code === 'string' && /^GENERAL_GUEST_[A-Z_]{1,80}$/.test(error.body.code)
           ? error.body.code : 'GENERAL_GUEST_UNAVAILABLE';

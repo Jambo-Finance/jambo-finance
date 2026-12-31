@@ -7,6 +7,7 @@ import { generalSupportGuestAccess as accessTable, generalSupportGuestChallenge 
   generalSupportGuestBudget as budgetTable } from '../../database/general-support-access';
 import { generalSupportTicket } from '../../database/general-support';
 import type { GuestReceipt, GuestStatus, GuestView } from '../../features/general-support/guest-contracts';
+import { guestSupportLabels } from '../../features/general-support/guest-labels';
 import { getDatabase } from '../database';
 import type { GuestTicketProofProvider, SupportTransaction, Ticket } from './contracts';
 import { createGeneralSupportServices, readGuestTicketPage } from './tickets';
@@ -22,7 +23,7 @@ export type GuestRequestOptions = { proofKey: string; database?: GuestDatabase;
   armProofDelivery?: (transaction: SupportTransaction) => Promise<void>;
   enqueueProofCode: (transaction: SupportTransaction, delivery: GuestProofDelivery) => Promise<unknown>;
   consumeProofCode?: (transaction: SupportTransaction, challengeId: string) => Promise<unknown>;
-  /** Isolated test composition only; the live/default path uses durable core services. */
+  /** Guest delivery composition. Native ticket services own the transaction. */
   ticketServices?: (provider: GuestTicketProofProvider) => ReturnType<typeof createGeneralSupportServices> };
 type PrivateResult<Data> = { data: Data; cookie?: string };
 
@@ -45,6 +46,7 @@ function receipt(value: { ticketId: string; eventId: string; revision: number; a
 }
 function publicGuestView(view: Awaited<ReturnType<typeof readGuestTicketPage>>, status: GuestStatus): GuestView {
   return { ...status, ticket: { id: view.ticket.id, subject: view.ticket.subject, status: view.ticket.status,
+    ...(view.ticket.issue ? { issue: view.ticket.issue } : {}),
     revision: view.ticket.revision, requester: { fullName: null, role: 'guest' },
     assignee: view.ticket.assignee ? { fullName: view.ticket.assignee.fullName, role: view.ticket.assignee.role } : null,
     createdAt: view.ticket.createdAt, updatedAt: view.ticket.updatedAt, resolvedAt: view.ticket.resolvedAt },
@@ -204,7 +206,10 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
             recipientEmail: recipient, codeDigest: codeDigest(id, code), eligible, requestId, expiresAt, createdAt: now });
           // The worker acknowledgement must have the same failure behavior for
           // ineligible existing-ticket requests. Only eligible requests enqueue.
-          await options.armProofDelivery?.(transaction);
+          // Only this pre-send failure proves that this attempt cannot queue
+          // mail. Keep enqueue and commit failures on the uncertain path.
+          try { await options.armProofDelivery?.(transaction); }
+          catch { guestFailure('GENERAL_GUEST_CODE_NOT_QUEUED', 'SERVICE_UNAVAILABLE'); }
           if (eligible) await enqueueProofCode(transaction, { deliveryId: randomUUID(), challengeId: id, ticketId: access.ticketId,
             guestId: access.guestId, generation: access.challengeGeneration, recipientEmail: recipient, locale, origin: context.origin, expiresAt, code });
           return { data: await guestStatus(transaction, access, now) };
@@ -281,11 +286,15 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
       });
     },
     async create(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestReceipt>> {
-      const input = guestObject(value, ['subject', 'body', 'requestId', 'expectedBinding']), expected = guestExpectedBinding(input.expectedBinding);
+      const input = guestObject(value, ['subject', 'body', 'requestId', 'expectedBinding', 'issue', 'category']), expected = guestExpectedBinding(input.expectedBinding);
+      const subject = typeof input.subject === 'string' ? input.subject.trim() : '';
+      const recovery = subject === guestSupportLabels.en.lostAuthenticator || subject === guestSupportLabels.sw.lostAuthenticator;
+      if (input.issue !== (recovery ? 'lostAuthenticator' : undefined)) guestFailure('GENERAL_GUEST_INVALID_INPUT', 'BAD_REQUEST');
       return guarded(async () => {
         const proof = createGuestProofProvider(database, context.origin, expected);
         const result = await ticketServices(proof.provider).createGuestTicket(headers,
-          { subject: input.subject, body: input.body, requestId: input.requestId });
+          { subject: input.subject, body: input.body, requestId: input.requestId,
+            ...(input.category === undefined ? {} : { category: input.category }) }, recovery ? 'lostAuthenticator' : undefined);
         return { data: receipt(result, proof.status()) };
       });
     },

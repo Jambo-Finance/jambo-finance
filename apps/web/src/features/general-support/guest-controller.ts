@@ -1,16 +1,20 @@
 import { contiguousMessageEnd, mergeMessages } from '../../lib/message-sequence';
+import { supportCategoryRequiresDetails } from '../../lib/general-support-topics';
 import type { GuestBinding, GuestChallenge, GuestClient, GuestInput, GuestMessage, GuestOperation, GuestReceipt,
   GuestResults, GuestStatus, GuestView } from './guest-contracts';
 import { GuestSupportRequestError, sameGuestBinding } from './guest-http-client';
 
 type WriteOperation = Exclude<GuestOperation, 'status' | 'read'>;
+export const signInIssues = ['lostAuthenticator', 'lostEmail', 'forgotPassword', 'missingCode', 'passkeyTrouble', 'otherAccount'] as const;
+type SignInIssue = typeof signInIssues[number];
 type Command = { [Operation in WriteOperation]: Readonly<{ operation: Operation; input: Readonly<GuestInput[Operation]> }> }[WriteOperation];
-export type GuestNotice = 'codeNotice' | 'savedRequest' | 'savedReply' | 'savedReopen' | 'closed' | 'expired' | 'codeExpired'
-  | 'codeInvalid' | 'attemptsExhausted' | 'limited' | 'invalid' | 'changed' | 'unavailable' | 'refreshFailed' | 'accessRequired' | 'bindingChanged';
+export type GuestNotice = 'codeNotice' | 'chooseRecoveryTopic' | 'savedRequest' | 'savedReply' | 'savedReopen' | 'closed' | 'expired' | 'codeExpired'
+  | 'codeInvalid' | 'codeNotQueued' | 'attemptsExhausted' | 'limited' | 'invalid' | 'changed' | 'unavailable' | 'refreshFailed' | 'accessRequired' | 'bindingChanged';
 export type GuestSnapshot = Readonly<{
   phase: 'checking' | 'required' | 'challenge' | 'compose' | 'ticket' | 'mismatch' | 'closing' | 'concealed' | 'unavailable';
   generation: number; binding: GuestBinding | null; challenge: GuestChallenge | null; ticketCreated: boolean;
-  mode: 'new' | 'existing'; reference: string; email: string; code: string; subject: string; body: string;
+  mode: 'new' | 'existing' | 'signIn'; issue: SignInIssue | null; requestedAuthenticatorHelp: boolean;
+  reference: string; email: string; code: string; subject: string; body: string; bodyEdited: boolean;
   view: GuestView | null; busy: boolean; loadingMore: boolean; uncertain: boolean; refreshRequired: boolean;
   notice: GuestNotice | null; pendingOperation: WriteOperation | null; resendReady: boolean; codeExpired: boolean; clockRevision: number;
 }>;
@@ -27,27 +31,45 @@ const monotonicNow = () => performance.now();
 /** Ticket-only presentation state. It neither creates nor consumes a native Auth session. */
 export function createGuestSupportController(port: GuestClient, options: {
   locale: 'en' | 'sw'; ticketId?: string; now?: () => number; requestId?: () => string;
+  issueSubjects: Readonly<Record<'en' | 'sw', Record<SignInIssue | 'authenticatorRequest', string>>>;
   onConceal?: () => void; onContextChanged?: () => void;
 }) {
   const now = options.now ?? monotonicNow, requestId = options.requestId ?? (() => crypto.randomUUID());
   let generation = 0, targetTicketId = options.ticketId, challengeBlocked = false;
   const initial = (): GuestSnapshot => ({ phase: 'checking', generation, binding: null, challenge: null, ticketCreated: false,
-    mode: targetTicketId ? 'existing' : 'new', reference: targetTicketId ?? '', email: '', code: '', subject: '', body: '',
+    mode: targetTicketId ? 'existing' : 'new', issue: null, requestedAuthenticatorHelp: false,
+    reference: targetTicketId ?? '', email: '', code: '', subject: '', body: '', bodyEdited: false,
     view: null, busy: false, loadingMore: false, uncertain: false, refreshRequired: false, notice: null, pendingOperation: null,
     resendReady: false, codeExpired: false, clockRevision: 0 });
   let state = Object.freeze(initial()), pending: Command | null = null;
+  // Retain only the preset choice and edit flag across concealment, never the customer's text.
+  // Restore it only after the server confirms the same challenge or ticket proof.
+  let hiddenChoice: { issue: SignInIssue; challengeId?: string; binding: GuestBinding | null; requestedAuthenticatorHelp: boolean; bodyEdited: boolean } | null = null;
   let proofDeadline: number | null = null, codeDeadline: number | null = null, resendDeadline: number | null = null, rateDeadline: number | null = null;
   const requests = new Map<'status' | 'read' | 'write', Request>(), listeners = new Set<() => void>();
   const contextListeners = new Set<() => void>();
   function contextChanged() { options.onContextChanged?.(); contextListeners.forEach(listener => listener()); }
   const serverSnapshot = state;
   function update(patch: Partial<GuestSnapshot>) {
-    state = Object.freeze({ ...state, ...patch, generation }); listeners.forEach(listener => listener());
+    const next = { ...state, ...patch, generation };
+    // Only an untouched, verified new request gets a suggestion. Send always uses the visible draft.
+    if (next.phase === 'compose' && !next.ticketCreated && !next.bodyEdited) {
+      next.body = next.mode === 'signIn' && next.issue === 'lostAuthenticator' && next.requestedAuthenticatorHelp
+        ? options.issueSubjects[options.locale].authenticatorRequest : '';
+    }
+    state = Object.freeze(next); listeners.forEach(listener => listener());
   }
   function cancel() {
     generation++; for (const request of requests.values()) request.abort.abort(); requests.clear();
   }
   function clear(phase: GuestSnapshot['phase'], notice: GuestNotice | null = null) {
+    if ((phase === 'checking' || phase === 'concealed') && !notice) {
+      if (state.phase !== 'concealed' && state.phase !== 'checking') {
+        hiddenChoice = state.mode === 'signIn' && state.issue && (state.phase === 'challenge' || state.phase === 'compose')
+          ? { issue: state.issue, challengeId: state.challenge?.id, binding: state.binding,
+            requestedAuthenticatorHelp: state.requestedAuthenticatorHelp, bodyEdited: state.bodyEdited } : null;
+      }
+    } else hiddenChoice = null;
     cancel(); pending = null; proofDeadline = null; codeDeadline = null; resendDeadline = null; rateDeadline = null; challengeBlocked = false;
     update({ ...initial(), phase, notice }); options.onConceal?.();
   }
@@ -60,7 +82,8 @@ export function createGuestSupportController(port: GuestClient, options: {
     if (proofDeadline !== null && now() >= proofDeadline) { expire(); return; }
     const expired = challengeBlocked || (codeDeadline !== null && now() >= codeDeadline);
     const ready = resendDeadline !== null && now() >= resendDeadline && (rateDeadline === null || now() >= rateDeadline);
-    update({ codeExpired: expired, resendReady: ready, clockRevision: state.clockRevision + 1, ...(expired && state.phase === 'challenge' && !state.busy
+    update({ codeExpired: expired, resendReady: ready, clockRevision: state.clockRevision + 1, ...(expired && state.phase === 'challenge'
+      && !state.busy && state.notice !== 'attemptsExhausted'
       ? { notice: 'codeExpired' as const } : {}) });
   }
   function nextDelay() {
@@ -151,9 +174,16 @@ export function createGuestSupportController(port: GuestClient, options: {
     if (view && (!bundledTicketId || view.state !== 'active' || !view.ticketCreated
       || view.binding?.ticketId !== bundledTicketId || view.ticket.id !== bundledTicketId)) { denied('bindingChanged'); return; }
     if (!installClock(value, started) || !isActive()) return;
+    const choice = hiddenChoice;
+    hiddenChoice = null;
+    const restore = choice && !options.ticketId && !value.ticketCreated && (
+      (value.state === 'challenge' && value.challenge && value.challenge.id === choice.challengeId)
+      || (value.state === 'active' && choice.binding && sameGuestBinding(choice.binding, value.binding))
+    ) ? { mode: 'signIn' as const, issue: choice.issue, requestedAuthenticatorHelp: choice.requestedAuthenticatorHelp,
+      bodyEdited: choice.bodyEdited } : null;
     if (value.state === 'required') { update({ phase: 'required', binding: null, challenge: null, ticketCreated: false }); return; }
     if (value.state === 'challenge') {
-      update({ phase: 'challenge', binding: null, challenge: value.challenge, ticketCreated: false,
+      update({ phase: 'challenge', binding: null, challenge: value.challenge, ticketCreated: false, ...restore,
         resendReady: resendDeadline !== null && now() >= resendDeadline, codeExpired: codeDeadline !== null && now() >= codeDeadline }); return;
     }
     if (!value.binding) { denied(); return; }
@@ -165,6 +195,7 @@ export function createGuestSupportController(port: GuestClient, options: {
     targetTicketId = value.binding.ticketId;
     if (view?.nextAfter === '0') { clear('unavailable', 'unavailable'); return; }
     update({ phase: view ? 'ticket' : value.ticketCreated ? 'checking' : 'compose', binding: value.binding, challenge: null,
+      ...(restore ?? (!options.ticketId && !value.ticketCreated && state.mode === 'existing' ? { mode: 'new' as const } : {})),
       ticketCreated: value.ticketCreated, view, code: '' });
     if (value.ticketCreated && !view && isActive()) await read();
   }
@@ -244,7 +275,8 @@ export function createGuestSupportController(port: GuestClient, options: {
         return acceptChallenge(value, request);
       }
       if (command.operation === 'verify') {
-        pending = null; update({ busy: false, uncertain: false, pendingOperation: null, code: '', email: '', notice: null });
+        pending = null; update({ busy: false, uncertain: false, pendingOperation: null, code: '', email: '', notice: null,
+          requestedAuthenticatorHelp: state.mode === 'signIn' && state.issue === 'lostAuthenticator' });
         await adopt(value, request.started, () => active('write', request));
         if (active('write', request)) contextChanged();
         return active('write', request) && state.phase !== 'mismatch' ? outcome('verify') : null;
@@ -252,7 +284,8 @@ export function createGuestSupportController(port: GuestClient, options: {
       const receipt = value as GuestReceipt, expected = command.input.expectedBinding;
       if (!sameGuestBinding(receipt.binding, expected) || receipt.ticketId !== expected.ticketId
         || ((command.operation === 'create' || command.operation === 'reply')
-          && (!receipt.message || receipt.message.body !== command.input.body || receipt.message.author.role !== 'guest'))) {
+          && (!receipt.message || (command.input.body !== undefined && receipt.message.body !== command.input.body)
+            || receipt.message.author.role !== 'guest'))) {
         denied('bindingChanged'); return null;
       }
       if (!installClock(receipt, request.started) || !active('write', request)) return null;
@@ -267,6 +300,12 @@ export function createGuestSupportController(port: GuestClient, options: {
       return outcome(command.operation, receipt.ticketId);
     } catch (error) {
       if (!active('write', request)) return null;
+      if (command.operation === 'challenge' && error instanceof GuestSupportRequestError
+        && error.statusCode === 503 && error.code === 'GENERAL_GUEST_CODE_NOT_QUEUED') {
+        pending = null;
+        update({ busy: false, uncertain: false, pendingOperation: null, notice: 'codeNotQueued' });
+        return null;
+      }
       if (command.operation === 'challenge'
         && (!(error instanceof GuestSupportRequestError) || error.statusCode === 0 || error.statusCode === 408 || error.statusCode >= 500)) {
         const recovered = await recoverChallenge(command.input, request);
@@ -283,15 +322,20 @@ export function createGuestSupportController(port: GuestClient, options: {
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     subscribeContext(listener: () => void) { contextListeners.add(listener); return () => { contextListeners.delete(listener); }; },
     refresh, conceal, tick, nextDelay, isCurrent,
-    edit(fields: Partial<Pick<GuestSnapshot, 'mode' | 'reference' | 'email' | 'code' | 'subject' | 'body'>>) {
+    edit(fields: Partial<Pick<GuestSnapshot, 'mode' | 'issue' | 'reference' | 'email' | 'code' | 'subject' | 'body'>>) {
       if (state.busy || state.uncertain || state.refreshRequired || pending) return;
       if (state.phase === 'required') update({ ...fields, ...(options.ticketId ? { mode: 'existing' as const, reference: options.ticketId } : {}), notice: null });
       else if (state.phase === 'challenge') update({ code: fields.code ?? state.code, notice: null });
-      else if (state.phase === 'compose' || state.phase === 'ticket') update({ subject: fields.subject ?? state.subject, body: fields.body ?? state.body, notice: null });
+      else if (state.phase === 'compose' && !options.ticketId && fields.mode !== 'existing') {
+        update({ mode: fields.mode ?? state.mode, issue: fields.issue ?? state.issue,
+          subject: fields.subject ?? state.subject, body: fields.body ?? state.body,
+          bodyEdited: state.bodyEdited || fields.body !== undefined, notice: null });
+      } else if (state.phase === 'compose' || state.phase === 'ticket') update({ subject: fields.subject ?? state.subject, body: fields.body ?? state.body, notice: null });
     },
     async sendCode() {
       tick(); if (state.busy || pending || state.uncertain || (state.phase !== 'required' && state.phase !== 'challenge')) return null;
       if (state.phase === 'challenge' && !state.resendReady) return null;
+      if (state.mode === 'signIn' && (!state.issue || state.issue === 'forgotPassword')) return null;
       if (rateDeadline !== null && now() < rateDeadline) { update({ notice: 'limited' }); return null; }
       const email = canonical(state.email, 254), reference = state.reference.trim().toLowerCase();
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || (state.mode === 'existing' && !uuid(reference))) { update({ notice: 'invalid' }); return null; }
@@ -305,9 +349,25 @@ export function createGuestSupportController(port: GuestClient, options: {
     },
     async create() {
       if (!readyToWrite() || state.phase !== 'compose' || state.ticketCreated) return null;
-      const subject = canonical(state.subject, 512), body = canonical(state.body, 32768);
-      if (!subject || !body) { update({ notice: 'invalid' }); return null; }
-      return command('create', { subject, body, requestId: requestId(), expectedBinding: Object.freeze({ ...state.binding! }) });
+      if (state.mode === 'signIn' && (!state.issue || state.issue === 'forgotPassword')) return null;
+      const issue = state.mode === 'signIn' ? state.issue : null;
+      // Changing a topic after verifying another contact is not a recovery request.
+      if (issue === 'lostAuthenticator' && !state.requestedAuthenticatorHelp) return null;
+      const category = issue ?? 'generalQuestion';
+      const subject = canonical(issue && issue !== 'otherAccount'
+        ? options.issueSubjects[options.locale][issue] : state.subject, 512);
+      const body = state.body.trim() ? canonical(state.body, 32768) : undefined;
+      if (!subject || (state.body.trim() && !body) || ((supportCategoryRequiresDetails(category)
+        || (issue === 'lostAuthenticator' && state.bodyEdited)) && !body)) {
+        update({ notice: 'invalid' }); return null;
+      }
+      if (issue !== 'lostAuthenticator' && Object.values(options.issueSubjects).some(labels => labels.lostAuthenticator === subject)) {
+        update({ mode: 'signIn', issue: null, notice: 'chooseRecoveryTopic' });
+        return null;
+      }
+      return command('create', { subject, ...(body ? { body } : {}), category,
+        requestId: requestId(), expectedBinding: Object.freeze({ ...state.binding! }),
+        ...(issue === 'lostAuthenticator' ? { issue } : {}) });
     },
     async reply() {
       if (!readyToWrite() || state.phase !== 'ticket' || !state.view) return null;

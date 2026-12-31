@@ -1,4 +1,7 @@
 import { APIError, isAPIError } from 'better-auth/api';
+import { isGeneralSupportCategory, supportCategoryRequiresDetails, type GeneralSupportCategory } from '../../lib/general-support-topics';
+import en from '../../../message-catalogs/general-support/guest/en.json';
+import sw from '../../../message-catalogs/general-support/guest/sw.json';
 
 export function invalidInput(): never {
   throw new APIError('BAD_REQUEST', { code: 'GENERAL_SUPPORT_INVALID_INPUT' });
@@ -43,6 +46,21 @@ export function boundedText(value: unknown, maximumBytes: number): string {
   if (!text || Buffer.byteLength(text, 'utf8') > maximumBytes || text.includes('\u0000')
     || text !== text.toWellFormed()) invalidInput();
   return text;
+}
+export function ticketCategory(value: unknown): GeneralSupportCategory | null {
+  if (value === undefined || value === null) return null;
+  if (!isGeneralSupportCategory(value)) invalidInput();
+  return value;
+}
+/** Creation-only defaults. Replies continue to require actual nonempty text.
+ * Explicit categories never replace the separately validated recovery marker. */
+export function ticketCreationFields(input: Record<string, unknown>, locale: 'en' | 'sw', recovery = false) {
+  const category = ticketCategory(input.category), labels = locale === 'sw' ? sw : en;
+  const omitted = (value: unknown) => value === undefined || (typeof value === 'string' && !value.trim());
+  const subject = boundedText(category && omitted(input.subject) ? labels[category] : input.subject, 512);
+  const summary = category === 'lostAuthenticator' && recovery ? labels.authenticatorRequest : category ? labels[category] : undefined;
+  const body = boundedText(!supportCategoryRequiresDetails(category) && omitted(input.body) ? summary : input.body, 32768);
+  return { category, subject, body };
 }
 export function verifiedEmail(value: unknown): string {
   const email = boundedText(value, 320);

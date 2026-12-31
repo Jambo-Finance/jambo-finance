@@ -132,7 +132,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
   const guidedIntake = intakePage && !dedicatedIntakePage && (intakePresentation === 'guided' || intakePresentation === 'questions-only'
     || intake.intake?.questionnaireMode === 'questions-only');
-  const toolbarInNavigation = (dashboardPage || guidedIntake) && showSessionToolbar;
+  const toolbarInNavigation = (dashboardPage || guidedIntake || supportPage) && showSessionToolbar;
   // Keep structural row counts for skeleton geometry. Concealment removes
   // protected fields and actions from the document during readmission.
   if (dashboardProfile && intake.phase === 'summary' && lastDashboardRows !== intake.drafts.length) {
@@ -383,6 +383,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   </div> : null;
 
   return <div ref={shell} className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}
+    data-account-support={supportPage || undefined}
     data-guided-intake={guidedIntake || undefined} data-intake-placeholder={guidedIntake && reserveContentHeight || undefined}
     data-conversation-detail={conversationDetail || undefined} data-case-conversation={conversationPage || undefined}>
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>

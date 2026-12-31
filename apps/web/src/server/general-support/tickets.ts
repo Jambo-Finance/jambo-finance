@@ -13,7 +13,7 @@ import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportN
 import { enqueueNewTicketMailboxNotice, enqueueUnassignedRequesterReplyMailboxNotice, listGeneralSupportStaffNotices, recordAssignedRequesterReply,
   recordClaimOutcome, recordClaimRequested, recordStaffAssignment, staffNoticesEnabled } from './staff-notices';
 import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withRequesterTicket, withStaffTicketRead } from './transactions';
-import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
+import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, ticketCreationFields, uuid } from './validation';
 
 type Message = typeof generalSupportMessage.$inferSelect;
 type Event = typeof generalSupportEvent.$inferSelect;
@@ -37,8 +37,14 @@ async function ticketDtos(transaction: SupportTransaction, tickets: Ticket[]) {
   const people = await names(transaction, tickets.flatMap(ticket => [ticket.requesterUserId, ticket.assigneeUserId]));
   return tickets.map(ticket => ticketDto(ticket, people.get(ticket.requesterUserId ?? '') ?? null, people.get(ticket.assigneeUserId ?? '') ?? null));
 }
+// Only the server can mark a guest request at creation. Use the same rule for
+// both ticket views and the recovery service, regardless of the subject text.
+export function isAuthenticatorRequest(ticket: Ticket) {
+  return Boolean(ticket.requesterGuestId && !ticket.requesterUserId && ticket.creationRequestId[14] === '8');
+}
 function ticketDto(ticket: Ticket, requesterName: string | null, assigneeName: string | null) {
   return { id: ticket.id, subject: ticket.subject, status: ticket.status, revision: ticket.revision,
+    ...(isAuthenticatorRequest(ticket) ? { issue: 'lostAuthenticator' as const } : {}),
     requester: { userId: ticket.requesterUserId, fullName: requesterName,
       role: ticket.requesterUserId ? 'requester' as const : 'guest' as const },
     assignee: ticket.assigneeUserId === null ? null : { userId: ticket.assigneeUserId,
@@ -295,21 +301,25 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
   return {
     listStaffNotices: listGeneralSupportStaffNotices,
     async createTicket(headers: Headers, value: unknown) {
-      const input = inputObject(value, ['subject', 'body', 'requestId', 'expectedViewerUserId']);
-      const subject = boundedText(input.subject, 512), body = boundedText(input.body, 32768), requestId = uuid(input.requestId);
+      const input = inputObject(value, ['subject', 'body', 'requestId', 'expectedViewerUserId', 'category']);
+      const locale = supportRequestLocale(headers), { subject, body } = ticketCreationFields(input, locale), requestId = uuid(input.requestId);
       return withAccount(headers, { creation: true, expectedViewerUserId: viewer(input) }, async context => {
         const [ticket] = await context.transaction.select().from(generalSupportTicket).where(and(
           eq(generalSupportTicket.requesterUserId, context.actor.userId), eq(generalSupportTicket.creationRequestId, requestId))).for('update');
         return ticket ? creationReceipt({ ...context, ticket }, subject, body, requestId)
-          : insertTicket(context, { requesterUserId: context.actor.userId }, subject, body, requestId, notify, supportRequestLocale(headers));
+          : insertTicket(context, { requesterUserId: context.actor.userId }, subject, body, requestId, notify, locale);
       });
     },
-    async createGuestTicket(headers: Headers, value: unknown) {
-      const input = inputObject(value, ['subject', 'body', 'requestId']);
-      const subject = boundedText(input.subject, 512), body = boundedText(input.body, 32768), requestId = uuid(input.requestId);
+    async createGuestTicket(headers: Headers, value: unknown, issue?: 'lostAuthenticator') {
+      const input = inputObject(value, ['subject', 'body', 'requestId', 'category']);
+      const locale = supportRequestLocale(headers), { subject, body, category } = ticketCreationFields(input, locale, issue === 'lostAuthenticator'), clientId = uuid(input.requestId);
+      if (issue === 'lostAuthenticator' && category !== null && category !== 'lostAuthenticator') invalidInput();
+      // Mark only the server-validated recovery issue. Normal ticket requests
+      // are always UUIDv4, including older tickets with an identical subject.
+      const requestId = issue === 'lostAuthenticator' ? clientId.slice(0, 14) + '8' + clientId.slice(15) : clientId;
       return withGuest(headers, guestProof, undefined, { write: true, creation: true }, context => context.ticket
         ? creationReceipt({ ...context, ticket: context.ticket }, subject, body, requestId)
-        : insertTicket(context, { id: context.ticketId, requesterGuestId: context.guestId }, subject, body, requestId, notify, supportRequestLocale(headers)));
+        : insertTicket(context, { id: context.ticketId, requesterGuestId: context.guestId }, subject, body, requestId, notify, locale));
     },
     async listOwnTickets(headers: Headers, value: unknown) {
       const input = pageInput(value);

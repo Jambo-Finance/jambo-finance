@@ -1,4 +1,5 @@
 import type { GuestBinding, GuestClient, GuestInput, GuestOperation, GuestResults } from './guest-contracts';
+import { isGeneralSupportCategory } from '../../lib/general-support-topics';
 
 export class GuestSupportRequestError extends Error {
   constructor(public readonly code: string, public readonly statusCode: number, public readonly retryAfterMs: number | null = null) {
@@ -26,7 +27,9 @@ const message = (value: unknown) => record(value) && exact(value, ['id', 'number
   && uuid(value.id) && sequence(value.number) && value.number !== '0' && text(value.body, 32768)
   && author(value.author) && date(value.createdAt);
 const ticket = (value: unknown) => record(value)
-  && exact(value, ['id', 'subject', 'status', 'revision', 'requester', 'assignee', 'createdAt', 'updatedAt', 'resolvedAt'])
+  && exact(value, ['id', 'subject', 'status', 'revision', 'requester', 'assignee', 'createdAt', 'updatedAt', 'resolvedAt'], ['issue', 'category'])
+  && (!Object.hasOwn(value, 'issue') || value.issue === 'lostAuthenticator')
+  && (!Object.hasOwn(value, 'category') || value.category === null || isGeneralSupportCategory(value.category))
   && uuid(value.id) && text(value.subject, 512) && ['open', 'resolved'].includes(String(value.status)) && revision(value.revision)
   && record(value.requester) && exact(value.requester, ['fullName', 'role']) && value.requester.fullName === null && value.requester.role === 'guest'
   && (value.assignee === null || (author(value.assignee) && ['admin', 'staff'].includes(String((value.assignee as Record<string, unknown>).role))))
@@ -67,7 +70,7 @@ export function validateGuestSupportResult<Operation extends GuestOperation>(ope
 
 const fields: { [Operation in GuestOperation]: readonly (keyof GuestInput[Operation])[] } = {
   status: ['ticketId', 'challengeRequestId', 'includeThread'], challenge: ['email', 'ticketId', 'requestId', 'locale'], verify: ['challengeId', 'code', 'requestId'],
-  create: ['subject', 'body', 'requestId', 'expectedBinding'], read: ['ticketId', 'after', 'limit'],
+  create: ['subject', 'body', 'requestId', 'expectedBinding', 'issue', 'category'], read: ['ticketId', 'after', 'limit'],
   reply: ['ticketId', 'body', 'requestId', 'expectedBinding'],
   reopen: ['ticketId', 'expectedRevision', 'requestId', 'expectedBinding'], close: ['requestId', 'expectedBinding'],
 };

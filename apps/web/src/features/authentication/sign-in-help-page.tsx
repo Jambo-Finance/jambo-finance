@@ -8,6 +8,7 @@ import en from '../../../message-catalogs/authentication/get-help-signing-in/en.
 import sw from '../../../message-catalogs/authentication/get-help-signing-in/sw.json';
 
 const messages = { en, sw };
+const methods = ['authenticator', 'passkey', 'savedCode', 'noMethod'] as const;
 
 export function getSignInHelpMetadata({ locale }: { locale: Locale }): Metadata {
   const { title, description } = messages[locale].Metadata;
@@ -26,7 +27,26 @@ export function SignInHelpContent({ locale }: { locale: Locale }) {
       <h1 className='authentication-heading'>{copy.heading}</h1>
       <div className='authentication-form authentication-sign-in-help'>
         <p className='authentication-description'>{copy.description}</p>
-        <p className='authentication-description'>{copy.supportMessage}</p>
+        <div className='min-w-0 divide-y divide-(--authentication-panel-border)'>
+          {methods.map(method => {
+            const help = copy.methods[method];
+            return (
+              <details key={method} name='sign-in-method' data-sign-in-method={method}
+                className='authentication-reset-help'>
+                <summary>{help.title}</summary>
+                <div className='grid min-w-0 gap-2 pb-3'>
+                  <p>{help.find}</p>
+                  <p>{help.next}</p>
+                  {method !== 'noMethod' && <Link href='/sign-in' locale={locale} prefetch={false}
+                    className='authentication-secondary-link justify-self-start'>
+                    {copy.backToSignIn}
+                  </Link>}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+        <p className='authentication-reset-help'>{copy.supportMessage}</p>
         <div className='authentication-recovery-actions'>
           <Button asChild>
             <Link href='/support' locale={locale} prefetch={false}>{copy.getSupport}</Link>

@@ -1,11 +1,33 @@
 {
   "Metadata": {
     "title": "Msaada wa kuingia kwenye akaunti | Jambo Finance",
-    "description": "Jua jinsi ya kuwasiliana na timu ya msaada ikiwa huwezi kutumia njia yoyote ya kuingia kwenye akaunti yako."
+    "description": "Tafuta njia ya kuingia uliyohifadhi au pata msaada kuhusu ombi ulilotuma."
   },
   "heading": "Pata msaada wa kuingia",
-  "description": "Ikiwa huwezi kutumia passkey, programu yako ya uthibitishaji wala msimbo wowote wa kurejesha, wasiliana na timu yetu ya msaada kuhusu akaunti yako.",
-  "supportMessage": "Tumia anwani ya barua pepe unayotumia kupokea ujumbe ili timu ya msaada iweze kukujibu. Usijumuishe manenosiri, misimbo au nyaraka za utambulisho kwenye ujumbe wako wa kuomba msaada.",
+  "description": "Angalia kama una passkey au programu yako ya awali ya uthibitishaji. Ikiwa uliwasiliana na timu ya msaada, acha ombi lako wazi.",
+  "methods": {
+    "savedCode": {
+      "title": "Tafuta msimbo wa kurejesha uliohifadhi",
+      "find": "Tafuta jambo-recovery-codes.txt kwenye folda ya Downloads au angalia kwenye programu yako ya kuhifadhi manenosiri. Faili zenye neno “preview” zina mifano tu.",
+      "next": "Msimbo wa kurejesha akaunti pekee hautakuwezesha kuingia kwenye akaunti yako. Uweke kwa siri. Bado unahitaji passkey au nenosiri lako na msimbo kutoka kwenye programu yako ya uthibitishaji."
+    },
+    "authenticator": {
+      "title": "Angalia simu ya zamani au rejesha programu yangu",
+      "find": "Kwenye simu yako ya zamani, tafuta JamboFinance au jina uliloweka. Ikiwa uliwasha usawazishaji au ulihifadhi nakala rudufu, rejesha akaunti hiyo ya awali kwenye programu yako ya uthibitishaji.",
+      "next": "Ingia kwa nenosiri lako la sasa na msimbo wa tarakimu sita kutoka kwenye akaunti hiyo. Kusakinisha programu mpya pekee hakutarejesha misimbo yako."
+    },
+    "passkey": {
+      "title": "Tumia passkey niliyohifadhi awali",
+      "find": "Tumia tovuti uliyotumia kuhifadhi passkey. Angalia kifaa au programu ya kuhifadhi manenosiri uliyotumia wakati huo.",
+      "next": "Chagua “Ingia kwa passkey”. Ikiwa passkey iko kwenye kifaa kilicho karibu, chagua “Tumia kifaa kingine” ikiwa chaguo hilo linapatikana."
+    },
+    "noMethod": {
+      "title": "Nina barua pepe na nenosiri nililoweka upya pekee",
+      "find": "Mtu yeyote anayeweza kufungua barua pepe yako anaweza kuweka nenosiri jipya. Timu ya msaada inahitaji njia nyingine iliyosajiliwa kabla hujapoteza uwezo wa kuingia ili kuthibitisha kuwa akaunti ni yako.",
+      "next": "Kwenye Msaada, ikiwa tayari uliomba msaada, chagua “Fungua ombi lililopo”. Liache wazi. Bila njia nyingine ya kuthibitisha kuwa akaunti ni yako, timu ya msaada haiwezi kubadilisha programu yako ya uthibitishaji. Kupokea msimbo mwingine kwa barua pepe hakutasaidia."
+    }
+  },
+  "supportMessage": "Usitume nenosiri, msimbo, faili la misimbo ya kurejesha wala picha ya kitambulisho kwa timu ya msaada.",
   "getSupport": "Pata msaada",
   "backToSignIn": "Rudi kwenye ukurasa wa kuingia"
 }
