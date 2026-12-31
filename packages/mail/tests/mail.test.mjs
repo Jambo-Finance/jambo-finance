@@ -1158,6 +1158,10 @@ describe('ZeptoMail feedback', () => {
     });
   }
 
+  function jsonFeedbackRequest(payload, options = {}) {
+    return feedbackRequest(payload, { body: payload, contentType: 'application/json', ...options });
+  }
+
   function receiver(sink = async () => {}) {
     return createZeptoMailFeedbackHandler({ agentKey, signingSecret }, sink, () => nowMs);
   }
@@ -1180,6 +1184,35 @@ describe('ZeptoMail feedback', () => {
     }
   });
 
+  test('verifies signed raw JSON and keeps the decoded payload fingerprint across both encodings', async () => {
+    const batches = [];
+    const receive = receiver(async batch => { batches.push(batch); });
+    const payload = JSON.stringify(bounce('softbounce'));
+    for (const request of [
+      jsonFeedbackRequest(payload),
+      feedbackRequest(payload),
+      jsonFeedbackRequest(payload, { timestamp: nowMs + 1, contentType: 'Application/JSON; charset=utf-8' }),
+    ]) {
+      const response = await receive(request);
+      assert.equal(response.status, 200);
+      assert.doesNotMatch(await response.text(), /synthetic-private-marker|@example\.invalid/);
+    }
+    const expected = {
+      agentKey, webhookRequestId, payloadSha256: createHash('sha256').update(payload).digest('hex'),
+      events: [{ kind: 'soft-bounce', providerRequestId, clientReference: record.id, recipient }],
+    };
+    assert.deepEqual(batches, [expected, expected, expected]);
+
+    const variant = JSON.stringify(bounce('softbounce'), null, 2);
+    assert.equal((await receive(jsonFeedbackRequest(variant, { producerSignature: signature(payload) }))).status, 401);
+    assert.equal(batches.length, 3);
+    assert.equal((await receive(jsonFeedbackRequest(variant))).status, 200);
+    assert.equal(batches[3].webhookRequestId, webhookRequestId);
+    assert.equal(batches[3].payloadSha256, createHash('sha256').update(variant).digest('hex'));
+    assert.notEqual(batches[3].payloadSha256, expected.payloadSha256);
+    assert.deepEqual(batches[3].events, expected.events);
+  });
+
   test('treats the complaint as a review event without trusting addresses or a client reference', async () => {
     const payload = bounce('fbl_complaint');
     const [message] = payload.event_message;
@@ -1189,10 +1222,13 @@ describe('ZeptoMail feedback', () => {
     }] }];
     const events = [];
     const receive = receiver(async batch => { events.push(...batch.events); });
-    const response = await receive(feedbackRequest(JSON.stringify(payload)));
-    assert.equal(response.status, 200);
-    assert.equal((await receive(feedbackRequest(JSON.stringify({ ...payload, event_name: ['email_open'] })))).status, 400);
-    assert.deepEqual(events, [{ kind: 'complaint-review', providerRequestId, clientReference: null, recipient: null }]);
+    for (const makeRequest of [feedbackRequest, jsonFeedbackRequest]) {
+      const response = await receive(makeRequest(JSON.stringify(payload)));
+      assert.equal(response.status, 200);
+      assert.equal((await receive(makeRequest(JSON.stringify({ ...payload, event_name: ['email_open'] })))).status, 400);
+    }
+    const expected = { kind: 'complaint-review', providerRequestId, clientReference: null, recipient: null };
+    assert.deepEqual(events, [expected, expected]);
   });
 
   test('rejects mismatched bounce recipients and ambiguous or malformed event forms', async () => {
@@ -1235,20 +1271,73 @@ describe('ZeptoMail feedback', () => {
     assert.equal(calls, 0);
   });
 
-  test('enforces the HTTP shape and rejects an oversized streamed form', async () => {
+  test('authenticates JSON bytes before decoding and rejects malformed or unadmitted envelopes', async () => {
     const payload = JSON.stringify(bounce());
-    const overLimit = new TextEncoder().encode('event=' + 'a'.repeat(65_536));
-    const body = new ReadableStream({ start(controller) { controller.enqueue(overLimit); controller.close(); } });
-    const oversized = new Request(`${record.origin}/api/mail-feedback/zeptomail`, {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'producer-signature': signature(payload) },
-      body, duplex: 'half',
-    });
+    const signed = signature(payload);
+    const invalidUtf8 = Buffer.from(payload);
+    const markerIndex = invalidUtf8.indexOf(privateMarker);
+    assert.ok(markerIndex >= 0);
+    invalidUtf8[markerIndex] = 0xff;
+    const forgedPayload = payload.replace(privateMarker, 'synthetic-forged-marker');
+    const receive = receiver(async () => assert.fail('Invalid JSON must not reach the sink.'));
+    for (const [request, status] of [
+      [jsonFeedbackRequest(payload, { producerSignature: null }), 401],
+      [jsonFeedbackRequest(forgedPayload, { producerSignature: signed }), 401],
+      [jsonFeedbackRequest(invalidUtf8, { producerSignature: signed }), 401],
+      [jsonFeedbackRequest(invalidUtf8), 400],
+      [jsonFeedbackRequest(payload, { producerSignature: `${signed};ts=${nowMs}` }), 401],
+      [jsonFeedbackRequest(payload, { timestamp: nowMs - 300_001 }), 401],
+      [jsonFeedbackRequest(payload, { timestamp: nowMs + 300_001 }), 401],
+      [jsonFeedbackRequest(JSON.stringify({ ...bounce(), mailagent_key: 'other-feedback-agent' })), 401],
+      [jsonFeedbackRequest(JSON.stringify({ ...bounce(), event_name: ['email_open'] })), 400],
+      [jsonFeedbackRequest(JSON.stringify({ ...bounce(), event_name: ['hardbounce', 'softbounce'] })), 400],
+      [jsonFeedbackRequest(JSON.stringify(bounce('hardbounce', 'unlisted@example.invalid'))), 400],
+      [jsonFeedbackRequest('{broken'), 400],
+    ]) assert.equal((await receive(request)).status, status);
+  });
+
+  test('enforces the HTTP shape and rejects ambiguous, mislabeled or oversized requests', async () => {
+    const payload = JSON.stringify(bounce());
+    const formPayload = new URLSearchParams({ event: payload }).toString();
+    const duplicateJson = jsonFeedbackRequest(payload, { contentType: 'application/json; charset=utf-8' });
+    duplicateJson.headers.append('content-type', 'application/x-www-form-urlencoded');
+    const duplicateForm = feedbackRequest(payload, { contentType: 'application/x-www-form-urlencoded; charset=utf-8' });
+    duplicateForm.headers.append('content-type', 'application/json');
+    const missingType = feedbackRequest(payload);
+    missingType.headers.delete('content-type');
     const receive = receiver(async () => assert.fail('Invalid requests must not reach the sink.'));
     for (const [request, status] of [
       [feedbackRequest(payload, { method: 'GET' }), 405],
-      [feedbackRequest(payload, { contentType: 'application/json' }), 415],
-      [oversized, 413],
+      [feedbackRequest(payload, { contentType: 'application/xml' }), 415],
+      [missingType, 415],
+      [duplicateJson, 415],
+      [duplicateForm, 415],
+      [jsonFeedbackRequest(formPayload), 400],
+      [feedbackRequest(payload, { body: payload }), 400],
     ]) assert.equal((await receive(request)).status, status);
+
+    const maximumBytes = 64 * 1024;
+    function streamedRequest(bytes, contentType) {
+      const body = new ReadableStream({ start(controller) {
+        controller.enqueue(bytes.subarray(0, maximumBytes));
+        controller.enqueue(bytes.subarray(maximumBytes));
+        controller.close();
+      } });
+      return new Request(`${record.origin}/api/mail-feedback/zeptomail`, {
+        method: 'POST', headers: { 'Content-Type': contentType, 'producer-signature': signature(bytes) },
+        body, duplex: 'half',
+      });
+    }
+    const overLimit = Buffer.alloc(maximumBytes + 1, 'a');
+    for (const contentType of ['application/x-www-form-urlencoded', 'application/json']) {
+      assert.equal((await receive(streamedRequest(overLimit, contentType))).status, 413);
+    }
+    const maximumJson = Buffer.from(payload + ' '.repeat(maximumBytes - Buffer.byteLength(payload)));
+    assert.equal(maximumJson.byteLength, maximumBytes);
+    let accepted = 0;
+    const boundedReceiver = receiver(async () => { accepted++; });
+    assert.equal((await boundedReceiver(streamedRequest(maximumJson, 'application/json'))).status, 200);
+    assert.equal(accepted, 1);
   });
 
   test('waits for a successful sink and fingerprints repeat deliveries without the transport timestamp', { timeout: 2000 }, async () => {
@@ -1271,9 +1360,11 @@ describe('ZeptoMail feedback', () => {
     assert.equal(batches.length, 2);
     assert.deepEqual(batches[0], batches[1]);
 
-    const response = await receiver(async () => { throw new Error(privateMarker); })(feedbackRequest(payload));
-    assert.equal(response.status, 503);
-    assert.doesNotMatch(await response.text(), /synthetic-private-marker/);
+    for (const makeRequest of [feedbackRequest, jsonFeedbackRequest]) {
+      const response = await receiver(async () => { throw new Error(privateMarker); })(makeRequest(payload));
+      assert.equal(response.status, 503);
+      assert.doesNotMatch(await response.text(), /synthetic-private-marker/);
+    }
   });
 });
 

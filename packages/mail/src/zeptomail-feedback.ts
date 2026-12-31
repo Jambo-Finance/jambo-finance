@@ -25,13 +25,13 @@ export type ZeptoMailFeedbackBatch = Readonly<{
   events: readonly ZeptoMailFeedbackEvent[];
 }>;
 
-const maximumFormBytes = 64 * 1024;
+const maximumBodyBytes = 64 * 1024;
 const maximumClockSkewMs = 5 * 60 * 1000;
 const providerId = /^[A-Za-z0-9._:-]{1,512}$/;
 const mailbox = /^[^@\s,;<>\p{Cc}]+@[^@\s,;<>\p{Cc}]+\.[^@\s,;<>\p{Cc}]+$/u;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-async function readFormBody(
+async function readBody(
   body: ReadableStream<Uint8Array> | null,
 ): Promise<Buffer | 400 | 413> {
   if (!body || body.locked) return 400;
@@ -43,7 +43,7 @@ async function readFormBody(
       const part = await reader.read();
       if (part.done) break;
       bytes += part.value.byteLength;
-      if (bytes > maximumFormBytes) return 413;
+      if (bytes > maximumBodyBytes) return 413;
       chunks.push(part.value);
     }
     return Buffer.concat(chunks, bytes);
@@ -55,17 +55,21 @@ async function readFormBody(
   }
 }
 
-function decodeFormValue(body: Buffer): string | 400 {
+function decodePayload(
+  body: Buffer,
+  mediaType: 'application/x-www-form-urlencoded' | 'application/json',
+): string | 400 {
   try {
-    const form = utf8.decode(body);
-    const separator = form.indexOf('=');
+    const text = utf8.decode(body);
+    if (mediaType === 'application/json') return text;
+    const separator = text.indexOf('=');
     if (
       separator < 1 ||
-      form.includes('&') ||
-      !/^[A-Za-z0-9_.-]{1,64}$/.test(form.slice(0, separator))
+      text.includes('&') ||
+      !/^[A-Za-z0-9_.-]{1,64}$/.test(text.slice(0, separator))
     )
       return 400;
-    return decodeURIComponent(form.slice(separator + 1).replace(/\+/g, ' '));
+    return decodeURIComponent(text.slice(separator + 1).replace(/\+/g, ' '));
   } catch {
     return 400;
   }
@@ -238,12 +242,13 @@ export function createZeptoMailFeedbackHandler(
   }
   return async (request) => {
     if (request.method !== 'POST') return reply(405);
+    const contentType = request.headers.get('content-type');
+    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
     if (
-      request.headers
-        .get('content-type')
-        ?.split(';', 1)[0]
-        ?.trim()
-        .toLowerCase() !== 'application/x-www-form-urlencoded'
+      !contentType ||
+      contentType.includes(',') ||
+      (mediaType !== 'application/x-www-form-urlencoded' &&
+        mediaType !== 'application/json')
     )
       return reply(415);
     const signature = readSignature(
@@ -251,11 +256,11 @@ export function createZeptoMailFeedbackHandler(
       clock(),
     );
     if (!signature) return reply(401);
-    const body = await readFormBody(request.body);
+    const body = await readBody(request.body);
     if (typeof body === 'number') return reply(body);
     const expected = createHmac('sha256', signingSecret).update(body).digest();
     if (!timingSafeEqual(signature, expected)) return reply(401);
-    const payload = decodeFormValue(body);
+    const payload = decodePayload(body, mediaType);
     if (typeof payload !== 'string') return reply(payload);
     const batch = parseFeedback(payload, agentKey);
     if (typeof batch === 'number') return reply(batch);
