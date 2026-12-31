@@ -1117,7 +1117,8 @@ async function runSupportHttpChecks() {
     'server/general-support/route-handler', 'app/api/general-support/route',
     'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
     'app/api/general-support/guest/route', 'server/general-support/guest-proof',
-    'server/general-support/mail-origin', 'server/general-support/notifications', 'server/general-support/validation', 'server/general-support/staff-push-config',
+    'server/general-support/mail-origin', 'server/general-support/notifications', 'server/general-support/staff-notices',
+    'server/general-support/tickets', 'server/general-support/validation', 'server/general-support/staff-push-config',
     'server/general-support/staff-push-handler', 'app/api/staff-workspace/desktop-notifications/route',
     'server/mail-worker/wake-relay', 'app/api/mail-worker/wake/route', 'server/mail-worker/admin-status', 'server/staff-workspace/access'];
   const sourcePaths = files.map(file => [file, path.join(app, 'src', `${file}.ts`)]);
@@ -1237,6 +1238,148 @@ async function runSupportHttpChecks() {
           { kind: 'staff-reply', eventId: randomUUID(), ticket: { requesterUserId: 'fictional-requester' } }),
         error => error === f.state.error);
         assert.equal(f.state.originReads, 1); assert.equal(f.state.databaseTouches, 0); assert.equal(f.state.queueTouches, 0);
+      }
+    });
+
+    test('a signed-in or guest reply uses the selected development relay before enqueue', async () => {
+      const environment = { PUBLIC_APP_ORIGIN: 'https://jambofinance.com', NODE_ENV: 'development',
+        JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'https://fixture.ngrok-free.dev',
+        JAMBO_DEVELOPMENT_DRAFT_TARGET: 'fixture', MAIL_WAKE_SOCKET_PATH: '/fictional/absent.sock',
+        MAIL_WAKE_RELAY_SECRET: Buffer.alloc(32, 31).toString('base64') };
+      const { evaluate } = transportFixture('ngrok', environment, false, []);
+      const config = evaluate('mail/config', specifier => assert.fail(specifier));
+      const origin = evaluate('server/general-support/mail-origin', specifier => specifier === 'server-only' ? {} : config);
+      const events = [], db = {}, preference = { locale: 'sw' };
+      let relayStatus = 204, relayRequests = 0;
+      const wake = evaluate('mail/wake', specifier => {
+        if (specifier === './config.js') return config;
+        if (specifier === 'node:net') return { createConnection() { assert.fail('The absent local socket must never be opened.'); } };
+        return requireApp(specifier);
+      }, async (url, init) => {
+        relayRequests++;
+        assert.equal(url.href, `${environment.PUBLIC_APP_ORIGIN}/api/mail-worker/wake`);
+        assert.equal(init.method, 'POST'); assert.equal(init.body, undefined); assert.equal(init.redirect, 'error');
+        const headers = new Headers(init.headers);
+        assert.equal(wake.verifyMailWakeRequest(headers, environment.MAIL_WAKE_RELAY_SECRET), headers.get('x-mail-wake-nonce'));
+        headers.set('x-mail-wake-signature', '0'.repeat(64));
+        assert.equal(wake.verifyMailWakeRequest(headers, environment.MAIL_WAKE_RELAY_SECRET), null);
+        return new Response(null, { status: relayStatus });
+      });
+      const transaction = { select() { return { from() { return { where() { return [preference]; } }; } }; },
+        async execute() { return { rows: [preference] }; } };
+      const queue = {
+        fromDrizzle(value) { assert.equal(value, transaction); return db; },
+        async armMailWorker(value, settings) {
+          assert.equal(value, db); assert.deepEqual(settings, { NODE_ENV: 'development',
+            PUBLIC_APP_ORIGIN: environment.PUBLIC_APP_ORIGIN, MAIL_WAKE_RELAY_SECRET: environment.MAIL_WAKE_RELAY_SECRET });
+          await wake.requestMailWake(wake.readMailWakeTarget(settings));
+          events.push('arm');
+        },
+        async enqueueSupportNotice(value, notice) { assert.equal(value, db); events.push(notice); },
+        async enqueueSupportQueueNotice(value, notice) { assert.equal(value, db); events.push(notice); },
+      };
+      const schema = { generalSupportNotificationPreference: { locale: 'locale', ticketId: 'ticketId' } };
+      const load = specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === 'node:crypto') return { randomUUID };
+        if (specifier === 'drizzle-orm') return { eq: (...args) => args, sql: () => 'fixture SQL' };
+        if (specifier === './mail-origin') return origin;
+        if (specifier === '@jambo-finance/mail/queue') return queue;
+        if (specifier === '@jambo-finance/mail/config') return config;
+        if (specifier === '@jambo-finance/mail/contracts') return { generalSupportQueueAddress: 'support@jambofinance.com' };
+        if (specifier === '../../database/general-support-notifications') return schema;
+        if (specifier.startsWith('../../database/') || specifier.startsWith('../staff-session/') || specifier === './transactions'
+          || specifier === './validation' || specifier === './staff-push-config') return {};
+        if (specifier === './notifications') return notifications;
+        assert.fail(specifier);
+      };
+      const notifications = evaluate('server/general-support/notifications', load);
+      const staff = evaluate('server/general-support/staff-notices', load);
+      const eventId = randomUUID(), ticketId = randomUUID();
+      for (const requesterUserId of ['fixture-requester', null]) {
+        const requesterGuestId = requesterUserId ? null : randomUUID();
+        const ticket = { id: ticketId, status: 'open', assigneeUserId: null, requesterUserId, requesterGuestId,
+          requesterEmail: 'fictional-requester@example.invalid' };
+        const owner = { transaction, actor: { kind: 'user', userId: 'fixture-staff' }, email: 'fictional-staff@example.invalid' };
+        await notifications.enqueueGeneralSupportNotice(owner, { kind: 'staff-reply', eventId, ticket });
+        assert.equal(events.shift(), 'arm');
+        const customer = events.shift();
+        assert.deepEqual(customer.recipient, { userId: requesterUserId, guestId: requesterGuestId });
+        assert.equal(customer.eventId, eventId); assert.equal(customer.locale, 'sw');
+        // Mailbox alerts stay off without the existing approval setting.
+        await staff.enqueueUnassignedRequesterReplyMailboxNotice({ ...owner, ticket }, eventId);
+        assert.deepEqual(events, []);
+      }
+      const enabled = transportFixture('ngrok', { ...environment, GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, false, []);
+      const enabledStaff = enabled.evaluate('server/general-support/staff-notices', load);
+      const ticket = { id: ticketId, status: 'open', assigneeUserId: null, requesterEmail: 'fictional-requester@example.invalid' };
+      for (const excluded of [{ assigneeUserId: 'fixture-assignee' }, { requesterEmail: 'support@jambofinance.com' }]) {
+        await enabledStaff.enqueueUnassignedRequesterReplyMailboxNotice({ transaction, ticket: { ...ticket, ...excluded } }, eventId);
+        assert.deepEqual(events, []);
+      }
+      for (const status of ['open', 'resolved']) {
+        await enabledStaff.enqueueUnassignedRequesterReplyMailboxNotice({ transaction, ticket: { ...ticket, status } }, eventId);
+        assert.equal(events.shift(), 'arm');
+        const notice = events.shift();
+        assert.deepEqual(notice, { deliveryId: notice.deliveryId, eventId, ticketId, locale: 'sw', origin: environment.PUBLIC_APP_ORIGIN });
+        assert.deepEqual(events, []);
+      }
+      assert.equal(relayRequests, 4);
+      relayStatus = 503;
+      await assert.rejects(enabledStaff.enqueueUnassignedRequesterReplyMailboxNotice({ transaction, ticket }, eventId));
+      await assert.rejects(notifications.enqueueGeneralSupportNotice({ transaction,
+        actor: { kind: 'user', userId: 'fixture-staff' }, email: 'fictional-staff@example.invalid' },
+        { kind: 'staff-reply', eventId, ticket: { ...ticket, requesterUserId: 'fixture-client', requesterGuestId: null } }));
+      assert.equal(relayRequests, 6);
+      assert.deepEqual(events, [], 'Neither notice enqueues after a refused relay request.');
+    });
+
+    test('new requester and guest reply events select exactly one opposite-side notice; exact retries do not enqueue', async () => {
+      const { evaluate } = transportFixture('local', {}, false, []);
+      const eventId = randomUUID(), ticketId = randomUUID(), messageId = randomUUID(), requestId = randomUUID();
+      const at = '2030-01-01T00:00:00Z', calls = [];
+      const event = { id: eventId, ticketId, revision: 2, previousRevision: 1, action: 'message.created', messageId, createdAt: new Date(at) };
+      const sql = () => 'fixture atomic write';
+      const table = { id: 'id', ticketId: 'ticketId', actorUserId: 'actorUserId', actorGuestId: 'actorGuestId', requestId: 'requestId' };
+      const d = {
+        'server-only': {}, 'drizzle-orm': { and: (...args) => args, eq: (...args) => args, sql }, 'drizzle-orm/pg-core': {},
+        '../../database/authentication': { user: table }, '../../database/general-support-claims': {},
+        '../../database/staff-workspace': {}, '../../database/general-support': { generalSupportEvent: table, generalSupportMessage: table, generalSupportTicket: table },
+        './contracts': {}, './capabilities': {}, './notifications': {}, './transactions': {}, './validation': { changed() { throw new Error('changed'); } },
+        './staff-notices': {
+          async recordAssignedRequesterReply(context, id) { calls.push(['assigned', context.ticket.id, id]); },
+          async enqueueUnassignedRequesterReplyMailboxNotice(context, id) { calls.push(['unassigned', context.ticket.id, id]); },
+        },
+      };
+      for (const authorRole of ['requester', 'guest', 'admin']) {
+        const actor = authorRole === 'guest' ? { kind: 'guest', guestId: randomUUID(), proofId: randomUUID() }
+          : { kind: 'user', userId: 'fixture-author', sessionId: 'fixture-session' };
+        for (const assigneeUserId of [null, 'fixture-staff']) {
+          let saved = false, writes = 0;
+          const message = { id: messageId, messageNumber: 2n, body: 'Fictional private body', authorRole,
+            authorUserId: actor.userId ?? null, createdAt: new Date(at) };
+          const transaction = {
+            select() { return { from(relation) { return { where() {
+              return !saved ? [] : relation === table && writes === 1 ? [event] : [message];
+            } }; } }; },
+            async execute() { writes++; saved = true;
+              return { rows: [{ event_id: eventId, message_id: messageId, event_at: at, message_at: at,
+                updated_at: at, revision: 2, message_number: '2' }] }; },
+          };
+          // Event and message use distinct mocked tables for exact replay.
+          d['../../database/general-support'].generalSupportMessage = { ...table };
+          const { appendReply: append } = evaluate('server/general-support/tickets', specifier => {
+            assert.ok(Object.hasOwn(d, specifier), specifier); return d[specifier];
+          });
+          const ticket = { id: ticketId, revision: 1, lastMessageNumber: 1n, assigneeUserId };
+          const context = { actor, transaction, ticket, requesterName: 'Fictional person', async assertAccess() {} };
+          const notify = authorRole === 'admin' ? async (_, value) => calls.push(['staff', value.ticket.id, value.eventId]) : undefined;
+          const expected = authorRole === 'admin' ? 'staff' : assigneeUserId ? 'assigned' : 'unassigned';
+          await append(context, message.body, requestId, authorRole, notify);
+          assert.deepEqual(calls.splice(0), [[expected, ticketId, eventId]]);
+          await append(context, message.body, requestId, authorRole, notify);
+          assert.deepEqual(calls, []); assert.equal(writes, 1);
+        }
       }
     });
 
@@ -1836,7 +1979,7 @@ async function runSupportDatabaseChecks() {
     const { Pool } = require('pg');
     const { APIError } = require('better-auth/api');
     const { sql } = require('drizzle-orm');
-    const { Headers, Request } = globalThis;
+    const { Headers, Request, AbortController } = globalThis;
     const role = 'fixture_general_support_runtime';
 
     test('general tickets use current native sessions and independent scoped access', { timeout: 180000 }, async t => {
@@ -2120,12 +2263,16 @@ async function runSupportDatabaseChecks() {
         const { deliveryQueueName } = await import('@jambo-finance/mail/contracts');
         await createNoticeQueue(deliveryQueueName);
         for (const statement of buildGeneralSupportMailGrantStatements(role, 'web')) await owner.query(statement);
-        const config = ['GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED', 'MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET'];
+        const config = ['GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED', 'GENERAL_SUPPORT_STAFF_NOTICES_ENABLED',
+          'STAFF_NOTICE_DELIVERY_ENABLED', 'STAFF_WEB_PUSH_ENABLED', 'MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET'];
         const previous = config.map(key => process.env[key]);
         t.after(() => config.forEach((key, index) => {
           if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
         }));
         process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED = 'true';
+        process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED = 'true';
+        process.env.STAFF_NOTICE_DELIVERY_ENABLED = 'true';
+        process.env.STAFF_WEB_PUSH_ENABLED = 'false';
         delete process.env.MAIL_WAKE_SOCKET_PATH;
         delete process.env.MAIL_WAKE_RELAY_SECRET;
         const fields = { subject: 'Synthetic mailbox test', body: 'Synthetic request body', requestId: randomUUID() };
@@ -2147,6 +2294,190 @@ async function runSupportDatabaseChecks() {
           assert.equal(row.action, 'ticket.created');
           assert.deepEqual(Object.keys(row.data), ['deliveryId']);
         }
+        const signedInReply = { ticketId: first.ticketId, body: 'Fictional customer reply', requestId: randomUUID() };
+        const guestReply = { ticketId: guestFirst.ticketId, body: 'Fictional guest reply', requestId: randomUUID() };
+        const signedInResult = await services.replyAsRequester(customer.headers, signedInReply);
+        const guestResult = await guests.replyAsGuest(guest.headers, guestReply);
+        assert.deepEqual(await services.replyAsRequester(customer.headers, signedInReply), signedInResult);
+        assert.deepEqual(await guests.replyAsGuest(guest.headers, guestReply), guestResult);
+        const replyRows = (await owner.query(`SELECT d.id,d.source_id,d.ticket_id,d.recipient_email,d.requester_user_id,d.requester_guest_id,m.author_role,j.data
+          FROM mail_delivery d JOIN general_support_event e ON e.id=d.source_id AND e.ticket_id=d.ticket_id
+          JOIN general_support_message m ON m.id=e.message_id AND m.ticket_id=e.ticket_id
+          JOIN application_jobs.job j ON j.id=d.id AND j.name=$1 WHERE d.kind='support-queue' AND e.action='message.created'`, [deliveryQueueName])).rows;
+        assert.equal(replyRows.length, 2);
+        assert.deepEqual(new Set(replyRows.map(row => row.source_id)), new Set([signedInResult.eventId, guestResult.eventId]));
+        assert.deepEqual(new Set(replyRows.map(row => row.author_role)), new Set(['requester', 'guest']));
+        for (const row of replyRows) {
+          assert.equal(row.recipient_email, 'support@jambofinance.com');
+          assert.equal(row.requester_user_id, null); assert.equal(row.requester_guest_id, null);
+          assert.deepEqual(Object.keys(row.data), ['deliveryId']);
+        }
+        // Keep the real claim, eligibility checks, rendering and receipt under
+        // the Staff delivery grants. Only the final email transport is fake.
+        const workerRole = 'fixture_support_mail_reader';
+        await owner.query(`CREATE ROLE ${workerRole} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+        for (const statement of buildGeneralSupportMailGrantStatements(workerRole, 'worker', { staffDelivery: true })) {
+          await owner.query(statement);
+        }
+        const reader = new Pool({ ...owner.options, user: workerRole, max: 1 });
+        try {
+          const { PostgresDeliveryRepository } = await import('../../../worker/dist/postgres-repository.js');
+          const { createDeliveryProcessor } = await import('../../../worker/dist/process-delivery.js');
+          const catalog = JSON.parse(await readFile(new URL(
+            '../../../../packages/mail/src/message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
+          const origin = 'https://tax-filing-case-fixture.example.test';
+          const messages = [];
+          const deliver = createDeliveryProcessor({
+            repository: new PostgresDeliveryRepository(reader), origin, deliveryKey: Buffer.alloc(32, 23),
+            async send(message) {
+              messages.push(message);
+              return `synthetic-reply-${message.clientReference}`;
+            },
+          });
+          for (const row of replyRows) {
+            assert.equal(row.data.deliveryId, row.id);
+            assert.equal((await deliver(row.data.deliveryId)).state, 'accepted');
+            assert.equal((await deliver(row.data.deliveryId)).state, 'already-terminal');
+            const message = messages.at(-1);
+            assert.equal(message.clientReference, row.id);
+            assert.equal(message.to, row.recipient_email);
+            assert.equal(message.subject, catalog.queueReplyNotice.subject);
+            assert.notEqual(message.subject, catalog.queueNotice.subject);
+            const link = `${origin}/en/staff/work/general-support/${row.ticket_id}`;
+            assert.ok(message.html.includes(link) && message.text.includes(link));
+            assert.ok(!JSON.stringify(message).includes(signedInReply.body));
+            assert.ok(!JSON.stringify(message).includes(guestReply.body));
+            const { rows: [receipt] } = await reader.query(
+              'SELECT state,attempts,provider_message_id FROM mail_delivery WHERE id=$1 AND source_id=$2', [row.id, row.source_id]);
+            assert.deepEqual(receipt, { state: 'accepted', attempts: 1, provider_message_id: `synthetic-reply-${row.id}` });
+          }
+          assert.equal(messages.length, 2);
+          const { createStaffNoticeProcessor, PostgresStaffNoticeDeliveryRepository } = await import('../../../worker/dist/staff-notice-delivery.js');
+          const resolution = async ticketId => (await owner.query(
+            'SELECT status,resolved_at,resolved_by_user_id FROM general_support_ticket WHERE id=$1', [ticketId])).rows[0];
+          const eventDeliveries = async eventId => {
+            const mail = (await owner.query("SELECT id,recipient_email FROM mail_delivery WHERE source_id=$1 AND kind='support-queue'", [eventId])).rows;
+            const staff = (await owner.query(`SELECT d.id,d.recipient_email FROM staff_notice_delivery d
+              JOIN general_support_staff_notice n ON n.id=d.notice_id WHERE n.source_id=$1 AND d.channel='email'`, [eventId])).rows;
+            return { mail, staff };
+          };
+          async function resolvedReply(guest, target, actor = customer) {
+            const contact = guest ? await proof({ email: `resolved-${randomUUID()}@example.invalid` }) : actor;
+            const created = guest
+              ? await guests.createGuestTicket(contact.headers, { subject: 'Fictional resolved guest request', body: 'Initial guest details', requestId: randomUUID() })
+              : await create(contact);
+            if (target) await assign(created.ticketId, founder, target);
+            await resolve(created.ticketId, founder);
+            const before = await resolution(created.ticketId);
+            const input = { ticketId: created.ticketId, body: 'A new fictional reply after resolution', requestId: randomUUID() };
+            const reply = () => guest ? guests.replyAsGuest(contact.headers, input) : services.replyAsRequester(contact.headers, input);
+            const saved = await reply();
+            assert.deepEqual(await reply(), saved);
+            assert.deepEqual(await resolution(created.ticketId), before);
+            const reopen = () => guest ? guests.reopenGuestTicket(contact.headers, { ticketId: created.ticketId,
+              expectedRevision: saved.revision, requestId: randomUUID() }) : services.reopenTicket(contact.headers,
+            { ticketId: created.ticketId, expectedRevision: saved.revision, requestId: randomUUID() });
+            return { ticketId: created.ticketId, saved, before, reopen, rows: await eventDeliveries(saved.eventId) };
+          }
+          function staffProcessor(repository) {
+            return createStaffNoticeProcessor({ repository, origin, emailPace: work => work(() => {}),
+              pushPace: work => work(() => {}), push: null, invalidPushConfiguration: false, log() {},
+              async send(message) { messages.push(message); return `synthetic-resolved-${message.clientReference}`; } });
+          }
+          for (const guest of [false, true]) {
+            for (const target of [null, staff, founder]) {
+              await t.test(`${guest ? 'guest' : 'signed-in'} resolved reply reaches ${target === null ? 'mailbox' : target === staff ? 'assigned Staff' : 'assigned Founder'} once`, async () => {
+                const value = await resolvedReply(guest, target), beforeSends = messages.length;
+                const rows = target ? value.rows.staff : value.rows.mail;
+                assert.equal(rows.length, 1);
+                assert.equal((target ? value.rows.mail : value.rows.staff).length, 0);
+                const [row] = rows;
+                const recipient = target ? (await owner.query('SELECT email FROM "user" WHERE id=$1', [target.userId])).rows[0].email : 'support@jambofinance.com';
+                assert.equal(row.recipient_email, recipient);
+                assert.equal((await owner.query("SELECT count(*)::int AS count FROM application_jobs.job WHERE data->>'deliveryId'=$1", [row.id])).rows[0].count, 1);
+                if (target) {
+                  const send = staffProcessor(new PostgresStaffNoticeDeliveryRepository(reader));
+                  await send(row.id, new AbortController().signal, false);
+                  await send(row.id, new AbortController().signal, false);
+                  const result = (await reader.query('SELECT state,attempts FROM staff_notice_delivery WHERE id=$1', [row.id])).rows[0];
+                  assert.deepEqual(result, { state: 'accepted', attempts: 1 });
+                } else {
+                  assert.equal((await deliver(row.id)).state, 'accepted');
+                  assert.equal((await deliver(row.id)).state, 'already-terminal');
+                }
+                assert.equal(messages.length, beforeSends + 1);
+                assert.equal(messages.at(-1).to, recipient);
+                assert.deepEqual(await resolution(value.ticketId), value.before);
+                await denied(() => services.reopenTicket(founder.headers, { ticketId: value.ticketId,
+                  expectedRevision: value.saved.revision, requestId: randomUUID() }), 403);
+                await value.reopen();
+                assert.deepEqual(await resolution(value.ticketId), { status: 'open', resolved_at: null, resolved_by_user_id: null });
+              });
+            }
+          }
+          for (const change of ['authority', 'contact', 'later-resolution']) {
+            await t.test(`a resolved reply rechecks assigned Staff ${change} before fake send`, async () => {
+              const recipient = await person({ kind: 'staff' }), value = await resolvedReply(true, recipient);
+              assert.equal(value.rows.staff.length, 1);
+              const repository = new PostgresStaffNoticeDeliveryRepository(reader), original = repository.target.bind(repository);
+              let reads = 0;
+              repository.target = async attempt => {
+                const target = await original(attempt);
+                if (++reads === 1) {
+                  assert.ok(target, 'The new resolved reply must pass its first current eligibility check.');
+                  if (change === 'authority') await owner.query("UPDATE general_support_staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [recipient.userId]);
+                  else if (change === 'contact') await owner.query('UPDATE "user" SET email=$2 WHERE id=$1', [recipient.userId, `changed-${randomUUID()}@example.invalid`]);
+                  else { await value.reopen(); await resolve(value.ticketId, founder); }
+                }
+                return target;
+              };
+              const beforeSends = messages.length;
+              await staffProcessor(repository)(value.rows.staff[0].id, new AbortController().signal, false);
+              assert.equal(reads, 2);
+              assert.equal(messages.length, beforeSends);
+              assert.equal((await reader.query('SELECT state FROM staff_notice_delivery WHERE id=$1', [value.rows.staff[0].id])).rows[0].state, 'skipped');
+            });
+          }
+          await t.test('a later assignment after first mailbox eligibility supersedes a queued resolved reply', async () => {
+            const value = await resolvedReply(false, null), repository = new PostgresDeliveryRepository(reader);
+            assert.equal(value.rows.mail.length, 1);
+            const eligibility = repository.eligibility.bind(repository);
+            let reads = 0;
+            repository.eligibility = async record => {
+              const reason = await eligibility(record);
+              if (++reads === 1) {
+                assert.equal(reason, null);
+                await value.reopen(); await assign(value.ticketId, founder, staff);
+              }
+              return reason;
+            };
+            const beforeSends = messages.length;
+            const process = createDeliveryProcessor({ repository, origin, deliveryKey: Buffer.alloc(32, 23),
+              async send(message) { messages.push(message); return 'unexpected-resolved-reply-send'; } });
+            assert.equal((await process(value.rows.mail[0].id)).state, 'skipped');
+            assert.ok(reads >= 2); assert.equal(messages.length, beforeSends);
+          });
+          await t.test('resolved requester replies keep same-person and same-contact suppression', async () => {
+            const self = await resolvedReply(false, staff, staff);
+            assert.deepEqual(self.rows, { mail: [], staff: [] });
+            const email = (await owner.query('SELECT email FROM "user" WHERE id=$1', [staff.userId])).rows[0].email;
+            const contact = await proof({ email });
+            const created = await guests.createGuestTicket(contact.headers, { subject: 'Fictional shared contact', body: 'Initial', requestId: randomUUID() });
+            await assign(created.ticketId, founder, staff); await resolve(created.ticketId, founder);
+            const before = await resolution(created.ticketId);
+            const saved = await guests.replyAsGuest(contact.headers, { ticketId: created.ticketId, body: 'Fictional reply', requestId: randomUUID() });
+            assert.deepEqual(await eventDeliveries(saved.eventId), { mail: [], staff: [] });
+            assert.deepEqual(await resolution(created.ticketId), before);
+          });
+        } finally { await reader.end(); }
+        const beforeFailure = await state(first.ticketId);
+        const beforeFailureMail = (await owner.query("SELECT count(*)::int AS count FROM mail_delivery WHERE kind='support-queue'", [])).rows[0].count;
+        process.env.MAIL_WAKE_SOCKET_PATH = join(fixture.directory, 'missing-support-reply.sock');
+        try {
+          await denied(() => services.replyAsRequester(customer.headers, { ...signedInReply, requestId: randomUUID() }), 503, 'GENERAL_SUPPORT_UNAVAILABLE');
+        } finally { delete process.env.MAIL_WAKE_SOCKET_PATH; }
+        assert.deepEqual(await state(first.ticketId), beforeFailure);
+        assert.equal((await owner.query("SELECT count(*)::int AS count FROM mail_delivery WHERE kind='support-queue'", [])).rows[0].count, beforeFailureMail);
       });
       async function waitBlocked(operation, blockerPid) {
         const deadline = Date.now() + 4500;
@@ -2823,10 +3154,14 @@ async function runSupportDatabaseChecks() {
       });
       await t.test('staff idle lock applies to general-only eligibility and blocks reads and writes', async () => {
         const temporary = await person({ kind: 'staff' }), ticket = await create();
-        await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+        const { clientIdleSeconds, staffIdleSeconds } = await import('../../src/server/authentication/session-policy.ts');
+        const pastStaffLimit = staffIdleSeconds + 60;
+        assert.ok(pastStaffLimit < clientIdleSeconds);
+        const aged = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
       UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 hour',
-      absolute_expires_at=clock.now+interval '6 hours',last_activity_at=clock.now-interval '6 minutes'
-      FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1`, [temporary.sessionId]);
+      absolute_expires_at=clock.now+interval '6 hours',last_activity_at=clock.now-$2*interval '1 second'
+      FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1`, [temporary.sessionId, pastStaffLimit]);
+        assert.equal(aged.rowCount, 1);
         await denied(() => read(ticket.ticketId, temporary), 403, 'SESSION_IDLE_EXPIRED');
         await denied(() => staffReply(ticket.ticketId, temporary), 403, 'SESSION_IDLE_EXPIRED');
         assert.equal((await owner.query('SELECT * FROM staff_access WHERE user_id=$1', [temporary.userId])).rowCount, 0);
@@ -3178,6 +3513,7 @@ async function runSupportDatabaseChecks() {
         }],
         [sourcePath('server/general-support/staff-notices'), {
           enqueueNewTicketMailboxNotice: async () => {},
+          enqueueUnassignedRequesterReplyMailboxNotice: async () => {},
           recordAssignedRequesterReply: async () => {},
         }],
       ]);
@@ -4541,10 +4877,66 @@ async function runSupportDatabaseChecks() {
 
       await t.test('an Admin staff contribution to their own requester ticket has no self-reply notice', async () => {
         const created = await create(admin);
+        await resolve(created.ticketId);
+        const before = (await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0];
+        const beforeNotices = (await notices(created.ticketId)).map(row => row.id);
         await replyStaff(created.ticketId, {}, admin);
         const view = await services.readTicket(headers(admin), { ticketId: created.ticketId });
         assert.equal(view.messages.at(-1).author.role, 'admin');
-        assert.deepEqual((await notices(created.ticketId)).map(row => row.kind), ['received']);
+        assert.deepEqual((await notices(created.ticketId)).map(row => row.id), beforeNotices);
+        assert.deepEqual((await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0], before);
+      });
+
+      await t.test('Staff and Founder replies to resolved signed-in requesters are accepted once without reopening', async () => {
+        const ordinaryStaff = await person();
+        await owner.query("INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active','staff')", [ordinaryStaff.userId]);
+        await owner.query("INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)", [ordinaryStaff.userId]);
+        for (const actor of [ordinaryStaff, admin]) {
+          const recipient = await person(), created = await create(recipient);
+          await resolve(created.ticketId);
+          const before = (await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0];
+          const input = { requestId: randomUUID(), body: 'A fictional Staff reply after resolution' };
+          const saved = await replyStaff(created.ticketId, input, actor);
+          assert.deepEqual(await replyStaff(created.ticketId, input, actor), saved);
+          const rows = (await notices(created.ticketId)).filter(row => row.source_id === saved.eventId);
+          assert.equal(rows.length, 1); assert.equal(rows[0].kind, 'staff-reply');
+          assert.equal(rows[0].recipient_email, recipient.email);
+          const work = processor();
+          assert.equal((await work.process(rows[0].id)).state, 'accepted');
+          assert.equal((await work.process(rows[0].id)).state, 'already-terminal');
+          assert.equal(work.messages.length, 1); assert.equal(work.messages[0].to, recipient.email);
+          assert.deepEqual((await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0], before);
+          await assert.rejects(services.reopenTicket(headers(actor), { ticketId: created.ticketId,
+            expectedRevision: saved.revision, requestId: randomUUID(), ...viewer(actor) }), error => error.statusCode === 403);
+          await services.reopenTicket(headers(recipient), { ticketId: created.ticketId,
+            expectedRevision: saved.revision, requestId: randomUUID(), ...viewer(recipient) });
+          assert.equal((await ticketState(created.ticketId)).status, 'open');
+        }
+      });
+
+      await t.test('a resolved requester notice rechecks verified contact between eligibility and fake send', async () => {
+        const recipient = await person(), created = await create(recipient);
+        await resolve(created.ticketId);
+        const saved = await replyStaff(created.ticketId);
+        const [notice] = (await notices(created.ticketId)).filter(row => row.source_id === saved.eventId);
+        assert.ok(notice);
+        const currentRepository = new PostgresDeliveryRepository(workerPool);
+        const eligibility = currentRepository.eligibility.bind(currentRepository);
+        let reads = 0;
+        currentRepository.eligibility = async record => {
+          const reason = await eligibility(record);
+          if (++reads === 1) {
+            assert.equal(reason, null);
+            await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [recipient.userId]);
+          }
+          return reason;
+        };
+        const messages = [];
+        const process = createDeliveryProcessor({ repository: currentRepository, deliveryKey, origin: environment.PUBLIC_APP_ORIGIN,
+          async send(message) { messages.push(message); return 'unexpected-recipient-send'; } });
+        const result = await process(notice.id);
+        assert.equal(result.state, 'skipped'); assert.equal(result.reason, 'recipient-unavailable');
+        assert.ok(reads >= 2); assert.equal(messages.length, 0);
       });
 
       await t.test('real delivery and queue insertion failures roll back the whole default create operation', async () => {
@@ -4575,6 +4967,11 @@ async function runSupportDatabaseChecks() {
       });
 
       await t.test('production guest HTTP issues, redeems, consumes and uses one ticket without account authority', async guestTest => {
+        // Seed the separate Staff actor before freezing the Auth identity count.
+        // Guest actions and both fake deliveries must leave that same setup intact.
+        const ordinaryStaff = await person();
+        await owner.query("INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active','staff')", [ordinaryStaff.userId]);
+        await owner.query("INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)", [ordinaryStaff.userId]);
         const authCounts = async () => (await owner.query(`SELECT
       (SELECT count(*)::int FROM "user") AS users,(SELECT count(*)::int FROM session) AS sessions,
       (SELECT count(*)::int FROM account) AS accounts,(SELECT count(*)::int FROM two_factor) AS factors,
@@ -4628,11 +5025,27 @@ async function runSupportDatabaseChecks() {
         assert.equal((await send('read', { ticketId: randomUUID() }, 403)).code, 'GENERAL_GUEST_ACCESS_REQUIRED');
         await send('reply', { ticketId: created.ticketId, body: 'Synthetic requester follow-up', requestId: randomUUID(), expectedBinding: verified.binding });
         await replyStaff(created.ticketId);
-        const resolved = await resolve(created.ticketId);
-        await send('reopen', { ticketId: created.ticketId, expectedRevision: resolved.revision, requestId: randomUUID(), expectedBinding: verified.binding });
+        await resolve(created.ticketId);
+        const resolvedState = (await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0];
+        let lastReply;
+        for (const actor of [ordinaryStaff, admin]) {
+          const input = { requestId: randomUUID(), body: 'A fictional response to the resolved guest' };
+          lastReply = await replyStaff(created.ticketId, input, actor);
+          assert.deepEqual(await replyStaff(created.ticketId, input, actor), lastReply);
+          const rows = (await notices(created.ticketId)).filter(row => row.source_id === lastReply.eventId);
+          assert.equal(rows.length, 1); assert.equal(rows[0].kind, 'staff-reply');
+          const work = processor();
+          assert.equal((await work.process(rows[0].id)).state, 'accepted');
+          assert.equal((await work.process(rows[0].id)).state, 'already-terminal');
+          assert.equal(work.messages.length, 1); assert.equal(work.messages[0].to, challengeInput.email);
+          assert.deepEqual((await owner.query('SELECT status,resolved_at FROM general_support_ticket WHERE id=$1', [created.ticketId])).rows[0], resolvedState);
+        }
+        await assert.rejects(services.reopenTicket(headers(admin), { ticketId: created.ticketId,
+          expectedRevision: lastReply.revision, requestId: randomUUID(), ...viewer(admin) }), error => error.statusCode === 403);
+        await send('reopen', { ticketId: created.ticketId, expectedRevision: lastReply.revision, requestId: randomUUID(), expectedBinding: verified.binding });
         assert.equal((await send('read', { ticketId: created.ticketId })).ticket.status, 'open');
         const guestNotices = await notices(created.ticketId);
-        assert.deepEqual(guestNotices.map(row => row.kind), ['received', 'staff-reply', 'resolved']);
+        assert.deepEqual(guestNotices.map(row => row.kind), ['received', 'staff-reply', 'resolved', 'staff-reply', 'staff-reply']);
         for (const notice of guestNotices) { assert.equal(notice.requester_user_id, null); assert.equal(notice.locale, 'sw'); assert.equal(notice.recipient_email, challengeInput.email); assert.equal(notice.origin, environment.PUBLIC_APP_ORIGIN); }
         if (process.env.JAMBO_GUEST_NATIVE_PERFORMANCE === '1') {
           await guestTest.test('time guest first-page requests on the restricted runtime', async benchmark => {
@@ -4660,10 +5073,10 @@ async function runSupportDatabaseChecks() {
               if (length === 'long') {
                 await owner.query(`INSERT INTO general_support_message(ticket_id,message_number,author_guest_id,author_role,request_id,body)
                 SELECT ticket.id,n,ticket.requester_guest_id,'guest',gen_random_uuid(),'Synthetic guest timing message'
-                FROM general_support_ticket ticket CROSS JOIN generate_series(4,60) n WHERE ticket.id=$1`, [created.ticketId]);
+                FROM general_support_ticket ticket CROSS JOIN generate_series(6,60) n WHERE ticket.id=$1`, [created.ticketId]);
                 await owner.query('UPDATE general_support_ticket SET last_message_number=60 WHERE id=$1', [created.ticketId]);
               }
-              const count = length === 'ordinary' ? 3 : 25;
+              const count = length === 'ordinary' ? 5 : 25;
               for (const workload of Object.values(methods)) assert.equal((await workload()).messages.length, count);
               for (const poolState of ['warm', 'coldPool']) {
                 const samples = { legacy: [], combined: [] };

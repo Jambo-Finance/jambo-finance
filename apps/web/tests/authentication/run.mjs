@@ -50,6 +50,8 @@ const webSuites = {
     },
     sections: {
       settings: 'worker validates',
+      'support-queue': 'the internal queue notice uses the exact staff ticket link and fixed mailbox',
+      'staff-notices': 'Staff notices',
       'case-delivery': 'Case delivery',
       'review-ready': 'Review-ready worker',
       'replacement-needed': 'Replacement-needed worker',

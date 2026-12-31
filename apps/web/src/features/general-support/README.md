@@ -47,12 +47,18 @@ Web producers. Review delivery eligibility and feedback handling first.
 [Worker settings and release order](../../../../worker/README.md#staff-workspace-notice-delivery) ·
 [Support migrations](../../../migrations/README.md#general-support-claim-and-staff-notices).
 
-Staff/Admin replies enqueue a brief requester notice with the saved message and
-event. A contribution to the author's own requester ticket intentionally sends
-no self-notice. Requester and guest replies create an assignee notice only for
-open, assigned tickets with Staff notices enabled. Delivery additionally needs
-its existing enablement setting. Exact retry returns before another enqueue;
-the worker rechecks the recipient and current authority before sending.
+Staff and Admin replies create a brief requester notice with the saved reply.
+For open and resolved tickets, requester and guest replies can notify the
+current assignee. An unassigned ticket can notify the Support mailbox only
+if that separate alert is enabled. Assignment and claim alerts require an
+open ticket. Replies leave the resolution unchanged. Only the requester can
+reopen the ticket.
+
+Exact retries add no duplicate. The worker checks that the intended recipient
+still qualifies and skips self-notices. A later resolution or reassignment
+cancels an earlier pending requester reply notice. Enable the compatible
+worker before enabling Staff delivery on Web. The shared mailbox has its
+own approval requirements.
 
 If a client reports a missing Case notice, guide them to Dashboard. Refer a
 missing saved Case action or a disputed notice to authorized Case Staff; Mail
@@ -71,7 +77,11 @@ pnpm test support signed-in-controller
 pnpm test support guest-controller
 pnpm test support-http signed-in
 pnpm test support-http reply-notification-policy
+pnpm test worker support-queue
+pnpm test worker staff-notices
 pnpm test support-db signed-in
+pnpm test support-db notifications
+pnpm test support-db worker
 pnpm test support browser-guest-flows
 ```
 

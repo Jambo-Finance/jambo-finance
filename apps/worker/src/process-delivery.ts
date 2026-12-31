@@ -219,7 +219,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       const isQueueNotice = record.kind === 'support-queue' || record.kind === 'case-support-queue';
       let rendered;
       if (record.kind === 'support-queue') {
-        rendered = await renderGeneralSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), ticketId: record.ticketId ?? '' });
+        rendered = await renderGeneralSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), ticketId: record.ticketId ?? '', requesterReply: record.supportQueueReply === true });
       } else if (record.kind === 'case-support-queue') {
         rendered = await renderCaseSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), taxFilingCaseId: record.taxFilingCaseId ?? '' });
       } else if (record.kind === 'case-reply') {

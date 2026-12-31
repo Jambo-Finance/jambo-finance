@@ -82,12 +82,14 @@ export class PostgresStaffNoticeDeliveryRepository implements StaffNoticeDeliver
           OR (n.kind IN ('claim-approved','claim-declined','claim-superseded') AND m.role='staff'
             AND c.id=n.source_id AND c.requester_user_id=n.recipient_user_id AND c.staff_revision=n.staff_revision
             AND c.membership_revision=n.membership_revision AND c.state=substring(n.kind FROM 7))
-          OR (n.kind IN ('assigned','requester-reply') AND t.status='open' AND t.assignee_user_id=m.user_id
+          OR (n.kind IN ('assigned','requester-reply')
+            AND (t.status='open' OR (n.kind='requester-reply' AND t.status='resolved'))
+            AND t.assignee_user_id=m.user_id
             AND t.assignee_role=m.role AND t.assignee_membership_revision=m.revision AND t.assignee_staff_revision=n.staff_revision
             AND ((n.kind='assigned' AND source.action='ticket.assigned' AND source.target_staff_user_id=m.user_id
               AND source.target_staff_revision=n.staff_revision AND source.target_membership_revision=m.revision)
               OR (n.kind='requester-reply' AND source.action='message.created' AND message.author_role IN ('requester','guest')
-                AND t.requester_user_id IS DISTINCT FROM m.user_id))
+                AND t.requester_user_id IS DISTINCT FROM m.user_id AND lower(t.requester_email)<>lower(u.email)))
             AND NOT EXISTS (SELECT 1 FROM general_support_event later WHERE later.ticket_id=t.id
               AND later.action IN ('ticket.assigned','ticket.resolved') AND later.revision>source.revision))
         )

@@ -45,6 +45,17 @@
     "advisory": "Keep customer details in Staff Workspace.",
     "footer": "The Jambo Finance team."
   },
+  "queueReplyNotice": {
+    "subject": "New reply in General Support",
+    "preheader": "Read the reply in Staff Workspace.",
+    "category": "Staff Workspace",
+    "heading": "New support reply",
+    "intro": "A requester replied to a support ticket. Open the ticket in Staff Workspace to read the reply.",
+    "referenceLabel": "Request reference",
+    "cta": "Open support request",
+    "advisory": "Keep customer details in Staff Workspace.",
+    "footer": "The Jambo Finance team."
+  },
   "staffNotices": {
     "claim-requested": "A claim request is ready for review",
     "claim-approved": "Your support claim was approved",

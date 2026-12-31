@@ -911,7 +911,7 @@ test('all General Support notices use the support mailbox with the configured Fr
   }
 });
 
-test('the internal queue notice uses the exact staff ticket link and fixed mailbox', async () => {
+test('the internal queue notice uses the exact staff ticket link and fixed mailbox', async t => {
   const taxFilingCaseId = '55555555-5555-4555-8555-555555555555';
   for (const locale of ['en', 'sw']) {
     const readCatalog = async family => JSON.parse(await readFile(new URL(
@@ -921,6 +921,7 @@ test('the internal queue notice uses the exact staff ticket link and fixed mailb
     assert.notEqual(general.queueNotice.subject, caseSupport.subject);
     const cases = [
       { record: { kind: 'support-queue' }, route: `general-support/${base.ticketId}`, subject: general.queueNotice.subject },
+      { record: { kind: 'support-queue', supportQueueReply: true }, route: `general-support/${base.ticketId}`, subject: general.queueReplyNotice.subject },
       { record: { kind: 'case-support-queue', ticketId: null, taxFilingCaseId },
         route: `conversations/${taxFilingCaseId}`, subject: caseSupport.subject },
     ];
@@ -943,6 +944,51 @@ test('the internal queue notice uses the exact staff ticket link and fixed mailb
       assert.ok(!JSON.stringify(request).includes('Synthetic private ticket'));
     }
   }
+  await t.test('requester-reply source and current unassigned ticket are both required before the fake send', async () => {
+    const record = { ...base, kind: 'support-queue', requesterUserId: null,
+      recipientEmail: 'support@jambofinance.com', supportQueueReply: true };
+    let current = true, ticketStatus = 'open', queries = 0;
+    const repository = new PostgresDeliveryRepository({ async query(statement, values) {
+      queries++;
+      if (values.length === 2) {
+        assert.match(statement, /action='ticket.created'/);
+        assert.doesNotMatch(statement, /assignee_user_id|general_support_message/);
+        return { rowCount: 1 };
+      }
+      assert.deepEqual(values, [record.sourceId, record.ticketId, record.recipientEmail]);
+      assert.match(statement, /e\.id=\$1 AND e\.ticket_id=\$2 AND e\.action='message.created'/);
+      assert.match(statement, /m\.id=e\.message_id AND m\.ticket_id=e\.ticket_id/);
+      assert.match(statement, /m\.author_role IN \('requester','guest'\).*t\.status IN \('open','resolved'\) AND t\.assignee_user_id IS NULL/);
+      assert.match(statement, /lower\(t\.requester_email\)<>\$3/);
+      assert.match(statement, /later\.action IN \('ticket.assigned','ticket.resolved'\) AND later\.revision>e\.revision/);
+      return { rowCount: current && ['open', 'resolved'].includes(ticketStatus) ? 1 : 0 };
+    } });
+    assert.equal(await repository.eligibility({ ...record, supportQueueReply: false }), null);
+    for (const status of ['open', 'resolved']) {
+      ticketStatus = status;
+      const ready = fixture(record);
+      ready.setEligibility(() => repository.eligibility(record));
+      const requests = captureZeptoMail(ready);
+      assert.equal((await ready.process(record.id)).state, 'accepted');
+      assert.equal((await ready.process(record.id)).state, 'already-terminal');
+      assert.equal(requests.length, 1);
+      assert.equal(ready.calls.eligibility, 2);
+      assert.equal(ticketStatus, status, 'Sending a reply notice cannot change ticket status.');
+    }
+    const beforeStale = queries;
+    const f = fixture(record);
+    f.setEligibility(async () => {
+      const result = await repository.eligibility(record);
+      current = false; // A newer assignment or resolution supersedes the saved source before the final read.
+      return result;
+    });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(record.id)).reason, 'source-unavailable');
+    assert.equal(queries, beforeStale + 2);
+    assert.equal(requests.length, 0);
+    assert.equal(await repository.eligibility({ ...record, recipientEmail: 'unrelated@example.invalid' }), 'recipient-unavailable');
+    assert.equal(queries, beforeStale + 2);
+  });
 });
 
 describe('Staff notices', () => {
@@ -989,6 +1035,46 @@ describe('Staff notices', () => {
     assert.equal(message.omitReplyTo, true);
     assert.equal(message.clientReference, staff.id);
     assert.ok(message.text.includes(`${base.origin}/sw/staff/work/general-support/${base.ticketId}`));
+  });
+
+  test('resolved requester-reply email keeps both eligibility reads and the exact current recipient', async () => {
+    const row = { ticketId: base.ticketId, kind: 'requester-reply', email: base.recipientEmail, verified: true };
+    let current = true;
+    const repository = new PostgresStaffNoticeDeliveryRepository({ async query(statement, values) {
+      assert.deepEqual(values, [staff.noticeId, staff.subscriptionId, staff.id]);
+      assert.match(statement, /t\.status='open' OR \(n\.kind='requester-reply' AND t\.status='resolved'\)/);
+      assert.match(statement, /n\.kind='assigned' AND source\.action='ticket.assigned'/);
+      assert.match(statement, /n\.kind='requester-reply' AND source\.action='message.created' AND message\.author_role IN \('requester','guest'\)/);
+      assert.match(statement, /message\.id=source\.message_id AND message\.ticket_id=t\.id/);
+      assert.match(statement, /later\.action IN \('ticket.assigned','ticket.resolved'\) AND later\.revision>source\.revision/);
+      assert.match(statement, /m\.state='active' AND m\.revision=n\.membership_revision AND m\.role=n\.recipient_role/);
+      assert.match(statement, /lower\(t\.requester_email\)<>lower\(u\.email\)/);
+      return { rows: current ? [row] : [] };
+    } });
+    const ready = staffFixture({ read: () => repository.target(staff) });
+    await ready.run();
+    await ready.run();
+    assert.deepEqual(ready.seen.finish, [['accepted', undefined]]);
+    assert.equal(ready.seen.send.length, 1);
+    assert.equal(ready.seen.send[0].to, base.recipientEmail);
+
+    for (const change of ['newer-resolution', 'newer-assignment', 'changed-email', 'unverified-email']) {
+      current = true; row.email = base.recipientEmail; row.verified = true;
+      let reads = 0;
+      const stale = staffFixture({ read: async () => {
+        const target = await repository.target(staff);
+        if (++reads === 1) {
+          if (change === 'changed-email') row.email = 'changed@example.invalid';
+          else if (change === 'unverified-email') row.verified = false;
+          else current = false;
+        }
+        return target;
+      } });
+      await stale.run();
+      assert.equal(reads, 2);
+      assert.deepEqual(stale.seen.finish, [['skipped', 'recipient-unavailable']]);
+      assert.equal(stale.seen.send.length, 0);
+    }
   });
 
   test('Case assignment and reply alerts recheck authority after rendering and keep source scope exact', async () => {

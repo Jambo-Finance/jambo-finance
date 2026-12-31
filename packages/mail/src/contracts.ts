@@ -137,6 +137,7 @@ export type DeliveryRecord = Readonly<
     | 'state' | 'attempts' | 'revision' | 'attemptToken' | 'leaseExpiresAt' | 'replayCount'>
   & Partial<Pick<MailDeliveryRow, 'taxFilingCaseId' | 'caseMessageId' | 'membershipRevision' | 'casePayloadHash'
     | 'caseReturnReviewEventId' | 'caseReturnVersionId' | 'caseReturnReviewRevision' | 'caseReturnClientGrantId' | 'caseReplacementRequestId'>>
+  & { supportQueueReply?: boolean }
 >;
 /** Operational categories only; never provider messages or recipient data. */
 export type DeliverySkipReason =

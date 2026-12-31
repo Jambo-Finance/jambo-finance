@@ -10,7 +10,7 @@ import type { GeneralSupportAction } from '../../database/general-support';
 import type { Actor, GuestTicketProofProvider, OperationContext, SupportTransaction, Ticket, TicketContext } from './contracts';
 import { generalSupportAuthority } from './capabilities';
 import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportNotificationWriter } from './notifications';
-import { enqueueNewTicketMailboxNotice, listGeneralSupportStaffNotices, recordAssignedRequesterReply,
+import { enqueueNewTicketMailboxNotice, enqueueUnassignedRequesterReplyMailboxNotice, listGeneralSupportStaffNotices, recordAssignedRequesterReply,
   recordClaimOutcome, recordClaimRequested, recordStaffAssignment, staffNoticesEnabled } from './staff-notices';
 import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withRequesterTicket, withStaffTicketRead } from './transactions';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
@@ -112,7 +112,7 @@ async function replyMessageDto(context: TicketContext & { requesterName?: string
   const people = await names(context.transaction, [message.authorUserId]);
   return messageDto(message, people.get(message.authorUserId ?? '') ?? null);
 }
-async function appendReply(context: TicketContext & { requesterName?: string }, body: string, requestId: string,
+export async function appendReply(context: TicketContext & { requesterName?: string }, body: string, requestId: string,
   authorRole: ContributionRole, notify?: GeneralSupportNotificationWriter) {
   const previous = await previousEvent(context, requestId, 'message.created');
   if (previous) {
@@ -160,7 +160,10 @@ async function appendReply(context: TicketContext & { requesterName?: string }, 
   const event = { id: saved.event_id, ticketId: ticket.id, revision: ticket.revision,
     action: 'message.created' as const, createdAt: new Date(saved.event_at) };
   if (notify) await notify(context, { kind: 'staff-reply', eventId: event.id, ticket });
-  if (authorRole === 'requester' || authorRole === 'guest') await recordAssignedRequesterReply(context, event.id);
+  if (authorRole === 'requester' || authorRole === 'guest') {
+    if (ticket.assigneeUserId === null) await enqueueUnassignedRequesterReplyMailboxNotice(context, event.id);
+    else await recordAssignedRequesterReply(context, event.id);
+  }
   return { ...actionReceipt(event), message: await replyMessageDto(context, message) };
 }
 type ConversationContext = Pick<TicketContext, 'transaction' | 'ticket'>;

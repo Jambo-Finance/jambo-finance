@@ -12,6 +12,9 @@ const projection = `id,kind,source_id AS "sourceId",ticket_id AS "ticketId",requ
 const reviewReadyProjection = `${projection},
   case_return_review_event_id AS "caseReturnReviewEventId",case_return_version_id AS "caseReturnVersionId",
   case_return_review_revision AS "caseReturnReviewRevision",case_return_client_grant_id AS "caseReturnClientGrantId"`;
+const supportQueueProjection = `${projection},EXISTS(SELECT 1 FROM general_support_event source
+  WHERE source.id=mail_delivery.source_id AND source.ticket_id=mail_delivery.ticket_id
+    AND source.action='message.created') AS "supportQueueReply"`;
 const replacementNeededProjection = `${projection},case_replacement_request_id AS "caseReplacementRequestId"`;
 const filingUpdateProjection = `${projection},case_return_client_grant_id AS "caseReturnClientGrantId"`;
 
@@ -83,6 +86,7 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
       // Only the owning kind reads its additive columns, so older schemas still
       // support established delivery kinds after a worker update.
       let claimProjection = projection;
+      if (row.kind === 'support-queue') claimProjection = supportQueueProjection;
       if (row.kind === 'review-ready') claimProjection = reviewReadyProjection;
       if (row.kind === 'replacement-needed') claimProjection = replacementNeededProjection;
       if (row.kind === 'filing-update') claimProjection = filingUpdateProjection;
@@ -100,8 +104,18 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
       || record.kind === 'filing-update' || record.kind === 'document-request') return 'source-unavailable';
     if (record.kind === 'support-queue') {
       if (record.recipientEmail !== supportQueueAddress || record.requesterUserId !== null || record.requesterGuestId !== null) return 'recipient-unavailable';
-      const result = await this.pool.query(`SELECT 1 FROM general_support_event
-        WHERE id=$1 AND ticket_id=$2 AND action='ticket.created'`, [record.sourceId, record.ticketId]);
+      const result = record.supportQueueReply === true
+        ? await this.pool.query(`SELECT 1 FROM general_support_event e
+            JOIN general_support_message m ON m.id=e.message_id AND m.ticket_id=e.ticket_id
+            JOIN general_support_ticket t ON t.id=e.ticket_id
+            WHERE e.id=$1 AND e.ticket_id=$2 AND e.action='message.created'
+              AND m.author_role IN ('requester','guest') AND t.status IN ('open','resolved') AND t.assignee_user_id IS NULL
+              AND lower(t.requester_email)<>$3
+              AND NOT EXISTS (SELECT 1 FROM general_support_event later WHERE later.ticket_id=t.id
+                AND later.action IN ('ticket.assigned','ticket.resolved') AND later.revision>e.revision)`,
+          [record.sourceId, record.ticketId, record.recipientEmail])
+        : await this.pool.query(`SELECT 1 FROM general_support_event
+            WHERE id=$1 AND ticket_id=$2 AND action='ticket.created'`, [record.sourceId, record.ticketId]);
       return result.rowCount === 1 ? null : 'source-unavailable';
     }
     if (record.kind === 'case-support-queue') {

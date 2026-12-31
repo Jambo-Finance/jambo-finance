@@ -161,6 +161,7 @@ export async function renderGeneralSupportQueueNotice(input: Readonly<{
   origin: string;
   sentAt: Date;
   ticketId: string;
+  requesterReply?: boolean;
 }>): Promise<RenderedEmail> {
   const locale = requireLocale(input.locale);
   const origin = canonicalOrigin(input.origin);
@@ -169,7 +170,7 @@ export async function renderGeneralSupportQueueNotice(input: Readonly<{
   const [, , version, variant] = ticketId.split('-');
   if (!version.startsWith('4') || !/^[89ab]/.test(variant)) throw new Error('Invalid support ticket identifier.');
   const catalog = locale === 'sw' ? sw : en;
-  return renderQueueNotice(locale, catalog.queueNotice, ticketId,
+  return renderQueueNotice(locale, input.requesterReply === true ? catalog.queueReplyNotice : catalog.queueNotice, ticketId,
     new URL(`/${locale}/staff/work/general-support/${ticketId}`, origin).href, input.sentAt);
 }
 

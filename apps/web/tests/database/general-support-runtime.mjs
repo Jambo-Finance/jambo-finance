@@ -83,8 +83,8 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
     // Use the actual outbound-origin validator with explicit public fixture
     // configuration. Its default never reads the runner's private environment.
     const originFile = sourcePath('server/general-support/mail-origin');
-    const { generalSupportMailOrigin } = load(originFile);
-    replacements.set(originFile, { generalSupportMailOrigin: environment =>
+    const { generalSupportMailOrigin, guestSupportWakeEnvironment } = load(originFile);
+    replacements.set(originFile, { guestSupportWakeEnvironment, generalSupportMailOrigin: environment =>
       generalSupportMailOrigin(environment ?? { PUBLIC_APP_ORIGIN: mailOrigin }) });
     const { createGeneralSupportServices } = load(sourcePath('server/general-support/tickets'));
     assert.equal(typeof createGeneralSupportServices, 'function');

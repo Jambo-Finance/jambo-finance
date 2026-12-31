@@ -3,8 +3,8 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gt, or, sql } from 'drizzle-orm';
 import { canonicalEmail } from '@jambo-finance/mail/config';
-import type { MailLocale, StaffNoticeDeliveryInput } from '@jambo-finance/mail/contracts';
-import { enqueueGeneralSupportStaffNotice, enqueueSupportQueueNotice, fromDrizzle } from '@jambo-finance/mail/queue';
+import { generalSupportQueueAddress, type MailLocale, type StaffNoticeDeliveryInput } from '@jambo-finance/mail/contracts';
+import { armMailWorker, enqueueGeneralSupportStaffNotice, enqueueSupportQueueNotice, fromDrizzle } from '@jambo-finance/mail/queue';
 import { session, user } from '../../database/authentication';
 import { generalSupportClaimRequest as claim } from '../../database/general-support-claims';
 import { generalSupportStaffNotice as notice } from '../../database/general-support-staff-notices';
@@ -14,7 +14,7 @@ import { staffPushSubscription } from '../../database/staff-push-subscriptions';
 import { workspaceMembership as membership } from '../../database/staff-workspace';
 import { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
 import type { OperationContext, StaffAuthority, SupportTransaction, TicketContext } from './contracts';
-import { generalSupportMailOrigin } from './mail-origin';
+import { generalSupportMailOrigin, guestSupportWakeEnvironment } from './mail-origin';
 import { readStaffPushPublicKey } from './staff-push-config';
 import { withStaffTicketRead } from './transactions';
 import { accessDenied, pageInput } from './validation';
@@ -22,6 +22,11 @@ import { accessDenied, pageInput } from './validation';
 type Recipient = StaffAuthority & { userId: string };
 type NoticeInput = Pick<typeof notice.$inferInsert, 'ticketId' | 'kind' | 'sourceId' | 'claimId'>;
 type Claim = typeof claim.$inferSelect;
+
+async function armGeneralSupportMail(db: ReturnType<typeof fromDrizzle>) {
+  const environment = guestSupportWakeEnvironment(process.env);
+  if (environment !== process.env) await armMailWorker(db, environment);
+}
 
 export function staffNoticesEnabled() {
   return process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED === 'true';
@@ -31,9 +36,25 @@ export async function enqueueNewTicketMailboxNotice(context: OperationContext, t
   eventId: string, locale: 'en' | 'sw',
 ) {
   if (process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED !== 'true') return;
-  await enqueueSupportQueueNotice(fromDrizzle(context.transaction, sql), {
+  const db = fromDrizzle(context.transaction, sql);
+  await armGeneralSupportMail(db);
+  await enqueueSupportQueueNotice(db, {
     deliveryId: randomUUID(), ticketId, eventId, locale, origin: generalSupportMailOrigin(),
   });
+}
+
+/** A requester reply has its own saved event. Only the existing approved
+ * monitored mailbox may receive this alert when no person owns the ticket. */
+export async function enqueueUnassignedRequesterReplyMailboxNotice(context: TicketContext, eventId: string) {
+  if (process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED !== 'true' || context.ticket.assigneeUserId !== null) return;
+  if (verifiedAddress(context.ticket.requesterEmail) === generalSupportQueueAddress) return;
+  const origin = generalSupportMailOrigin();
+  const { rows: [preference] } = await context.transaction.execute<{ locale: MailLocale }>(sql`
+    SELECT locale FROM general_support_notification_preference WHERE ticket_id=${context.ticket.id}`);
+  const db = fromDrizzle(context.transaction, sql);
+  await armGeneralSupportMail(db);
+  await enqueueSupportQueueNotice(db, { deliveryId: randomUUID(), eventId, ticketId: context.ticket.id,
+    locale: preference?.locale ?? 'en', origin });
 }
 
 function verifiedAddress(value: string | null): string | null {
@@ -42,7 +63,7 @@ function verifiedAddress(value: string | null): string | null {
 
 /** Queue rows and the visible notice commit with the ticket change. The worker
  * rechecks each recipient, including tickets that change while delivery waits. */
-async function recordNotices(transaction: SupportTransaction, input: NoticeInput, recipients: Recipient[]) {
+async function recordNotices(transaction: SupportTransaction, input: NoticeInput, recipients: Recipient[], requesterEmail?: string) {
   if (recipients.length === 0) return;
   const insert = transaction.insert(notice).values(recipients.map(recipient => ({
     ...input, recipientUserId: recipient.userId, recipientRole: recipient.role,
@@ -78,14 +99,18 @@ async function recordNotices(transaction: SupportTransaction, input: NoticeInput
   const deliveries = new Map<string, StaffNoticeDeliveryInput['subscriptions'][number][]>();
   const addresses = new Map<string, string | null>();
   for (const row of rows) {
-    addresses.set(row.noticeId, verifiedAddress(row.email));
+    const address = verifiedAddress(row.email);
+    if (requesterEmail && address === verifiedAddress(requesterEmail)) continue;
+    addresses.set(row.noticeId, address);
     const devices = deliveries.get(row.noticeId) ?? [];
     if (row.subscriptionId && row.subscriptionLocale) devices.push({ id: row.subscriptionId, locale: row.subscriptionLocale });
     deliveries.set(row.noticeId, devices);
   }
   const db = fromDrizzle(transaction, sql);
   for (const [noticeId, subscriptions] of deliveries) {
-    await enqueueGeneralSupportStaffNotice(db, { noticeId, recipientEmail: addresses.get(noticeId) ?? null, locale: 'en', subscriptions });
+    const recipientEmail = addresses.get(noticeId) ?? null;
+    if (recipientEmail !== null || subscriptions.length) await armGeneralSupportMail(db);
+    await enqueueGeneralSupportStaffNotice(db, { noticeId, recipientEmail, locale: 'en', subscriptions });
   }
 }
 
@@ -117,12 +142,12 @@ export function recordStaffAssignment(context: TicketContext, sourceId: string, 
 }
 
 export function recordAssignedRequesterReply(context: TicketContext, sourceId: string) {
-  const { assigneeUserId, assigneeRole, assigneeStaffRevision, assigneeMembershipRevision, status } = context.ticket;
-  if (!staffNoticesEnabled() || status !== 'open' || !assigneeUserId || !assigneeRole || !assigneeStaffRevision
+  const { assigneeUserId, assigneeRole, assigneeStaffRevision, assigneeMembershipRevision } = context.ticket;
+  if (!staffNoticesEnabled() || !assigneeUserId || !assigneeRole || !assigneeStaffRevision
     || !assigneeMembershipRevision || (context.actor.kind === 'user' && context.actor.userId === assigneeUserId)) return;
   return recordNotices(context.transaction, { ticketId: context.ticket.id, kind: 'requester-reply', sourceId }, [{
     userId: assigneeUserId, role: assigneeRole, revision: assigneeStaffRevision, membershipRevision: assigneeMembershipRevision,
-  }]);
+  }], context.ticket.requesterEmail);
 }
 
 export function listGeneralSupportStaffNotices(headers: Headers, value: unknown) {
@@ -148,7 +173,8 @@ export function listGeneralSupportStaffNotices(headers: Headers, value: unknown)
           AND ${approval.status} = 'active' AND ${approval.revision} = ${claim.staffRevision}
           AND ${approval.membershipRevision} = ${claim.membershipRevision} AND ${membership.state} = 'active'
           AND ${membership.role} = 'staff' AND ${membership.revision} = ${claim.membershipRevision}))
-      OR (${notice.kind} IN ('assigned','requester-reply') AND ${ticket.status} = 'open'
+      OR (${notice.kind} IN ('assigned','requester-reply')
+        AND (${notice.kind} = 'requester-reply' OR ${ticket.status} = 'open')
         AND ${ticket.assigneeUserId} = ${notice.recipientUserId} AND ${ticket.assigneeRole} = ${notice.recipientRole}
         AND ${ticket.assigneeStaffRevision} = ${notice.staffRevision} AND ${ticket.assigneeMembershipRevision} = ${notice.membershipRevision}
         AND EXISTS (SELECT 1 FROM ${event} WHERE ${event.id} = ${notice.sourceId} AND ${event.ticketId} = ${ticket.id}

@@ -45,6 +45,17 @@
     "advisory": "Taarifa za wateja zibaki kwenye sehemu ya kazi ya wafanyakazi.",
     "footer": "Timu ya Jambo Finance."
   },
+  "queueReplyNotice": {
+    "subject": "Jibu jipya kwenye msaada wa jumla",
+    "preheader": "Soma jibu kwenye sehemu ya kazi ya wafanyakazi.",
+    "category": "Sehemu ya kazi ya wafanyakazi",
+    "heading": "Jibu jipya kwenye ombi la msaada",
+    "intro": "Mwombaji amejibu kwenye ombi la msaada. Lifungue kwenye sehemu ya kazi ya wafanyakazi ili usome jibu.",
+    "referenceLabel": "Rejea ya ombi",
+    "cta": "Fungua ombi la msaada",
+    "advisory": "Taarifa za wateja zibaki kwenye sehemu ya kazi ya wafanyakazi.",
+    "footer": "Timu ya Jambo Finance."
+  },
   "staffNotices": {
     "claim-requested": "Kuna ombi la kujipangia kazi linalohitaji uamuzi",
     "claim-approved": "Ombi lako la kujipangia kazi limeidhinishwa",
