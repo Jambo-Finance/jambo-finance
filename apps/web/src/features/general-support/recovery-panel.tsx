@@ -40,6 +40,7 @@ export function SupportRecoverySignInHelp({ labels, stage }: {
         <li>{labels.passkey}</li>
         <li>{labels.authenticator}</li>
         <li>{labels.savedCode}</li>
+        <li>{labels.originalPassword}</li>
       </ul>
       <Link href='/sign-in' className='support-back inline-block'>{labels.signIn}</Link>
     </details>
@@ -84,7 +85,7 @@ function useRecovery() {
     return () => window.clearTimeout(timer);
   }, [attempt]);
   async function send(action: Action, data: object) {
-    if (flight.current || document.hidden) return;
+    if (process.env.NODE_ENV !== 'development' || flight.current || document.hidden) return;
     const current = new AbortController();
     flight.current = current;
     setBusy(true);
@@ -138,9 +139,12 @@ function useRecovery() {
   return { busy, phase, notice, send, attempt };
 }
 
+function isRecoveryReviewEligible(ticket: Ticket | GuestTicket) {
+  return ticket.status === 'open' && ticket.requester.role === 'guest' && ticket.issue === 'lostAuthenticator';
+}
+
 export function isPracticeRecoveryEligible(ticket: Ticket | GuestTicket) {
-  return process.env.NODE_ENV === 'development' && ticket.status === 'open'
-    && ticket.requester.role === 'guest' && ticket.issue === 'lostAuthenticator';
+  return process.env.NODE_ENV === 'development' && isRecoveryReviewEligible(ticket);
 }
 
 type GuestProps = Props<GuestTicket, GuestBinding> & { onRefresh?: () => void };
@@ -215,7 +219,7 @@ type StaffProps = Props<Ticket, Binding> & {
 };
 export function FounderRecoveryPanel({ fallback = null, ...props }: StaffProps & { fallback?: ReactNode }) {
   const { binding, ticket } = props;
-  if (!isPracticeRecoveryEligible(ticket) || !binding.manageAccess || binding.mode !== 'staff'
+  if (!isRecoveryReviewEligible(ticket) || !binding.manageAccess || binding.mode !== 'staff'
       || ticket.assignee?.role !== 'admin' || ticket.assignee.userId !== binding.userId) return fallback;
   return <FounderDecision key={JSON.stringify([binding, ticket.id, ticket.revision])} {...props} />;
 }
@@ -226,13 +230,14 @@ function FounderDecision({ ticket, binding, locale, disabled, draftReply, replyS
   const { busy, phase, notice, send } = useRecovery();
   const [attested, setAttested] = useState(false);
   const labels = words[locale];
+  const practice = isPracticeRecoveryEligible(ticket);
   return <section className='support-recovery support-founder-review'
-    aria-label={labels.founder} aria-busy={busy}>
-    <p className='support-recovery-context'>{labels.practice}</p>
+    aria-label={practice ? labels.founder : labels.reviewTitle} aria-busy={busy}>
+    {practice && <p className='support-recovery-context'>{labels.practice}</p>}
     <div data-support-next-action=''>
-      {phase === 'ready' ? <>
-        <h3>{labels.verifySeparately}</h3>
-        <p>{labels.noContact}</p>
+      {!practice || phase === 'ready' ? <>
+        <h3>{practice ? labels.verifySeparately : labels.reviewTitle}</h3>
+        <p>{practice ? labels.noContact : labels.reviewGuidance}</p>
         <div className='support-recovery-options'>
           <Button asChild>
             <Link href='/staff/work/general-support' aria-disabled={disabled || busy || undefined}
@@ -254,7 +259,7 @@ function FounderDecision({ ticket, binding, locale, disabled, draftReply, replyS
           <summary>{labels.trustedContact}</summary>
           <p>{labels.contactExample}</p>
         </details>
-        <details ref={evidence} className='support-recovery-evidence' onToggle={event => {
+        {practice && <details ref={evidence} className='support-recovery-evidence' onToggle={event => {
           if (!event.currentTarget.open) setAttested(false);
         }}>
           <summary>{labels.haveEvidence}</summary>
@@ -273,7 +278,7 @@ function FounderDecision({ ticket, binding, locale, disabled, draftReply, replyS
               <span>{labels.attest}</span></label>
             <Button type='submit' disabled={disabled || busy || !attested}>{labels.approve}</Button>
           </form>
-        </details>
+        </details>}
       </> : <p role='status'>{phase === 'completed' ? labels.reviewed : labels.approved}</p>}
       {busy && <p role='status'>{labels.processing}</p>}
       {notice && <p role='alert'>{labels[notice]}</p>}

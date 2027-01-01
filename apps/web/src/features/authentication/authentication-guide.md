@@ -222,11 +222,26 @@ and authenticator or user-verified passkey proof from the last five minutes.
 
 ### Restricted recovery-code sign-in
 
-A valid one-use recovery code opens a restricted result. Protected resources
-and factor management still require strong sign-in. The result offers localized
-Support and **Sign in another way**. That action confirms logout before opening
-normal sign-in, or offers retry when revocation is uncertain. The validated
-destination survives for the next full sign-in.
+Clients with a verified email and acknowledged recovery codes can replace a lost
+authenticator in either of two ways. A current password and an unused recovery
+code open a restricted session, even after a password reset. Without a recovery
+code, the signed password challenge must still be active and the server must
+establish that the password predates the first retained sign-in. A password
+reset through the same inbox cannot establish that proof.
+
+Both paths require an explicit email request, the emailed code, the current
+password and a code from the new authenticator. Neither grants case access.
+The email code lasts up to ten minutes, bounded by the sign-in proof. Resends
+wait one minute. Both paths and all tabs share three sends and five failed
+answers per fifteen minutes. Successful replacement revokes old sessions,
+pending sign-in challenges and previous recovery codes. Sign in again and
+save the new recovery codes before continuing to the validated destination.
+
+Use `pnpm test support-db self-recovery` with disposable PostgreSQL for the
+production-mode access checks and captured mail. Use `pnpm test authentication-client`
+with `browser-recovery-code` or `browser-sign-in-help` for the isolated English
+and Swahili screens. The [private release check](../../../../../docs/output/.tmp/auth-hosted-recovery.xLEz6h1P/verification.json)
+records the results, limits and cleanup. Live delivery and hosted timings remain separate.
 
 ### Replacing an authenticator
 
@@ -240,7 +255,7 @@ sign-in and reconciliation. The active authenticator's secret stays private.
 
 ### Manual recovery after losing every sign-in method
 
-Localized `/get-help-signing-in` leads to Support triage. A ticket leaves
+Localized `/get-help-signing-in` helps customers find saved methods or contact Support. A ticket leaves
 credentials and sessions as they are. Ticket email verification proves access
 to that ticket. The exact-account ownership and reviewer process is still an
 open decision. [Requirements Q-011](../../../../../docs/JAMBO_FINANCE_REQUIREMENTS.md#152-open-decisions-required-to-finalize-implementation).

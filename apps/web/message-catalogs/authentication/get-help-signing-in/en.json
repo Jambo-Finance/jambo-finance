@@ -4,12 +4,12 @@
     "description": "Find a saved sign-in method or get help with an existing request."
   },
   "heading": "Get help signing in",
-  "description": "Check for a passkey or your original authenticator app. If you already contacted Support, keep your request open.",
+  "description": "Reset your password? You can still use a recovery code, an authenticator or a passkey you saved earlier.",
   "methods": {
     "savedCode": {
       "title": "Find a saved recovery code",
       "find": "Search Downloads for jambo-recovery-codes.txt or check your password manager. Files marked “preview” contain examples.",
-      "next": "A recovery code alone won’t give you access to your account. Keep it private. You still need a passkey or your password and a code from your authenticator app."
+      "next": "Sign in with your current password. Choose “Use a recovery code” and enter one unused code from your latest set. Verify your email, connect your new app and sign in again."
     },
     "authenticator": {
       "title": "Check an old phone or restore my app",
@@ -20,6 +20,11 @@
       "title": "Use a passkey I saved earlier",
       "find": "Use the site where you saved the passkey. Check the device or password manager you used then.",
       "next": "Choose “Sign in with a passkey”. If it’s on a nearby device, choose “Use another device” when available."
+    },
+    "originalPassword": {
+      "title": "I still use my original password",
+      "find": "If you never changed or reset your original password, sign in with it. At the code step, choose “I lost my authenticator and recovery codes”.",
+      "next": "If eligible, choose “Email me a code” and follow the steps to connect a new app. A password you reset by email won’t work for this option."
     },
     "noMethod": {
       "title": "I only have email and a reset password",

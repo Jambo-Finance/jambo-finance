@@ -230,6 +230,8 @@ export function admitAuthenticationRequest(
     : surface === 'onboarding' && (
       (request.method === 'GET' && url.pathname === '/api/onboarding/status')
       || (request.method === 'POST' && url.pathname === '/api/onboarding/acknowledge-recovery-codes')
+      || (request.method === 'POST' && url.pathname === '/api/onboarding/recover-authenticator'
+        && !url.search && !url.hash)
     );
   if (!allowed) return undefined;
   const origin = admittedRequestOrigin(request);

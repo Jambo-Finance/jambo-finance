@@ -6,6 +6,14 @@
   "intro": "The password for your Jambo Finance account was changed.",
   "cta": "Review account security",
   "advisory": "If you did not make this change, open your account’s recovery options. Never send your password or verification codes by email.",
+  "authenticatorChanged": {
+    "subject": "Your authenticator has changed | Jambo Finance",
+    "preheader": "Contact support right away if you did not make this change.",
+    "heading": "Your authenticator has changed",
+    "intro": "A new authenticator has replaced the one you used to sign in to Jambo Finance.",
+    "cta": "Contact support",
+    "advisory": "If you did not make this change, contact Jambo Finance support right away. Never share your password or codes."
+  },
   "details": {
     "change": {
       "label": "Change",

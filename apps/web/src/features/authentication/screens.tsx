@@ -431,7 +431,9 @@ function SetupCompletionPanel() {
   </div>;
 }
 
-function SignInPanel({ preferPasskey = false, routedSignIn = false, emailDefault }: { preferPasskey?: boolean; routedSignIn?: boolean; emailDefault?: string } = {}) {
+function SignInPanel({ preferPasskey = false, routedSignIn = false, preserveInvitation, emailDefault }: {
+  preferPasskey?: boolean; routedSignIn?: boolean; preserveInvitation?: boolean; emailDefault?: string;
+} = {}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
@@ -458,7 +460,10 @@ function SignInPanel({ preferPasskey = false, routedSignIn = false, emailDefault
     </Actions>}
   </>;
   const accountLinks = <>
-    <Link href='/forgot-password' className='authentication-secondary-link'>{t('forgotPassword')}</Link>
+    <Link href='/forgot-password' className='authentication-secondary-link'
+      target={preserveInvitation ? '_blank' : undefined} rel={preserveInvitation ? 'noopener noreferrer' : undefined}>
+      {t(preserveInvitation ? 'forgotPasswordNewTab' : 'forgotPassword')}
+    </Link>
     <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
       onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
   </>;
@@ -489,9 +494,16 @@ function SignInPanel({ preferPasskey = false, routedSignIn = false, emailDefault
   </div>;
 }
 
-function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
+export function SavedSignInMethodsLink() {
+  const t = useTranslations('Common.recovery');
+  return <Link href={signInHelpPath} prefetch={false} className='authentication-secondary-link'
+    target='_blank' rel='noopener noreferrer' referrerPolicy='no-referrer'>{t('findSavedMethods')}</Link>;
+}
+
+function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp, onLostAuthenticator }: {
   allowRecoveryCode?: boolean;
   recoveryHelp?: ReactNode;
+  onLostAuthenticator?: () => void;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -567,8 +579,14 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
       onClick={()=>{setMethod(method === 'totp' ? 'recovery-code' : 'totp');action.setError('');}}>
       {t(method === 'totp' ? 'useRecovery' : 'useAuthenticator')}
     </button>}
-    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
-      onClick={()=>native.navigate('sign-in')}>{t('backToSignIn')}</button>
+    {allowRecoveryCode && onLostAuthenticator && authenticatorAccountEmail && <button type='button'
+      className='authentication-secondary-link' disabled={action.pending || native.busy || coolingDown}
+      onClick={onLostAuthenticator}>{t('lostBoth')}</button>}
+    <div className='authentication-sign-in-links'>
+      <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+        onClick={()=>native.navigate('sign-in')}>{t('backToSignIn')}</button>
+      {allowRecoveryCode && <SavedSignInMethodsLink />}
+    </div>
     {showRecoveryGuidance && recoveryHelp}
   </form>;
 }
@@ -580,13 +598,15 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp, routedSignIn, emailDefault }: {
+export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp, routedSignIn, preserveInvitation, emailDefault, onLostAuthenticator }: {
   screen: AuthenticationScreen;
   presentation?: 'page' | 'dialog';
   allowRecoveryCode?: boolean;
   recoveryHelp?: ReactNode;
   routedSignIn?: boolean;
+  preserveInvitation?: boolean;
   emailDefault?: string;
+  onLostAuthenticator?: () => void;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -613,8 +633,9 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
     {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t(verificationPending ? 'verifiedHeading' : 'heading')}</h1>
     {!compactSignIn && !verificationPending && <p className='authentication-description'>{t('description')}</p>}
-    {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn} emailDefault={emailDefault} /> : screen === 'challenge'
-      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} />
+    {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn}
+      preserveInvitation={preserveInvitation} emailDefault={emailDefault} /> : screen === 'challenge'
+      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} onLostAuthenticator={onLostAuthenticator} />
       : screen === 'registration' ? <RegistrationForm emailDefault={emailDefault} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>

@@ -29,7 +29,8 @@ async function availablePort() {
 }
 
 export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, port: chosenPort = 0,
-  hostname = '127.0.0.1', nativeAuth = false, prepare, onReady }) {
+  hostname = '127.0.0.1', nativeAuth = false, productionFixture = false, prepare, onReady }) {
+  assert.ok(!productionFixture || (!bridge && !nativeAuth && onReady), 'Production browser fixtures require synthetic responses.');
   const port = chosenPort || await availablePort();
   assert.ok(['127.0.0.1', 'localhost'].includes(hostname), 'Only literal loopback review names are allowed.');
   assert.ok(!nativeAuth || bridge, 'Native browser Auth requires the private local bridge.');
@@ -83,7 +84,8 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
         noEmit: true, skipLibCheck: true, esModuleInterop: true, resolveJsonModule: true,
         module: 'esnext', moduleResolution: 'bundler', isolatedModules: true,
         jsx: 'react-jsx', plugins: [{ name: 'next' }],
-        paths: { '@/*': [path.relative(temporaryDirectory, path.join(appDirectory, 'src/*'))] },
+        ...(productionFixture && { allowImportingTsExtensions: true }),
+        paths: { '@/*': [productionFixture ? path.join(appDirectory, 'src/*') : path.relative(temporaryDirectory, path.join(appDirectory, 'src/*'))] },
       },
       include: ['next-env.d.ts', '**/*.ts', '**/*.tsx', '.next/types/**/*.ts'], exclude: ['node_modules'],
     }, null, 2) + '\n');
@@ -210,10 +212,21 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     // or repository .env file. Only installed packages and synthetic UI are used.
     const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM']
       .filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
-    child = spawn(process.execPath, [nextBinary, 'dev', temporaryDirectory, '--webpack',
+    const mode = productionFixture ? 'production' : 'development';
+    const env = { ...environment, NODE_ENV: mode, NEXT_TELEMETRY_DISABLED: '1' };
+    if (productionFixture) {
+      await new Promise((resolve, reject) => {
+        const build = spawn(process.execPath, [nextBinary, 'build', temporaryDirectory, '--webpack'],
+          { cwd: temporaryDirectory, env, stdio: 'inherit', timeout: 180000 });
+        build.once('error', reject);
+        build.once('exit', code => code === 0 ? resolve() : reject(new Error('Synthetic production build failed.')));
+      });
+    }
+    const launch = productionFixture ? ['start', temporaryDirectory] : ['dev', temporaryDirectory, '--webpack'];
+    child = spawn(process.execPath, [nextBinary, ...launch,
       '--hostname', '127.0.0.1', '--port', String(port)], {
       cwd: temporaryDirectory,
-      env: { ...environment, NODE_ENV: 'development', NEXT_TELEMETRY_DISABLED: '1' },
+      env,
       stdio: 'inherit',
     });
     exitPromise = new Promise((resolve, reject) => {
@@ -236,7 +249,8 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     process.removeListener('SIGTERM', stop);
     await cleanup();
     console.log(`Workspace review stopped; removed ${temporaryDirectory}`);
-    process.exitCode = exitCode;
+    // next start translates our own SIGTERM after a completed review to 143.
+    process.exitCode = productionFixture && child.killed && exitCode === 143 ? 0 : exitCode;
   } catch (error) {
     await stopChild();
     await cleanup();

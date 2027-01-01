@@ -101,11 +101,13 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   verificationReturnError?: 'expiredLink' | 'invalidLink';
 }) {
   const pathname = usePathname();
+  const continuation = readAuthenticationContinuation(useSearchParams());
   const screen = authenticationScreenForPathname(pathname);
   const setup = screen === 'authenticator-setup' || screen === 'recovery-codes'
     || screen === 'passkey-setup' || screen === 'setup-complete';
   const supportEntry = <GeneralSupportSignInEntry locale={locale} />;
   const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically
+    preserveInvitation={pathname === '/sign-in' && continuation?.endsWith('?participant=spouse')}
     recoveryHelp={supportEntry} routedSignIn={pathname === '/sign-in'} />;
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{
     Common: messages.common, VerificationReturn: messages.pages['email-verification'],

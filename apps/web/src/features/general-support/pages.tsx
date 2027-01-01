@@ -491,7 +491,7 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform, hi
   const topicName = topic ? guestSupportLabels[locale][topic] : labels.nextAction.unclassified;
   const resolved = view.ticket.status === 'resolved';
   const assignee = view.ticket.assignee;
-  const reviewOnly = topic === 'lostEmail' || (topic === 'lostAuthenticator' && !view.ticket.issue);
+  const reviewOnly = topic === 'lostEmail' || topic === 'lostAuthenticator';
   function draftReply(body: string) {
     const field = document.getElementById(replyId);
     if (document.hidden || !admin || disabled || resolved || state.body || state.phase !== 'ready'
@@ -518,8 +518,9 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform, hi
   const nextStep = <TicketNextAction subject={subject} labels={labels.nextAction} title={pickup ? labels.unassigned : answered ? activity : undefined}
     topic={answered || pickup ? undefined : topicName}
     responsible={resolved || answered ? labels.nextAction.requester : assignee ? assignee.fullName ?? labels.nameUnavailable : labels.nextAction.admin}
-    detail={resolved ? labels.nextAction.staffResolved : reviewOnly ? labels.nextAction.reviewOnly
-      : assignee ? labels.nextAction.staff : labels.nextAction.unassigned}>
+    detail={resolved ? labels.nextAction.staffResolved : topic === 'lostAuthenticator'
+      ? (locale === 'sw' ? recoverySw : recoveryEn).reviewGuidance : reviewOnly ? labels.nextAction.reviewOnly
+        : assignee ? labels.nextAction.staff : labels.nextAction.unassigned}>
     {pickup && <ClaimPanel state={state} controller={controller} labels={labels} locale={locale}
       disabled={disabled} perform={perform} admin={admin} />}
     {!resolved && (assignee || reviewOnly) &&

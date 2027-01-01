@@ -4,12 +4,12 @@
     "description": "Tafuta njia ya kuingia uliyohifadhi au pata msaada kuhusu ombi ulilotuma."
   },
   "heading": "Pata msaada wa kuingia",
-  "description": "Angalia kama una passkey au programu yako ya awali ya uthibitishaji. Ikiwa uliwasiliana na timu ya msaada, acha ombi lako wazi.",
+  "description": "Umeweka nenosiri upya? Bado unaweza kutumia msimbo wa kurejesha, programu ya uthibitishaji au passkey uliyohifadhi awali.",
   "methods": {
     "savedCode": {
       "title": "Tafuta msimbo wa kurejesha uliohifadhi",
       "find": "Tafuta jambo-recovery-codes.txt kwenye folda ya Downloads au angalia kwenye programu yako ya kuhifadhi manenosiri. Faili zenye neno “preview” zina mifano tu.",
-      "next": "Msimbo wa kurejesha akaunti pekee hautakuwezesha kuingia kwenye akaunti yako. Uweke kwa siri. Bado unahitaji passkey au nenosiri lako na msimbo kutoka kwenye programu yako ya uthibitishaji."
+      "next": "Ingia kwa nenosiri lako la sasa. Chagua “Tumia msimbo wa kurejesha” kisha uweke msimbo mmoja ambao hujatumia kutoka kwenye orodha yako ya karibuni zaidi. Thibitisha anwani yako ya barua pepe, unganisha programu mpya kisha uingie tena."
     },
     "authenticator": {
       "title": "Angalia simu ya zamani au rejesha programu yangu",
@@ -20,6 +20,11 @@
       "title": "Tumia passkey niliyohifadhi awali",
       "find": "Tumia tovuti uliyotumia kuhifadhi passkey. Angalia kifaa au programu ya kuhifadhi manenosiri uliyotumia wakati huo.",
       "next": "Chagua “Ingia kwa passkey”. Ikiwa passkey iko kwenye kifaa kilicho karibu, chagua “Tumia kifaa kingine” ikiwa chaguo hilo linapatikana."
+    },
+    "originalPassword": {
+      "title": "Bado ninatumia nenosiri langu la awali",
+      "find": "Ikiwa hujawahi kubadilisha wala kuweka upya nenosiri lako la awali, litumie kuingia. Unapoombwa msimbo, chagua “Siwezi kutumia programu yangu ya uthibitishaji wala misimbo yangu ya kurejesha”.",
+      "next": "Ikiwa unastahiki, chagua “Nitumie msimbo kwa barua pepe” kisha ufuate hatua za kuunganisha programu mpya. Huwezi kutumia njia hii ikiwa uliweka nenosiri jipya kupitia barua pepe."
     },
     "noMethod": {
       "title": "Nina barua pepe na nenosiri nililoweka upya pekee",

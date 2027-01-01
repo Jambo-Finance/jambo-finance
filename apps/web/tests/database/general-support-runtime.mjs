@@ -23,12 +23,15 @@ const sourceNames = [
   'server/staff-workspace/services',
 ];
 
-export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = pool, mail = false,
+export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = pool, mail = false, captureSelfRecoveryEmail,
   mailOrigin = 'https://tax-filing-case-fixture.example.test' } = {}) {
   // The existing runtime first verifies the owned disposable target. Its native
   // Auth instance, current-session credential WeakMap, SQL observation and network
   // prohibition remain shared; recompiling current-session would sever that map.
-  const runtime = await createRuntime(pool, { fixtureOwnerPool });
+  if (captureSelfRecoveryEmail) {
+    assert.ok(!mail && typeof captureSelfRecoveryEmail === 'function' && pool.options.user === 'fixture_support_recovery');
+  }
+  const runtime = await createRuntime(pool, { fixtureOwnerPool, captureRecovery: captureSelfRecoveryEmail });
   try {
     const compiled = new Map();
     const additionalSources = mail ? ['database/general-support-access', 'database/general-support-notifications',

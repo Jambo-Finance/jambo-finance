@@ -6,5 +6,15 @@
   "intro": "Weka msimbo huu kwenye ukurasa wa kuthibitisha barua pepe wa Jambo Finance ili kuendelea kuandaa akaunti yako.",
   "codeLabel": "Msimbo wa uthibitishaji",
   "expiry": "Tumia msimbo huu ndani ya {minutes, plural, one {dakika #} other {dakika #}} tangu ulipouomba. Ukiomba mwingine, tumia msimbo mpya zaidi.",
-  "advisory": "Ikiwa hukuomba msimbo huu, unaweza kuipuuza barua pepe hii. Usimshirikishe mtu mwingine msimbo huu."
+  "advisory": "Ikiwa hukuomba msimbo huu, unaweza kuipuuza barua pepe hii. Usimshirikishe mtu mwingine msimbo huu.",
+  "selfRecovery": {
+    "subject": "Msimbo wa kubadilisha programu yako ya uthibitishaji | Jambo Finance",
+    "preheader": "Tumia msimbo huu ikiwa tu uliomba kubadilisha programu yako ya uthibitishaji.",
+    "category": "Kurejesha akaunti",
+    "heading": "Badilisha programu yako ya uthibitishaji",
+    "intro": "Weka msimbo huu wa tarakimu sita kwenye ukurasa wa Jambo Finance ulipoomba kubadilisha programu ya uthibitishaji ambayo huwezi tena kuitumia.",
+    "codeLabel": "Msimbo wa barua pepe",
+    "expiry": "Msimbo huu unaweza kutumika kwa muda usiozidi dakika {minutes} tangu ulipouomba.",
+    "advisory": "Usimpe mtu yeyote msimbo huu, hata mhudumu wa usaidizi. Ikiwa hukuomba msimbo huu, puuza barua pepe hii."
+  }
 }

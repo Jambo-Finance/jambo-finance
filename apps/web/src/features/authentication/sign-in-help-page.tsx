@@ -8,7 +8,7 @@ import en from '../../../message-catalogs/authentication/get-help-signing-in/en.
 import sw from '../../../message-catalogs/authentication/get-help-signing-in/sw.json';
 
 const messages = { en, sw };
-const methods = ['authenticator', 'passkey', 'savedCode', 'noMethod'] as const;
+const methods = ['savedCode', 'authenticator', 'passkey', 'originalPassword', 'noMethod'] as const;
 
 export function getSignInHelpMetadata({ locale }: { locale: Locale }): Metadata {
   const { title, description } = messages[locale].Metadata;

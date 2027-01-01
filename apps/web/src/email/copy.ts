@@ -138,8 +138,17 @@ function verificationContent(locale: EmailLocale) {
 
 /** Signup email proof only; no account/session permission is inferred from this copy. */
 export function getEmailVerificationCodeContent(locale: EmailLocale): EmailVerificationCodeContent {
+  return codeContent(locale, 'signup');
+}
+
+export function getSelfRecoveryCodeContent(locale: EmailLocale): EmailVerificationCodeContent {
+  return codeContent(locale, 'selfRecovery');
+}
+
+function codeContent(locale: EmailLocale, purpose: 'signup' | 'selfRecovery'): EmailVerificationCodeContent {
   if (locale !== 'en' && locale !== 'sw') throw new RangeError('Unknown email locale.');
-  const translate = translator(locale, verificationCodeMessages[locale]);
+  const catalog = verificationCodeMessages[locale];
+  const translate = translator(locale, purpose === 'signup' ? catalog : catalog.selfRecovery);
   const shared = translator(locale, sharedMessages[locale]);
   const copyright: unknown = shared.raw('copyright');
   if (typeof copyright !== 'string') throw new Error('Email copyright must be text.');
@@ -150,10 +159,31 @@ export function getEmailVerificationCodeContent(locale: EmailLocale): EmailVerif
     heading: translate('heading'),
     intro: translate('intro'),
     codeLabel: translate('codeLabel'),
-    // Keep this presentation duration aligned with the native five-minute policy.
-    expiry: translate('expiry', { minutes: 5 }),
+    expiry: translate('expiry', { minutes: purpose === 'signup' ? 5 : 10 }),
     advisory: translate('advisory'),
     footer: shared('accountFooter'),
+    copyright,
+    details: [],
+  };
+}
+
+export function getAuthenticatorChangedContent(locale: EmailLocale): EmailContent {
+  if (locale !== 'en' && locale !== 'sw') throw new RangeError('Unknown email locale.');
+  const security = messages['security-update'][locale];
+  const translate = translator(locale, security.authenticatorChanged);
+  const shared = translator(locale, sharedMessages[locale]);
+  const copyright: unknown = shared.raw('copyright');
+  if (typeof copyright !== 'string') throw new Error('Email copyright must be text.');
+  return {
+    subject: translate('subject'),
+    preheader: translate('preheader'),
+    category: translator(locale, security)('category'),
+    heading: translate('heading'),
+    intro: translate('intro'),
+    cta: translate('cta'),
+    advisory: translate('advisory'),
+    footer: shared('accountFooter'),
+    fallback: shared('fallback'),
     copyright,
     details: [],
   };

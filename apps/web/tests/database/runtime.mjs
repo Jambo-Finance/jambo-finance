@@ -23,7 +23,7 @@ const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 
 // The browser exercise uses the app's complete Auth implementation, as the
 // connected browser fixture does. Bind it to the already verified socket pool.
-async function loadBrowserAuthentication(database, browserOrigin, signup, isolatedAppSecret) {
+async function loadBrowserAuthentication(database, browserOrigin, signup, isolatedAppSecret, captureRecovery) {
   const kitRequire = createRequire(await realpath(path.join(appDirectory, 'node_modules/drizzle-kit/bin.cjs')));
   const { build } = kitRequire('esbuild');
   const stateKey = signup ? `__jamboBrowserSignup${randomBytes(12).toString('hex')}` : undefined;
@@ -47,7 +47,8 @@ async function loadBrowserAuthentication(database, browserOrigin, signup, isolat
       } else {
         builder.onLoad({ filter: /\/src\/server\/authentication\/email\.ts$/ }, () => ({ contents: `
           function forbidden() { throw new Error('Browser fixture Auth mail is forbidden'); }
-          export { forbidden as sendVerificationEmail, forbidden as sendPasswordResetEmail, forbidden as sendEmailVerificationOTP };`,
+          export { forbidden as sendVerificationEmail, forbidden as sendPasswordResetEmail, forbidden as sendEmailVerificationOTP };
+          export const sendSelfRecoveryEmail = browserRecoveryEmail ?? forbidden;`,
         }));
       }
       builder.onLoad({ filter: /.*/, namespace: 'case-browser-auth' }, ({ path: name }) => ({ contents: {
@@ -57,7 +58,10 @@ async function loadBrowserAuthentication(database, browserOrigin, signup, isolat
       }[name] }));
     } }],
   });
-  const env = Object.freeze({ NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: browserOrigin,
+  const env = Object.freeze({
+    ...(captureRecovery ? { NODE_ENV: 'production', HOSTNAME: 'localhost', PORT: '43891' }
+      : { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true' }),
+    BETTER_AUTH_URL: browserOrigin,
     BETTER_AUTH_SECRET: isolatedAppSecret ?? randomBytes(48).toString('base64url') });
   const pending = new Set();
   function browserAfter(work) {
@@ -82,11 +86,11 @@ async function loadBrowserAuthentication(database, browserOrigin, signup, isolat
   const entry = { exports: {} };
   if (stateKey) globalThis[stateKey] = { getPlannedSignupEmails: createSyntheticSignupPlan([signup.email]) };
   try {
-    new Function('require', 'module', 'exports', 'process', 'fixtureDatabase', 'browserAfter', 'browserSendEmail', outputFiles[0].text)(
+    new Function('require', 'module', 'exports', 'process', 'fixtureDatabase', 'browserAfter', 'browserSendEmail', 'browserRecoveryEmail', outputFiles[0].text)(
       name => name === 'better-auth/minimal'
         ? { ...appRequire(name), betterAuth: options => betterAuth({ ...options, baseURL: browserOrigin, secret: env.BETTER_AUTH_SECRET }) }
         : appRequire(name),
-      entry, entry.exports, Object.freeze({ env }), () => database, browserAfter, browserSendEmail);
+      entry, entry.exports, Object.freeze({ env }), () => database, browserAfter, browserSendEmail, captureRecovery);
     return { ...entry.exports, dispose, async settle() { while (pending.size) await Promise.all([...pending]); } };
   } catch (error) {
     dispose();
@@ -168,7 +172,7 @@ function permitsDevelopmentS3Request(options, bucket) {
   return exact.length === 1 && exact[0] !== 'null' && /^[!-~]{1,1024}$/.test(exact[0]);
 }
 
-export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotifications, caseStaffNotices,
+export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotifications, caseStaffNotices, captureRecovery,
   approvedDevelopmentS3Bucket, nativeBrowserOrigin, nativeBrowserSignup = false, isolatedAppSecret } = {}) {
   // Reject an application pool before constructing Auth or creating any records.
   assert.match(pool.options.host, /^\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+$/);
@@ -370,7 +374,15 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       assert.ok(!signup && /^http:\/\/localhost:(?!3000$)\d+$/.test(nativeBrowserOrigin)
         && /^[a-zA-Z0-9_-]{64}$/.test(isolatedAppSecret), 'Only the disposable Next app can share its enrollment setting.');
     }
-    browserAuth = nativeBrowserOrigin ? await loadBrowserAuthentication(database, nativeBrowserOrigin, signup, isolatedAppSecret) : undefined;
+    if (captureRecovery) {
+      assert.ok(typeof captureRecovery === 'function' && pool.options.user === 'fixture_support_recovery'
+        && !nativeBrowserOrigin && !signup && !isolatedAppSecret && !approvedDevelopmentS3Bucket
+        && !caseNotifications && !caseStaffNotices);
+      // Exercise the deployed HTTPS checks in memory with the fixture's reserved .test host.
+      browserAuth = await loadBrowserAuthentication(database, origin, undefined, undefined, captureRecovery);
+    } else {
+      browserAuth = nativeBrowserOrigin ? await loadBrowserAuthentication(database, nativeBrowserOrigin, signup, isolatedAppSecret) : undefined;
+    }
     auth = browserAuth?.getAuthentication() ?? betterAuth({
       ...authenticationOptions,
       baseURL: origin,
@@ -439,6 +451,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
         return [pair.slice(0, equal), pair.slice(equal + 1)];
       }));
       const requestHeaders = () => new Headers({ origin: signInOrigin, host: new URL(signInOrigin).host,
+        ...(captureRecovery ? { 'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https',
+          'x-forwarded-port': '443', 'x-real-ip': '127.0.0.1' } : {}),
         cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join('; '), 'sec-fetch-site': 'same-origin',
         'content-type': 'application/json', 'x-forwarded-for': '127.0.0.1' });
       async function enroll(pathname, body) {
@@ -469,7 +483,9 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       assert.equal(current?.session.id, ready.session.id);
       const enrolledPerson = { userId: person.userId, sessionId: ready.session.id, token: current.session.token, headers };
       people.set(enrolledPerson, { email, token: enrolledPerson.token, control: people.get(person).control, browserEnabled: true });
-      return { email, password, person: enrolledPerson, getTotpCode };
+      return { email, password, person: enrolledPerson, getTotpCode,
+        ...(captureRecovery
+          ? { backupCodes: enrollment.backupCodes } : {}) };
     }
 
     async function handleBrowserAuth(person, { pathname, method, headers, body }) {
@@ -639,6 +655,11 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       createCaseConversationOperations,
       recheckTaxFilingCaseSessionAccess,
       caseRoutes, caseRequestOrigin: signInOrigin,
+      ...(captureRecovery ? { recoveryFixture: {
+        admitAuthenticationRequest: browserAuth.admitAuthenticationRequest,
+        handleAccountSetupRequest: browserAuth.handleAccountSetupRequest, settle: browserAuth.settle,
+        getAuthentication: () => auth, authenticatorOptions: loadNamed('server/authentication/options').authenticatorOptions,
+      } } : {}),
       ...(browserAuth ? { prepareBrowserSignIn, handleBrowserAuth } : {}),
       ...(browserSignup ? { browserSignup } : {}),
       seed, signIn, native, observe, close };

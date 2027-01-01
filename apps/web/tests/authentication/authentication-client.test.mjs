@@ -2636,17 +2636,20 @@ async function registerClientChecks() {
       for (const [method, pathname] of [
         ['GET', '/api/onboarding/unknown'], ['POST', '/api/onboarding/status'],
         ['GET', '/api/onboarding/acknowledge-recovery-codes'], ['POST', '/api/onboarding/acknowledge-recovery-codes/'],
+        ['GET', '/api/onboarding/recover-authenticator'], ['POST', '/api/onboarding/recover-authenticator/'],
+        ['POST', '/api/onboarding/recover-authenticator?mode=original-password'],
       ]) assert.equal((await routes[method](request(pathname, method))).status, 404);
       assert.equal(state.runtimeImports, 0);
       for (const [method, pathname] of [
         ['GET', '/api/onboarding/status'], ['POST', '/api/onboarding/acknowledge-recovery-codes'],
+        ['POST', '/api/onboarding/recover-authenticator'],
       ]) {
         const input = request(pathname, method);
         assert.equal(await (await routes[method](input)).text(), 'onboarding-handler');
         assert.equal(state.onboardingRequests.at(-1).request, input);
         assert.deepEqual(state.onboardingRequests.at(-1).options, { origin });
       }
-      assert.equal(state.runtimeImports, 2);
+      assert.equal(state.runtimeImports, 3);
       assert.equal(state.factories, 0);
     });
 
@@ -3008,7 +3011,7 @@ async function registerClientChecks() {
 
     // Compile only the actual email modules in memory. The real React Email/next-intl
     // renderers run; the sole delivery boundary is captured before any AWS import.
-    function fixture({ failSend = false } = {}) {
+    function fixture({ failSend = false, origin = 'https://example.invalid' } = {}) {
       const cache = new Map();
       const sent = [];
       function load(filename) {
@@ -3030,6 +3033,7 @@ async function registerClientChecks() {
           if (name === 'server-only') return {};
           if (name === '@jambo-finance/mail/components/guiding-thread-email') return load(portableComponentPath);
           if (name === '@jambo-finance/mail/transport') return { ZeptoMailAcknowledgmentError: class extends Error {} };
+          if (name === '../../configuration/authentication-access') return { getAuthenticationOrigin: () => origin };
           if (name.startsWith('.')) {
             const candidate = path.resolve(path.dirname(filename), name);
             if (candidate === transportPath) return { async sendEmail(message) {
@@ -3057,6 +3061,50 @@ async function registerClientChecks() {
 
     const sentAt = new Date('2026-11-09T08:00:00.000Z');
     const sampleCode = '012345';
+
+    test('authenticator recovery separates the email code from the security notice in both languages', async () => {
+      const email = 'synthetic@example.invalid';
+      for (const locale of ['en', 'sw']) {
+        const f = fixture();
+        const sw = locale === 'sw';
+        await f.sendSelfRecoveryEmail({ kind: 'code', email, locale, code: sampleCode });
+        await f.sendSelfRecoveryEmail({ kind: 'completed', email, locale });
+        assert.equal(f.sent.length, 2);
+        const [code, notice] = f.sent;
+        for (const message of f.sent) {
+          assert.equal(message.to, email);
+          assert.equal(message.omitReplyTo, true);
+          assert.ok(!message.subject.includes(sampleCode));
+          assert.ok(message.html.includes(sw ? 'lang="sw-TZ"' : 'lang="en"'));
+          assert.ok(![message.subject, message.text, message.html].some(value => value.includes(email)));
+          assert.match(message.subject, sw ? /programu yako ya uthibitishaji/i : /authenticator/i);
+        }
+        assert.equal(findCapturedVerificationCode(code), sampleCode);
+        assert.doesNotMatch(code.html, /<a(?:\s|>)/i);
+        assert.doesNotMatch(code.text, /https?:/);
+        for (const body of [code.text, code.html]) {
+          assert.ok(body.includes(sampleCode));
+          assert.match(body, sw ? /usiozidi dakika 10/ : /up to 10 minutes/);
+          assert.match(body, sw ? /tarakimu sita/ : /six-digit/);
+        }
+        for (const body of [notice.text, notice.html]) {
+          assert.ok(body.includes(`https://example.invalid/${locale}/support`));
+          assert.match(body, sw ? /mara moja/ : /right away/);
+          assert.doesNotMatch(body, /012345|token=|code=|mail-verification-code/);
+          assert.ok(body.includes(sw ? 'Programu yako ya uthibitishaji imebadilishwa' : 'Your authenticator has changed'));
+        }
+        assert.equal(notice.subject, sw ? 'Programu yako ya uthibitishaji imebadilishwa | Jambo Finance'
+          : 'Your authenticator has changed | Jambo Finance');
+      }
+      const input = { email, locale: 'en', kind: 'code', code: sampleCode };
+      const f = fixture({ origin: null });
+      await assert.rejects(f.sendSelfRecoveryEmail({ ...input, code: '12345' }), /six numeric digits/);
+      await assert.rejects(f.sendSelfRecoveryEmail({ ...input, locale: 'xx' }), /locale/);
+      await assert.rejects(f.sendSelfRecoveryEmail({ ...input, kind: 'unknown' }), /Unknown/);
+      await assert.rejects(f.sendSelfRecoveryEmail({ email, locale: 'en', kind: 'completed' }), /configured origin/);
+      assert.equal(f.sent.length, 0);
+      await assert.rejects(fixture({ failSend: true }).sendSelfRecoveryEmail(input), /synthetic-send-failure/);
+    });
 
     test('OTP capture accepts one standalone six-digit code and rejects missing or ambiguous codes', () => {
       assert.equal(findCapturedVerificationCode({ text: 'Jambo Finance\n\n012345\n\nExpires in five minutes.' }), '012345');
@@ -4002,6 +4050,7 @@ test('spouse return keeps only the exact participant selection and preserves the
             {}, broadcast === 'missing' ? undefined : HintChannel),
           './flow-context': { useAuthenticationFlow: () => ({ native: state.native }) },
           './authentication-flow': { AuthenticationContent: () => null },
+          './authenticator-recovery': { AuthenticatorRecovery: () => null },
           './flow-provider': { AuthenticationFlowProvider: FlowProvider },
           './form-skeleton': { AuthenticationFormSkeleton: FormSkeleton },
           './routes': routes,
@@ -4455,11 +4504,12 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         for (const completeAutomatically of [true, false]) {
           const restricted = render(completeAutomatically);
           assert.equal(restricted.props['data-restricted-recovery'], '');
-          assert.equal(restricted.props.children[0].props.children, 'native.recoveryCodeAccepted');
-          const action = restricted.props.children[2].props.children;
-          assert.equal(action.type, Button);
-          assert.equal(action.props.children, 'native.signInAnotherWay');
-          action.props.onClick();
+          const panel = restricted.props.children[1].props.children;
+          assert.equal(panel.type, f.dependencies['./authenticator-recovery'].AuthenticatorRecovery);
+          assert.deepEqual(JSON.parse(JSON.stringify(panel.props.proof)), {
+            expectedViewer: { userId: completedSession.account.id, sessionId: 'recovery-session' },
+          });
+          panel.props.onSignIn(false);
           await Promise.resolve();
         }
         assert.equal(logouts, 2);
@@ -4467,6 +4517,89 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
         f.state.native.logoutUnconfirmed = true;
         assert.equal(render(true).props.children[0].props.children, 'native.logoutPendingHeading');
         assert.equal(render(false).props.children[0].props.children, 'native.logoutPendingHeading');
+      });
+
+      test('actual recovery and saved-method copy distinguish setup, account ownership and uncertain confirmation in both locales', async () => {
+        const { createTranslator } = require('next-intl');
+        const source = await compiled('src/features/authentication/authenticator-recovery.tsx');
+        const helpSource = await compiled('src/features/authentication/sign-in-help-page.tsx');
+        async function catalog(page, locale) {
+          return JSON.parse(await readFile(path.join(app, `message-catalogs/authentication/${page}/${locale}.json`), 'utf8'));
+        }
+        const help = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale, await catalog('get-help-signing-in', locale)])));
+        function elements(node) {
+          if (Array.isArray(node)) return node.flatMap(elements);
+          if (!node || typeof node !== 'object' || !node.props) return [];
+          return [node, ...elements(node.props.children)];
+        }
+        for (const locale of ['en', 'sw']) {
+          const shared = (await catalog('shared', locale)).Onboarding;
+          const page = await catalog('authenticator-setup', locale);
+          const challenge = await catalog('challenge', locale);
+          const copy = shared.recovery;
+          function render(step, proof = { expectedViewer: { userId: 'synthetic-user', sessionId: 'synthetic-session' } }, issue) {
+            let index = 0;
+            const { AuthenticatorRecovery } = evaluate(source, {
+              'react/jsx-runtime': jsxRuntime,
+              react: {
+                useState(initial) {
+                  const position = index++;
+                  return [position === 0 ? step : position === 2 ? issue
+                    : typeof initial === 'function' ? initial() : initial, () => {}];
+                },
+                useEffect() {}, useLayoutEffect() {}, useRef: value => ({ current: value }),
+              },
+              'next-intl': { useTranslations: namespace => createTranslator({
+                locale, namespace, messages: { Common: shared, Page: page },
+              }) },
+              'qrcode.react': { QRCodeSVG: 'svg' },
+              '@/components/controls/button': { Button: 'button' },
+              '@/components/controls/password-field': { PasswordField: 'input' },
+              '@/components/controls/verification-code-field': { VerificationCodeField: 'input' },
+              '@/localization/navigation': { Link: 'a' },
+              './authenticator-replacement-client': { recoverAuthenticator: () => assert.fail('Rendering recovery must not send a request.') },
+              './flow-store': { manualAuthenticatorKey: () => 'synthetic-key' },
+              './screens': { SavedSignInMethodsLink: () => null },
+              './session-change': { notifySessionChange: () => assert.fail('Rendering recovery cannot publish a session change.') },
+            });
+            const result = elements(AuthenticatorRecovery({ locale, proof, concealed: false, busy: false, onSignIn: () => {} }));
+            return { heading: result.find(node => node.type === 'h1')?.props.children,
+              hints: result.filter(node => node.props.className === 'authentication-hint').map(node => node.props.children),
+              alerts: result.filter(node => node.props.role === 'alert').map(node => node.props.children),
+              hrefs: result.filter(node => node.type === 'a').map(node => node.props.href) };
+          }
+          const start = render({ state: 'start' });
+          assert.equal(start.heading, copy.start);
+          assert.ok(start.hints.includes(copy.startHint));
+          const denied = render({ state: 'denied' }, { mode: 'original-password' });
+          assert.equal(denied.heading, copy.supportNeeded);
+          assert.ok(denied.hints.includes(copy.supportNeededHint));
+          assert.ok(denied.hints.includes(copy.supportSteps));
+          assert.ok(denied.hrefs.includes('/support'));
+          const expiresAt = new Date(Date.now() + 60_000).toISOString();
+          const sent = render({ state: 'sent', challengeId: 'synthetic-privileged-recovery', expiresAt }, undefined, 'beginUncertain');
+          assert.equal(sent.heading, copy.sent);
+          assert.deepEqual(sent.alerts, [copy.beginUncertain]);
+          const pairing = render({ state: 'setup', challengeId: 'synthetic-challenge', attemptId: 'synthetic-attempt',
+            expiresAt, totpURI: 'otpauth://totp/Synthetic?secret=EXAMPLE' });
+          assert.equal(pairing.heading, copy.setup);
+          assert.ok(pairing.hints.includes(copy.setupHint));
+          const uncertain = render({ state: 'unconfirmed' });
+          assert.equal(uncertain.heading, copy.unconfirmed);
+          assert.ok(uncertain.hints.includes(copy.unconfirmedHint));
+          assert.ok(!uncertain.hints.includes(copy.completedHint));
+          const { SignInHelpContent, getSignInHelpMetadata } = evaluate(helpSource, {
+            'server-only': {}, 'react/jsx-runtime': jsxRuntime,
+            '@/components/controls/button': { Button: 'button' }, '@/localization/navigation': { Link: 'a' },
+            '../../../message-catalogs/authentication/get-help-signing-in/en.json': help.en,
+            '../../../message-catalogs/authentication/get-help-signing-in/sw.json': help.sw,
+          });
+          const method = elements(SignInHelpContent({ locale })).find(node => node.props['data-sign-in-method'] === 'originalPassword');
+          assert.ok(method);
+          const instruction = elements(method).find(node => node.type === 'p' && node.props.children === help[locale].methods.originalPassword.find);
+          assert.ok(instruction?.props.children.includes(`“${challenge.lostBoth}”`), 'Instruction must quote the exact challenge choice.');
+          assert.equal(getSignInHelpMetadata({ locale }).description, help[locale].Metadata.description);
+        }
       });
 
       test('challenge identifies the saved authenticator and keeps recovery guidance separate in both locales', async () => {
@@ -4529,7 +4662,8 @@ test('spouse invitation keeps the token in its own page and invalidates an in-fl
           assert.equal(fields[1].props.hint, catalog.recoveryHint);
           assert.equal(fields[1].props['aria-describedby'], fields[0].props.id);
           assert.equal(fields[3].props.children.props.children, catalog.verifyRecoveryCode);
-          assert.equal(fields[6], undefined);
+          assert.equal(fields[6].props.children[1].type, screens.SavedSignInMethodsLink);
+          assert.equal(fields[7], undefined);
           assert.deepEqual(f.calls, []);
           let restarted;
           f.state.native = { ...f.state.native, challengePending: false,
@@ -18135,7 +18269,8 @@ async function checkProduction(flags) {
   const nextCommand = requireApp.resolve('next/dist/bin/next');
   const reportDirectory = path.join(repository, 'docs/output/.tmp/authentication-production');
   const copyDirectories = ['src', 'message-catalogs'];
-  const copyFiles = ['package.json', 'next.config.ts', 'postcss.config.mjs', 'tsconfig.json', 'next-env.d.ts'];
+  const copyFiles = ['package.json', 'next.config.ts', 'postcss.config.mjs', 'tsconfig.json', 'next-env.d.ts',
+    'scripts/customer-release-target.mjs'];
   const pages = {
     registration: 'register', 'email-verification': 'verify-email', 'sign-in': 'sign-in',
     challenge: 'challenge', 'authenticator-setup': 'setup-authenticator', 'recovery-codes': 'recovery-codes',
@@ -18282,6 +18417,10 @@ async function checkProduction(flags) {
       ['/api/auth/get-session', 'HEAD', {}, 'head-closed'], ['/api/auth/get-session', 'OPTIONS', {}, 'options-closed'],
       ['/api/onboarding/status', 'GET', { origin: 'https://foreign.example.test' }, 'foreign-facade-origin'],
       ['/api/onboarding/acknowledge-recovery-codes', 'POST', {}, 'missing-facade-mutation-origin'],
+      ['/api/onboarding/recover-authenticator', 'GET', {}, 'recovery-wrong-method'],
+      ['/api/onboarding/recover-authenticator', 'POST', {}, 'recovery-missing-origin'],
+      ['/api/onboarding/recover-authenticator', 'POST', { origin: 'https://foreign.example.test' }, 'recovery-foreign-origin'],
+      ['/api/onboarding/recover-authenticator?mode=original-password', 'POST', { origin: canonicalOrigin }, 'recovery-forbidden-query'],
     ];
     for (const [pathname, method, headers, reason] of denials) {
       const response = await request(base, pathname, canonicalOrigin, { method, headers });
@@ -18510,6 +18649,7 @@ async function runAuthBrowser(arguments_) {
   const acknowledgementBaseline = arguments_.includes('--baseline');
   const authOnly = recoveryCodeOnly || signInHelpOnly || acknowledgementOnly || emailVerificationOnly;
   const acknowledgementEndpoint = '/api/onboarding/acknowledge-recovery-codes';
+  const selfRecoveryEndpoint = '/api/onboarding/recover-authenticator';
   const statusEndpoint = '/api/onboarding/status';
   const acknowledgementDelayMs = 100;
   const id = '11111111-1111-4111-8111-111111111111', freshId = '44444444-4444-4444-8444-444444444444', revision = '22222222-2222-4222-8222-222222222222';
@@ -18562,7 +18702,10 @@ export default async function Layout({children,params}:{children:ReactNode;param
     if (authOnly) {
       // Only exercise public Auth. These destinations prove route selection
       // without loading actual Support or protected application data.
-      for (const destination of ['support', 'dashboard']) {
+      const destinations = ['support', 'dashboard'];
+      if (acknowledgementOnly) destinations.push('account');
+      if (recoveryCodeOnly) destinations.push('get-help-signing-in');
+      for (const destination of destinations) {
         const folder = path.join(localeRoot, destination); await mkdir(folder);
         await writeFile(path.join(folder, 'page.tsx'), `export default function Page(){return <main data-fixture-destination=${JSON.stringify(destination)} />;}`);
       }
@@ -18596,6 +18739,19 @@ import {getAuthenticationMessages} from ${source('features/authentication/messag
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){const {locale}=await params;return <AuthenticationRouteContent locale={locale} messages={await getAuthenticationMessages(locale)}/>;}
 `);
     }
+    if (recoveryCodeOnly) {
+      for (const destination of ['forgot-password', 'reset-password']) {
+        const folder = path.join(authentication, destination);
+        await mkdir(folder);
+        await writeFile(path.join(folder, 'page.tsx'), `import {PasswordResetContent} from ${source('features/authentication/password-reset')};
+import {getPasswordResetMessages} from ${source('features/authentication/password-reset-pages')};
+export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){
+ const {locale}=await params; const page=${JSON.stringify(destination)};
+ return <PasswordResetContent locale={locale} page={page} origin={${JSON.stringify(publicOrigin)}}
+   messages={await getPasswordResetMessages(page,locale)} token={${destination === 'reset-password' ? "'fixture-password-reset-token'" : 'null'}}/>;}
+`);
+      }
+    }
     if (signInHelpOnly) {
       const help = path.join(authentication, 'get-help-signing-in'); await mkdir(help);
       await writeFile(path.join(help, 'page.tsx'), `export {default, generateMetadata} from ${source('app/[locale]/(authentication)/get-help-signing-in/page')};\n`);
@@ -18618,7 +18774,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
 
   function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false, recoverCorrection = false } = {}) {
     const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, challengeResponses: [], capturedCode: '123456', setupGate: null,
-      statusResponses: [], emailCodeConsumed: false,
+      statusResponses: [], emailCodeConsumed: false, recoveryActions: [],
       authenticator: acknowledgementOnly ? 'absent' : setupPending ? 'pending' : 'verified',
       recoveryCodesSaved: !acknowledgementOnly && !setupPending, acknowledging: false, acknowledgementReply: 'receipt' };
     const recoveryCode = 'fixture-recovery-code';
@@ -18656,6 +18812,46 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
         }
         return reply(setup());
       }
+      if (recoveryCodeOnly && pathname === selfRecoveryEndpoint) {
+        assert.equal(request.method, 'POST');
+        assert.equal(input.locale, state.recoveryLocale);
+        const fields = ['action', 'locale'];
+        if (state.native === 'recovery') {
+          fields.push('expectedViewer');
+          assert.deepEqual(input.expectedViewer, { userId: setup().account.id, sessionId: setup().session.id });
+        } else {
+          assert.equal(state.native, 'challenge');
+          assert.equal(state.pendingChallenge, true);
+          fields.push('mode');
+          assert.equal(input.mode, 'original-password');
+        }
+        const { action } = input;
+        if (action === 'begin') fields.push('challengeId', 'password', 'emailCode');
+        if (action === 'confirm') fields.push('challengeId', 'attemptId', 'code');
+        assert.deepEqual(Object.keys(input).sort(), fields.sort());
+        state.recoveryActions.push(action);
+        if (state.recoveryFailure) {
+          const result = state.recoveryFailure;
+          state.recoveryFailure = null;
+          return result;
+        }
+        const expiresAt = new Date(Date.now() + 600_000).toISOString();
+        if (action === 'send') return reply({ state: 'sent', challengeId: id, expiresAt,
+          resendAt: new Date(Date.now() + 60_000).toISOString() });
+        assert.equal(input.challengeId, id);
+        if (action === 'begin') {
+          if (input.password !== password || input.emailCode !== '246810') return reply({ state: 'incorrect' });
+          return reply({ state: 'setup', attemptId: freshId, expiresAt,
+            totpURI: 'otpauth://totp/Jambo-fixture?secret=JBSWY3DPEHPK3PXP' });
+        }
+        assert.equal(action, 'confirm');
+        assert.equal(input.attemptId, freshId);
+        if (input.code !== state.capturedCode) return reply({ state: 'incorrect' });
+        state.native = 'signed-out';
+        state.pendingChallenge = false;
+        state.recoveryCodesSaved = false;
+        return reply({ state: 'completed' });
+      }
       if (emailVerificationOnly && pathname === '/api/auth/email-otp/verify-email') {
         assert.equal(request.method, 'POST');
         assert.equal(input.email, email); assert.equal(input.otp, state.capturedCode);
@@ -18689,6 +18885,13 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === '/api/account/session/status') return state.access === 'network' ? { fail: true } : reply(sessionPolicy());
       if (pathname === '/api/account/session/activity') return reply(sessionPolicy());
       if (pathname === '/api/account/session/lock') { state.access = 'manual'; return reply(sessionPolicy()); }
+      if (recoveryCodeOnly && ['/api/auth/request-password-reset', '/api/auth/reset-password'].includes(pathname)) {
+        assert.equal(request.method, 'POST');
+        assert.deepEqual(input, pathname.endsWith('/request-password-reset')
+          ? { email, redirectTo: new URL(request.url).origin + '/' + state.recoveryLocale + '/reset-password' }
+          : { newPassword: password, token: 'fixture-password-reset-token' });
+        return reply({ status: true });
+      }
       if (pathname === '/api/auth/sign-in/email') {
         assert.equal(input.email, state.expectedSignInEmail ?? email); assert.equal(input.password, password);
         state.pendingChallenge = true; state.native = 'challenge'; return reply({ twoFactorRedirect: true });
@@ -19135,6 +19338,61 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           });
         }
 
+        async function checkSavedMethods(current) {
+          const { page, locale, width, model } = current;
+          const words = helpCatalogs[locale].methods;
+          const methods = ['savedCode', 'authenticator', 'passkey', 'originalPassword', 'noMethod'];
+          assert.deepEqual(Object.keys(words), methods);
+          assert.ok(words.savedCode.find.includes('jambo-recovery-codes.txt'));
+          assert.ok(words.authenticator.find.includes('JamboFinance'));
+          assert.ok(words.passkey.next.includes(signInCatalogs[locale].passkey));
+          const before = model.calls.length;
+          const selected = name => `[data-sign-in-method="${name}"]`;
+          await page.eval(selector => document.querySelector(selector).focus(), selected('savedCode') + ' summary');
+          await key(page, 'Enter', 'Enter', 13);
+          for (const name of methods) {
+            if (name !== 'savedCode') await click(page, selected(name) + ' summary');
+            const view = await page.eval(() => {
+              const open = [...document.querySelectorAll('[data-sign-in-method][open]')];
+              const target = open[0];
+              return {
+                open: open.map(row => row.dataset.signInMethod),
+                title: target?.querySelector('summary')?.textContent,
+                text: [...target?.querySelectorAll('p') ?? []].map(row => row.textContent),
+                links: [...target?.querySelectorAll('a') ?? []].map(link => link.getAttribute('href')),
+                fits: document.documentElement.scrollWidth <= innerWidth + 1
+                  && target?.querySelector('summary')?.getBoundingClientRect().height >= 44,
+              };
+            });
+            assert.deepEqual(view, { open: [name], title: words[name].title, text: [words[name].find, words[name].next],
+              links: name === 'noMethod' ? [] : ['/' + locale + '/sign-in'], fits: true });
+            if (name === 'savedCode' || name === 'noMethod') await recordScreenshot(current, 'sign-in-help-' + name);
+          }
+          for (const name of ['savedCode', 'noMethod']) {
+            const times = await page.eval(async selector => {
+              const node = document.querySelector(selector);
+              const paint = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+              const samples = [];
+              for (let index = 0; index < 20; index++) {
+                node.open = false;
+                await paint();
+                const started = window.performance.now();
+                node.querySelector('summary').click();
+                await paint();
+                if (!node.open || !node.querySelector('p').getClientRects().length) throw new Error('Recovery instructions hidden');
+                samples.push(window.performance.now() - started);
+              }
+              node.open = false;
+              return samples.sort((a, b) => a - b);
+            }, selected(name));
+            assert.equal(times.length, 20);
+            assert(times[18] < 2000);
+            receipt.flows.push({ name: 'Open recovery guidance', method: name, locale, width,
+              samples: times.length, failures: 0, p95Ms: times[18], maxMs: times[19] });
+          }
+          assert.equal(model.calls.length, before, 'Reading recovery guidance cannot start sign-in, mail or account actions.');
+        }
+
         async function assertLinkLayout(page, selector, labels, stacked) {
           const metrics = await page.eval(({ panel, selector }) => {
             const frame = document.querySelector(panel), bounds = frame.getBoundingClientRect();
@@ -19234,6 +19492,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             const helpRows = await assertLinkLayout(page, helpActions,
               [helpCatalogs[locale].getSupport, helpCatalogs[locale].backToSignIn], locale === 'sw' && width < 500);
             await recordScreenshot(current, 'sign-in-help-page');
+            await checkSavedMethods(current);
 
             await page.eval(locale => {
               const selector = document.querySelector('select.authentication-language');
@@ -19259,6 +19518,298 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           } finally { await current.close(); }
         }
       } else if (recoveryCodeOnly) {
+        async function checkSavedMethodsLink(page, locale, label) {
+          const selector = `#authentication-content a[href="/${locale}/get-help-signing-in"]`;
+          assert(await page.eval(({ selector, label }) => {
+            const links = document.querySelectorAll(selector);
+            const link = links[0], bounds = link?.getBoundingClientRect();
+            return links.length === 1 && link.textContent === label && link.target === '_blank'
+              && link.relList.contains('noopener') && link.relList.contains('noreferrer')
+              && link.referrerPolicy === 'no-referrer' && bounds.height >= 44
+              && bounds.left >= 0 && bounds.right <= innerWidth;
+          }, { selector, label }));
+          return selector;
+        }
+        for (const locale of ['en', 'sw']) for (const width of [360, 560]) {
+          const current = await scenario({ locale, width, height: 900, native: 'signed-out', reducedMotion: true });
+          const { page, model } = current;
+          model.state.recoveryLocale = locale;
+          const reset = JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication/reset-password', locale + '.json'), 'utf8'));
+          const request = JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication/forgot-password', locale + '.json'), 'utf8'));
+          const help = '.authentication-reset-help';
+          const submit = '#authentication-content form button[type="submit"]';
+          try {
+            await current.goto('/' + locale + '/forgot-password');
+            await waitFor(page, () => !!document.querySelector('input[name=email]'));
+            await page.eval(selector => document.querySelector(selector).focus(), help + ' summary');
+            await key(page, 'Enter', 'Enter', 13);
+            await waitFor(page, selector => document.querySelector(selector)?.open, help);
+            assert.equal(await page.eval(selector => document.querySelector(selector).innerText, help + ' p'), request.resetFirst);
+            if (width === 560) {
+              await recordScreenshot(current, 'reset-first');
+              // Compare the same guidance above the fields without another app setting.
+              await page.eval(selector => {
+                const node = document.querySelector(selector);
+                node.closest('form').prepend(node);
+              }, help);
+              await recordScreenshot(current, 'reset-guidance-first');
+              await page.eval(selector => {
+                const node = document.querySelector(selector);
+                node.closest('form').lastElementChild.before(node);
+              }, help);
+            }
+            const samples = await page.eval(async selector => {
+              const node = document.querySelector(selector);
+              const paint = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+              const times = [];
+              for (let index = 0; index < 20; index++) {
+                node.open = false;
+                await paint();
+                const start = window.performance.now();
+                node.querySelector('summary').click();
+                await paint();
+                if (!node.open || !node.querySelector('p').getClientRects().length) throw new Error('Hidden reset guidance.');
+                times.push(window.performance.now() - start);
+              }
+              return times.sort((a, b) => a - b);
+            }, help);
+            assert.deepEqual(model.calls, []);
+            await type(page, 'input[name=email]', email);
+            await click(page, submit);
+            await waitFor(page, text => document.querySelector('h1')?.textContent === text, request.receiptHeading);
+            assert.equal(await page.eval(() => document.querySelector('[role=status]')?.textContent), request.receipt);
+            await current.goto('/' + locale + '/reset-password');
+            await waitFor(page, () => !!document.querySelector('input[name=newPassword]'));
+            await type(page, 'input[name=newPassword]', password);
+            await type(page, 'input[name=confirmPassword]', password);
+            await click(page, submit);
+            await waitFor(page, text => document.querySelector('h1')?.textContent === text, reset.completedHeading);
+            assert.equal(await page.eval(selector => document.querySelector(selector).textContent, help + ' p'), reset.review);
+            assert(await page.eval(locale => !document.querySelector('input[type=password]')
+              && document.documentElement.scrollWidth <= innerWidth
+              && !!document.querySelector('#authentication-content a[href="/' + locale + '/sign-in"]'), locale));
+            if (width === 560) {
+              await recordScreenshot(current, 'reset-options');
+              await page.eval(selector => {
+                const section = document.querySelector(selector);
+                section.after(section.previousElementSibling);
+              }, help);
+              await recordScreenshot(current, 'reset-support-first');
+            }
+            await click(page, help + ' a');
+            await waitFor(page, locale => location.pathname === '/' + locale + '/support' && !location.search && !location.hash
+              && !!document.querySelector('[data-fixture-destination="support"]'), locale);
+            assert.deepEqual(model.calls.map(call => call.pathname), ['/api/auth/request-password-reset', '/api/auth/reset-password']);
+            receipt.flows.push({ name: 'Reset password before separate authenticator review', locale, width,
+              disclosure: { samples: samples.length, p95Ms: samples[18], maxMs: samples[19], failures: 0 } });
+          } finally { await current.close(); }
+        }
+        for (const locale of ['en', 'sw']) for (const entry of ['original-password', 'recovery']) {
+          const original = entry === 'original-password';
+          const next = '/dashboard/tax-filing-cases/' + id + '/intake?participant=spouse';
+          const width = original ? 560 : 360;
+          const current = await scenario({ locale, width, height: original ? 900 : 800,
+            native: original ? 'signed-out' : 'recovery', reducedMotion: true });
+          const { page, model } = current;
+          model.state.recoveryLocale = locale;
+          const messages = async family => JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication', family, locale + '.json'), 'utf8'));
+          const { native: common, recovery } = (await messages('shared')).Onboarding;
+          const challenge = await messages('challenge'), setup = await messages('authenticator-setup');
+          const root = '[data-authenticator-recovery]';
+          const submit = root + ' button[type="submit"]';
+          const emailCode = root + ' input[name=emailCode]', appCode = root + ' input[name=authenticatorCode]';
+          const enterPassword = async () => {
+            await waitFor(page, () => !!document.querySelector('input[name=email]:not(:disabled)'));
+            const retainedEmail = await page.eval(() => document.querySelector('input[name=email]').value);
+            if (retainedEmail) assert.equal(retainedEmail, email);
+            else await type(page, 'input[name=email]', email);
+            await type(page, 'input[name=currentPassword]', password);
+            await click(page, '#authentication-content form button[type=submit]');
+            await waitFor(page, () => !!document.querySelector('input[name=signInCode]') && location.pathname.endsWith('/challenge'));
+          };
+          const atStep = state => waitFor(page, state =>
+            document.querySelector('[data-authenticator-recovery]')?.dataset.authenticatorRecovery === state, state);
+          const times = {};
+          const advance = async state => {
+            await page.eval(selector => document.querySelector(selector).addEventListener('click', () => {
+              window.recoveryStarted = window.performance.now();
+            }, { once: true }), submit);
+            await click(page, submit);
+            await atStep(state);
+            times[state] = await page.eval(async () => {
+              await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+              return Math.round(window.performance.now() - window.recoveryStarted);
+            });
+          };
+          try {
+            await current.goto('/' + locale + '/sign-in?' + new URLSearchParams({ next }));
+            if (original) {
+              await waitFor(page, () => !!document.querySelector('input[name=email]'));
+              assert(await page.eval(locale => {
+                const link = document.querySelector('a[href="/' + locale + '/forgot-password"]');
+                return link?.target === '_blank' && link.relList.contains('noopener') && link.relList.contains('noreferrer');
+              }, locale));
+              await enterPassword();
+              const selector = await checkSavedMethodsLink(page, locale, recovery.findSavedMethods);
+              const sourceUrl = await page.eval(() => location.href);
+              const helpUrl = publicOrigin + '/' + locale + '/get-help-signing-in';
+              await click(page, selector);
+              const deadline = Date.now() + 15_000;
+              let tab;
+              while (!tab && Date.now() < deadline) {
+                const { targetInfos } = await browser.send('Target.getTargets');
+                tab = targetInfos.find(target => target.type === 'page' && target.url === helpUrl);
+                if (!tab) await delay(50);
+              }
+              assert(tab, 'Help must open in its own tab without sign-in or invitation details.');
+              try {
+                const { sessionId } = await browser.send('Target.attachToTarget', { targetId: tab.targetId, flatten: true });
+                const help = new Page(browser, tab.targetId, sessionId);
+                await waitFor(help, () => !!document.querySelector('[data-fixture-destination="get-help-signing-in"]'));
+                assert(await help.eval(() => window.opener === null && document.referrer === ''));
+              } finally { await browser.send('Target.closeTarget', { targetId: tab.targetId }); }
+              await page.send('Page.bringToFront');
+              await waitFor(page, url => location.href === url && !!document.querySelector('input[name=signInCode]:enabled'), sourceUrl);
+              assert.deepEqual(model.state.recoveryActions, []);
+              await clickText(page, '#authentication-content button', challenge.lostBoth);
+            }
+            await atStep('start');
+            assert.equal(await page.eval(() => !!document.querySelector('[data-authenticator-recovery] a[target="_blank"]')), false);
+            assert.deepEqual(model.state.recoveryActions, []);
+            await advance('sent');
+            assert.deepEqual(model.state.recoveryActions, ['send']);
+            assert(await page.eval(root => !!document.querySelector(root + ' form button.authentication-secondary-link:disabled'), root));
+            if (original) {
+              await recordScreenshot(current, 'recovery-focus');
+              // The second illustration adds a progress summary to the same
+              // rendered form. It introduces no product setting or extra action.
+              await page.eval(labels => {
+                const progress = document.createElement('ol');
+                progress.style.cssText = 'display:flex;gap:.5rem;list-style:none;padding:0;margin:0';
+                labels.forEach((label, index) => {
+                  const item = document.createElement('li');
+                  item.textContent = label;
+                  if (index === 1) item.setAttribute('aria-current', 'step');
+                  item.style.cssText = 'flex:1;min-width:0;padding:.35rem 0;font-size:.875rem;border-top:3px solid '
+                    + (index === 2 ? 'var(--authentication-panel-border)' : 'var(--primary)')
+                    + (index === 1 ? ';font-weight:600;color:var(--primary)' : '');
+                  progress.append(item);
+                });
+                document.querySelector('[data-authenticator-recovery]').prepend(progress);
+              }, locale === 'en' ? ['1. Request code', '2. Verify email', '3. Connect app']
+                : ['1. Omba msimbo', '2. Thibitisha barua pepe', '3. Unganisha programu']);
+              await recordScreenshot(current, 'recovery-progress');
+              await page.eval(() => document.querySelector('[data-authenticator-recovery] > ol').remove());
+            }
+            await type(page, emailCode, '000000');
+            await type(page, root + ' input[name=currentPassword]', password);
+            await click(page, submit);
+            await waitFor(page, selector => document.activeElement === document.querySelector(selector)
+              && document.activeElement.getAttribute('aria-invalid') === 'true', emailCode);
+            await page.eval(selector => document.querySelector(selector).select(), emailCode);
+            await page.send('Input.insertText', { text: '246810' });
+            await advance('setup');
+            assert(await page.eval(() => !!document.querySelector('.authentication-qr svg') && !document.querySelector('input[name=emailCode]')));
+            await clickText(page, root + ' button', setup.showManual);
+            await waitFor(page, () => !!document.querySelector('.authentication-setup-key'));
+            const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', background: false });
+            try {
+              await waitFor(page, () => document.visibilityState === 'hidden' && !document.querySelector('.authentication-setup-key'));
+              await page.send('Page.bringToFront');
+              await waitFor(page, selector => !!document.querySelector(selector), appCode);
+              assert(await page.eval(() => !document.querySelector('.authentication-setup-key,.authentication-qr')));
+            } finally { await browser.send('Target.closeTarget', { targetId }); }
+            await type(page, appCode, '000000');
+            await click(page, submit);
+            await waitFor(page, selector => document.activeElement === document.querySelector(selector)
+              && document.activeElement.getAttribute('aria-invalid') === 'true', appCode);
+            await page.eval(selector => document.querySelector(selector).select(), appCode);
+            await page.send('Input.insertText', { text: model.state.capturedCode });
+            await advance('completed');
+            assert.deepEqual(model.state.recoveryActions, ['send', 'begin', 'begin', 'confirm', 'confirm']);
+            assert.equal(current.navigations.includes('/' + locale + '/dashboard'), false);
+            await clickText(page, root + ' button', common.continueToSignIn);
+            await waitFor(page, next => location.pathname.endsWith('/sign-in') && !!document.querySelector('input[name=email]')
+              && !!document.querySelector('[data-sign-in-method]') && new URLSearchParams(location.search).get('next') === next, next);
+            await enterPassword();
+            await type(page, 'input[name=signInCode]', model.state.capturedCode);
+            await click(page, '#authentication-content form button[type=submit]');
+            await waitFor(page, next => location.pathname.endsWith('/recovery-codes')
+              && new URLSearchParams(location.search).get('next') === next, next);
+            assert.equal(current.navigations.includes('/' + locale + '/dashboard'), false);
+            assert(await page.eval(() => [localStorage, sessionStorage].every(storage =>
+              Object.keys(storage).every(key => !/otpauth|246810|synthetic-account|synthetic-old-session|Synthetic-Browser/i.test(storage.getItem(key))))));
+            receipt.flows.push({ name: 'Self-service recovery, app switch, fresh sign-in and new recovery codes required',
+              locale, entry, width, timesMs: times });
+            // One refusal per profile, without polling, mailing or creating a session.
+            model.state.native = 'recovery';
+            const refusal = original ? (locale === 'en' ? 'limited' : 'sendUncertain') : (locale === 'en' ? 'denied' : 'expired');
+            model.state.recoveryFailure = refusal === 'expired' ? { status: 200, value: { state: 'expired' } }
+              : { status: refusal === 'limited' ? 429 : refusal === 'denied' ? 403 : 503, value: {} };
+            await current.goto('/' + locale + '/sign-in');
+            await atStep('start');
+            await click(page, submit);
+            if (original) {
+              await waitFor(page, message => document.querySelector('[data-authenticator-recovery] [role=alert]')?.textContent === message,
+                recovery[refusal]);
+              assert(await page.eval(selector => document.querySelector(selector).disabled, submit));
+            } else await atStep(refusal);
+            assert.equal(model.state.recoveryActions.length, 6);
+            assert.equal(await page.eval(() => !!document.querySelector('[data-authenticator-recovery] a[target="_blank"]')), false);
+            receipt.flows.push({ name: 'Self-service recovery refusal', locale, width, refusal });
+            if (refusal === 'denied') {
+              assert.equal(await page.eval(selector => document.querySelector(selector + ' h1').textContent, root), recovery.denied);
+            }
+            if (original) {
+              // The same refusal covers a reset password and other unavailable
+              // challenges. Explain the rule without inferring account history.
+              const samples = [];
+              const supportSelector = root + ' a[href="/' + locale + '/support"]';
+              for (let attempt = 0; attempt < 20; attempt++) {
+                model.state.native = 'signed-out';
+                model.state.pendingChallenge = false;
+                model.state.recoveryFailure = { status: 403, value: { code: 'RECOVERY_UNAVAILABLE' } };
+                const before = model.state.recoveryActions.length;
+                await current.goto('/' + locale + '/sign-in?' + new URLSearchParams({ next }));
+                await enterPassword();
+                await clickText(page, '#authentication-content button', challenge.lostBoth);
+                await atStep('start');
+                assert.equal(model.state.recoveryActions.length, before);
+                assert(await page.eval(({ root, hint, supportSelector }) =>
+                  document.querySelector(root + ' header p').textContent === hint && !!document.querySelector(supportSelector),
+                  { root, hint: recovery.lostHint, supportSelector }));
+                if (!attempt) await recordScreenshot(current, 'recovery-before-request');
+                await advance('denied');
+                samples.push(times.denied);
+                if (!attempt) await checkSavedMethodsLink(page, locale, recovery.findSavedMethods);
+                assert.deepEqual(model.state.recoveryActions.slice(before), ['send']);
+                assert.deepEqual(await page.eval(({ root, supportSelector }) => {
+                  const panel = document.querySelector(root), action = document.querySelector(supportSelector);
+                  return { heading: document.activeElement?.textContent, hint: panel.querySelector('header p').textContent,
+                    guidance: panel.querySelector(':scope > p')?.textContent, action: action?.textContent,
+                    primary: action?.dataset.jamboFinanceButtonAppearance, links: document.querySelectorAll('#authentication-content a').length,
+                    submit: !!panel.querySelector('form'), fits: document.documentElement.scrollWidth <= innerWidth };
+                }, { root, supportSelector }), { heading: recovery.supportNeeded, hint: recovery.supportNeededHint,
+                  guidance: recovery.supportSteps, action: recovery.openSupport, primary: 'primary', links: 2, submit: false, fits: true });
+              }
+              await recordScreenshot(current, 'recovery-support');
+              // Illustrate a stacked alternative without adding a product toggle.
+              await page.eval(selector => { document.querySelector(selector + ' .authentication-actions').style.display = 'grid'; }, root);
+              await recordScreenshot(current, 'recovery-support-stacked');
+              await page.eval(selector => { document.querySelector(selector + ' .authentication-actions').style.removeProperty('display'); }, root);
+              const beforeNavigation = model.calls.length;
+              await key(page, 'Tab', 'Tab', 9);
+              assert(await page.eval(selector => document.activeElement === document.querySelector(selector), supportSelector));
+              await key(page, 'Enter', 'Enter', 13);
+              await waitFor(page, locale => location.pathname === '/' + locale + '/support' && !location.search && !location.hash
+                && !!document.querySelector('[data-fixture-destination="support"]'), locale);
+              assert.equal(model.calls.length, beforeNavigation);
+              samples.sort((a, b) => a - b);
+              receipt.flows.push({ name: 'Original password refusal to Support', locale, width,
+                samples: samples.length, p95Ms: samples[18], maxMs: samples[19], failures: 0 });
+            }
+          } finally { await current.close(); }
+        }
         for (const [locale, width, height] of [
           ['en', 1280, 900], ['en', 360, 760], ['sw', 1280, 900], ['sw', 360, 760],
         ]) {
@@ -19266,7 +19817,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           const { page, model } = current;
           const messages = async (family) => JSON.parse(await readFile(path.join(app, 'message-catalogs', family, `${locale}.json`), 'utf8'));
           const challenge = await messages('authentication/challenge');
-          const common = (await messages('authentication/shared')).Onboarding.native;
+          const { native: common, recovery } = (await messages('authentication/shared')).Onboarding;
           const support = await messages('general-support/entry');
           const panel = '#authentication-content', form = panel + ' form';
           const code = `${form} input[name="signInCode"]`;
@@ -19488,6 +20039,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             await current.goto(`/${locale}/sign-in?next=%2Fdashboard`);
             await passwordChallenge();
             await recordScreenshot(current, 'authenticator-entry-hint');
+            await checkSavedMethodsLink(page, locale, recovery.findSavedMethods);
             assert.equal(await page.eval(selector => !!document.querySelector(selector), guidance), false);
             await clickText(page, `${form} button`, challenge.useRecovery);
             await waitFor(page, selector => !!document.querySelector(selector), guidance);
@@ -19536,7 +20088,8 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             await submitCode(model.recoveryCode);
             await waitFor(page, ({ locale, heading }) => location.pathname === `/${locale}/sign-in`
               && document.querySelector('[data-restricted-recovery] h1')?.textContent === heading,
-            { locale, heading: common.recoveryCodeAccepted });
+            { locale, heading: recovery.start });
+            assert.deepEqual(model.state.recoveryActions, [], 'Opening recovery must not send an email.');
             assert.equal(await inAuth('sign-in', '/dashboard'), true);
             assert.equal(callsTo(recoveryEndpoint), 2);
             assert.equal(current.navigations.includes(`/${locale}/dashboard`), false);

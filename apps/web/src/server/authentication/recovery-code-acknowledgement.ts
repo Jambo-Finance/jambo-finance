@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, eq, exists, gt, isNull, sql } from 'drizzle-orm';
+import { and, eq, exists, gt, isNull, ne, sql } from 'drizzle-orm';
 import type { RecoveryCodeAcknowledgement } from '../../features/authentication/contracts';
 import { session, twoFactor, user } from '../../database/authentication';
 import { getDatabase } from '../database';
@@ -66,6 +66,9 @@ export async function acknowledgeRecoveryCodes(
         const currentBatch = and(
           eq(user.id, current.userId),
           eq(user.recoveryCodesVersion, recoveryCodesVersion),
+          // Support recovery leaves an empty batch marked with the new
+          // authenticator generation. Only native regeneration can replace it.
+          ne(user.authenticatorVersion, user.recoveryCodesVersion),
           exists(
             transaction
               .select({ id: twoFactor.id })

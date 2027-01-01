@@ -214,6 +214,7 @@ const webSuites = {
       'browser-guest-flows': { label: 'Guest support flows in the browser', args: ['--browser', 'guest', '--run', '--flows-only'] },
       'browser-guest': { label: 'Guest support browser', args: ['--browser', 'guest'] },
       'browser-signed-in': { label: 'Signed-in support browser', args: ['--browser', 'signed-in'] },
+      'browser-hosted-review': { label: 'Production founder review and editable draft with fictional responses', args: ['--browser', 'signed-in', '--run', '--flows-only', '--hosted-review'] },
       'browser-phone-reopen': { label: 'Customer reopens a support ticket on a phone', args: ['--browser', 'phone-reopen'] },
     },
   },
@@ -405,6 +406,7 @@ const webSuites = {
     sections: {
       'signed-in': 'Signed-in service',
       guest: 'Guest service',
+      'self-recovery': 'Self-service authenticator recovery',
       'base-schema': 'Base schema',
       'guest-schema': 'Guest schema',
       delivery: 'Delivery',

@@ -235,8 +235,8 @@ async function runSupportPageChecks() {
             assert.ok(html.includes(words.forgot) && html.includes(words.resetFirst) && html.includes(words.scope));
             assert.ok(html.indexOf(words.resetFirst) < html.indexOf(words.scope));
             assert.equal((html.match(/href="\/sign-in"/g) ?? []).length, 1);
-            assert.equal((html.match(/<li>/g) ?? []).length, 3);
-            for (const method of [words.intro, words.passkey, words.savedCode, words.authenticator, words.signIn]) {
+            assert.equal((html.match(/<li>/g) ?? []).length, 4);
+            for (const method of [words.intro, words.passkey, words.savedCode, words.authenticator, words.originalPassword, words.signIn]) {
               assert.ok(html.includes(render(React.Fragment, { children: method })));
             }
             assert.doesNotMatch(html, /<(?:input|form|button)\b|\?next=|\/api\//);
@@ -278,8 +278,8 @@ async function runSupportPageChecks() {
           assert.ok(waiting.indexOf(copy.reset) < waiting.indexOf(copy.waiting));
           assert.doesNotMatch(waiting, /<(?:input|form)\b/);
         }
-        assert.match(issueSubjects.en.selfService.savedCode, /alone won’t give you access/);
-        assert.equal('originalPassword' in issueSubjects.en.selfService, false);
+        assert.match(issueSubjects.en.selfService.savedCode, /one unused code.*account email.*new authenticator/);
+        assert.match(issueSubjects.en.selfService.originalPassword, /original, unchanged password.*verified account email.*reset password cannot use/s);
         assert.match(issueSubjects.en.selfService.scope, /opens one request only.*does not sign you in/s);
       });
 
@@ -320,6 +320,9 @@ async function runSupportPageChecks() {
         dependencies['./recovery-panel'] = await loadSupportPresentation('recovery-panel', dependencies);
         const ordinaryRecovery = await loadSupportPresentation('recovery-panel', dependencies, '', 'production');
         const { TicketDetail, CreateRequest } = await loadSupportPresentation('pages', dependencies, '\nexport { TicketDetail, CreateRequest };');
+        const { TicketDetail: HostedTicketDetail } = await loadSupportPresentation('pages', {
+          ...dependencies, './recovery-panel': ordinaryRecovery,
+        }, '\nexport { TicketDetail };', 'production');
         const { GuestThread } = await loadSupportPresentation('guest-pages', dependencies, '\nexport { GuestThread };');
         const { GuestThread: OrdinaryGuestThread } = await loadSupportPresentation('guest-pages', {
           ...dependencies, './recovery-panel': ordinaryRecovery,
@@ -429,7 +432,30 @@ async function runSupportPageChecks() {
           assert.match(blockedFounder, /href="\/staff\/work\/general-support"[^>]*aria-disabled="true"/);
           assert.ok(founder.includes(`disabled="">${recoveryWords[locale].approve}</button>`));
           assert.equal(render(dependencies['./recovery-panel'].FounderRecoveryPanel, { binding, ticket: { ...recoveryTicket, issue: undefined, category: 'lostAuthenticator' }, locale, disabled: false }), '');
-          assert.equal(render(ordinaryRecovery.FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: false }), '');
+          const hostedFounder = render(ordinaryRecovery.FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: false, draftReply: unused });
+          assert.ok(hostedFounder.includes(recoveryWords[locale].reviewGuidance) && hostedFounder.includes(recoveryWords[locale].contactExample));
+          assert.ok(hostedFounder.includes(recoveryWords[locale].keepOpen) && hostedFounder.includes(recoveryWords[locale].draftReply));
+          assert.ok(hostedFounder.includes(`<button type="button">${recoveryWords[locale].draftReply}</button>`));
+          assert.match(hostedFounder, /href="\/staff\/work\/general-support"/);
+          assert.doesNotMatch(hostedFounder, /<form\b|type="checkbox"|support-recovery-evidence/);
+          assert.ok(!hostedFounder.includes(recoveryWords[locale].approve) && !hostedFounder.includes(recoveryWords[locale].haveEvidence));
+          const hostedStaff = render(HostedTicketDetail, { ...props, state: { ...staffState, view: { ...staffState.view, ticket: recoveryTicket } } });
+          assert.ok(hostedStaff.includes(recoveryWords[locale].reviewGuidance));
+          assert.ok(!hostedStaff.includes(recoveryWords[locale].draftReply) && !hostedStaff.includes(recoveryWords[locale].approve));
+          const hostedAssigned = render(HostedTicketDetail, { ...props, state: { ...state, view: { ...state.view, ticket: recoveryTicket } } });
+          assert.ok(hostedAssigned.includes(recoveryWords[locale].reviewGuidance) && hostedAssigned.includes(recoveryWords[locale].draftReply));
+          assert.ok(!hostedAssigned.includes(recoveryWords[locale].approve));
+          const existingDraft = render(ordinaryRecovery.FounderRecoveryPanel, { binding, ticket: recoveryTicket, locale, disabled: false, draftReply: unused, replyStarted: true });
+          assert.ok(existingDraft.includes(recoveryWords[locale].draftExists));
+          assert.ok(existingDraft.includes(`<button type="button" disabled="">${recoveryWords[locale].draftReply}</button>`));
+          for (const [viewer, record] of [
+            [{ ...binding, userId: 'other' }, recoveryTicket],
+            [{ ...binding, manageAccess: false }, recoveryTicket],
+            [binding, { ...recoveryTicket, assignee: null }],
+            [binding, { ...recoveryTicket, status: 'resolved' }],
+            [binding, { ...recoveryTicket, issue: undefined, category: 'lostAuthenticator' }],
+            [binding, { ...recoveryTicket, issue: undefined, category: 'lostEmail' }],
+          ]) assert.equal(render(ordinaryRecovery.FounderRecoveryPanel, { binding: viewer, ticket: record, locale, disabled: false, draftReply: unused }), '');
         }
       });
 
@@ -2484,6 +2510,9 @@ async function runSupportHttpChecks() {
 }
 
 async function runSupportDatabaseChecks() {
+  test('Self-service authenticator recovery', { timeout: 180000 }, async t => {
+    await (await import('../database/general-support-fixture.mjs')).exerciseSelfServiceRecovery(t);
+  });
   const { buildGeneralSupportMailGrantStatements } = await import('../../scripts/general-support-mail-permissions.mjs');
   const { buildGeneralSupportGrantStatements, generalSupportRuntimeTables } = await import('../../scripts/general-support-permissions.mjs');
   const { buildNeonRuntimeGrantStatements } = await import('../../scripts/neon-runtime-profile.mjs');
@@ -6263,7 +6292,7 @@ async function runSupportDatabaseChecks() {
 async function press(page, key, windowsVirtualKeyCode) {
   for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', {
     type, key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode,
-    ...(type === 'keyDown' && !['Tab','Escape'].includes(key) ? { text: key === 'Enter' ? '\r' : key } : {}),
+    ...(type === 'keyDown' && !['Tab','Escape','Backspace'].includes(key) ? { text: key === 'Enter' ? '\r' : key } : {}),
   });
 }
 
@@ -7270,6 +7299,8 @@ export default async function Page({params}:{params:Promise<{locale:string}>}){c
 }
 
 async function runSignedInSupportBrowser(args, startWorkspaceHost) {
+  const hostedReview = args.includes('--hosted-review');
+  if (hostedReview) assert.ok(args.includes('--flows-only') && !args.includes('--performance') && !args.includes('--screens-only'));
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
 
   const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -8128,7 +8159,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
           } finally { await current.close(); }
         }
       }
-      if (!timing && !args.includes('--screens-only')) {
+      if (!timing && !args.includes('--screens-only') && !hostedReview) {
         for (const [locale, width, height] of [['sw',320,740], ['en',390,844], ['sw',768,1024], ['en',1440,900]]) {
           const current = await scenario({ role: 'client', width, height, theme: locale === 'en' ? 'light' : 'dark' });
           const { page } = current;
@@ -8173,8 +8204,12 @@ export default async function Layout({children,params}:{children:ReactNode;param
               warmAttempts: timings.length, medianMs: (timings[9] + timings[10])/2, p95Ms: timings[18], maxMs: timings[19], failures: 0 });
           } finally { await current.close(); }
         }
-        // Use the actual assigned ticket and composer. A draft can never be an approval or a write.
-        for (const [locale, width, height] of [['en',390,844], ['sw',768,1024], ['sw',1440,900]]) {
+      }
+      if (!timing && !args.includes('--screens-only')) {
+        // The hosted build has a draft and no practice approval controls.
+        const profiles = hostedReview ? [['en',390,844], ['en',1440,900], ['sw',390,844], ['sw',1440,900]]
+          : [['en',390,844], ['sw',768,1024], ['sw',1440,900]];
+        for (const [locale, width, height] of profiles) {
           const current = await scenario({ role: 'admin', width, height, theme: locale === 'en' ? 'light' : 'dark' });
           const { page, model } = current;
           const words = JSON.parse(await readFile(path.join(app, 'message-catalogs/general-support/recovery', locale+'.json'), 'utf8'));
@@ -8193,6 +8228,38 @@ export default async function Layout({children,params}:{children:ReactNode;param
             const filename = 'founder-'+locale+'-'+width+'.png';
             await page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
             receipt.flowScreenshots.push(filename);
+            if (hostedReview) {
+              assert.equal(await page.eval(words => {
+                const panel = document.querySelector('.support-founder-review');
+                return panel.getAttribute('aria-label') === words.reviewTitle && panel.textContent.includes(words.reviewGuidance)
+                  && !panel.querySelector('form, .support-recovery-evidence, input, button[type=submit]')
+                  && document.documentElement.scrollWidth <= innerWidth;
+              }, words), true);
+              const samples = [];
+              for (let i = 0; i < 20; i++) {
+                await waitFor(page, usable, draft);
+                const start = performance.now();
+                await click(page, draft);
+                await waitFor(page, ({ reply, text }) => document.activeElement === document.querySelector(reply)
+                  && document.activeElement.value === text && !document.activeElement.readOnly, { reply, text: words.safetyReply });
+                samples.push(performance.now() - start);
+                assert.equal(await page.eval(selector => document.querySelector(selector).disabled, draft), true);
+                if (i < 19) {
+                  await page.eval(selector => document.querySelector(selector).select(), reply);
+                  await press(page, 'Backspace', 8);
+                  await waitFor(page, selector => document.querySelector(selector).value === '', reply);
+                }
+              }
+              await type(page, reply, 'Edited fictional reply');
+              assert.equal(await page.eval(selector => document.querySelector(selector).disabled, draft), true);
+              assert.equal(await page.eval(selector => document.querySelector(selector).value, reply), 'Edited fictional reply');
+              assert.equal(model.writeBodies.length, 0);
+              assert.equal(request.status, 'open');
+              samples.sort((a,b) => a-b);
+              receipt.flows.push({ name: 'Production founder draft remains editable without approval or sending', locale, width,
+                action: 'Draft to focused editable reply', warmAttempts: samples.length, p95Ms: samples[18], maxMs: samples[19], failures: 0 });
+              continue;
+            }
             const timings = await page.eval(async () => {
               const times = [], details = document.querySelector('.support-work-dates');
               for (let i = 0; i < 20; i++) {
@@ -8223,6 +8290,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
             receipt.flows.push({ name: 'Assigned founder keeps request open, drafts without sending or carrying evidence, keeps edited text', locale, width, action: 'Open ticket actions', warmAttempts: timings.length, medianMs: (timings[9] + timings[10]) / 2, p95Ms: timings[18], maxMs: timings[19], failures: 0 });
           } finally { await current.close(); }
         }
+      }
+      if (!timing && !args.includes('--screens-only') && !hostedReview) {
         for (const [width, height, theme] of [[1440, 900, 'light'], [390, 844, 'dark']]) {
           const desk = await scenario({ width, height, theme, caseConversations: true });
           const surface = '[data-workspace-work-surface]';
@@ -8825,7 +8894,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
     process.stdout.write('General support synthetic browser source prepared. No Next or Chrome process started.\n');
     process.stdout.write('After the coordinated window release: ./node_modules/.bin/node apps/web/tests/browser/support.test.mjs --browser signed-in --run\n');
     process.stdout.write('For matched browser timings add --performance [--performance-samples=20].\n');
-  } else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run });
+  } else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run, productionFixture: hostedReview });
 }
 
 /** One remaining sprint handoff. Setup uses native services; only reopening and

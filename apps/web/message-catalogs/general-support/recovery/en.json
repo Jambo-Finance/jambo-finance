@@ -40,6 +40,8 @@
   "processing": "Checking…",
   "contactExample": "For example, use a phone number verified and recorded before this request through an existing authorized record. A new number supplied in this ticket is not independent proof. Never ask for passwords, codes or ID photos here.",
   "verifySeparately": "Verify identity separately",
+  "reviewTitle": "Review sign-in request",
+  "reviewGuidance": "Keep this request open and guide the requester to a supported sign-in method. This screen cannot approve an authenticator replacement or grant access to the account.",
   "trustedContact": "What counts as a trusted contact?",
   "haveEvidence": "I have independent evidence",
   "noContact": "No trusted contact is shown. Leave this open unless you can verify the person through a contact confirmed before this request, outside their email.",

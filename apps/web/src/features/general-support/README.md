@@ -35,6 +35,13 @@ Staff access. The support proof key and mail delivery key have separate roles.
 See the [guest API](../../../src/app/api/general-support/guest/route.ts) and
 [guest proof and delivery checks](../../../tests/database/README.md).
 
+For an open guest request marked by the server as a lost authenticator,
+the assigned founder can draft a reply for review. The hosted page has
+no approval control. An email code for a ticket cannot restore sign-in.
+Use the [account recovery guide](../authentication/authentication-guide.md#restricted-recovery-code-sign-in)
+for the two customer options. When both are unavailable, keep the
+request open. Never request passwords or codes in Support.
+
 ### Staff email, Next actions and desktop notifications
 
 Portal requests appear in Work. Staff can opt in to browser notifications in
@@ -120,10 +127,14 @@ owns the requests, screenshots, setup corrections and cleanup.
 
 ```sh
 pnpm test support browser-signed-in --run --performance --performance-samples=20
+pnpm test support browser-hosted-review
 pnpm test support browser-guest --run --performance --performance-samples=20
 ```
 
-These browser fixtures use synthetic responses. Native handler timing uses
+These browser fixtures use synthetic responses. The hosted review check
+builds a temporary production app and uses local Chrome to check that
+founder drafts stay editable in both languages without approving or
+sending anything. Native handler timing uses
 `JAMBO_SUPPORT_NATIVE_PERFORMANCE=1 pnpm test support-db signed-in` with
 disposable PostgreSQL. The project [timing contract](../../../../../docs/JAMBO_FINANCE_REQUIREMENTS.md#interactive-response-time)
 defines matched warm cohorts. That contract and the receipts below belong to

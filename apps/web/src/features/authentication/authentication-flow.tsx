@@ -11,6 +11,7 @@ import { AuthenticationFlowProvider } from './flow-provider';
 import { OnboardingScreenContent } from './screens';
 import { AuthenticationFormSkeleton } from './form-skeleton';
 import { hasRecoveryCodeSession } from './reauthentication-state';
+import { AuthenticatorRecovery } from './authenticator-recovery';
 
 export type AuthenticationFlowProps = {
   locale: Locale;
@@ -72,6 +73,7 @@ export function AuthenticationContent({
   completeAutomatically = false,
   recoveryHelp,
   routedSignIn = false,
+  preserveInvitation,
   emailDefault,
 }: {
   locale: Locale;
@@ -80,11 +82,13 @@ export function AuthenticationContent({
   completeAutomatically?: boolean;
   recoveryHelp?: ReactNode;
   routedSignIn?: boolean;
+  preserveInvitation?: boolean;
   emailDefault?: string;
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
   const [logoutError, setLogoutError] = useState('');
+  const [recoverFromPassword, setRecoverFromPassword] = useState(false);
   const content = useRef<HTMLDivElement>(null);
   const [admittedHeight, setAdmittedHeight] = useState(0);
   const screen = native?.screen;
@@ -95,18 +99,20 @@ export function AuthenticationContent({
     && native.emailVerification === 'verified-pending-status' && native.status.state === 'signed-out';
   const concealed = native?.foregroundPending && native.status.state === 'authenticated' && !native.reauthenticating;
   const restrictedRecovery = !native?.reauthenticating && hasRecoveryCodeSession(native?.status);
+  const passwordChallenge = screen === 'challenge' && native?.challengePending === true;
+  const recoveryOpen = restrictedRecovery || (passwordChallenge && recoverFromPassword);
   useEffect(() => {
     if (!loading && !concealed && (document.activeElement === document.body || content.current?.contains(document.activeElement))) {
       content.current?.querySelector('h1')?.focus({ preventScroll: true });
     }
-  }, [screen, loading, concealed, logoutUnconfirmed, unavailable, restrictedRecovery, verificationPending]);
+  }, [screen, loading, concealed, logoutUnconfirmed, unavailable, recoveryOpen, verificationPending]);
   useLayoutEffect(() => {
     const surface = content.current;
     if (!surface || loading || concealed || unavailable || logoutUnconfirmed) return;
     const observer = new ResizeObserver(() => setAdmittedHeight(surface.getBoundingClientRect().height));
     observer.observe(surface);
     return () => observer.disconnect();
-  }, [screen, loading, concealed, unavailable, logoutUnconfirmed, restrictedRecovery]);
+  }, [screen, loading, concealed, unavailable, logoutUnconfirmed, recoveryOpen]);
   if (!native) throw new Error('Native onboarding requires its provider.');
   const signInSupport = routedSignIn ? recoveryHelp : undefined;
   const withSignInSupport = (panel: ReactNode) => signInSupport ? <>{panel}{signInSupport}</> : panel;
@@ -140,6 +146,25 @@ export function AuthenticationContent({
         </div>
       </div>
     );
+  if (recoveryOpen && !native.loading && !native.unavailable) {
+    const viewer = restrictedRecovery && native.status.state === 'authenticated'
+      ? { userId: native.status.account.id, sessionId: native.status.session.id } : null;
+    return <div ref={content} data-restricted-recovery={viewer ? '' : undefined}>
+      {native.foregroundPending && <AuthenticationFormSkeleton status={common('native.checkingSetup')} />}
+      <NextIntlClientProvider locale={locale} timeZone='UTC'
+        messages={{ Common: messages.common, Page: messages.pages['authenticator-setup'] }}>
+        <AuthenticatorRecovery key={viewer ? JSON.stringify(viewer) : 'original-password'} locale={locale} recoveryHelp={recoveryHelp}
+          concealed={!!native.foregroundPending} busy={native.busy}
+          proof={viewer ? { expectedViewer: viewer } : { mode: 'original-password' }}
+          onSignIn={completed => {
+            setRecoverFromPassword(false);
+            if (!viewer) native.navigate('sign-in');
+            else if (completed) void native.refresh();
+            else signOutForSignIn();
+          }} />
+      </NextIntlClientProvider>
+    </div>;
+  }
   if (native.loading || concealed) {
     const fields = native.screen === 'registration' ? 4
       : native.screen === 'challenge' || native.screen === 'email-verification' ? 1 : 2;
@@ -158,16 +183,6 @@ export function AuthenticationContent({
           {common('native.unavailable')}
         </p>
         <NativeSessionControls />
-      </div>
-    );
-  if (restrictedRecovery)
-    return withSignInSupport(
-      <div ref={content} className='authentication-form' aria-busy={native.busy} data-restricted-recovery=''>
-        <h1 tabIndex={-1} className='authentication-heading'>{common('native.recoveryCodeAccepted')}</h1>
-        <p className='authentication-description'>{common('native.recoveryCodeDescription')}</p>
-        <div className='authentication-actions'>
-          <Button disabled={native.busy} onClick={signOutForSignIn}>{common('native.signInAnotherWay')}</Button>
-        </div>
       </div>
     );
   if (native.screen === 'setup-complete' && completeAutomatically)
@@ -191,6 +206,8 @@ export function AuthenticationContent({
     >
       <div ref={content} aria-busy={native.busy}>
         <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation}
+          preserveInvitation={preserveInvitation}
+          onLostAuthenticator={passwordChallenge ? () => setRecoverFromPassword(true) : undefined}
           recoveryHelp={recoveryHelp} routedSignIn={routedSignIn} emailDefault={emailDefault} />
         {!verificationPending && <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />

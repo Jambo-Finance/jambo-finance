@@ -106,15 +106,27 @@ function PasswordResetForm({ page, origin, locale, token = null }: Omit<Password
   const headingKey = state === 'requested' ? 'receiptHeading' : state === 'complete' ? 'completedHeading'
     : state === 'invalid' ? 'invalidHeading' : 'heading';
   const signIn = <Link href='/sign-in'>{t('backSignIn')}</Link>;
+  const lostAuthenticator = page === 'forgot-password' && <details className='authentication-reset-help'>
+    <summary>{t('lostAuthenticator')}</summary>
+    <p>{t('resetFirst')}</p>
+  </details>;
   return <>
     <h1 ref={heading} tabIndex={-1} className='authentication-heading'>{t(headingKey)}</h1>
-    {state === 'requested' ? <div className='authentication-form'>
+    {state === 'requested' ? <div className='authentication-form authentication-sign-in-help'>
       <p role='status' className='authentication-description'>{t('receipt')}</p>
+      {lostAuthenticator}
       <div className='authentication-actions'><Button asChild>{signIn}</Button>
         <Button type='button' variant='secondary' onClick={() => { setState('editing'); setFailure(''); }}>{t('requestAnother')}</Button></div>
-    </div> : state === 'complete' ? <div className='authentication-form'>
+    </div> : state === 'complete' ? <div className='authentication-form authentication-sign-in-help'>
       <p role='status' className='authentication-description'>{t('completed')}</p>
       <div className='authentication-actions'><Button asChild>{signIn}</Button></div>
+      <section className='authentication-reset-help' aria-labelledby='reset-review-heading'>
+        <h2 id='reset-review-heading'>{t('lostAuthenticator')}</h2>
+        <p>{t('review')}</p>
+        <Link href='/support' prefetch={false} replace className='authentication-secondary-link'>
+          {t('openSupport')}
+        </Link>
+      </section>
     </div> : state === 'invalid' || state === 'uncertain' ? <div className='authentication-form'>
       <p role='alert' className='authentication-status' data-tone='error'>{t(state === 'invalid' ? 'invalidLink' : 'resetUnconfirmed')}</p>
       <div className='authentication-actions'><Button asChild><Link href='/forgot-password'>{t('requestAnother')}</Link></Button>
@@ -141,6 +153,7 @@ function PasswordResetForm({ page, origin, locale, token = null }: Omit<Password
         {failure && !['passwordTooShort', 'passwordTooLong'].includes(failure)
           && <p role='alert' className='authentication-status' data-tone='error'>{t(failure)}</p>}
         <div className='authentication-actions'><Button type='submit' disabled={pending || Boolean(retryAt)}>{t(pending ? 'pending' : 'submit')}</Button></div>
+        {lostAuthenticator}
         <div className='authentication-actions'><Link href='/sign-in' className='authentication-secondary-link'>{t('backSignIn')}</Link></div>
       </form>
     </>}

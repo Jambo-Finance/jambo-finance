@@ -6,6 +6,14 @@
   "intro": "Nenosiri la akaunti yako ya Jambo Finance limebadilishwa.",
   "cta": "Kagua usalama wa akaunti",
   "advisory": "Ikiwa hukufanya mabadiliko haya, angalia njia za kurejesha akaunti yako. Usitume nenosiri au misimbo ya uthibitishaji kwa barua pepe.",
+  "authenticatorChanged": {
+    "subject": "Programu yako ya uthibitishaji imebadilishwa | Jambo Finance",
+    "preheader": "Wasiliana na timu ya usaidizi mara moja ikiwa hukufanya mabadiliko haya.",
+    "heading": "Programu yako ya uthibitishaji imebadilishwa",
+    "intro": "Programu mpya ya uthibitishaji imechukua nafasi ya ile uliyotumia kuingia kwenye akaunti yako ya Jambo Finance.",
+    "cta": "Wasiliana na timu ya usaidizi",
+    "advisory": "Ikiwa hukufanya mabadiliko haya, wasiliana na timu ya usaidizi ya Jambo Finance mara moja. Usimpe mtu yeyote nenosiri au misimbo yako."
+  },
   "details": {
     "change": {
       "label": "Kilichobadilishwa",

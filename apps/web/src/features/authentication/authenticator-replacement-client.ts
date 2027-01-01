@@ -1,4 +1,6 @@
 import { readAuthenticationResponse } from './authentication-response';
+import type { Locale } from '@/localization/routing';
+import { isUuid } from '../../lib/route-identifiers';
 import { authenticatorReplacementApi, type AuthenticatorReplacementAttempt, type AuthenticatorReplacementViewer } from './authenticator-replacement-contract';
 import { parseOnboardingStatus } from './flow-store';
 
@@ -8,9 +10,10 @@ type ReplacementAction = {
   cancel: { attemptId: string };
 };
 
-function requestOptions(): RequestInit {
+function requestOptions(signal?: AbortSignal): RequestInit {
+  const timeout = AbortSignal.timeout(15_000);
   return {
-    credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15_000),
+    credentials: 'include', cache: 'no-store', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   };
 }
 
@@ -51,4 +54,33 @@ export function requireReplacementSuccess(value: unknown): void {
   if (!value || typeof value !== 'object' || !('success' in value) || value.success !== true) {
     throw new Error('Authenticator replacement outcome unavailable.');
   }
+}
+
+export type RecoveryProof = { expectedViewer: AuthenticatorReplacementViewer } | { mode: 'original-password' };
+export type RecoveryAction = { action: 'send' }
+  | { action: 'begin'; challengeId: string; emailCode: string; password: string }
+  | { action: 'confirm'; challengeId: string; attemptId: string; code: string };
+
+/** Only a response matching the action we issued may advance this form. */
+export async function recoverAuthenticator(locale: Locale, proof: RecoveryProof, command: RecoveryAction, signal: AbortSignal) {
+  const response = await fetch('/api/onboarding/recover-authenticator', {
+    ...requestOptions(signal), method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ locale, ...proof, ...command }),
+  });
+  if (response.status === 429) return { state: 'limited' } as const;
+  if (response.status >= 500) return { state: 'uncertain' } as const;
+  if (!response.ok) return { state: 'denied' } as const;
+  const value = await readAuthenticationResponse(response);
+  if (value && typeof value === 'object' && 'state' in value) {
+    if (value.state === 'expired' || value.state === 'incorrect') return { state: value.state } as const;
+    if (command.action === 'send' && value.state === 'sent'
+      && 'challengeId' in value && typeof value.challengeId === 'string' && isUuid(value.challengeId)
+      && 'expiresAt' in value && typeof value.expiresAt === 'string' && Number.isFinite(Date.parse(value.expiresAt))
+      && 'resendAt' in value && typeof value.resendAt === 'string' && Number.isFinite(Date.parse(value.resendAt))) {
+      return { state: 'sent', challengeId: value.challengeId, expiresAt: value.expiresAt, resendAt: value.resendAt } as const;
+    }
+    if (command.action === 'begin' && value.state === 'setup') return { state: 'setup', ...readReplacementAttempt(value) } as const;
+    if (command.action === 'confirm' && value.state === 'completed') return { state: 'completed' } as const;
+  }
+  return { state: 'uncertain' } as const;
 }
