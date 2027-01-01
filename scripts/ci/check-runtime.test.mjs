@@ -1154,6 +1154,23 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     const scope = workflow.slice(workflow.indexOf('          options=()'), workflow.indexOf('          node --test "${options[@]}"'));
     assert.match(workflow, /needs\.validate\.outputs\.web_tests_only != 'true'/);
     assert.doesNotMatch(scope, /\b(?:curl|ssh|gh|docker|node)\b/);
+    const dependabot = readFileSync(new URL('../../.github/dependabot.yml', import.meta.url), 'utf8');
+    assert.match(dependabot, /package-ecosystem: "npm"\s+directory: "\/"/);
+    assert.match(dependabot, /open-pull-requests-limit: 0\s+groups:\s+workspace-security:\s+applies-to: "security-updates"\s+patterns:\s+- "\*"/);
+    const publish = workflow.indexOf('\n  publish:\n');
+    const validation = workflow.slice(workflow.indexOf('\n  validate:\n'), publish);
+    const release = workflow.slice(publish);
+    assert.doesNotMatch(validation, /\bdocker (?:buildx?|run|push|pull|login)\b|\bsecrets\./);
+    assert.match(validation, /PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}/);
+    assert.match(validation, /pnpm install --frozen-lockfile --no-runtime/);
+    assert.match(validation, /github\.event_name == 'pull_request' && github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\s+continue-on-error: true\s+run: pnpm audit/);
+    assert.deepEqual([...validation.matchAll(/if: steps\.runtime\.outputs\.dependabot_lock_only != 'true'\s+run: pnpm --filter @jambo-finance\/web (\w+)/g)].map(m => m[1]), ['lint', 'typecheck']);
+    assert.match(validation, /pnpm --filter @jambo-finance\/mail test\s+pnpm --filter @jambo-finance\/worker test/);
+    assert.match(validation, /docker compose .* config --quiet/);
+    assert.match(release, /github\.ref == 'refs\/heads\/main' && needs\.validate\.outputs\.web_tests_only != 'true'/);
+    assert.equal(release.match(/docker buildx build --load /g)?.length, 4);
+    assert.match(release, /smoke-containers\.sh/);
+    assert.match(release, /smoke-mail-worker\.sh/);
     const env = { PATH: '/usr/bin:/bin', HOME: state, GIT_CONFIG_NOSYSTEM: '1', GITHUB_OUTPUT: join(state, 'output'),
       GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', PUSH_FORCED: 'false',
       GITHUB_SHA: 'a'.repeat(40), PUSH_BEFORE: 'b'.repeat(40), PR_BASE: 'b'.repeat(40), PR_HEAD: 'c'.repeat(40) };
@@ -1170,7 +1187,18 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     assert.equal(setup.status, 0, setup.stderr);
     const empty = setup.stdout.trim();
     const view = 'apps/web/src/page.tsx', tests = 'apps/web/tests/view.mjs';
-    for (const [files, overrides, skip, noImages] of [
+    const bot = { GITHUB_EVENT_NAME: 'pull_request', PR_AUTHOR: 'dependabot[bot]' };
+    const lock = 'pnpm-lock.yaml';
+    for (const [files, overrides, skip, noImages, lockOnly = false] of [
+      [[lock], bot, false, false, true],
+      [[lock], { ...bot, PR_AUTHOR: 'contributor' }, false, false],
+      [[lock], { ...bot, PR_HEAD: '' }, false, false],
+      [[lock], { ...bot, PR_BASE: '' }, false, false],
+      [[lock], { PR_AUTHOR: bot.PR_AUTHOR }, false, false],
+      [[lock, 'apps/web/package.json'], bot, false, false],
+      [[lock, view], bot, false, false],
+      [['pnpm-workspace.yaml'], bot, false, false],
+      [['.github/dependabot.yml'], {}, false, false],
       [[view], {}, true, false], [[tests], {}, true, true],
       [[view, tests], { GITHUB_EVENT_NAME: 'pull_request' }, true, false],
       [[tests, 'infrastructure/deploy.sh'], {}, false, false],
@@ -1200,7 +1228,9 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       ` + scope, { ...overrides, EMPTY: empty });
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout.includes('Skipping saved release'), skip, files.join());
-      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8').includes('web_tests_only=true'), noImages, files.join());
+      const outputs = readFileSync(env.GITHUB_OUTPUT, 'utf8');
+      assert.equal(outputs.includes('web_tests_only=true'), noImages, files.join());
+      assert.equal(outputs.includes('dependabot_lock_only=true'), lockOnly, files.join());
     }
   });
 

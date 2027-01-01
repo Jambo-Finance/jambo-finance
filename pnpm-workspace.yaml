@@ -9,3 +9,8 @@ allowBuilds:
   esbuild: false
   sharp: false
   unrs-resolver: false
+
+# Remove these pins when the parents accept the patched releases.
+overrides:
+  'htmlparser2@10.1.0>domutils': '4.1.2'
+  '@esbuild-kit/core-utils@3.3.2>esbuild': '0.25.12'

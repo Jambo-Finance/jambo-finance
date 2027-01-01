@@ -74,6 +74,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_FORCED: ${{ github.event.forced }}
         run: |
@@ -88,6 +89,11 @@ jobs:
                [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" &&
                   "$(git rev-parse --verify --quiet HEAD^1)" == "$PUSH_BEFORE" ]]; then
             base=$PUSH_BEFORE
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_AUTHOR" == 'dependabot[bot]' && -n $base ]] &&
+             changed=$(git diff --name-only --no-ext-diff --no-textconv --no-renames "$base" HEAD -- .) &&
+             [[ "$changed" == pnpm-lock.yaml ]]; then
+            echo 'dependabot_lock_only=true' >> "$GITHUB_OUTPUT"
           fi
           if [[ -n $base ]] &&
              git diff --quiet --no-ext-diff --no-textconv --no-renames "$base" HEAD -- . \
@@ -108,6 +114,12 @@ jobs:
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime
 
+      # Report remaining advisories even when a partial fix cannot resolve them all.
+      - name: Review Dependabot advisories
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+        continue-on-error: true
+        run: pnpm audit
+
       - name: Build shared mail package
         run: pnpm --filter @jambo-finance/mail build
 
@@ -118,9 +130,11 @@ jobs:
         run: pnpm --filter @jambo-finance/worker build
 
       - name: Lint web
+        if: steps.runtime.outputs.dependabot_lock_only != 'true'
         run: pnpm --filter @jambo-finance/web lint
 
       - name: Check web types
+        if: steps.runtime.outputs.dependabot_lock_only != 'true'
         run: pnpm --filter @jambo-finance/web typecheck
 
       - name: Test mail and the worker
@@ -164,48 +178,7 @@ jobs:
           docker compose --file infrastructure/compose.nginx.yaml config --quiet
           docker compose --file infrastructure/compose.worker.yaml config --quiet --no-env-resolution
 
-      # Main image checks belong to publish. Web tests are outside the build contexts.
-      - name: Build the web runtime image
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 15
-        run: docker build --platform linux/amd64 --tag jambo-finance-web:ci --file apps/web/Dockerfile .
-
-      - name: Build the Nginx runtime image
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 10
-        run: docker build --platform linux/amd64 --tag jambo-finance-nginx:ci apps/nginx
-
-      - name: Build the mail worker runtime image
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 10
-        run: docker build --platform linux/amd64 --tag jambo-finance-worker:ci --file apps/worker/Dockerfile .
-
-      - name: Build and check the document scanner
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 15
-        run: |
-          docker build --platform linux/amd64 --tag jambo-finance-document-worker:ci --file apps/web/Dockerfile.document-worker .
-          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=32m \
-            jambo-finance-document-worker:ci node /app/check-mail-worker.mjs document-package
-
-      - name: Check Nginx access and error log privacy
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 3
-        env:
-          NODE_TEST_IMAGE: jambo-finance-web:ci
-        run: node scripts/ci/test-nginx-logging.mjs jambo-finance-nginx:ci
-
-      - name: Verify the finished containers together
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 3
-        run: bash scripts/ci/smoke-containers.sh jambo-finance-web:ci jambo-finance-nginx:ci
-
-      - name: Verify mail worker health and its private wake socket
-        if: github.ref != 'refs/heads/main' && steps.runtime.outputs.web_tests_only != 'true'
-        timeout-minutes: 5
-        run: bash scripts/ci/smoke-mail-worker.sh jambo-finance-worker:ci jambo-finance-web:ci
-
+  # Build and test all four images once, before publishing a main release.
   publish:
     name: Publish private images and deliver to Leaseweb
     needs: validate

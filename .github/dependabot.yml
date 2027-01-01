@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    # The required version schedule stays inactive. Security fixes have their own limit.
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    groups:
+      workspace-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"

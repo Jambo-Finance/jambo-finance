@@ -2,9 +2,16 @@
 
 The [CI workflow](../../.github/workflows/ci.yml) validates the locked workspace
 and Compose definitions, publishes Web, Nginx, mail and scanner images and
-automatically delivers their exact contents on a successful main release. Manual
-validation builds and checks images on branches other than main. On main,
-image checks run as part of publication.
+automatically delivers their exact contents on a successful main release.
+Pull requests and manual validation run without building images. A main
+release builds and tests all four images before publication.
+
+[Dependabot](../../.github/dependabot.yml) groups compatible workspace security
+fixes. Routine version updates stay off. Its pull requests also report
+`pnpm audit` findings for review. Only a verified Dependabot change confined
+to `pnpm-lock.yaml` skips Web lint and type checks. The frozen install,
+package builds, Mail and Worker tests and Compose checks still run.
+
 The release runner checks all three package destinations are private, uses
 GitHub's temporary login to copy the published images by digest, signs out
 and sends the files directly over the restricted connection. Only the
@@ -34,8 +41,8 @@ pnpm test ci-runtime saved-release
 For a verified pull request merge or main push from its immediate parent,
 changes limited to Web views (`.tsx`), CSS, message catalogs or Web tests
 skip the saved release rehearsals. Changes confined to excluded Web tests
-also skip image builds, publication and deployment. Manual releases, forced
-pushes, mixed changes and uncertain comparisons keep full validation.
+also skip image builds, publication and deployment on main. Manual releases,
+forced pushes, mixed changes and uncertain comparisons keep full source checks.
 
 The Web, mail worker and document worker builds share the [Linux pnpm installer](../../apps/web/scripts/install-linux-pnpm.sh).
 It verifies the matching local Linux archive in `apps/web/scripts` against the
