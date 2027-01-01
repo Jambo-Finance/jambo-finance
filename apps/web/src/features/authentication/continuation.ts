@@ -11,6 +11,7 @@ const requestedFilesPath = /^\/dashboard\/tax-filing-cases\/([^/]+)\/requested-f
 const authenticationDestinations = [
   defaultAuthenticationContinuation, clientIntakePath, '/account', '/account/support', '/staff', '/staff/account', '/staff/work',
   '/staff/administration/members', '/staff/administration/invitations', '/staff/administration/case-email',
+  '/staff/administration/engineering',
   '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support', '/staff/work/preparation',
   '/staff/work/intake',
 ] as const;

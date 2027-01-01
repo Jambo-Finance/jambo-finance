@@ -1,0 +1,190 @@
+.engineering-dashboard {
+  container: engineering / inline-size;
+  background: var(--background);
+  color: var(--foreground);
+  padding: clamp(.625rem, 1.5vw, 1.5rem);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.engineering-dashboard button {cursor:pointer}
+.engineering-dashboard button:disabled {cursor:wait}
+.engineering-header {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  align-items:center;
+  column-gap:.75rem;
+}
+.engineering-header button {grid-column:2;grid-row:1 / 3}
+.engineering-metrics,.engineering-services {
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:1px;
+  background:var(--border);
+  border:1px solid var(--border);
+  border-radius:1rem;
+  overflow:clip;
+}
+.engineering-metrics button,.engineering-services button {
+  background:var(--muted);
+  display:flex;
+  align-items:center;
+  gap:clamp(.6rem,1cqi,1rem);
+  padding:clamp(.75rem,1.4cqi,1.375rem);
+  transition:background .16s;
+}
+.engineering-dashboard :is(.engineering-metrics,.engineering-services) button:focus-visible {outline-offset:-4px}
+.engineering-dashboard :is(.engineering-metrics,.engineering-services) button:hover {
+  background:color-mix(in srgb,var(--primary) 6%,var(--muted));
+}
+.engineering-metrics button {color:var(--muted-foreground);font-size:.8125rem;line-height:1.4}
+.engineering-metrics strong {color:var(--foreground);font-size:clamp(1.375rem,2.2cqi,2rem);font-weight:600;letter-spacing:-.04em}
+.engineering-dial {position:relative;display:grid;place-items:center;width:clamp(3rem,5.1cqi,4.5rem);aspect-ratio:1;flex:none;color:#8a5cf3}
+.engineering-dial .engineering-ring {position:absolute;inset:0;width:100%}
+[data-stat=running] .engineering-dial {color:#0aab94}
+[data-stat=hostCpu] .engineering-dial {color:#4489e7}
+[data-stat=freeDisk] .engineering-dial {color:#c97824;border-radius:30%;background:color-mix(in srgb,currentColor 13%,transparent)}
+.engineering-dial svg:last-child {width:34%;height:auto;color:var(--foreground)}
+[data-stat=freeDisk] .engineering-dial svg {width:51%}
+.engineering-visuals {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem}
+.engineering-racks,.engineering-comparison {
+  display:grid;
+  grid-template-rows:auto 1fr auto;
+  gap:.625rem;
+  padding:clamp(1rem,1.75cqi,1.5rem);
+  background:var(--muted);
+  border:1px solid var(--border);
+  border-radius:1.125rem;
+}
+.engineering-racks {
+  position:relative;
+  isolation:isolate;
+  overflow:clip;
+  color:#fcfaff;
+  border-color:transparent;
+  background:radial-gradient(ellipse at 47% 100%,#3a3169 0%,transparent 63%),linear-gradient(123deg,#27203e,#141326 82%);
+}
+.engineering-racks::before {
+  content:"";
+  position:absolute;
+  z-index:-1;
+  inset:0;
+  background:repeating-linear-gradient(25deg,#b0a5ff23 0 1px,transparent 1px 26px),
+    repeating-linear-gradient(-25deg,#b0a5ff23 0 1px,transparent 1px 26px);
+  mask-image:linear-gradient(transparent 15%,black 58%,transparent 90%);
+}
+.engineering-racks > p,.engineering-comparison > p {font-size:.8125rem;color:var(--muted-foreground)}
+.engineering-racks > p {color:#d4cfea}
+.engineering-metric-switch {display:flex;gap:.125rem;border-radius:.75rem;background:#0a091e85;padding:3px}
+.engineering-metric-switch button {min-height:2.75rem;padding:.5rem .875rem;font-size:.875rem;color:#ddd8f2;font-weight:550;border-radius:.6rem}
+.engineering-racks button:hover {background:#f2edff0d}
+.engineering-metric-switch button[aria-pressed=true] {background:#f2eeff;color:#2b204b}
+.engineering-dashboard .engineering-racks button:focus-visible {outline-color:#e8e2ff}
+.engineering-towers {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-self:center}
+.engineering-towers button {display:grid;justify-items:center;align-content:start;border-radius:.875rem;color:#e3defa;font-size:.875rem}
+.engineering-towers strong {font-size:clamp(1.125rem,1.6cqi,1.5rem);letter-spacing:-.025em;color:white;font-weight:600}
+.engineering-column {width:100%;max-width:11.25rem;transition:transform .22s ease-out,filter .22s}
+[data-highlighted=true] .engineering-column {transform:translateY(-5px);filter:brightness(1.16)}
+.engineering-breakdown {display:grid;grid-template-columns:minmax(0,4fr) minmax(0,5fr);gap:1rem;align-items:center}
+.engineering-share {text-align:center;color:var(--muted-foreground);font-size:.8125rem}
+.engineering-donut {position:relative;max-width:15rem;margin-inline:auto}
+.engineering-donut > div {position:absolute;inset:21%;display:grid;align-content:center;pointer-events:none}
+.engineering-donut strong {font-size:clamp(1.25rem,1.8cqi,1.625rem);font-weight:600;letter-spacing:-.035em;color:var(--foreground)}
+.engineering-share-ring {display:block;width:100%;aspect-ratio:1}
+.engineering-share-ring g {transform-origin:50% 50%;transition:transform .18s ease-out;cursor:pointer}
+.engineering-share-ring g[data-highlighted=true] {transform:scale(1.07)}
+.engineering-ranking {display:grid;gap:.375rem}
+.engineering-ranking button {
+  position:relative;text-align:left;display:grid;gap:.375rem;
+  padding:.75rem 1.5rem .75rem .5rem;border-radius:.7rem;
+  line-height:1.35;font-size:.8125rem;color:var(--muted-foreground);
+}
+.engineering-ranking :is(strong,b) {font-size:.9375rem;color:var(--foreground);font-weight:600}
+.engineering-ranking button > svg {position:absolute;right:.25rem;top:calc(50% - .5rem)}
+.engineering-dashboard [data-service=web] {--series:#9260ec}
+.engineering-dashboard [data-service=documentWorker] {--series:#17b5a2}
+.engineering-dashboard [data-service=mailWorker] {--series:#f99d40}
+.engineering-ranking button[data-highlighted=true] {background:color-mix(in srgb,var(--series) 10%,var(--muted))}
+.engineering-bar {display:block;block-size:.5rem;background:var(--background);border-radius:1rem;overflow:clip}
+.engineering-bar span {display:block;height:100%;transform-origin:left;background:var(--series);transition:transform .24s ease-out}
+.engineering-ranking [data-alert=true] {color:var(--destructive);font-weight:650}
+.engineering-services {grid-template-columns:repeat(4,minmax(0,1fr))}
+.engineering-services button {font-size:.9375rem;line-height:1.35}
+.engineering-services svg {flex:none;color:var(--primary)}
+.engineering-services button > svg:last-child {margin-inline-start:auto;color:var(--muted-foreground)}
+.engineering-services strong {font-weight:600}
+.workspace-dialog.engineering-detail {
+  display:grid;
+  grid-template-rows:auto minmax(0,1fr);
+  width:min(42rem,calc(100% - 1.5rem));
+  max-block-size:calc(100dvh - 2rem);
+  padding:0;
+  border-radius:1rem;
+  overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.engineering-detail header {padding:.875rem 1rem;border-block-end:1px solid var(--border)}
+.engineering-detail header h2 {font-size:1.25rem}
+.engineering-detail .workspace-panel {border:0;padding:1.25rem;gap:1rem}
+.engineering-detail .workspace-panel > dl {gap:.75rem}
+.engineering-detail h3 {font-weight:600}
+.engineering-detail label {cursor:pointer}
+.engineering-detail input[type=checkbox] {width:1.125rem;height:1.125rem;flex:none;accent-color:var(--primary)}
+.engineering-limit {background:var(--background)}
+.engineering-limit .engineering-ring {width:3.5rem;color:var(--primary)}
+.engineering-detail [data-detail]+[data-detail] {border-block-start:1px solid var(--border);padding-block-start:1rem}
+@container engineering (max-width:64rem) {
+  .engineering-visuals {grid-template-columns:minmax(0,1fr)}
+  .engineering-services {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .engineering-metrics button {align-items:start;flex-direction:column}
+}
+@container engineering (max-width:39rem) {
+  .engineering-metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .engineering-metrics button {align-items:center;flex-direction:row;gap:.5rem}
+  .engineering-metrics button span span {font-size:.75rem}
+  .engineering-dial {width:2.5rem}
+  .engineering-header p {grid-column:1/-1}
+  .engineering-header button {grid-row:1}
+  .engineering-header button span {display:none}
+  .engineering-racks,.engineering-comparison {padding:.875rem}
+  .engineering-breakdown {grid-template-columns:minmax(0,1fr)}
+  .engineering-donut {max-width:12rem}
+  .engineering-services {grid-template-columns:minmax(0,1fr)}
+}
+/* Keep the chart and its legend together in narrow desktop panes and
+   tablets once the two columns have room for the localized labels. */
+@container engineering (min-width:32rem) and (max-width:53rem) {
+  .engineering-breakdown {grid-template-columns:minmax(0,4fr) minmax(0,5fr)}
+  .engineering-services {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .engineering-metrics {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .engineering-metrics button {align-items:start;flex-direction:column;gap:.25rem;padding:.625rem}
+  .engineering-dial {width:2.375rem}
+  .engineering-metrics strong {font-size:1.25rem}
+  .engineering-column {max-width:8.5rem}
+  .engineering-ranking button {padding-block:.5rem}
+  .engineering-ranking {gap:0}
+  .engineering-donut {max-width:11rem}
+}
+@container engineering (max-width:24rem) {
+  .engineering-metrics button {padding:.625rem}
+  .engineering-dial {width:2.125rem}
+  .engineering-dial svg:last-child {width:41%}
+  .engineering-metrics strong,.engineering-towers strong {font-size:1.0625rem}
+  .engineering-towers button {font-size:.8125rem}
+  .engineering-metric-switch button {padding:.4rem .625rem}
+}
+@media (prefers-reduced-motion:reduce) {
+  .engineering-dashboard * {transition:none!important;animation:none!important}
+}
+@media (forced-colors:active) {
+  .engineering-racks,.engineering-racks > p,.engineering-towers button,.engineering-towers strong {color:CanvasText}
+  .engineering-metric-switch [aria-pressed=true] {outline:2px solid Highlight}
+  .engineering-ranking button[data-highlighted=true] {outline:1px solid Highlight}
+}
+@media (prefers-reduced-motion:no-preference) {
+  .engineering-metrics .engineering-ring {transition:transform .2s ease-out}
+  .engineering-metrics button:is(:hover,:focus-visible) .engineering-ring {transform:scale(1.1)}
+  .engineering-share-ring g {animation:engineering-reveal .36s ease-out}
+  @keyframes engineering-reveal {from {opacity:.25;transform:scale(.92)}}
+}

@@ -59,7 +59,8 @@ COPY --chown=node:node apps/web/scripts/neon-runtime-profile.mjs apps/web/script
 COPY --chown=node:node apps/web/src/configuration/reviewed-return-deployment.ts apps/web/src/configuration/intake-document-deployment.ts ./apps/web/src/configuration/
 COPY --chown=node:node apps/web/src/server/tax-filing-cases/preparation-quote-model.ts ./apps/web/src/server/tax-filing-cases/
 COPY --chown=node:node apps/web/src/features/client-account/residence-states.ts ./apps/web/src/features/client-account/
-COPY --chown=node:node infrastructure/check-mail-worker.mjs ./
+COPY --chown=node:node infrastructure/check-mail-worker.mjs infrastructure/engineering-health.mjs ./
+RUN test -x /usr/bin/timeout && test -x /usr/bin/sha256sum && node --check /app/engineering-health.mjs
 COPY --from=build --chown=node:node /app/packages/mail/dist/wake.js /app/packages/mail/dist/config.js /app/packages/mail/package.json ./mail-wake/
 
 RUN install -d -m 0700 -o node -g node /run/jambo-finance-case-notice \

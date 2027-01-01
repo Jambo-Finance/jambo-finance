@@ -3295,6 +3295,397 @@ save() { write_release "$1" "$web_image" "$proxy_image" "$revision" "$source_dir
   });
 
   test('shared-edge rehearsal restores current and retains both snapshots after failure or interruption', t => {
+    // Exercise the same release selection with protected fictional folders and
+    // the actual dependency-free reporter. No daemon or live service is used.
+    const health = spawnSync('python3', ['-IB', '-', fileURLToPath(new URL('../../infrastructure/', import.meta.url)), process.execPath], {
+      cwd: fixture(t), encoding: 'utf8', timeout: 12_000, input: String.raw`
+import contextlib, datetime, hashlib, io, json, os, stat, subprocess, sys, time, types
+from unittest.mock import patch
+from pathlib import Path
+base=Path.cwd()
+root=Path(sys.argv[1])
+src=(root/'engineering-health.py').read_text()
+reporter=root/'engineering-health.mjs'
+node=sys.argv[2]
+report={'sha':lambda data:hashlib.sha256(data).hexdigest()}
+selected=base/'status'
+current=selected/'releases'/'release-fictional'
+current.mkdir(parents=True)
+(selected/'current').symlink_to('releases/release-fictional')
+(selected/'previous').symlink_to('releases/release-previous')
+(selected/'previous').resolve().mkdir()
+(selected/'previous'/'release.env').touch()
+scanner='c'*64
+original_commit='a'*40
+def delivery(commit):
+    global revision,images,ref
+    revision=commit
+    images={role:'ghcr.io/jambo-finance/'+role+'@sha256:'+report['sha']((role+('prior' if role=='nginx' else commit)).encode())
+            for role in ('web','nginx','worker','document-worker')}
+    ref=images['document-worker']
+def point_to(name,target):
+    link=selected/name
+    link.unlink()
+    link.symlink_to(target.relative_to(selected))
+def rotate_release(name,commit,initial,rollback=False):
+    global current
+    prior=current
+    current=selected/'releases'/('release-'+name)
+    current.mkdir(exist_ok=rollback)
+    point_to('current',current)
+    if rollback or commit!=revision: point_to('previous',prior)
+    delivery(commit)
+    prepare(initial)
+delivery(original_commit)
+ids={'web':'a'*64,'nginx':'b'*64,'worker':'d'*64}
+
+def prepare(value):
+    global mode,volume,receipt,pin
+    mode=value
+    now=time.time()
+    stamp=lambda seconds:datetime.datetime.fromtimestamp(now-seconds,datetime.timezone.utc).isoformat()
+    accepted=dict(publishedAt=stamp(86401 if mode=='expired' else 120),verifiedAt=stamp(60),inventorySha256='inventory',registryDigest=ref.split('@')[1])
+    receipt=json.dumps(accepted).encode()
+    profile=json.dumps(dict(signatures=dict(receiptSha256=report['sha'](receipt)))).encode()
+    pin=report['sha'](profile)
+    volume='jambo-finance-scanner-'+pin
+    (selected/pin).mkdir(exist_ok=True)
+    (selected/pin/'profile.json').write_bytes(profile)
+    (selected/pin/'signature-verification.json').write_bytes(receipt)
+    (selected/'verified.json').write_text(json.dumps(dict(pin='new' if mode=='ahead' else pin,accepted=accepted)))
+    (current/'release.env').write_text('REVISION='+revision+'\nDOCUMENT_PROFILE_VOLUME='+volume+'\nWEB_IMAGE='+images['web']+
+        '\nWORKER_IMAGE='+images['worker']+'\nPROXY_IMAGE='+images['nginx']+'\nDOCUMENT_WORKER_IMAGE='+ref)
+
+    (selected/'pending').unlink(missing_ok=True)
+    if mode=='pending': (selected/'pending').touch()
+
+def check_health_snapshot():
+    program={'__name__':'offline'}
+    exec(src,program)
+    program.update(state=selected,profiles=selected,trusted=lambda *a:None,selection=lambda:(False,ref,'inventory'))
+    observed_images=[]
+    crossed=[]
+    available={images['web']:reporter}
+    try: program['command'](sys.executable,'-c','import sys;sys.stdout.write("x"*65536)',data=b'test')
+    except (ValueError,subprocess.CalledProcessError): pass
+    else: raise AssertionError('unbounded report')
+    assert program['command'](sys.executable,'-c','print(123)',data=b'test')==b'123\n'
+    stamp=int(time.time())+15
+    proc=base/'proc'
+    groups=base/'groups'
+    proc.mkdir()
+    (proc/'stat').write_text('cpu 100 0 50 150 0 0 0 0\n')
+    (proc/'meminfo').write_text('MemTotal: 2048 kB\nMemAvailable: 512 kB\n')
+    handles={**ids,'document-worker':scanner}
+    pids={name:i+101 for i,name in enumerate(handles)}
+    for name,identifier in handles.items():
+        c=proc/str(pids[name])
+        c.mkdir()
+        rel='system.slice/docker-'+identifier+'.scope'
+        (c/'cgroup').write_text('0::/'+rel+'\n')
+        d=groups/rel
+        d.mkdir(parents=True)
+        (d/'cpu.stat').write_text('usage_usec 300000\n')
+        (d/'memory.current').write_text('123456\n')
+        (d/'memory.max').write_text('max\n' if name=='worker' else '1000000\n')
+    def step(delay):
+        (proc/'stat').write_text('cpu 150 0 50 200 0 0 0 0\n')
+        for path in groups.glob('*/*/cpu.stat'): path.write_text('usage_usec 425000\n')
+        clock[0]+=delay
+    def path(first,*tail):
+        if first=='/proc': return proc.joinpath(*tail)
+        if first.startswith('/proc/'): return proc/first[6:]
+        assert first.startswith('/sys/fs/cgroup/')
+        return groups/first[len('/sys/fs/cgroup/'):]
+    def host(*args,**kw):
+        if args[0]=='systemctl':
+            assert args[2]=='show' and args[3].split('.')[0] in (program['renew'],program['refresh'])
+            if args[3].endswith('.timer'):
+                return b'LoadState=loaded\nActiveState=active\nUnitFileState=enabled'
+            return ('LoadState=loaded\nActiveState='+service[0]+'\nResult='+service[1]).encode()
+        if args[0]=='busctl':
+            assert args[1]=='get-property'
+            when={'LastTriggerUSec':stamp-90,'ExecMainExitTimestamp':stamp-70,'NextElapseUSecMonotonic':deadline[0]}[args[-1]]
+            return ('t '+str(int(when*1000000))).encode()
+        assert list(args[:3])==program['docker']
+        if args[3]=='run':
+            observed_images.append(args[-6])
+            assert args[-6:]==(images['web'],'-k','1','8','/usr/local/bin/node','/app/engineering-health.mjs')
+            assert set(args[4:-6])=={'--rm','--pull=never','--network=none','--read-only','--user=1000:1000',
+                '--cap-drop=ALL','--security-opt=no-new-privileges','--memory=128m','--pids-limit=32',
+                '--cpus=0.5','--log-driver=none','-i','--entrypoint=/usr/bin/timeout'}
+            assert not any(v.encode() in kw['data'] for v in (revision,volume,'private-secret','/run/','ghcr.io','credentials'))
+            if crossed: (selected/'pending').touch()
+            if args[-6] not in available: raise subprocess.CalledProcessError(1,'no reporter')
+            return subprocess.check_output([node,available[args[-6]]],input=kw['data'])
+        if args[3]=='ps':
+            role=next(s.split('=')[-1] for s in args if 'compose.service=' in s)
+            return handles[role].encode()
+        if args[3]=='inspect':
+            name=next(k for k,v in handles.items() if v==args[-1])
+            health='private-secret' if corrupt and name=='worker' else 'healthy'
+            return f'running|{health}|2|false|{pids[name]}|{images[name]}|image|{volume}:false'.encode()
+        if args[3]=='image': return b'image'
+        assert args[3:]==('exec',ids['web'],'node','/app/check-mail-worker.mjs','document-ready')
+        if broken: raise subprocess.CalledProcessError(1,'fixture')
+        return b'private-secret'
+    cryptic={'web':stamp+1450,'scanner':stamp+550}
+    clock=[500]
+    service=['inactive','success']
+    deadline=[615]
+    fake_os=types.SimpleNamespace(path=os.path,readlink=os.readlink,statvfs=lambda _:types.SimpleNamespace(f_frsize=512,f_bavail=100))
+    fake_clock=types.SimpleNamespace(time=lambda:stamp+clock[0]-500,monotonic=lambda:clock[0],sleep=step)
+    program.update(command=host,saved_expiry=lambda role:cryptic[role],Path=path,time=fake_clock,os=fake_os)
+    broken=corrupt=False
+    prepare('ok')
+    data=program['health_snapshot']()
+    sections=data['sections']
+    assert sections['hostResources']['cpuPercent']==50 and sections['hostResources']['memoryUsedBytes']==1536*1024
+    assert sections['hostResources']['diskFreeBytes']==51200
+    assert sections['app'] is None and sections['documentWorker']['ready']
+    assert sections['containers']['mailWorker']['resources']==dict(cpuPercent=50,memoryUsedBytes=123456,memoryLimitBytes=None)
+    assert sections['containers']['web']['restartCount']==2 and sections['containers']['web']['outOfMemory'] is False
+    assert sections['credentials']['webStorage']==dict(observedAt=data['generatedAt'],expiresAt=program['utc_ms'](stamp+1450),lastVerifiedAt=None)
+    assert sections['scanner']['inventoryMatches'] is True
+    times=sections['scanner']
+    assert abs(program['expires'](times['definitionsExpireAt'])-program['expires'](times['definitionsPublishedAt'])-86400)<0.002
+    assert sections['schedules']['scannerRefresh']['nextRunAt']==program['utc_ms'](stamp+115)
+    assert sections['schedules']['storageRenewal']['lastResult']=='success'
+    raw=json.dumps(data)
+    assert all(word not in raw for word in ('private-secret','ghcr.io','/run/',revision,pin,ref,'jambo-finance','docker-','sessionToken'))
+    contract=root.parent/'apps/web/src/server/engineering-settings/health-contracts.ts'
+    if contract.is_file():
+        check="""import { readFileSync } from 'node:fs';
+        const { projectEngineeringHostHealth }=await import(process.argv[1]);
+        const raw=JSON.parse(readFileSync(0,'utf8'));
+        for (const [ms,expected] of [[0,'current'],[180000,'stale']]) {
+          const time=new Date(Date.parse(raw.generatedAt)+ms);
+          const r=projectEngineeringHostHealth(raw,time);
+          for(const s of [r.hostResources,r.scanner,r.documentWorker,...Object.values(r.containers),
+            ...Object.values(r.schedules),r.credentials.webStorage,r.credentials.documentWorkerStorage]){
+            if(s.status!=='reported'||s.freshness!==expected)throw Error('Invalid observation');
+          }
+          for(const s of [r.app,r.credentials.mailProvider,r.providers.mail,r.providers.storage,r.archives,r.suppression]){
+            if(s.reason!=='missing-report')throw Error('Unexpected evidence');
+          }
+        }"""
+        subprocess.run([node,'--input-type=module','-e',check,contract.resolve().as_uri()],
+                       text=True,input=raw,check=True)
+    original_image=images['web']
+    rotate_release('later','b'*40,'ok')
+    later=images['web']
+    alternate=base/'reporter.mjs'
+    alternate.write_text(reporter.read_text().replace('memoryLimitBytes: reading(item.limit, count)','memoryLimitBytes: null'))
+    available[later]=alternate
+    assert program['health_snapshot']()['sections']['containers']['web']['resources']['memoryLimitBytes'] is None
+    rotate_release('fictional',original_commit,'ok',rollback=True)
+    assert program['health_snapshot']()['sections']['containers']['web']['resources']['memoryLimitBytes']==1000000
+    assert later!=original_image and observed_images==[original_image,later,original_image]
+    rotate_release('legacy','c'*40,'ok')
+    try: program['health_snapshot']()
+    except subprocess.CalledProcessError: pass
+    else: raise AssertionError('legacy image produced a fresh report')
+    rotate_release('fictional',original_commit,'ok',rollback=True)
+    crossed.append(True)
+    try: program['health_snapshot']()
+    except ValueError: pass
+    else: raise AssertionError('changed while container was running')
+    crossed.clear()
+    prepare('ok')
+    for invalid in (b'{}',b'not-json',b' '*16385):
+        other=subprocess.run([node,reporter],input=invalid,capture_output=True)
+        assert other.returncode and not other.stdout and not other.stderr
+    service[:]=['activating','success']
+    assert program['query_timer'](program['renew'])['result']=='running'
+    service[:]=['failed','exit-code']
+    deadline[0]=0
+    corrupt=broken=True
+    cryptic['scanner']=0
+    prepare('ahead')
+    bad=program['health_snapshot']()['sections']
+    assert not bad['scanner']['inventoryMatches'] and bad['containers']['mailWorker'] is None
+    assert bad['credentials']['documentWorkerStorage'] is None and not bad['documentWorker']['ready']
+    assert bad['schedules']['scannerRefresh']['lastResult']=='failed' and bad['schedules']['storageRenewal']['nextRunAt'] is None
+    prepare('pending')
+    try: program['health_snapshot']()
+    except ValueError: pass
+    else: raise AssertionError('report during release')
+    prepare('ok')
+    def release_change(delay):
+        step(delay)
+        (selected/'pending').write_text('next')
+    fake_clock.sleep=release_change
+    try: program['health_snapshot']()
+    except ValueError: pass
+    else: raise AssertionError('report crossed a deployment')
+    fake_clock.sleep=step
+    prepare('expired')
+    expired=program['health_snapshot']()['sections']['scanner']
+    assert expired['definitionsExpireAt']<expired['observedAt'] and expired['inventoryMatches']
+    prepare('ok')
+    # Test publication on a disposable folder with the real atomic writer.
+    dest=base/'engineering'
+    dest.mkdir(mode=0o750)
+    dest.chmod(0o750)
+    target=dest/'health.json'
+    target.write_text('previous')
+    target.chmod(0o640)
+    def guard(p,kind=stat.S_ISREG):
+        info=p.lstat()
+        assert kind(info.st_mode)
+        if kind==stat.S_ISREG: assert info.st_nlink==1
+    before_stat=Path.stat
+    def fake_stat(self,*args,**kw):
+        info=before_stat(self,*args,**kw)
+        if self in (dest,target):
+            return os.stat_result((*info[:5],1000,*info[6:]))
+        return info
+    def reject(fn):
+        try: fn()
+        except (ValueError,AssertionError,OSError): return
+        raise AssertionError('invalid report published')
+    program.update(trusted=guard,Path=Path,os=os,health_snapshot=lambda:data)
+    with patch.object(Path,'stat',fake_stat),patch.object(os,'fchown',lambda fd,uid,gid:None):
+        write=lambda:program['publish_health'](dest)
+        with target.open() as old:
+            write()
+            assert old.read()=='previous'
+        assert json.loads(target.read_bytes())==data and stat.S_IMODE(target.stat().st_mode)==0o640
+        assert sorted(dest.iterdir())==[target]
+        dest.chmod(0o770)
+        reject(write)
+        dest.chmod(0o750)
+        renamed=dest/'prior'
+        target.rename(renamed)
+        target.symlink_to(renamed)
+        reject(write)
+        target.unlink()
+        os.link(renamed,target)
+        reject(write)
+        assert json.loads(renamed.read_bytes())==data
+
+    # Real settings and instructions remain outside the trusted host measurement.
+    install={'__name__':'offline','publisher':src.encode(),'expected_revision':revision,
+             'expected_report':report['sha'](reporter.read_bytes())}
+    exec(src,install)
+    assert 'ReadWritePaths=/run/jambo-finance-aws/web/reports\n' in install['unit_service'].decode()
+    assert b'OnUnitActiveSec=60s' in install['unit_timer'] and b'WantedBy=timers.target' in install['unit_timer']
+    work=base/'release-report'
+    units,script,startup,runtime=(work/name for name in ('units','tools','boot','run'))
+    for path in (units,script,startup,runtime): path.mkdir(parents=True)
+    runtime.chmod(0o700)
+    web=runtime/'web'
+    web.mkdir()
+    web.chmod(0o750)
+    health=web/'reports'
+    fact=health/'health.json'
+    credentials=web/'credentials.json'
+    credentials.write_bytes(b'fictional only')
+    timer,unit=install['timer'],install['service']
+    parents=startup/'jambo-finance-aws.conf'
+    parent_rules=b'd /run/jambo-finance-aws 0700 root root -\nd /run/jambo-finance-aws/web 0750 root 1000 -\nd /run/jambo-finance-aws/scanner 0750 root 1000 -\n'
+    parents.write_bytes(parent_rules)
+    parents.chmod(0o644)
+    changes=[]
+    starts=[]
+    def call(*args,**kw):
+        if args[0]=='show':
+            name=args[1]
+            assert name in (timer,unit)
+            if not (units/name).exists(): return 'LoadState=not-found'
+            state='active' if name==timer and (enabled[0]!=mixed[0]) else 'inactive'
+            flag='enabled' if enabled[0] else 'disabled'
+            return ('LoadState=loaded\nUnitFileState='+flag+'\nActiveState='+state+'\nResult=success\nFragmentPath='+
+                    str(units/name)+'\nNeedDaemonReload=no\nDropInPaths='+override[0])
+        assert args in (('daemon-reload',),('enable','--now',timer),('disable','--now',timer))
+        if args[0]!='daemon-reload': enabled[0]=args[0]=='enable'
+        changes.append(args)
+    def bus(*args,**kw):
+        assert args[0]=='busctl'
+        if args[-1]=='LastTriggerUSecMonotonic': return ('t '+str(int((moment[0]-1)*1e6))).encode()
+        assert args[-1]=='ExecMainStartTimestampMonotonic'
+        starts.append(moment[0])
+        if len(starts)==1: return b't 1'
+        return ('t '+str(int((moment[0]-0.8)*1e6))).encode()
+    def show(*args):
+        if args[0]=='run':
+            assert args[-2:]==(images['web'],'/app/engineering-health.mjs') and '--network=none' in args
+            return report['sha'](reporter.read_bytes())+'  /app/engineering-health.mjs'
+        if args[0]=='inspect':
+            assert args[-1]=='jambo-finance-web' and '.RW' in args[2]
+            return 'bind|/run/jambo-finance-aws/web|'+writable[0]
+        assert args[:6]==('exec','--user','1000:1000','jambo-finance-web','node','-e')
+        assert '/reports/health.json' in args[-1] and 'credentials' not in args[-1]
+        if damaged[0]: return 'mismatch'
+        return subprocess.check_output([node,'-e',
+            args[-1].replace('/run/jambo-finance-aws/reports/health.json',str(fact)).replace('s.uid!==0','s.uid!==process.getuid()')],text=True).strip()
+    def tick(_):
+        moment[0]+=2
+        if publish[0] and len(starts)>1:
+            install['publish_health'](health)
+            os.utime(fact,(moment[0],moment[0]))
+    def simulated_stat(self,*args,**kw):
+        st=before_stat(self,*args,**kw)
+        if self in (runtime,web,health,fact) or self.parent in (units,script,startup):
+            return os.stat_result((*st[:4],0,1000 if self in (web,health,fact) else 0,*st[6:]))
+        return st
+    mixed=[False]
+    enabled,override,writable,damaged,publish=[False],[''],['false'],[False],[True]
+    moment=[time.time()]
+    install.update(container=lambda role,image:None,state=selected,units=units,startup=startup/'report.conf',collector=script/'report.py',
+        runtime=runtime,reports=health,selection=lambda:(False,ref,'fixture'),trusted=guard,ctl=call,
+        time=types.SimpleNamespace(time=lambda:moment[0],monotonic=lambda:moment[0],sleep=tick),command=bus,
+        health_snapshot=lambda:dict(data,generatedAt=install['utc_ms'](moment[0])),docker_text=show)
+    prepare('ok')
+    output=io.StringIO()
+    with patch.object(Path,'stat',simulated_stat),patch.object(os,'fchown',lambda *a:None),patch.object(os,'chown',lambda *a:None),contextlib.redirect_stdout(output):
+        deploy=install['install_health']
+        parents.write_bytes(b'changed')
+        reject(deploy)
+        assert parents.read_bytes()==b'changed'
+        parents.write_bytes(parent_rules)
+        install['expected_revision']='0'*40
+        reject(deploy)
+        install['expected_revision']=revision
+        install['expected_report']='0'*64
+        reject(deploy)
+        install['expected_report']=report['sha'](reporter.read_bytes())
+        writable[0]='true'
+        reject(deploy)
+        writable[0]='false'
+        assert not changes and not health.exists()
+        damaged[0]=True
+        reject(deploy)
+        assert len(starts)==3 and not enabled[0] and changes[-1]==('disable','--now',timer)
+        damaged[0]=False
+        mixed[0]=True
+        for flag in (False,True):
+            enabled[0]=flag
+            previous=changes.count(('enable','--now',timer))
+            reject(deploy)
+            assert enabled[0]==flag and changes.count(('enable','--now',timer))==previous
+        mixed[0]=enabled[0]=False
+        deploy()
+        assert enabled[0] and 'PASS: The website user read' in output.getvalue()
+        ids_before=[p.stat().st_ino for p,_,_ in install['installed_files']()]
+        deploy()
+        assert ids_before==[p.stat().st_ino for p,_,_ in install['installed_files']()]
+        publish[0]=False
+        moment[0]+=10
+        reject(deploy)
+        assert enabled[0]
+        last=list(changes)
+        override[0]='unexpected'
+        reject(deploy)
+        override[0]=''
+        (units/timer).write_text('foreign')
+        reject(deploy)
+        assert (units/timer).read_text()=='foreign' and changes==last
+        assert credentials.read_bytes()==b'fictional only' and 'fictional only' not in output.getvalue()
+        assert set(health.iterdir())=={fact} and parents.read_bytes()==parent_rules
+check_health_snapshot()
+` });
+    assert.equal(health.status, 0, health.stderr || health.error?.message);
     const operations = ['pointer', 'release_path', 'same_runtime', 'write_pending', 'recover_pending', 'rehearse_edge_rollback'].map(helperFunction).join('\n');
     for (const scenario of ['both healthy', 'previous failed', 'current failed', 'resume', 'settings differ', 'wrong pair']) {
       const state = fixture(t);

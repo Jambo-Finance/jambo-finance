@@ -236,6 +236,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
       links: [{ href: '/staff/administration/members', label: labels.nav.staffDirectory },
         { href: '/staff/administration/invitations', label: labels.nav.staffInvitations },
         { href: '/staff/administration/case-email', label: labels.caseEmail.nav },
+        { href: '/staff/administration/engineering', label: labels.nav.engineering },
         { href: '/staff/administration/removal-requests', label: labels.removal.title }] }] : []),
   ] : [];
   function sidebarNavigation() {

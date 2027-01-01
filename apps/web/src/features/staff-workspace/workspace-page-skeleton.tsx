@@ -20,6 +20,7 @@ export function workspacePageTitle(pathname: string, labels: WorkspaceLabels) {
     : pathname === '/staff/administration/members' ? labels.members.title
     : pathname === '/staff/administration/invitations' ? labels.invitations.title
     : pathname === '/staff/administration/case-email' ? labels.caseEmail.title
+    : pathname === '/staff/administration/engineering' ? labels.nav.engineering
     : pathname === '/staff/administration/removal-requests' ? labels.removal.title : labels.title;
 }
 
@@ -30,6 +31,9 @@ export function WorkspacePageSkeleton({ pathname, labels, locale }: {
 }) {
   if (pathname === '/staff/account') return <WorkspaceAccountSkeleton labels={labels} />;
   if (pathname === '/staff/administration/case-email') return <CaseEmailSkeleton labels={labels} />;
+  if (pathname === '/staff/administration/engineering') return <section className='workspace-panel' aria-busy='true' data-staff-workspace-pending=''>
+    <h1>{labels.nav.engineering}</h1><Skeleton className='h-64 w-full' />
+  </section>;
   if (pathname === '/staff/work/intake' || pathname.startsWith('/staff/work/intake/')) {
     const detail = pathname !== '/staff/work/intake';
     const permission = /^\/staff\/work\/intake\/[^/]+\/spouse-permission$/.test(pathname);
