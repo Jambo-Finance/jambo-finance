@@ -16,7 +16,7 @@
   align-items:center;
   column-gap:.75rem;
 }
-.engineering-header button {grid-column:2;grid-row:1 / 3}
+.engineering-header :is(button,.engineering-refresh-placeholder) {grid-column:2;grid-row:1 / 3}
 .engineering-metrics,.engineering-services {
   display:grid;
   grid-template-columns:repeat(4,minmax(0,1fr));
@@ -26,7 +26,7 @@
   border-radius:1rem;
   overflow:clip;
 }
-.engineering-metrics button,.engineering-services button {
+.engineering-metrics > *,.engineering-services > * {
   background:var(--muted);
   display:flex;
   align-items:center;
@@ -38,7 +38,7 @@
 .engineering-dashboard :is(.engineering-metrics,.engineering-services) button:hover {
   background:color-mix(in srgb,var(--primary) 6%,var(--muted));
 }
-.engineering-metrics button {color:var(--muted-foreground);font-size:.8125rem;line-height:1.4}
+.engineering-metrics > * {color:var(--muted-foreground);font-size:.8125rem;line-height:1.4}
 .engineering-metrics strong {color:var(--foreground);font-size:clamp(1.375rem,2.2cqi,2rem);font-weight:600;letter-spacing:-.04em}
 .engineering-dial {position:relative;display:grid;place-items:center;width:clamp(3rem,5.1cqi,4.5rem);aspect-ratio:1;flex:none;color:#8a5cf3}
 .engineering-dial .engineering-ring {position:absolute;inset:0;width:100%}
@@ -109,7 +109,13 @@
 .engineering-bar {display:block;block-size:.5rem;background:var(--background);border-radius:1rem;overflow:clip}
 .engineering-bar span {display:block;height:100%;transform-origin:left;background:var(--series);transition:transform .24s ease-out}
 .engineering-ranking [data-alert=true] {color:var(--destructive);font-weight:650}
-.engineering-services {grid-template-columns:repeat(4,minmax(0,1fr))}
+.engineering-services {grid-template-columns:repeat(3,minmax(0,1fr))}
+.engineering-services:where(:has(>:nth-child(7))) {grid-template-columns:repeat(4,minmax(0,1fr))}
+.engineering-services > * {min-block-size:5.75rem}
+.engineering-services > :nth-child(7):last-child {grid-column:span 2}
+@container engineering (width < 32rem) {
+  .engineering-services > :nth-child(7):last-child {grid-column:1}
+}
 .engineering-services button {font-size:.9375rem;line-height:1.35}
 .engineering-services svg {flex:none;color:var(--primary)}
 .engineering-services button > svg:last-child {margin-inline-start:auto;color:var(--muted-foreground)}
@@ -131,21 +137,18 @@
 .engineering-detail h3 {font-weight:600}
 .engineering-detail label {cursor:pointer}
 .engineering-detail input[type=checkbox] {width:1.125rem;height:1.125rem;flex:none;accent-color:var(--primary)}
-.engineering-limit {background:var(--background)}
-.engineering-limit .engineering-ring {width:3.5rem;color:var(--primary)}
-.engineering-detail [data-detail]+[data-detail] {border-block-start:1px solid var(--border);padding-block-start:1rem}
 @container engineering (max-width:64rem) {
   .engineering-visuals {grid-template-columns:minmax(0,1fr)}
   .engineering-services {grid-template-columns:repeat(2,minmax(0,1fr))}
-  .engineering-metrics button {align-items:start;flex-direction:column}
+  .engineering-metrics > * {align-items:start;flex-direction:column}
 }
 @container engineering (max-width:39rem) {
   .engineering-metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
-  .engineering-metrics button {align-items:center;flex-direction:row;gap:.5rem}
+  .engineering-metrics > * {align-items:center;flex-direction:row;gap:.5rem}
   .engineering-metrics button span span {font-size:.75rem}
   .engineering-dial {width:2.5rem}
   .engineering-header p {grid-column:1/-1}
-  .engineering-header button {grid-row:1}
+  .engineering-header :is(button,.engineering-refresh-placeholder) {grid-row:1}
   .engineering-header button span {display:none}
   .engineering-racks,.engineering-comparison {padding:.875rem}
   .engineering-breakdown {grid-template-columns:minmax(0,1fr)}
@@ -158,7 +161,7 @@
   .engineering-breakdown {grid-template-columns:minmax(0,4fr) minmax(0,5fr)}
   .engineering-services {grid-template-columns:repeat(2,minmax(0,1fr))}
   .engineering-metrics {grid-template-columns:repeat(4,minmax(0,1fr))}
-  .engineering-metrics button {align-items:start;flex-direction:column;gap:.25rem;padding:.625rem}
+  .engineering-metrics > * {align-items:start;flex-direction:column;gap:.25rem;padding:.625rem}
   .engineering-dial {width:2.375rem}
   .engineering-metrics strong {font-size:1.25rem}
   .engineering-column {max-width:8.5rem}
@@ -167,7 +170,7 @@
   .engineering-donut {max-width:11rem}
 }
 @container engineering (max-width:24rem) {
-  .engineering-metrics button {padding:.625rem}
+  .engineering-metrics > * {padding:.625rem}
   .engineering-dial {width:2.125rem}
   .engineering-dial svg:last-child {width:41%}
   .engineering-metrics strong,.engineering-towers strong {font-size:1.0625rem}
@@ -185,6 +188,169 @@
 @media (prefers-reduced-motion:no-preference) {
   .engineering-metrics .engineering-ring {transition:transform .2s ease-out}
   .engineering-metrics button:is(:hover,:focus-visible) .engineering-ring {transform:scale(1.1)}
-  .engineering-share-ring g {animation:engineering-reveal .36s ease-out}
-  @keyframes engineering-reveal {from {opacity:.25;transform:scale(.92)}}
+}
+
+/* Access checks and report reads occupy the same grid. No pulse or entrance
+   animation on return. Keep the stored height, including below the fold. */
+.staff-workspace:has(.engineering-dashboard) .workspace-session .staff-session-toolbar {
+  flex:0 0 auto;
+  min-inline-size:7rem;
+  margin-inline-start:auto;
+}
+.staff-workspace:has(.engineering-dashboard) .staff-session-toolbar > :is([data-slot=skeleton],button) {
+  min-inline-size:7rem;
+}
+.staff-workspace:has([data-engineering-skeleton]) .workspace-chrome {--workspace-skeleton-strength:7%}
+.staff-workspace .workspace-content-body:not([data-workspace-detail-layout]):has([data-engineering-skeleton]) {position:static}
+[data-engineering-skeleton] {--workspace-skeleton-strength:7%;pointer-events:none}
+.engineering-dashboard .engineering-header p {min-block-size:1lh}
+.engineering-metrics {grid-auto-rows:minmax(7.5rem,auto)}
+.engineering-visuals {grid-auto-rows:minmax(26.5rem,auto)}
+.engineering-empty-ring {
+  border:clamp(.25rem,.55cqi,.5rem) solid var(--border);
+  border-radius:50%;
+}
+.engineering-donut .engineering-empty-ring {border-width:clamp(1.5rem,3cqi,3rem)}
+[data-engineering-skeleton] .engineering-racks [data-slot=skeleton] {background:#d4cfea29}
+[data-engineering-skeleton] .engineering-column {
+  background:linear-gradient(90deg,#d4cfea21 50%,#d4cfea14 50%);
+  clip-path:polygon(50% 15%,80% 26%,80% 82%,50% 94%,20% 82%,20% 26%);
+}
+.engineering-ranking > * {min-block-size:5.125rem}
+@container engineering (max-width:64rem) {
+  .engineering-dashboard .engineering-header p {min-block-size:2lh}
+  .engineering-metrics {grid-auto-rows:minmax(10.625rem,auto)}
+  .engineering-visuals {grid-auto-rows:auto}
+  .engineering-racks {min-block-size:24.5rem}
+  .engineering-comparison {min-block-size:23rem}
+}
+@container engineering (max-width:53rem) {
+  .engineering-metrics {grid-auto-rows:minmax(9.875rem,auto)}
+  .engineering-racks {min-block-size:22rem}
+  .engineering-ranking > * {min-block-size:5.5rem}
+}
+@container engineering (max-width:39rem) {
+  .engineering-refresh-placeholder {width:2.75rem}
+}
+@container engineering (width < 32rem) {
+  .engineering-dashboard .engineering-header p {min-block-size:3lh}
+  .engineering-metrics {grid-auto-rows:minmax(6.375rem,auto)}
+  /* Three 160 × 188 towers share the width above two lines of guidance. */
+  .engineering-racks {min-block-size:max(22rem,calc(100cqi / 3 * 188 / 160 + 11.5rem))}
+  .engineering-comparison {min-block-size:41rem}
+}
+
+/* Use the dialog's own available width. Each reading has one aligned
+   label/value pair instead of nesting grids inside another pair of columns. */
+.workspace-dialog.engineering-detail:has(.engineering-inspection) {
+  overflow:clip;
+  width:min(46rem,calc(100% - 1.5rem));
+  font-variant-numeric:tabular-nums;
+}
+.engineering-detail > header {background:var(--background)}
+.engineering-detail > header h2 {line-height:1.3}
+.engineering-inspection {
+  display:grid;
+  gap:.875rem;
+  container:inspection / inline-size;
+  padding:clamp(.875rem,2vw,1.375rem);
+  background:var(--background);
+  min-inline-size:0;
+  font-size:1rem;
+  line-height:1.45;
+}
+.engineering-report {
+  min-width:0;
+  padding-inline:1rem;
+  background:var(--muted);
+  border:1px solid var(--border);
+  border-radius:.875rem;
+}
+.engineering-report-title {
+  display:flex;
+  align-items:center;
+  gap:.625rem;
+  flex-wrap:wrap;
+  padding-block:1rem;
+}
+.engineering-report-title > svg {flex:none;color:var(--primary)}
+.engineering-report-title h3 {flex:1 1 13rem;font-size:1.0625rem;line-height:1.3}
+.engineering-status {
+  display:inline-flex;
+  align-items:center;
+  vertical-align:middle;
+  gap:.375rem;
+  font-size:.875rem;
+  line-height:1.35;
+  padding:.3125rem .625rem;
+  border-radius:.625rem;
+  text-align:start;
+  font-weight:600;
+  color:var(--foreground);
+  background:var(--background);
+}
+.engineering-status svg,.engineering-disclosure svg {flex:none}
+.engineering-status[data-tone=ok] {background:#d2f4ea;color:#115847}
+.engineering-status[data-tone=info] {background:#eae4fa;color:#533193}
+.engineering-status[data-tone=error] {background:#ffe0e4;color:#891f37}
+.engineering-status[data-tone=warning],.engineering-warning {background:#fff0cb;color:#733f09}
+[data-theme=dark] .engineering-status[data-tone=ok] {background:#113831;color:#89e6ca}
+[data-theme=dark] .engineering-status[data-tone=info] {background:#362a50;color:#dac8ff}
+[data-theme=dark] .engineering-status[data-tone=error] {background:#4a202d;color:#ffb5c5}
+[data-theme=dark] :is(.engineering-status[data-tone=warning],.engineering-warning) {background:#3d2d1a;color:#ffcf85}
+.engineering-rows > div {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);
+  align-items:center;
+  gap:.25rem 1rem;
+  padding-block:.75rem;
+  border-block-start:1px solid var(--border);
+}
+.engineering-rows dt,.engineering-note,.engineering-gauge > span {color:var(--muted-foreground)}
+.engineering-rows dd {text-align:end;font-weight:550;min-inline-size:0}
+.engineering-rows time,.engineering-status time {white-space:nowrap}
+.engineering-rows dd .engineering-status + br + time {display:inline-block;margin-block-start:.375rem}
+.engineering-gauges {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;padding-block-end:1rem}
+.engineering-gauge {
+  --meter-color:#9260ec;
+  background:var(--background);
+  padding:.875rem;
+  border:1px solid var(--border);
+  border-radius:.75rem;
+  display:grid;
+  align-content:start;
+  gap:.5rem;
+}
+.engineering-gauge:nth-child(2) {--meter-color:#19a895}
+.engineering-gauge > div {display:flex;align-items:center;gap:.375rem .75rem;justify-content:space-between;flex-wrap:wrap}
+.engineering-gauge strong {font-size:1.375rem;letter-spacing:-.025em;font-weight:650}
+.engineering-gauge meter {appearance:none;border:0;display:block;width:100%;height:.625rem;background:var(--border);border-radius:1rem}
+.engineering-gauge meter::-webkit-meter-bar {border:none;background:var(--border);border-radius:1rem;height:100%}
+.engineering-gauge meter::-webkit-meter-optimum-value {background:var(--meter-color);border-radius:1rem}
+.engineering-gauge meter::-moz-meter-bar {background:var(--meter-color);border-radius:1rem}
+.engineering-expiry,.engineering-report > .engineering-note {padding-block-end:1rem}
+.engineering-disclosure {border-block-start:1px solid var(--border)}
+.engineering-disclosure summary {
+  display:flex;
+  min-height:2.875rem;
+  align-items:center;
+  justify-content:space-between;
+  font-weight:550;
+  color:var(--primary);
+  cursor:pointer;
+}
+.engineering-disclosure summary::-webkit-details-marker {display:none}
+.engineering-disclosure[open] summary svg {transform:rotate(180deg)}
+.engineering-disclosure summary:hover {text-decoration:underline}
+.engineering-disclosure summary:focus-visible {outline:2px solid var(--ring);outline-offset:-2px;border-radius:.375rem}
+.engineering-note {font-size:.9375rem;display:grid;gap:.5rem;line-height:1.55}
+.engineering-warning {padding:.625rem .875rem;border-radius:.5rem;margin-bottom:.75rem}
+@container inspection (max-width:34rem) {
+  .engineering-gauges {grid-template-columns:1fr}
+  .engineering-rows > div {grid-template-columns:minmax(0,1fr) auto;gap:.25rem .625rem}
+  .engineering-rows > div:has(time,.engineering-status),.engineering-disclosure .engineering-rows > div {grid-template-columns:minmax(0,1fr)}
+  .engineering-rows dd {text-align:start;max-inline-size:100%;overflow-wrap:anywhere}
+  .engineering-report-title h3 {flex-basis:calc(100% - 2rem)}
+  .engineering-rows time,.engineering-status time {white-space:normal;text-wrap:balance}
+  .engineering-report {padding-inline:.75rem}
 }

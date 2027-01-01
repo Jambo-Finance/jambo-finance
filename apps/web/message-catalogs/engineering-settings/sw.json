@@ -83,6 +83,21 @@
   },
   "deliveryHelp": "Mtoa huduma kukubali ujumbe hakuthibitishi kuwa umefika kwenye kikasha. Usomaji wa zamani wa foleni haumaanishi kuwa kichakataji kisicho na kazi kimesimama.",
   "unknown": "Haijulikani",
+  "inspection": {
+    "diagnostics": "Maelezo ya kipimo",
+    "queue": "Foleni ya barua pepe",
+    "limits": "Vikomo vya kichakataji",
+    "definitionLife": "Muda uliobaki wakati wa ukaguzi",
+    "expired": "Muda umeisha",
+    "age": "Umri wa kipimo wakati wa kusasisha",
+    "missing": "Hakuna taarifa",
+    "stale": "Kipimo cha zamani",
+    "server": "Rasilimali za seva",
+    "capacity": "Kumbukumbu inayopatikana",
+    "noApp": "Utayari wa programu haujulikani",
+    "queueStale": "Kipimo cha zamani cha foleni",
+    "meterLimit": "ya kikomo cha kontena"
+  },
   "healthDetails": {
     "reportReceived": "Ripoti imepokelewa",
     "readinessLabel": "Utayari",

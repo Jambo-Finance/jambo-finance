@@ -83,6 +83,21 @@
   },
   "deliveryHelp": "Provider acceptance does not confirm delivery to an inbox. An old queue reading does not mean an idle worker has stopped.",
   "unknown": "Unknown",
+  "inspection": {
+    "diagnostics": "Reading details",
+    "queue": "Mail queue",
+    "limits": "Worker limits",
+    "definitionLife": "Time left at last check",
+    "expired": "Expired",
+    "age": "Reading age at refresh",
+    "missing": "No report",
+    "stale": "Old reading",
+    "server": "Server resources",
+    "capacity": "Available memory",
+    "noApp": "App readiness unknown",
+    "queueStale": "Old queue reading",
+    "meterLimit": "of the container limit"
+  },
   "healthDetails": {
     "reportReceived": "Report received",
     "readinessLabel": "Readiness",

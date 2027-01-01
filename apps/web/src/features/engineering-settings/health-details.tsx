@@ -1,163 +1,281 @@
 'use client';
 
 import type { ReactNode } from 'react';
+import { Activity, Archive, Boxes, CalendarClock, Check, ChevronDown, CircleAlert, CircleHelp,
+  Clock3, Database, FileScan, Globe, KeyRound, Mail, ScanLine, Server,
+  ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { Timestamp } from '@/components/formatting/timestamp';
 import type { EngineeringHealthObservation, EngineeringHealthReadResult } from '@/server/engineering-settings/health-contracts';
 import type { ReportPanel } from './resource-dashboard';
 import { formatMemory, memoryPercentage, resourceUsage } from './resource-usage';
-import { ResourceRing } from './resource-charts';
 import en from '../../../message-catalogs/engineering-settings/en.json';
 import sw from '../../../message-catalogs/engineering-settings/sw.json';
 
-function Item({ label, children }: { label: string; children: ReactNode }) {
-  return <div className='min-w-0'><dt className='workspace-muted break-words'>{label}</dt><dd className='break-words'>{children}</dd></div>;
+type Tone = 'ok' | 'warning' | 'error' | 'unknown' | 'info';
+type Observation = EngineeringHealthObservation | EngineeringHealthReadResult['mailWorker']['queue'];
+
+function Status({ tone, children }: { tone: Tone; children: ReactNode }) {
+  const Icon = { ok: Check, warning: TriangleAlert, error: CircleAlert, unknown: CircleHelp, info: Clock3 }[tone];
+  return <span className="engineering-status" data-tone={tone}><Icon size={16} aria-hidden />{children}</span>;
 }
 
-function Observation({ value, locale, copy, missingLabel = copy.missingReport }: {
-  value: EngineeringHealthObservation; locale: 'en' | 'sw'; copy: typeof en; missingLabel?: string;
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return <div><dt>{label}</dt><dd>{children}</dd></div>;
+}
+
+function Report({ icon: Icon, title, status, children, detail }: {
+  icon: LucideIcon; title: string; status?: ReactNode; children?: ReactNode; detail?: string;
 }) {
-  const message = value.status === 'reported' ? copy.healthDetails.reportReceived
-    : value.reason === 'invalid-report' ? copy.healthDetails.invalidReport
-      : value.reason === 'clock-mismatch' ? copy.healthDetails.clockMismatch : missingLabel;
-  return <div className='grid gap-2'>
-    <p className='workspace-muted'>{message}</p>
-    <dl className='grid gap-2 sm:grid-cols-2'>
-      <Item label={copy.healthDetails.observedAt}>{value.observedAt
-        ? <Timestamp value={value.observedAt} locale={locale} /> : copy.notReported}</Item>
-      <Item label={copy.healthDetails.freshness}>{copy.freshness[value.freshness]}</Item>
-      <Item label={copy.healthDetails.ageSeconds}>{value.ageMilliseconds === null ? copy.notReported
-        : new Intl.NumberFormat(locale === 'sw' ? 'sw-TZ' : 'en-US').format(Math.floor(value.ageMilliseconds / 1000))}</Item>
-    </dl>
+  return <article className="engineering-report" data-detail={detail}>
+    <div className="engineering-report-title">
+      <Icon size={20} aria-hidden /><h3>{title}</h3>{status}
+    </div>
+    {children}
+  </article>;
+}
+
+function Disclosure({ label, children }: { label: string; children: ReactNode }) {
+  return <details className="engineering-disclosure">
+    <summary>{label}<ChevronDown size={17} aria-hidden /></summary>
+    <dl className="engineering-rows">{children}</dl>
+  </details>;
+}
+
+/** A ratio has a gauge only when both the reading and its scale are known. */
+function Gauge({ label, value, share, note }: { label: string; value: string; share: number | null; note?: string }) {
+  return <div className="engineering-gauge">
+    <div><span>{label}</span><strong>{value}</strong></div>
+    {share !== null && share >= 0 && share <= 100 &&
+      <meter aria-label={label} min={0} max={100} value={share} />}
+    {note && <span>{note}</span>}
   </div>;
 }
 
-/** Only fields admitted by the shared response parser reach this component. */
-export function EngineeringHealthDetails({ health, locale, panel }: { panel: ReportPanel; health: EngineeringHealthReadResult; locale: 'en' | 'sw' }) {
+export function EngineeringHealthDetails({ health, locale, panel }: {
+  panel: ReportPanel | 'mail'; health: EngineeringHealthReadResult; locale: 'en' | 'sw';
+}) {
   const copy = locale === 'sw' ? sw : en;
+  const h = copy.healthDetails, d = copy.dashboard, texts = copy.inspection;
   const language = locale === 'sw' ? 'sw-TZ' : 'en-US';
   const number = (value: number | null) => value === null ? copy.notReported : new Intl.NumberFormat(language).format(value);
   const percent = (value: number | null) => value === null ? copy.notReported
     : new Intl.NumberFormat(language, { style: 'percent', maximumFractionDigits: 2 }).format(value / 100);
+  const bytes = (value: number | null) => value === null ? copy.notReported : formatMemory(value, language);
   const time = (value: string | null) => value === null ? copy.notReported : <Timestamp value={value} locale={locale} />;
-  const boolean = (value: boolean | null) => value === null ? copy.notReported : value ? copy.healthDetails.yes : copy.healthDetails.no;
-  const readiness = (value: boolean | null) => value === null ? copy.notReported
-    : value ? copy.healthDetails.readiness.ready : copy.healthDetails.readiness.blocked;
-  const containers = [['web', copy.webContainer, health.containers.web], ['mailWorker', copy.mailContainer, health.containers.mailWorker],
-    ['documentWorker', copy.documentContainer, health.containers.documentWorker]] as const;
+  const boolean = (value: boolean | null) => value === null ? copy.notReported : value ? h.yes : h.no;
+  const duration = (ms: number) => {
+    const seconds = Math.floor(ms / 1000);
+    const part = (value: number, unit: string) => new Intl.NumberFormat(language, { style: 'unit', unit, unitDisplay: 'short' }).format(value);
+    return seconds < 60 ? part(seconds, 'second') : seconds < 3600
+      ? part(Math.floor(seconds / 60), 'minute') + ' ' + part(seconds % 60, 'second')
+      : part(Math.floor(seconds / 3600), 'hour') + ' ' + part(Math.floor(seconds / 60) % 60, 'minute');
+  };
+  const freshness = (value: Observation) => value.freshness === 'current' ? null :
+    <Status tone={value.freshness === 'unavailable' ? 'unknown' : 'warning'}>
+      {value.freshness === 'stale' ? texts.stale : value.freshness === 'unavailable' ? texts.missing : h.clockMismatch}
+    </Status>;
+  function observation(value: Observation, extra?: ReactNode, missing = copy.missingReport) {
+    if ('status' in value && value.status !== 'reported') {
+      return <p className="engineering-note">{value.reason === 'invalid-report' ? h.invalidReport
+        : value.reason === 'clock-mismatch' ? h.clockMismatch : missing}</p>;
+    }
+    return <Disclosure label={texts.diagnostics}>
+      <Row label={h.observedAt}>{time(value.observedAt)}</Row>
+      <Row label={h.freshness}>{copy.freshness[value.freshness]}</Row>
+      <Row label={h.ageSeconds}>{number(value.ageMilliseconds === null ? null : Math.floor(value.ageMilliseconds / 1000))}</Row>
+      {extra}
+    </Disclosure>;
+  }
+  const availability = (value: EngineeringHealthObservation & { ready: boolean | null }) =>
+    freshness(value) ?? <Status tone={value.ready === null ? 'unknown' : value.ready ? 'ok' : 'error'}>
+      {value.ready === null ? copy.notReported : value.ready ? h.readiness.ready : h.readiness.blocked}
+    </Status>;
+  function memoryGauge(used: number | null, limit: number | null, host = false) {
+    const share = memoryPercentage(used, limit);
+    return <Gauge label={d.memory} value={share === null ? bytes(used) : percent(share)} share={share}
+      note={share !== null ? bytes(used) + ' / ' + bytes(limit) + (host ? '' : ' ' + texts.meterLimit)
+        : !host && !limit ? d.noLimit : copy.notReported}/>;
+  }
+  const host = health.hostResources, scanner = health.scanner, worker = health.mailWorker;
+  const containers = [['web', copy.webContainer, Globe], ['mailWorker', copy.mailContainer, Mail],
+    ['documentWorker', copy.documentContainer, FileScan]] as const;
   const credentials = [[copy.webStorage, health.credentials.webStorage], [copy.documentStorage, health.credentials.documentWorkerStorage],
     [copy.mailProviderAccess, health.credentials.mailProvider]] as const;
   const schedules = [[copy.scannerSchedule, health.schedules.scannerRefresh], [copy.storageSchedule, health.schedules.storageRenewal]] as const;
-  const providers = [[copy.mailProvider, health.providers.mail], [copy.storageProvider, health.providers.storage],
-    [copy.suppression, health.suppression], [copy.archives, health.archives]] as const;
-  const memory = resourceUsage(health, 'memory'), cpu = resourceUsage(health, 'cpu');
-  function usage(used: number | null, capacity: number | null, host = false) {
-    const share = memoryPercentage(used, capacity);
-    return <div className='engineering-limit flex flex-wrap items-center gap-3 rounded-xl p-3'>
-      <ResourceRing percentage={share} />
-      <div><strong>{used === null ? copy.notReported : formatMemory(used, language)}</strong>
-        {capacity !== null && capacity > 0 && ' / ' + formatMemory(capacity, language)}
-        <p className='text-sm'>{share === null ? !host && (capacity === null || capacity <= 0) ? copy.dashboard.noLimit
-          : copy.notReported : percent(share) + ' ' + (host ? copy.dashboard.capacity : copy.dashboard.ofLimit)}</p>
-      </div>
-    </div>;
+  const providers = [[copy.mailProvider, health.providers.mail, Mail], [copy.storageProvider, health.providers.storage, Database],
+    [copy.suppression, health.suppression, ShieldCheck], [copy.archives, health.archives, Archive]] as const;
+  const headerId = panel === 'mail' ? 'engineering-mail-worker' : 'engineering-' + panel + '-title';
+  const wrap = (label: string, children: ReactNode) => <section className="engineering-inspection" aria-labelledby={headerId}>
+    <h2 className="sr-only" id={headerId}>{label}</h2>{children}
+  </section>;
+
+  if (panel === 'host') return wrap(copy.appAndHost, <>
+    <Report title={texts.server} icon={Server} status={freshness(host) ?? <Status tone="info">{time(host.observedAt)}</Status>}>
+      {host.freshness === 'current' && <>
+        <div className="engineering-gauges">
+          {memoryGauge(host.memoryUsedBytes, host.memoryTotalBytes, true)}
+          <Gauge label={h.cpu} value={percent(host.cpuPercent)} share={host.cpuPercent} />
+        </div>
+        <dl className="engineering-rows">
+          <Row label={d.freeDisk}>{bytes(host.diskFreeBytes)}</Row>
+          {memoryPercentage(host.memoryUsedBytes, host.memoryTotalBytes) !== null &&
+            <Row label={texts.capacity}>{bytes(host.memoryTotalBytes! - host.memoryUsedBytes!)}</Row>}
+        </dl>
+      </>}
+      {observation(host, <>
+        <Row label={h.cpu}>{percent(host.cpuPercent)}</Row>
+        <Row label={h.memoryUsed}>{number(host.memoryUsedBytes)}</Row>
+        <Row label={h.memoryCapacity}>{number(host.memoryTotalBytes)}</Row>
+        <Row label={h.diskFree}>{number(host.diskFreeBytes)}</Row>
+      </>)}
+    </Report>
+    <Report title={copy.app} icon={Activity} status={availability(health.app)}>
+      {observation(health.app)}
+    </Report>
+  </>);
+
+  if (panel === 'mail') {
+    const queue = worker.queue, outcome = worker.lastOutcome;
+    if (worker.status !== 'reported') return wrap(copy.mailWorker,
+      <p className="engineering-note">{worker.reason === 'invalid-worker-status' ? copy.invalidWorker : copy.workerUnavailable}</p>);
+    return wrap(copy.mailWorker, <>
+      <Report title={copy.phase} icon={Mail} status={<Status tone={worker.phase === 'degraded' ? 'warning' : 'info'}>
+        {worker.phase ? copy.phases[worker.phase] : copy.notReported}</Status>}>
+        <dl className="engineering-rows">
+          <Row label={copy.lastOutcome}>{outcome ? <>
+            <Status tone={outcome.state === 'failed' ? 'error' : outcome.state === 'accepted' ? 'ok' : 'unknown'}>
+              {copy.outcomes[outcome.state]}</Status><br/>{time(outcome.at)}</> : copy.notReported}</Row>
+        </dl>
+        <Disclosure label={texts.limits}><Row label={copy.concurrency}>{number(worker.concurrency)}</Row>
+          <Row label={copy.sendRate}>{number(worker.sendStartsPerSecond)}</Row></Disclosure>
+      </Report>
+      <Report title={texts.queue} icon={Boxes} status={freshness(queue) ?? <Status tone="info">{time(queue.observedAt)}</Status>}>
+        {queue.ageMilliseconds !== null && queue.freshness !== 'current' &&
+          <p className="engineering-warning">{texts.age} · {duration(queue.ageMilliseconds)} · {time(queue.observedAt)}</p>}
+        <dl className="engineering-rows">
+          <Row label={copy.queueCount}>{number(queue.queuedCount)}</Row>
+          <Row label={copy.nextDueAt}>{time(queue.nextDueAt)}</Row>
+          <Row label={copy.oldestQueuedAt}>{time(queue.oldestQueuedAt)}</Row>
+        </dl>
+        {observation(queue)}
+      </Report>
+      <div className="engineering-note"><p>{copy.deliveryHelp}</p><p>{copy.nextDueHelp}</p></div>
+    </>);
   }
-  return <>
-    {panel === 'host' &&
-      <section className='workspace-panel grid content-start gap-3' aria-labelledby='engineering-host-title'>
-        <h2 className='sr-only' id='engineering-host-title'>{copy.appAndHost}</h2>
-        <div className='grid gap-2'><h3>{copy.app}</h3><Observation value={health.app} locale={locale} copy={copy} />
-          <dl><Item label={copy.healthDetails.readinessLabel}>{readiness(health.app.ready)}</Item></dl>
-        </div>
-        <div className='grid gap-2'><h3>{copy.healthDetails.hostResources}</h3><Observation value={health.hostResources} locale={locale} copy={copy} />
-          {health.hostResources.freshness === 'current' && usage(health.hostResources.memoryUsedBytes, health.hostResources.memoryTotalBytes, true)}
-          <dl className='grid gap-3 sm:grid-cols-2'>
-            <Item label={copy.healthDetails.cpu}>{percent(health.hostResources.cpuPercent)}</Item>
-            <Item label={copy.healthDetails.memoryUsed}>{number(health.hostResources.memoryUsedBytes)}</Item>
-            <Item label={copy.healthDetails.memoryCapacity}>{number(health.hostResources.memoryTotalBytes)}</Item>
-            <Item label={copy.healthDetails.diskFree}>{number(health.hostResources.diskFreeBytes)}</Item>
+
+  if (panel === 'schedules') return wrap(copy.schedules, schedules.map(([label, value]) => {
+    const result = value.lastResult;
+    const status = freshness(value) ?? <Status tone={result === 'failed' ? 'error' : result === 'success' ? 'ok'
+      : result === 'running' ? 'info' : 'unknown'}>{copy.lastResult} · {result ? h.results[result] : copy.notReported}</Status>;
+    return <Report key={label} title={label} icon={CalendarClock} status={status}>
+      {value.status === 'reported' && <>
+        <dl className="engineering-rows">
+          <Row label={copy.nextRun}>{time(value.nextRunAt)}</Row>
+          <Row label={copy.lastFinished}>{time(value.lastFinishedAt)}</Row>
+          <Row label={h.scheduleActive}><Status tone={value.active === null || value.freshness !== 'current' ? 'unknown' : value.active ? 'ok' : 'warning'}>
+            {boolean(value.active)}</Status></Row>
+        </dl>
+        {value.freshness !== 'current' && <p className="engineering-note">{copy.freshness[value.freshness]}</p>}
+      </>}
+      {observation(value, <>
+        <Row label={copy.scheduleEnabled}>{boolean(value.enabled)}</Row>
+        <Row label={copy.lastTriggered}>{time(value.lastTriggeredAt)}</Row>
+        <Row label={copy.lastResult}>{result ? h.results[result] : copy.notReported}</Row>
+      </>)}
+    </Report>;
+  }));
+
+  if (panel === 'documents') {
+    const published = Date.parse(scanner.definitionsPublishedAt ?? ''), expires = Date.parse(scanner.definitionsExpireAt ?? '');
+    const remaining = expires - Date.parse(health.checkedAt);
+    return wrap(copy.documents, <>
+      <Report icon={FileScan} title={copy.documentWorker} status={availability(health.documentWorker)}>
+        {observation(health.documentWorker)}
+      </Report>
+      <Report icon={ScanLine} title={copy.scanner} status={freshness(scanner) ??
+        <Status tone={scanner.inventoryMatches === null ? 'unknown' : scanner.inventoryMatches ? 'ok' : 'error'}>
+          {scanner.inventoryMatches === null ? copy.notReported : scanner.inventoryMatches ? d.inventory : d.unexpected}
+        </Status>}>
+        {scanner.freshness === 'current' && Number.isFinite(remaining) && <div className="engineering-expiry">
+          {remaining <= 0 ? <Status tone="error">{texts.expired}</Status>
+            : <Gauge label={texts.definitionLife} value={duration(remaining)}
+              share={expires > published ? remaining * 100 / (expires - published) : null}/>}
+        </div>}
+        {scanner.status === 'reported' && <dl className="engineering-rows">
+          <Row label={copy.definitionsExpire}>{time(scanner.definitionsExpireAt)}</Row>
+          <Row label={copy.definitionsVerified}>{time(scanner.definitionsVerifiedAt)}</Row>
+          <Row label={copy.definitionsPublished}>{time(scanner.definitionsPublishedAt)}</Row>
+        </dl>}
+        {observation(scanner, <Row label={h.inventoryMatches}>{boolean(scanner.inventoryMatches)}</Row>)}
+      </Report>
+    </>);
+  }
+
+  if (panel === 'credentials') return wrap(copy.credentials, <>
+    {credentials.map(([label, value]) => <Report key={label} icon={KeyRound} title={label}
+      status={freshness(value) ?? (value.expiresAt && Date.parse(value.expiresAt) <= Date.parse(health.checkedAt)
+        ? <Status tone="error">{texts.expired}</Status> : null)}>
+      {value.status === 'reported' && <dl className="engineering-rows">
+        <Row label={copy.expiresAt}>{time(value.expiresAt)}</Row>
+        <Row label={copy.lastVerified}>{time(value.lastVerifiedAt)}</Row>
+      </dl>}
+      {observation(value)}
+    </Report>)}
+    <div className="engineering-note"><p>{copy.credentialHelp}</p><p>{h.credentialEvidence}</p></div>
+  </>);
+
+  if (panel === 'providers') return wrap(copy.providersAndArchives, <>
+    {providers.map(([label, value, icon]) => <Report key={label} icon={icon} title={label} status={freshness(value) ??
+      <Status tone={value.readiness === 'ready' ? 'ok' : value.readiness === 'blocked' ? 'error' : 'unknown'}>
+        {value.readiness === null ? copy.notReported : h.readiness[value.readiness]}
+      </Status>}>
+      {value.reason !== 'missing-report' && observation(value)}
+    </Report>)}
+    {providers.some(([, value]) => value.reason === 'missing-report') && <p className="engineering-note">{copy.missingReport}</p>}
+  </>);
+
+  const memory = resourceUsage(health, 'memory'), cpu = resourceUsage(health, 'cpu');
+  return wrap(copy.containers, <>
+    {containers.filter(([key]) => panel === 'containers' || key === panel).map(([key, label, icon]) => {
+      const value = health.containers[key], resources = value.resources;
+      const current = value.freshness === 'current';
+      const failed = value.health === 'unhealthy' || value.outOfMemory === true;
+      return <Report key={key} icon={icon} title={label} detail={key} status={freshness(value) ??
+        <Status tone={failed ? 'error' : !value.state ? 'unknown' : value.state === 'running' ? 'ok' : 'warning'}>
+          {value.state ? h.states[value.state] : copy.notReported}
+        </Status>}>
+        {current && <>
+          <div className="engineering-gauges">
+            {memoryGauge(resources.memoryUsedBytes, resources.memoryLimitBytes)}
+            <Gauge label={h.cpu} value={percent(resources.cpuPercent)} share={null} note={h.cpuHelp}/>
+          </div>
+          <dl className="engineering-rows">
+            <Row label={h.containerCheck}><Status tone={value.health === 'healthy' ? 'ok'
+              : value.health === 'unhealthy' ? 'error' : 'unknown'}>
+              {value.health ? h.checks[value.health] : copy.notReported}</Status></Row>
+            <Row label={h.restarts}>{number(value.restartCount)}</Row>
+            <Row label={h.outOfMemory}>{value.outOfMemory ? <Status tone="error">{h.yes}</Status> : boolean(value.outOfMemory)}</Row>
           </dl>
-        </div>
-      </section>}
-    {(panel === 'containers' || containers.some(([key]) => key === panel)) &&
-      <section className='workspace-panel grid content-start gap-3' aria-labelledby='engineering-containers-title'>
-        <h2 className='sr-only' id='engineering-containers-title'>{copy.containers}</h2>
-        <p className='workspace-muted text-sm'>{copy.healthDetails.cpuHelp}</p>
-        {containers.filter(([key]) => panel === 'containers' || key === panel).map(([key, label, value]) =>
-          <div key={label} className='grid gap-2' data-detail={key}>
-          {panel === 'containers' && <h3>{label}</h3>}
-          {value.freshness === 'current' && usage(value.resources.memoryUsedBytes, value.resources.memoryLimitBytes)}
-          {panel !== 'containers' && <dl className='grid grid-cols-2 gap-3'>
+          {panel !== 'containers' && <div className="engineering-gauges">
             {[memory, cpu].map((report, index) => {
               const share = report.columns.find(row => row.id === key)?.share;
-              return <Item key={index} label={index ? copy.dashboard.shareCpu : copy.dashboard.shareMemory}>
-                {share == null ? copy.notReported : percent(share * 100)}</Item>;
+              const ratio = share == null ? null : share * 100;
+              return <Gauge key={index} label={index ? d.shareCpu : d.shareMemory} value={percent(ratio)} share={ratio}/>;
             })}
-          </dl>}
-          <Observation value={value} locale={locale} copy={copy} missingLabel={copy.containerMissing} />
-          <dl className='grid gap-3 sm:grid-cols-2'>
-            <Item label={copy.healthDetails.state}>{value.state === null ? copy.notReported : copy.healthDetails.states[value.state]}</Item>
-            <Item label={copy.healthDetails.containerCheck}>{value.health === null ? copy.notReported : copy.healthDetails.checks[value.health]}</Item>
-            <Item label={copy.healthDetails.restarts}>{number(value.restartCount)}</Item>
-            <Item label={copy.healthDetails.outOfMemory}>{boolean(value.outOfMemory)}</Item>
-            <Item label={copy.healthDetails.cpu}>{percent(value.resources.cpuPercent)}</Item>
-            <Item label={copy.healthDetails.memoryUsed}>{number(value.resources.memoryUsedBytes)}</Item>
-            <Item label={copy.healthDetails.memoryLimit}>{number(value.resources.memoryLimitBytes)}</Item>
-          </dl>
-        </div>)}
-      </section>}
-    {panel === 'documents' && <section className='workspace-panel grid gap-3' aria-labelledby='engineering-documents-title'>
-      <h2 className='sr-only' id='engineering-documents-title'>{copy.documents}</h2>
-      <div className='grid gap-4 lg:grid-cols-2'>
-        <div className='grid content-start gap-2'><h3>{copy.documentWorker}</h3>
-          <Observation value={health.documentWorker} locale={locale} copy={copy} />
-          <dl><Item label={copy.healthDetails.readinessLabel}>{readiness(health.documentWorker.ready)}</Item></dl>
-        </div>
-        <div className='grid content-start gap-2'><h3>{copy.scanner}</h3><Observation value={health.scanner} locale={locale} copy={copy} />
-          <dl className='grid gap-3 sm:grid-cols-2'>
-            <Item label={copy.healthDetails.inventoryMatches}>{boolean(health.scanner.inventoryMatches)}</Item>
-            <Item label={copy.definitionsPublished}>{time(health.scanner.definitionsPublishedAt)}</Item>
-            <Item label={copy.definitionsVerified}>{time(health.scanner.definitionsVerifiedAt)}</Item>
-            <Item label={copy.definitionsExpire}>{time(health.scanner.definitionsExpireAt)}</Item>
-          </dl>
-        </div>
-      </div>
-    </section>}
-    {panel === 'credentials' && <section className='workspace-panel grid gap-3' aria-labelledby='engineering-credentials-title'>
-      <h2 className='sr-only' id='engineering-credentials-title'>{copy.credentials}</h2><p className='workspace-muted'>{copy.credentialHelp}</p>
-      <p className='workspace-muted text-sm'>{copy.healthDetails.credentialEvidence}</p>
-      <div className='grid gap-4 lg:grid-cols-3'>
-        {credentials.map(([label, value]) => <div className='grid content-start gap-2' key={label}>
-          <h3>{label}</h3><Observation value={value} locale={locale} copy={copy} />
-          <dl className='grid gap-2'><Item label={copy.lastVerified}>{time(value.lastVerifiedAt)}</Item>
-            <Item label={copy.expiresAt}>{time(value.expiresAt)}</Item></dl>
-        </div>)}
-      </div>
-    </section>}
-    {panel === 'schedules' && <section className='workspace-panel grid gap-3' aria-labelledby='engineering-schedules-title'>
-      <h2 className='sr-only' id='engineering-schedules-title'>{copy.schedules}</h2>
-      <div className='grid gap-4 lg:grid-cols-2'>
-        {schedules.map(([label, value]) => <div className='grid content-start gap-2' key={label}>
-          <h3>{label}</h3><Observation value={value} locale={locale} copy={copy} />
-          <dl className='grid gap-3 sm:grid-cols-2'>
-            <Item label={copy.scheduleEnabled}>{boolean(value.enabled)}</Item>
-            <Item label={copy.healthDetails.scheduleActive}>{boolean(value.active)}</Item>
-            <Item label={copy.lastTriggered}>{time(value.lastTriggeredAt)}</Item>
-            <Item label={copy.lastFinished}>{time(value.lastFinishedAt)}</Item>
-            <Item label={copy.lastResult}>{value.lastResult === null ? copy.notReported : copy.healthDetails.results[value.lastResult]}</Item>
-            <Item label={copy.nextRun}>{time(value.nextRunAt)}</Item>
-          </dl>
-        </div>)}
-      </div>
-    </section>}
-    {panel === 'providers' && <section className='workspace-panel grid gap-3' aria-labelledby='engineering-providers-title'>
-      <h2 className='sr-only' id='engineering-providers-title'>{copy.providersAndArchives}</h2>
-      <div className='grid gap-4 sm:grid-cols-2'>
-        {providers.map(([label, value]) => <div className='grid content-start gap-2' key={label}>
-          <h3>{label}</h3><Observation value={value} locale={locale} copy={copy} />
-          <dl><Item label={copy.healthDetails.readinessLabel}>{value.readiness === null ? copy.notReported
-            : copy.healthDetails.readiness[value.readiness]}</Item></dl>
-        </div>)}
-      </div>
-    </section>}
-  </>;
+          </div>}
+        </>}
+        {observation(value, <>
+          {!current && <>
+            <Row label={h.state}>{value.state ? h.states[value.state] : copy.notReported}</Row>
+            <Row label={h.containerCheck}>{value.health ? h.checks[value.health] : copy.notReported}</Row>
+            <Row label={h.restarts}>{number(value.restartCount)}</Row>
+            <Row label={h.outOfMemory}>{boolean(value.outOfMemory)}</Row>
+            <Row label={h.cpu}>{percent(resources.cpuPercent)}</Row>
+          </>}
+          <Row label={h.memoryUsed}>{number(resources.memoryUsedBytes)}</Row>
+          <Row label={h.memoryLimit}>{number(resources.memoryLimitBytes)}</Row>
+        </>, copy.containerMissing)}
+      </Report>;
+    })}
+  </>);
 }

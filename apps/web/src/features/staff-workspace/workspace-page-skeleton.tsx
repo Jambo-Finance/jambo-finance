@@ -1,3 +1,4 @@
+import { EngineeringDashboardSkeleton } from '@/features/engineering-settings/dashboard-skeleton';
 import { Skeleton } from '@/components/feedback/skeleton';
 import { GeneralSupportBodySkeleton } from '@/features/general-support/customer-support-skeleton';
 import { generalSupportLabels } from '@/features/general-support/labels';
@@ -31,9 +32,7 @@ export function WorkspacePageSkeleton({ pathname, labels, locale }: {
 }) {
   if (pathname === '/staff/account') return <WorkspaceAccountSkeleton labels={labels} />;
   if (pathname === '/staff/administration/case-email') return <CaseEmailSkeleton labels={labels} />;
-  if (pathname === '/staff/administration/engineering') return <section className='workspace-panel' aria-busy='true' data-staff-workspace-pending=''>
-    <h1>{labels.nav.engineering}</h1><Skeleton className='h-64 w-full' />
-  </section>;
+  if (pathname === '/staff/administration/engineering') return <EngineeringDashboardSkeleton title={labels.nav.engineering} />;
   if (pathname === '/staff/work/intake' || pathname.startsWith('/staff/work/intake/')) {
     const detail = pathname !== '/staff/work/intake';
     const permission = /^\/staff\/work\/intake\/[^/]+\/spouse-permission$/.test(pathname);

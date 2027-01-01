@@ -7611,6 +7611,7 @@ const create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL);
         '@/features/account-settings/skeleton': { AccountSettingsSkeleton: component } });
       const overviewSurface = loadFeature(overviewSurfaceSource, skeletonDependencies);
       const workspaceSkeleton = loadFeature(workspaceSkeletonSource, { ...skeletonDependencies, './account-skeleton': accountSkeleton,
+        '@/features/engineering-settings/dashboard-skeleton': loadFeature(await compileFeature('engineering-settings/dashboard-skeleton.tsx'), { ...skeletonDependencies, './dashboard.css': {} }),
         './overview-surface': overviewSurface, './work': { WorkRowsSkeleton: component },
         './intake-submissions': { IntakeSubmissionPending: component },
         '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },

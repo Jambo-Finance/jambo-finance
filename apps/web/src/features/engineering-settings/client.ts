@@ -132,7 +132,9 @@ export function useEngineeringSettings() {
 
   function refresh() {
     active.current?.abort();
-    setResult({ scope, epoch, value: loading() });
+    // A manual refresh can keep its own visible reading until the response.
+    // Concealment, a new session or a new admission always drops it.
+    setResult({ scope, epoch, value: { ...loading(), health: { phase: 'loading', data: state.health.data } } });
     setGeneration(value => value + 1);
   }
 
